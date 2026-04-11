@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.egg-info/
+
+# Data (local-only, never committed)
+*.parquet
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+catalog/
+_data/
+
+# Runtime
+*.log
+logs/
+
+# Research results (large, local-only)
+research/strategy_league/catalogs/
+research/strategy_league/results/
+
+# Secrets
+secrets/
+*.secret
+.env
+.env.*
+
+# IDE
+.idea/
+.vscode/
+*.swp
+.DS_Store

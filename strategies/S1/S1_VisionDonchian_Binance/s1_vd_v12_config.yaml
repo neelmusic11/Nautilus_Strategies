@@ -1,0 +1,157 @@
+# VisionDonchian V1.2 — NautilusTrader config (Binance USDT-M Futures)
+# V1.2: Short leg enabled for bear regimes (C/D)
+# Bull (A/B): long-only Donchian breakout (identical to V1C)
+# Bear (C/D): short-only reverse Donchian breakdown
+# Engine: NautilusTrader TradingNode
+# Runner: python run.py --config <this file> --demo
+
+# ── Runner fields (universal runner) ─────────────────────────────────────
+strategy_path: "VisionDonchianV1_2_NT:VisionDonchianV1_2_NTStrategy"
+config_path:   "VisionDonchianV1_2_NT:VisionDonchianV1_2_NTConfig"
+account:       futures
+
+nt:
+  oms_type: HEDGING
+  capabilities:
+    - native_stop
+    - native_trailing_stop
+  exec_engine:
+    reconciliation: true
+    open_check_interval_secs: 5.0
+    position_check_interval_secs: 30.0
+  risk_engine:
+    bypass: false
+    max_order_submit_rate: "5/00:00:01"
+
+strategy:
+  universe: []
+  venue: binance
+  timeframe: "1h"
+
+  # DB: marketdata + trades both in PostgreSQL (DBV3 canonical).
+  # trades_db_path removed — PG is authoritative; NUI audit_log writes to NUI DB only.
+
+  initial_equity: 4000.0
+  dry_run: false
+
+  # ── Long Donchian signal (immutable — WF validated from V1C) ──────────
+  donchian_n:  1200     # 50 days at 1h
+  atr_len:     72       # 3 days at 1h — Wilder EWM (alpha=1/72)
+  atr_mult:    3.5
+  stoploss:    0.20     # hard floor 20%
+  fee:         0.0005   # 0.05% per side (Binance taker)
+
+  # ── Short Donchian signal (NEW in V1.2) ───────────────────────────────
+  # Reverse Donchian: close < min(close[t-N..t-1])
+  # Default same window as long — tune after 2022 bear backtest
+  short_donchian_n:  1200   # 50 days — same as long initially
+  short_atr_mult:    3.5    # ATR mult for short trailing stop
+  short_stoploss:    0.20   # Hard floor for short stop fraction
+
+  # ── F1: Per-pair trend gate for shorts (NEW — filter sweep S1) ───────
+  short_pair_sma_bars: 4800    # 200 days at 1h — same as BTC SMA
+  short_pair_sma_gate: true    # Only short when pair < EMA(200d)
+
+  # ── F2: BTC momentum direction gate (NEW — filter sweep S2) ─────────
+  btc_momentum_bars: 168       # 7 days at 1h
+  btc_momentum_gate: true      # ENABLED — S2 validated (+$2,479 short improvement)
+
+  # ── F5: Max hold duration for shorts (NEW — filter sweep S5) ────────
+  short_max_hold_hours: 168    # 7 days
+  short_max_hold_gate: false   # Disabled until S2-S4 validated
+
+  # ── G1: BTC SMA regime (immutable) ────────────────────────────────────
+  btc_sma_bars: 4800    # 200 days x 24h
+
+  # ── G2: Funding crowding — LONGS (immutable from V1C) ────────────────
+  funding_pct:         0.99
+  funding_persist:     6
+  funding_tight_pct:   0.95
+  funding_rolling_win: 2000
+
+  # ── G2: Funding crowding — SHORTS (NEW in V1.2) ──────────────────────
+  # Block short entries when funding is very negative = everyone is short
+  short_funding_pct:       0.01   # Block if funding < 1st percentile
+  short_funding_tight_pct: 0.05   # Tighten to 5th percentile with persistence
+
+  # ── Capacity ──────────────────────────────────────────────────────────
+  max_open_trades:  10    # Max long positions (bull regimes A/B)
+  max_short_trades: 5     # Max short positions (bear regimes C/D)
+
+  # ── RC1: Minimum history age filter ──────────────────────────────────
+  min_history_months: 12
+
+  # ── Capital allocation ────────────────────────────────────────────────
+  leverage_buffer: 0.20
+
+  # ── G9: Volume universe ───────────────────────────────────────────────
+  min_daily_notional_usdt: 1000000.0    # $1M for longs
+  volume_lookback_days:    30
+
+  # ── G9: Short volume threshold (NEW in V1.2) ─────────────────────────
+  # Shorts require 2x liquidity — illiquid alts have squeezable shorts
+  short_min_daily_notional_usdt: 2000000.0   # $2M for shorts
+
+  # ── Regime leverage — LONGS (bull: A/B active, bear: C/D longs blocked) ──
+  leverage_a: 3.0   # Bull + Stable
+  leverage_b: 1.5   # Bull + Chaotic
+  leverage_c: 1.5   # Not used for longs in V1.2
+  leverage_d: 1.0   # Not used for longs in V1.2
+  max_leverage: 3.0
+
+  # ── Regime leverage — SHORTS (NEW in V1.2) ───────────────────────────
+  # Bear regimes only: C and D are the only regimes where shorts fire
+  # Start conservative — tune after 2022 bear backtest
+  short_leverage_c: 3.0   # Bear + Stable: 3x (steady downtrend = best short conditions)
+  short_leverage_d: 1.0   # Bear + Chaotic: 1x (high vol = squeeze risk)
+
+  # ── Bear persistence filter (NEW in V1.2, TUNED in S6c sweep) ────
+  bear_persist_days: 14   # 14 consecutive bear days before shorts unlock
+                          # S6c: 14d → short PnL +$6,142 (vs 5d → +$3)
+
+  # ── Regime ATR params (immutable) ─────────────────────────────────────
+  regime_sma_bars:      4800    # BTC 200-day SMA
+  regime_atr_bars:      168     # 7 days at 1h
+  regime_vol_threshold: 0.40    # < 40th pctl = "stable"
+  regime_atr_hist_bars: 8760    # 1 year at 1h
+
+nui:
+  db_path:       /app/nui_db/nautilus_ui.sqlite
+  strategy_id:   s1_vd_v12_bidir_binance_nt
+  display_name:  "VisionDonchian V1.2 Bidir (NT)"
+  version:       "1.2.0"
+  heartbeat_interval_m: 3
+
+# ═══════════════════════════════════════════════════════════════════════════
+# BACKTESTING NOTES
+# ═══════════════════════════════════════════════════════════════════════════
+#
+# Priority test windows for short leg validation:
+#
+# 1. 2022 full year (Jan-Dec) — extended bear market, ideal for shorts
+#    - BTC dropped from $47k to $16k
+#    - LUNA/FTT collapses = high-conviction short opportunities
+#    - Regime C and D both active for extended periods
+#
+# 2. Regime C isolation — bear+stable periods within 2022-2023
+#    - steady downtrends, low volatility = ideal for trend-following shorts
+#    - Expected: higher win rate, moderate profit per trade
+#
+# 3. Regime D isolation — bear+chaotic periods (crash events)
+#    - high volatility = squeeze risk on shorts
+#    - Expected: fewer trades, wider stops, some fast wins some fast stops
+#
+# 4. Full period (2020-2026) — ensure short leg doesn't degrade bull performance
+#    - Longs must match V1C performance in bull regimes (regression gate)
+#    - Short P&L is additive — total should exceed V1C baseline
+#
+# Altcoin short candidates (high beta, tend to crash harder than BTC):
+#   - Large caps (SOL, ADA, DOGE, AVAX, DOT) — liquid, safe to short
+#   - Mid caps (MATIC, NEAR, FTM, ALGO) — moderate liquidity
+#   - Avoid: micro-caps, meme coins, low-volume tokens (squeeze risk)
+#
+# Key metrics to track per regime:
+#   - Win rate (longs vs shorts)
+#   - Avg profit per trade (longs vs shorts)
+#   - Max drawdown contribution (longs vs shorts)
+#   - Time in market (should increase with shorts active in bear)

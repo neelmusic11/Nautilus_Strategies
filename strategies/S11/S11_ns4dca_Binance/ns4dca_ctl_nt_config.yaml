@@ -1,0 +1,47 @@
+# S11 ns4dca CTL — NautilusTrader config (Binance Spot)
+# Engine: NautilusTrader TradingNode
+# Runner: python run.py --config <this file> --demo
+#
+# Strategy: Long-only spot DCA, 5m bars, 152-pair dynamic universe
+# Capital: $4,000 USD | Stake: $100/position | Max open: 15
+# Gates: clucha bear gate + nfix29 slope gate
+
+# ── Runner fields (universal runner) ─────────────────────────────────────
+strategy_path: "Copy_Newstrategy4dcaCTL_NT:Newstrategy4dcaCTL_NTStrategy"
+config_path:   "Copy_Newstrategy4dcaCTL_NT:Newstrategy4dcaCTL_NTConfig"
+account:       spot
+
+nt:
+  oms_type: NETTING
+  capabilities: []
+  exec_engine:
+    reconciliation: true
+    open_check_interval_secs: 5.0
+    position_check_interval_secs: 300.0  # 5min — was 30s, caused 2700+ WARN/day for dust positions
+  risk_engine:
+    bypass: false
+    max_order_submit_rate: "5/00:00:01"
+
+strategy:
+  venue: binance
+  timeframe: 5m
+
+  # DB: marketdata + trades both in PostgreSQL (DBV3 canonical).
+  # trades_db_path removed — PG is authoritative; NUI audit_log writes to NUI DB only.
+
+  # Execution
+  initial_equity: 4000.0
+  dry_run: false  # Demo mode — submits paper orders to Binance demo environment
+  max_open_trades: 15
+  fee: 0.001            # 0.10% per side (Binance spot)
+
+  # Universe — empty = auto-discover from core/config.py UNIVERSE
+  # Override here to restrict pairs:
+  universe: []
+
+nui:
+  db_path: /app/nui_db/nautilus_ui.sqlite
+  strategy_id: ns4dca_ctl_binance_nt
+  display_name: "ns4dca CTL (NT Spot)"
+  version: "1.0.0"
+  heartbeat_interval_m: 3   # minutes between heartbeat ticks (Docker health + NUI dashboard)

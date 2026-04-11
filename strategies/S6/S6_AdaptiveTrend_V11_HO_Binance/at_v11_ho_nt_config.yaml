@@ -1,0 +1,88 @@
+# AdaptiveTrend V11 HO — NautilusTrader config (Binance USDT-M Futures)
+# Engine: NautilusTrader TradingNode
+# Runner: python run.py --config <this file> --demo
+
+# ── Runner fields (universal runner) ─────────────────────────────────────
+strategy_path: "Copy_AdaptiveTrendV11_NT:AdaptiveTrendV11_NTStrategy"
+config_path:   "Copy_AdaptiveTrendV11_NT:AdaptiveTrendV11_NTConfig"
+account:       futures
+
+nt:
+  oms_type: HEDGING
+  capabilities:
+    - native_stop
+    - native_trailing_stop
+  exec_engine:
+    reconciliation: true
+    open_check_interval_secs: 5.0
+    position_check_interval_secs: 30.0
+  risk_engine:
+    bypass: false
+    max_order_submit_rate: "5/00:00:01"
+
+# ── Symbol map (exchange ticker overrides) ───────────────────────────────
+symbol_map:
+  PEPE: 1000PEPE
+
+strategy:
+  # Seed universe — initial WebSocket subscriptions for bar warmup.
+  # Calibration loads ALL 650 symbols from SQLite DB (not just these 30).
+  # Post-calibration, _update_subscriptions_for_plan() dynamically adds
+  # any symbols in the plan that aren't in this seed list.
+  universe:
+    - BTC
+    - ETH
+    - XRP
+    - SOL
+    - BNB
+    - ADA
+    - DOGE
+    - AVAX
+    - DOT
+    - LINK
+    - POL
+    - UNI
+    - ATOM
+    - LTC
+    - NEAR
+    - FIL
+    - APT
+    - ARB
+    - OP
+    - SUI
+    - SEI
+    - AAVE
+    - ETC
+    - BCH
+    - FET
+    - INJ
+    - TIA
+    - PEPE
+    - WIF
+    - JUP
+
+  venue: binance
+  timeframe: "6h"
+
+  # DB: marketdata + trades both in PostgreSQL (DBV3 canonical).
+  # trades_db_path removed — PG is authoritative; NUI audit_log writes to NUI DB only.
+
+  initial_equity: 2500.0
+  dry_run: false  # Demo mode — submits paper orders to Binance demo environment
+
+  # AJ carry gate params (immutable — validated via CCV, Sharpe 0.931)
+  carry_lo: 0.4
+  carry_hi: 0.8
+  carry_up: 1.3
+  carry_dn: 0.7
+
+  # Position limits
+  max_long_trades: 10
+  max_short_trades: 5
+
+nui:
+  db_path:       /app/nui_db/nautilus_ui.sqlite
+  strategy_id:   at_v11_ho_binance_nt
+  display_name:  "AdaptiveTrend V11 HO (NT)"
+  version:       "1.0.0"
+  heartbeat_interval_m: 3

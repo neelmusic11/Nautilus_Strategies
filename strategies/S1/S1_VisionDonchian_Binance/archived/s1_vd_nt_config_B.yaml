@@ -1,0 +1,95 @@
+# VisionDonchian V1B — NautilusTrader config (Binance USDT-M Futures)
+# Stop exit: Option B — TrailingStopMarketOrder (LOW-based, engine-managed peak tracking)
+# Engine: NautilusTrader TradingNode
+# Runner: python run.py --config <this file> --demo
+
+# ── Runner fields (universal runner) ─────────────────────────────────────
+strategy_path: "VisionDonchianV1B_NT:VisionDonchianV1B_NTStrategy"
+config_path:   "VisionDonchianV1B_NT:VisionDonchianV1B_NTConfig"
+account:       futures
+
+nt:
+  oms_type: HEDGING
+  capabilities:
+    - native_stop
+    - native_trailing_stop
+  exec_engine:
+    reconciliation: true
+    open_check_interval_secs: 5.0
+    position_check_interval_secs: 30.0
+  risk_engine:
+    bypass: false
+    max_order_submit_rate: "5/00:00:01"
+
+strategy:
+  # Dynamic universe: empty = auto-discover from DB + exchange.
+  # Strategy queries all symbols with 1h data in binance_master_data.sqlite,
+  # cross-references against exchange instruments (loaded via load_all=True),
+  # and filters at runtime via G9 volume gate ($1M/day avg).
+  # Blacklist (LUNA, LUNC, USTC) is always excluded.
+  # To override, list specific symbols here.
+  universe: []
+
+  venue: binance
+  timeframe: "1h"
+
+  # DB paths — Docker mounts
+  db_path:         /app/db/binance_master_data.sqlite
+  funding_db_path: /app/db/binance_master_data.sqlite
+  trades_db_path:  /app/trades/s1_vd_binance_nt_trades.sqlite
+
+  initial_equity: 4000.0
+  dry_run: false    # Demo mode submits paper orders to demo.binance.com
+
+  # ── Donchian signal (immutable — WF validated) ────────────────────────
+  donchian_n:  1200     # 50 days at 1h
+  atr_len:     72       # 3 days at 1h — Wilder EWM (alpha=1/72)
+  atr_mult:    3.5
+  stoploss:    0.20     # hard floor 20%
+  fee:         0.0005   # 0.05% per side (Binance taker)
+
+  # ── G1: BTC SMA regime (immutable) ────────────────────────────────────
+  btc_sma_bars: 4800    # 200 days x 24h
+
+  # ── G2: Funding crowding (immutable) ──────────────────────────────────
+  funding_pct:         0.99
+  funding_persist:     6
+  funding_tight_pct:   0.95
+  funding_rolling_win: 2000
+
+  # ── max_open_trades (config-level capacity — NOT a signal filter) ────
+  # Equivalent to Freqtrade's max_open_trades config setting.
+  # G7 (volume-burst filter) is handled in VBT gates.py — not applicable in NT.
+  max_open_trades: 10
+
+  # ── Capital allocation ────────────────────────────────────────────────
+  # Reserve this fraction of equity as margin buffer when using leverage.
+  # Deployable equity = total_equity × (1 - leverage_buffer).
+  # Each slot gets: deployable_equity / max_open_trades.
+  # At 3× leverage, 20% buffer means 80% × $4000 / 10 = $320/slot as margin,
+  # controlling $320 × 3 = $960 notional. Prevents margin calls on drawdowns.
+  leverage_buffer: 0.20
+
+  # ── G9: Volume universe ───────────────────────────────────────────────
+  min_daily_notional_usdt: 1000000.0
+  volume_lookback_days:    30
+
+  # ── Regime leverage (immutable — computed at deployment start) ────────
+  leverage_a: 3.0   # Bull + Stable
+  leverage_b: 1.5   # Bull + Chaotic  (reduced from 2.0 — choppy markets amplify losses)
+  leverage_c: 1.5   # Bear + Stable
+  leverage_d: 1.0   # Bear + Chaotic
+  max_leverage: 3.0
+
+  # ── Regime ATR params (immutable) ─────────────────────────────────────
+  regime_sma_bars:      4800    # BTC 200-day SMA
+  regime_atr_bars:      168     # 7 days at 1h
+  regime_vol_threshold: 0.40    # < 40th pctl = "stable"
+  regime_atr_hist_bars: 8760    # 1 year at 1h
+
+nui:
+  db_path:       /app/nui_db/nautilus_ui.sqlite
+  strategy_id:   s1_vd_binance_nt
+  display_name:  "VisionDonchian V1 (NT)"
+  version:       "1.0.0"
+  heartbeat_interval_m: 3   # minutes between heartbeat ticks (Docker health + NUI dashboard)

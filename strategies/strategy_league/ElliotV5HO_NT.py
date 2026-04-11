@@ -1,0 +1,435 @@
+"""
+ElliotV5HO_NT.py — NautilusTrader port of SL-04 ElliotV5HO.
+
+⛔ FIX-SL04-X: THIS FILE WAS PORTED FROM THE WRONG SOURCE.
+   Ported from: Strategy League / 2025.43f.ElliotV5HO_DONE/ElliotV5HO.py (5m original)
+   Should be:   /home/neelesh/freqtrade/user_data/strategies/ElliotV5HO-spot-30m_Neel.py (30m Neel variant)
+
+   Missing from correct source:
+   - 30m timeframe (not 5m)
+   - Dynamic volatility-adjusted entry offset (low_offset_dyn)
+   - 1H informative pair EMA50/200 trend filter
+   - BTC 1H trend filter on Entry 2
+   - Time-based exit (12h losers)
+   - Full ROI table {0:0.215, 40:0.132, 87:0.086, 201:0.03}
+
+   DO NOT USE for backtesting until rebuilt. See SL_DRIFT_FIX_LOG_2026-04-09.md.
+
+Source:  Strategy League / 2025.43f.ElliotV5HO_DONE/ElliotV5HO.py
+Alpha:   EWO dip-buy with EMA offset + trailing profit stop
+TF:      5m (informative_tf='1h' declared in FT source but NOT used in entry/exit logic — pure 5m)
+Venue:   BINANCE USDT-M Futures
+
+Signal logic:
+  EWO = (EMA(50) - EMA(200)) / close * 100
+  Entry 1: close < EMA(17) * 0.978  AND  EWO > 3.34   AND  RSI(14) < 60
+  Entry 2: close < EMA(17) * 0.978  AND  EWO < -17.457
+  Exit:    close > EMA(39) * 1.011
+  Stop:    -18.9% hard (stoploss = -0.189 in FT source)
+  Trailing: FT uses trailing_stop=True (positive=0.005, offset=0.03, only_offset_is_reached=True)
+            In NT port: hard stoploss at -18.9%; trailing from +3% profit (0.5% trail)
+
+Params (default from buy_params / sell_params):
+  base_nb_candles_buy  = 17   (EMA for entry)
+  base_nb_candles_sell = 39   (EMA for exit)
+  low_offset           = 0.978
+  high_offset          = 1.011
+  ewo_high             = 3.34
+  ewo_low              = -17.457
+  rsi_buy              = 60
+  fast_ewo             = 50
+  slow_ewo             = 200
+  stoploss             = -0.189
+  startup_candle_count = 79
+
+Development log: Development/research/strategy_league/logs/SL-04_ElliotV5HO.md
+"""
+from __future__ import annotations
+
+import logging
+import sqlite3
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Optional
+
+from nautilus_trader.config import StrategyConfig
+from nautilus_trader.model.data import Bar, BarType
+from nautilus_trader.model.enums import OrderSide, TimeInForce
+from nautilus_trader.model.identifiers import InstrumentId
+from nautilus_trader.trading.strategy import Strategy
+
+log = logging.getLogger(__name__)
+
+_FM: dict[str, str] = {
+    "PEPE": "1000PEPE", "BONK": "1000BONK", "SHIB": "1000SHIB",
+    "FLOKI": "1000FLOKI", "SATS": "1000SATS", "XEC": "1000XEC",
+}
+_FR: dict[str, str] = {v: k for k, v in _FM.items()}
+_BL = frozenset(["LUNA", "LUNC", "USTC", "BNB"])
+
+
+def _wilder_rsi(prev_g: float, prev_l: float,
+                gain: float, loss: float, k: int = 14) -> tuple[float, float, float]:
+    alpha = 1.0 / k
+    g  = (1 - alpha) * prev_g + alpha * gain
+    l_ = (1 - alpha) * prev_l + alpha * loss
+    rs = g / l_ if l_ > 1e-10 else 1e9
+    return g, l_, 100.0 - 100.0 / (1.0 + rs)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Config
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class ElliotV5HOConfig(StrategyConfig, frozen=True):
+    universe: tuple[str, ...] = ()
+    venue: str = "BINANCE"
+    db_path: str = ""
+    preload_end_ts_ns: int = 0
+    initial_equity: float = 10_000.0
+    dry_run: bool = True
+    max_open_trades: int = 10
+    fee: float = 0.0005
+
+    startup_bars: int = 79
+    base_nb_candles_buy: int = 17
+    base_nb_candles_sell: int = 39
+    low_offset: float = 0.978
+    high_offset: float = 1.011
+    ewo_high: float = 3.34
+    ewo_low: float = -17.457
+    rsi_buy: int = 60
+    stoploss: float = 0.189   # 18.9% hard stop
+
+    # Trailing: activate once profit >= trail_offset, trail at trail_positive
+    trailing_positive: float = 0.005
+    trailing_offset: float = 0.03
+
+    g1_enabled: bool = False
+    btc_sma_bars: int = 4800
+    g9_enabled: bool = False
+    min_daily_notional_usdt: float = 1_000_000.0
+    rc1_enabled: bool = False
+    min_history_months: int = 6
+
+    g2_enabled: bool = False
+    g2_thresholds: dict = field(default_factory=dict)
+    g9_liq_enabled: bool = False
+    reg_v11_enabled: bool = False
+    g2_ho_enabled: bool = False
+    s13_enabled: bool = False
+    s14_enabled: bool = False
+    vscore_enabled: bool = False
+    gamma_enabled: bool = False
+    nui_db_path: str = ""
+    nui_strategy_id: str = "sl04_elliotv5ho_bt"
+    nui_mode: str = "backtest"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Per-symbol indicator state
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@dataclass
+class _S5m:
+    ema_buy: Optional[float] = None
+    ema_sell: Optional[float] = None
+    ema50: Optional[float] = None
+    ema200: Optional[float] = None
+
+    rsi_g: Optional[float] = None
+    rsi_l: Optional[float] = None
+    rsi_prev: Optional[float] = None
+    rsi_n: int = 0
+    rsi_g_sum: float = 0.0
+    rsi_l_sum: float = 0.0
+    rsi_val: Optional[float] = None
+
+    vol_not: deque = field(default_factory=lambda: deque(maxlen=8640))
+
+    bar_count: int = 0
+    entry_price: Optional[float] = None
+    peak_price: Optional[float] = None    # for trailing stop tracking
+    first_bar_ts_ns: Optional[int] = None
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Strategy
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class ElliotV5HO_NT(Strategy):
+    """ElliotV5HO ported to NautilusTrader BacktestEngine."""
+
+    def __init__(self, config: ElliotV5HOConfig) -> None:
+        super().__init__(config)
+        self.cfg = config
+
+        self._st: dict[str, _S5m] = {}
+        self._positions: dict[str, float] = {}
+        self._peak: dict[str, float] = {}   # peak price since entry (for trailing)
+
+        self._btc_sma_buf: deque = deque(maxlen=config.btc_sma_bars)
+        self._btc_sma: Optional[float] = None
+        self._preloading: bool = False
+        self._first_bar_ts: dict[str, int] = {}
+
+        self._a_buy  = 2.0 / (config.base_nb_candles_buy + 1)
+        self._a_sell = 2.0 / (config.base_nb_candles_sell + 1)
+        self._a50    = 2.0 / 51
+        self._a200   = 2.0 / 201
+
+        log.info(
+            "[SL-04] init: %d symbols, startup=%d bars, stop=%.1f%%, "
+            "buy_n=%d sell_n=%d ewo_hi=%.3f ewo_lo=%.3f rsi_buy=%d",
+            len(config.universe), config.startup_bars, config.stoploss * 100,
+            config.base_nb_candles_buy, config.base_nb_candles_sell,
+            config.ewo_high, config.ewo_low, config.rsi_buy,
+        )
+
+    def on_start(self) -> None:
+        syms = [s for s in self.cfg.universe if s not in _BL]
+        for canon in syms:
+            raw = _FM.get(canon, canon)
+            self._st[canon] = _S5m()
+            bt = BarType.from_str(
+                f"{raw}USDT-PERP.{self.cfg.venue}-5-MINUTE-LAST-EXTERNAL"
+            )
+            self.subscribe_bars(bt)
+
+        if self.cfg.g1_enabled:
+            self.subscribe_bars(BarType.from_str(
+                f"BTCUSDT-PERP.{self.cfg.venue}-1-HOUR-LAST-EXTERNAL"
+            ))
+
+        self._load_first_bar_ts()
+        if self.cfg.db_path:
+            self._preload_from_db()
+        log.info("[SL-04] on_start: %d symbols subscribed", len(syms))
+
+    def on_bar(self, bar: Bar) -> None:
+        symbol_str = bar.bar_type.instrument_id.symbol.value
+        sym = symbol_str.replace("-PERP", "")
+        if not sym.endswith("USDT"):
+            return
+        base  = sym[:-4]
+        canon = _FR.get(base, base)
+
+        spec = bar.bar_type.spec
+        if canon == "BTC" and str(spec.aggregation) in ("HOUR", "4"):
+            self._btc_sma_buf.append(float(bar.close))
+            if len(self._btc_sma_buf) >= self.cfg.btc_sma_bars:
+                self._btc_sma = sum(self._btc_sma_buf) / self.cfg.btc_sma_bars
+            return
+
+        if canon not in self._st:
+            return
+        self._process_5m(canon, bar)
+
+    def _process_5m(self, canon: str, bar: Bar) -> None:
+        st     = self._st[canon]
+        close  = float(bar.close)
+        high   = float(bar.high)
+        low    = float(bar.low)
+        volume = float(bar.volume)
+
+        if st.first_bar_ts_ns is None:
+            st.first_bar_ts_ns = bar.ts_event
+
+        self._update_indicators(st, close, high, low, volume)
+        st.bar_count += 1
+
+        if self._preloading:
+            return
+        if st.bar_count < self.cfg.startup_bars:
+            return
+
+        raw     = _FM.get(canon, canon)
+        inst_id = InstrumentId.from_str(f"{raw}USDT-PERP.{self.cfg.venue}")
+        nt_has_pos = bool(self.cache.positions_open(instrument_id=inst_id))
+
+        # ── Trailing stop update ──────────────────────────────────────────────
+        if canon in self._positions:
+            if close > self._peak.get(canon, close):
+                self._peak[canon] = close
+            entry = self._positions[canon]
+            peak  = self._peak.get(canon, close)
+            profit = (close - entry) / entry
+
+            # Hard stop
+            if close <= entry * (1.0 - self.cfg.stoploss):
+                log.info("[SL-04] %s HARD-STOP close=%.4f entry=%.4f", canon, close, entry)
+                self._close_position(canon, bar, reason="hard_stop")
+                return
+
+            # Trailing stop: once peak profit >= trail_offset, trail at trail_positive
+            if profit >= self.cfg.trailing_offset:
+                trail_level = peak * (1.0 - self.cfg.trailing_positive)
+                if close < trail_level:
+                    log.info("[SL-04] %s TRAIL-STOP close=%.4f trail=%.4f peak=%.4f",
+                             canon, close, trail_level, peak)
+                    self._close_position(canon, bar, reason="trail_stop")
+                    return
+
+        # ── NT cache sync (BUG-3) ─────────────────────────────────────────────
+        if nt_has_pos and canon not in self._positions:
+            self._positions[canon] = close
+            self._peak[canon] = close
+
+        # ── Exit signal ───────────────────────────────────────────────────────
+        if canon in self._positions and st.ema_sell is not None:
+            if close > st.ema_sell * self.cfg.high_offset:
+                log.info("[SL-04] %s EXIT signal close=%.4f ema_sell=%.4f",
+                         canon, close, st.ema_sell)
+                self._close_position(canon, bar, reason="signal")
+                return
+
+        # ── Gate checks ───────────────────────────────────────────────────────
+        if self.cfg.g1_enabled and not self._g1_ok():
+            return
+        if self.cfg.g9_enabled and not self._g9_ok(st):
+            return
+
+        # ── Entry ─────────────────────────────────────────────────────────────
+        if (canon not in self._positions and not nt_has_pos
+                and st.ema_buy is not None and st.ema50 is not None
+                and st.ema200 is not None and st.rsi_val is not None):
+
+            ewo  = (st.ema50 - st.ema200) / close * 100.0
+            sig1 = (close < st.ema_buy * self.cfg.low_offset
+                    and ewo > self.cfg.ewo_high
+                    and st.rsi_val < self.cfg.rsi_buy)
+            sig2 = (close < st.ema_buy * self.cfg.low_offset
+                    and ewo < self.cfg.ewo_low)
+
+            if (sig1 or sig2):
+                if self.cfg.rc1_enabled and not self._rc1_ok(canon, bar.ts_event):
+                    return
+                if len(self._positions) < self.cfg.max_open_trades:
+                    log.info(
+                        "[SL-04] %s ENTRY close=%.4f ewo=%.3f rsi=%.1f "
+                        "sig1=%s sig2=%s open=%d/%d",
+                        canon, close, ewo, st.rsi_val,
+                        sig1, sig2, len(self._positions) + 1, self.cfg.max_open_trades,
+                    )
+                    self._open_position(canon, bar)
+                    self._peak[canon] = close
+
+    def _update_indicators(self, st: _S5m, close: float, high: float,
+                           low: float, volume: float) -> None:
+        if st.ema_buy is None:
+            st.ema_buy = st.ema_sell = st.ema50 = st.ema200 = close
+        else:
+            st.ema_buy  += self._a_buy  * (close - st.ema_buy)
+            st.ema_sell += self._a_sell * (close - st.ema_sell)
+            st.ema50    += self._a50    * (close - st.ema50)
+            st.ema200   += self._a200   * (close - st.ema200)
+
+        if st.rsi_prev is not None:
+            chg  = close - st.rsi_prev
+            gain = max(chg, 0.0)
+            loss = max(-chg, 0.0)
+            if st.rsi_n < 14:
+                st.rsi_g_sum += gain; st.rsi_l_sum += loss
+                st.rsi_n += 1
+                if st.rsi_n == 14:
+                    st.rsi_g = st.rsi_g_sum / 14; st.rsi_l = st.rsi_l_sum / 14
+                    rs = st.rsi_g / st.rsi_l if st.rsi_l > 1e-10 else 1e9
+                    st.rsi_val = 100.0 - 100.0 / (1.0 + rs)
+            else:
+                st.rsi_g, st.rsi_l, st.rsi_val = _wilder_rsi(st.rsi_g, st.rsi_l, gain, loss)
+        st.rsi_prev = close
+        st.vol_not.append(close * volume)
+
+    def _open_position(self, canon: str, bar: Bar) -> None:
+        raw     = _FM.get(canon, canon)
+        inst_id = InstrumentId.from_str(f"{raw}USDT-PERP.{self.cfg.venue}")
+        if self.cache.positions_open(instrument_id=inst_id):
+            self._positions[canon] = float(bar.close)
+            return
+        instrument = self.cache.instrument(inst_id)
+        if instrument is None:
+            return
+        qty = instrument.make_qty(
+            (self.cfg.initial_equity / max(self.cfg.max_open_trades, 1))
+            * (1 - self.cfg.fee) / float(bar.close)
+        )
+        self.submit_order(self.order_factory.market(
+            instrument_id=inst_id, order_side=OrderSide.BUY,
+            quantity=qty, time_in_force=TimeInForce.IOC,
+        ))
+        self._positions[canon] = float(bar.close)
+
+    def _close_position(self, canon: str, bar: Bar, reason: str = "") -> None:
+        raw     = _FM.get(canon, canon)
+        inst_id = InstrumentId.from_str(f"{raw}USDT-PERP.{self.cfg.venue}")
+        positions = self.cache.positions_open(instrument_id=inst_id)
+        if not positions:
+            self._positions.pop(canon, None); self._peak.pop(canon, None)
+            return
+        for pos in positions:
+            self.close_position(pos)
+        self._positions.pop(canon, None); self._peak.pop(canon, None)
+        log.info("[SL-04] %s CLOSE reason=%s", canon, reason)
+
+    def _g1_ok(self) -> bool:
+        if self._btc_sma is None or not self._btc_sma_buf:
+            return True
+        return self._btc_sma_buf[-1] > self._btc_sma
+
+    def _g9_ok(self, st: _S5m) -> bool:
+        if len(st.vol_not) < 288:
+            return True
+        return (sum(st.vol_not) / (len(st.vol_not) / 288.0)) >= self.cfg.min_daily_notional_usdt
+
+    def _rc1_ok(self, canon: str, ts_event_ns: int) -> bool:
+        first = self._first_bar_ts.get(canon)
+        if first is None:
+            return True
+        return ts_event_ns >= first + self.cfg.min_history_months * 30 * 86400 * 1_000_000_000
+
+    def _load_first_bar_ts(self) -> None:
+        if not self.cfg.db_path:
+            return
+        try:
+            con = sqlite3.connect(self.cfg.db_path)
+            for sym, ts in con.execute(
+                "SELECT symbol, MIN(ts_ns) FROM candles "
+                "WHERE venue='BINANCE' AND timeframe='5m' GROUP BY symbol"
+            ).fetchall():
+                base = sym.replace("USDT", "")
+                canon = _FR.get(base, base)
+                self._first_bar_ts[base] = ts
+                self._first_bar_ts[canon] = ts
+            con.close()
+        except Exception as exc:
+            log.warning("[SL-04] _load_first_bar_ts failed: %s", exc)
+
+    def _preload_from_db(self) -> None:
+        self._preloading = True
+        n_bars = self.cfg.startup_bars + 100
+        cutoff = self.cfg.preload_end_ts_ns
+        log.info("[SL-04] preloading %d 5m bars per symbol", n_bars)
+        try:
+            con = sqlite3.connect(self.cfg.db_path)
+            total = 0
+            for canon in list(self._st.keys()):
+                raw = _FM.get(canon, canon)
+                db_sym = raw  # DB stores bare symbol (ETH, not ETHUSDT)
+                query = (
+                    "SELECT ts_ns, open, high, low, close, volume FROM candles "
+                    "WHERE symbol=? AND venue='BINANCE' AND timeframe='5m' "
+                    + ("AND ts_ns <= ? " if cutoff else "")
+                    + "ORDER BY ts_ns DESC LIMIT ?"
+                )
+                params = (db_sym, cutoff, n_bars) if cutoff else (db_sym, n_bars)
+                rows = con.execute(query, params).fetchall()
+                for _, op, hi, lo, cl, vl in reversed(rows):
+                    self._update_indicators(self._st[canon], cl, hi, lo, vl)
+                    self._st[canon].bar_count += 1
+                total += len(rows)
+            con.close()
+            log.info("[SL-04] preload complete: %d rows", total)
+        except Exception as exc:
+            log.error("[SL-04] preload failed: %s", exc)
+        finally:
+            self._preloading = False

@@ -1,0 +1,1352 @@
+"""
+Copy_Newstrategy4dcaCTL_NT.py — NautilusTrader Strategy for ns4dca CTL (Binance Spot, LIVE copy).
+
+This file is a `Copy_`-prefixed copy of `Newstrategy4dcaCTL_NT.py`.
+Per repository audit rules, original strategy files are kept unchanged and all
+production fixes are applied to the `Copy_` versions.
+
+Ported from VBT validated code:
+  - Signals: core/signals.py (10 entry signals, 6 exit conditions)
+  - Indicators: core/indicators.py (compute_all_5m, compute_all_1h)
+  - Config: core/config.py (all params, universe)
+
+This NT file is the canonical implementation. See STRATEGY.md for audit history.
+
+Architecture:
+  - Self-contained: ALL signal logic via core/ imports
+  - Event-driven: deque buffers → numpy arrays → compute_all_5m → signal eval
+  - Long-only spot: BinanceAccountType.SPOT, buy/sell spot only
+  - 5m timeframe: 288 bars/day, warmup 220 bars (~18h)
+  - 1h BTC bars: separate subscription for S13/S14 gates
+
+Signal stack (10 entry signals, priority order):
+  nfi_7 > nfi_37 > nfi_44 > vwap > local_uptrend > nfix29 > nfix39 > clucha > break > dip
+
+Exit conditions (checked in order):
+  1. stoploss_floor (-12%)
+  2. trail_target_1 / trail_target_2 (configurable profit/drawdown)
+  3. EMA crossover (sell1/sell2 — HMA50 + RSI + high_offset)
+  4. Deadfish (narrow BB + below EMA200 + CMF < 0)
+  5. Fisher trend (HA declining + fisher threshold)
+
+Gates:
+  S13: clucha suppressed when BTC 1h close < EMA200
+  S14: nfix29 suppressed when BTC 1h EMA200 24-bar slope ≤ 0
+
+Walk-forward validated results (152 pairs, CTL, OOS 2023-2026):
+  Sharpe 1.529, MDD -2.1%, CAGR 12.4%, 1732 trades, Win 71.6%
+
+DO NOT CHANGE without full WF revalidation:
+  - All params in core/config.py BUY_PARAMS, SELL_PARAMS, NFI_PARAMS, SIGNAL_PARAMS, TRAIL_PARAMS
+  - WARMUP_BARS = 220, MAX_OPEN_TRADES = 15
+  - STOPLOSS_FLOOR = -0.12
+  - STAKE_AMOUNT = 100.0
+"""
+
+from __future__ import annotations
+
+import gc
+import logging
+import os
+import sqlite3
+import sys
+import time as _time
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path as _Path
+from typing import Optional
+
+import numpy as np
+import pandas as pd
+
+from nautilus_trader.common.events import TimeEvent
+from nautilus_trader.config import StrategyConfig
+from nautilus_trader.model.data import Bar, BarSpecification, BarType
+from nautilus_trader.model.enums import (
+    BarAggregation,
+    OrderSide,
+    PriceType,
+    TimeInForce,
+)
+from nautilus_trader.model.events import OrderDenied, OrderFilled, OrderRejected
+from nautilus_trader.model.identifiers import InstrumentId
+from nautilus_trader.trading.strategy import Strategy
+
+# Strategy-specific imports (core/ is a sibling directory).
+_S11_DIR = _Path(__file__).parent
+if str(_S11_DIR) not in sys.path:
+    sys.path.insert(0, str(_S11_DIR))
+
+from core.Copy_config import (  # noqa: E402
+    BUY_PARAMS,
+    LIQUIDITY_LOOKBACK_BARS,
+    LIQUIDITY_MULTIPLE_CTL,
+    NFI_PARAMS,
+    SELL_PARAMS,
+    SIGNAL_PARAMS,
+    STAKE_AMOUNT,
+    STOPLOSS_FLOOR,
+    TRAIL_PARAMS,
+    UNIVERSE,
+    UNIVERSE_BLACKLIST,
+)
+from core.Copy_indicators import compute_all_1h, compute_all_5m, ema  # noqa: E402
+from core.Copy_signals import compute_entry_signals, sig_exit_trail  # noqa: E402
+
+log = logging.getLogger(__name__)
+
+# ═══════════════════════════════════════════════════════════════════════════
+# SECTION A — Health
+# ═══════════════════════════════════════════════════════════════════════════
+
+HEALTH_FILE  = _Path("/tmp/ns4dca_ctl_nt_health")
+MAX_AGE_SECS = 900   # 15min — 5m bars + 10m buffer
+
+
+def heartbeat() -> None:
+    """Write current unix timestamp for Docker HEALTHCHECK."""
+    HEALTH_FILE.write_text(str(_time.time()))
+
+
+def is_alive() -> bool:
+    try:
+        return _time.time() - float(HEALTH_FILE.read_text()) < MAX_AGE_SECS
+    except Exception:
+        return False
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# SECTION B — Config
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def _read_pg_dsn() -> str:
+    """
+    Resolve PostgreSQL DSN for strategy data reads.
+
+    Resolution order:
+      1. Docker secret /run/secrets/pg_strategy_dsn
+      2. Env var POSTGRES_DSN_FILE → read file contents
+      3. Env var POSTGRES_DSN
+    Returns "" if nothing found.
+    """
+    from pathlib import Path as _Path2
+    secret = _Path2("/run/secrets/pg_strategy_dsn")
+    if secret.exists():
+        try:
+            val = secret.read_text().strip()
+            if val:
+                return val
+        except (OSError, PermissionError):
+            pass
+    dsn_file = os.environ.get("POSTGRES_DSN_FILE", "")
+    if dsn_file:
+        try:
+            val = _Path2(dsn_file).read_text().strip()
+            if val:
+                return val
+        except OSError:
+            pass
+    return os.environ.get("POSTGRES_DSN", "")
+
+
+class _NullNUIClient:
+    """No-op NautilusUI client used when the SDK is unavailable."""
+
+    def register(self, *args, **kwargs) -> None:
+        return None
+
+    def unregister(self, *args, **kwargs) -> None:
+        return None
+
+    def log(self, *args, **kwargs) -> None:
+        return None
+
+    def poll(self, *args, **kwargs) -> None:
+        return None
+
+    def queue_notification(self, *args, **kwargs) -> None:
+        return None
+
+    def report_open_trade(self, *args, **kwargs) -> None:
+        return None
+
+    def report_closed_trade(self, *args, **kwargs) -> None:
+        return None
+
+    def set_config(self, *args, **kwargs) -> None:
+        return None
+
+    def set_metadata(self, *args, **kwargs) -> None:
+        return None
+
+
+class Newstrategy4dcaCTL_NTConfig(StrategyConfig, frozen=True):
+    """Configuration for ns4dca CTL on NautilusTrader (Binance Spot)."""
+
+    # ── Universe ─────────────────────────────────────────────────────────
+    universe: tuple[str, ...] = ()     # empty = auto-discover from DB
+    venue:    str = "binance"
+    timeframe: str = "5m"
+
+    # ── DB paths ─────────────────────────────────────────────────────────
+    db_path:        str = ""    # binance_master_data.sqlite (5m candles)
+    trades_db_path: str = ""    # trade logging
+
+    # ── Execution ────────────────────────────────────────────────────────
+    initial_equity: float = 4000.0
+    dry_run:        bool  = True
+    max_open_trades: int  = 15
+    fee:            float = 0.001   # 0.10% per side (Binance spot)
+
+    # ── NautilusUI ───────────────────────────────────────────────────────
+    nui_db_path:      str = ""
+    nui_strategy_id:  str = "ns4dca_ctl_binance_nt"
+    nui_display_name: str = "ns4dca CTL (NT Spot)"
+    nui_version:      str = "1.0.0"
+    nui_mode:         str = "dry"
+    nui_heartbeat_interval_m: int = 3
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# SECTION C — Constants
+# ═══════════════════════════════════════════════════════════════════════════
+
+WARMUP_BARS     = 220    # bars before signals fire
+MIN_BUFFER_BARS = 650    # longest indicator lookback
+BTC_EMA200_SLOPE_BARS = 24  # 1h bars for EMA200 slope
+
+# Merged params dict for signal/indicator functions
+PARAMS = {
+    **BUY_PARAMS, **SELL_PARAMS, **NFI_PARAMS,
+    **SIGNAL_PARAMS, **TRAIL_PARAMS,
+    "stoploss_floor": STOPLOSS_FLOOR,
+}
+
+# Signal priority for entry tag selection — highest numeric = highest priority
+_SIGNAL_PRIORITY = {
+    "nfi_7":         9,
+    "nfi_37":        8,
+    "nfi_44":        7,
+    "vwap":          6,
+    "local_uptrend": 5,
+    "nfix29":        4,
+    "nfix39":        3,
+    "clucha_signal": 2,
+    "break_signal":  1,
+    "dip_signal":    0,
+}
+
+# Permanently excluded pairs
+BLACKLIST = frozenset(UNIVERSE_BLACKLIST)
+
+
+@dataclass
+class _OpenPosition:
+    """Track a single open long spot position."""
+    symbol:        str
+    entry_price:   float
+    entry_ts:      pd.Timestamp
+    size_usdt:     float        # notional in USDT
+    peak_price:    float        # running max for trail
+    entry_tag:     str = ""
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# SECTION D — NautilusTrader Strategy
+# ═══════════════════════════════════════════════════════════════════════════
+
+class Newstrategy4dcaCTL_NTStrategy(Strategy):
+    """
+    NautilusTrader execution for ns4dca CTL on Binance Spot.
+
+    Self-contained: all signal logic via core/ imports.
+    Event-driven: maintains deque buffers per pair, recomputes indicators on each bar.
+
+    Flow per 5m bar:
+      1. Buffer the bar (OHLCV into deque)
+      2. If bar is for BTC: update BTC 1h gate state
+      3. For each open position: check 6 exit conditions
+      4. For each non-position symbol: compute indicators → 10 entry signals → open if clear
+      5. Cap enforcement: max 15 open positions
+    """
+
+    SUBSCRIBE_BATCH_SIZE = 50
+    _STATE_SCHEMA_VERSION: int = 1  # NTI-023
+
+    def __init__(self, config: Newstrategy4dcaCTL_NTConfig) -> None:
+        super().__init__(config)
+        self._cfg = config
+
+        # ── Bar buffers (per symbol, 5m) ─────────────────────────────────
+        self._close_buffers:  dict[str, deque[float]] = {}
+        self._high_buffers:   dict[str, deque[float]] = {}
+        self._low_buffers:    dict[str, deque[float]] = {}
+        self._open_buffers:   dict[str, deque[float]] = {}
+        self._volume_buffers: dict[str, deque[float]] = {}
+        self._ts_ns_buffers:  dict[str, deque[int]]   = {}
+
+        # ── Indicator cache: keyed by last-bar ts_event ─────────────────
+        # Avoids recomputing 700-bar indicator arrays on every entry check
+        # when the buffer hasn't changed since the last computation.
+        self._ind5m_cache:     dict[str, tuple[int, dict]] = {}  # sym → (last_ts, ind)
+        self._ind1h_cache:     dict[str, tuple[int, dict]] = {}  # sym → (last_ts, ind)
+        self._gc_counter:      int = 0  # tracks calls since last explicit GC
+
+        # ── BTC 1h buffers (for S13/S14 gates) ──────────────────────────
+        self._btc_1h_close:  deque[float] = deque(maxlen=300)
+        self._btc_1h_ts:     deque[int]   = deque(maxlen=300)
+        self._btc_bar_type_1h: Optional[BarType] = None
+
+        # ── Per-pair 1h OHLCV buffers (for real 1h indicators) ────────
+        # Williams %R(480) is longest lookback → 500 bar buffer
+        _1H_BUF_SIZE = 520
+        self._1h_open_buffers:   dict[str, deque[float]] = {}
+        self._1h_high_buffers:   dict[str, deque[float]] = {}
+        self._1h_low_buffers:    dict[str, deque[float]] = {}
+        self._1h_close_buffers:  dict[str, deque[float]] = {}
+        self._1h_volume_buffers: dict[str, deque[float]] = {}
+        self._1h_bar_types:      dict[str, BarType] = {}  # sym -> 1h BarType
+        self._1H_BUF_SIZE = _1H_BUF_SIZE
+        self._1H_WARMUP   = 480  # min 1h bars before 1h indicators are valid
+
+        # ── BTC gate state ──────────────────────────────────────────────
+        self._btc_ema200_bull:      bool = True   # S13: BTC close > EMA200
+        self._btc_ema200_slope_pos: bool = True   # S14: EMA200 slope > 0
+
+        # ── Open positions ──────────────────────────────────────────────
+        self._open_positions: dict[str, _OpenPosition] = {}
+
+        # ── Bar subscription tracking ───────────────────────────────────
+        self._bar_types:      dict[str, BarType] = {}
+        self._instrument_ids: dict[str, InstrumentId] = {}
+
+        # ── Equity tracking ─────────────────────────────────────────────
+        self._equity:      float = config.initial_equity
+        self._peak_equity: float = config.initial_equity
+
+        # ── Pending orders ──────────────────────────────────────────────
+        self._pending_entries: dict[str, str] = {}   # client_order_id -> sym
+        self._pending_exits:  dict[str, str] = {}
+
+        # ── NautilusUI ──────────────────────────────────────────────────
+        self._nui_client = None
+
+        # ── Redis event publisher (system-level startup/lifecycle events) ──
+        self._redis_pub = None
+        try:
+            from strategies.redis_events import RedisEventPublisher
+            self._redis_pub = RedisEventPublisher(
+                strategy_id=config.nui_strategy_id,
+            )
+        except Exception:
+            pass
+
+        # ── Bar counter (warmup gate) ───────────────────────────────────
+        self._bars_processed: int = 0
+
+        # ── Trades DB ───────────────────────────────────────────────────
+        self._trades_db: Optional[sqlite3.Connection] = None
+
+        # ── PostgreSQL dual-write (DBA C4 — fire-and-forget) ──────────
+        self._pg = None
+
+        # NTI-036: track subscribed BarTypes for clean teardown in on_stop()
+        self._subscribed_bar_types: list[BarType] = []
+
+    # ── Subscription helper (NTI-036) ────────────────────────────────────────
+
+    def _subscribe_bars(self, bar_type: BarType) -> None:
+        """Subscribe to bar_type and record it for teardown in on_stop()."""
+        self.subscribe_bars(bar_type)
+        self._subscribed_bar_types.append(bar_type)
+
+    # ═══════════════════════════════════════════════════════════════════
+    # on_start
+    # ═══════════════════════════════════════════════════════════════════
+
+    def on_start(self) -> None:
+        """
+        Startup sequence:
+          1. Init NUI + trades DB
+          2. Resolve universe (from config or auto-discover)
+          3. Subscribe to 5m bar streams for all universe pairs
+          4. Subscribe to BTC 1h bar stream for gates
+          5. Load historical data from SQLite
+          6. Start heartbeat timer
+        """
+        t0 = _time.time()
+        heartbeat()
+
+        self._init_nui()
+        self._nui_log("INFO", "━━━ STARTUP BEGIN ━━━")
+        self._nui_log("INFO", f"Strategy: ns4dca CTL (NT Spot) v{self._cfg.nui_version}")
+        self._nui_log("INFO", f"Mode: {self._cfg.nui_mode.upper()} | Venue: {self._cfg.venue} | TF: {self._cfg.timeframe}")
+        self._nui_log("INFO", f"Initial equity: ${self._cfg.initial_equity:,.0f}")
+
+        # Init PostgreSQL dual-write (DBA C4)
+        self._init_pg()
+
+        # ── Init trades DB ──────────────────────────────────────────────
+        self._init_trades_db()
+
+        # ── Resolve universe ────────────────────────────────────────────
+        if self._cfg.universe:
+            universe = [s for s in self._cfg.universe if s not in BLACKLIST]
+        else:
+            # Use config.py UNIVERSE minus blacklist
+            universe = [s.replace("/USDT", "") for s in UNIVERSE if s not in UNIVERSE_BLACKLIST]
+
+        # Ensure BTC is in universe (needed for gates)
+        if "BTC" not in universe:
+            universe.insert(0, "BTC")
+
+        self._nui_log("INFO", f"[1/5] Universe: {len(universe)} symbols")
+
+        # ── Subscribe to 5m bar streams ─────────────────────────────────
+        self._nui_log("INFO", "[2/5] Subscribing to 5m bar streams...")
+        bar_spec_5m = BarSpecification(5, BarAggregation.MINUTE, PriceType.LAST)
+
+        skipped = []
+        for i, sym in enumerate(universe):
+            # Binance spot instrument ID: BTCUSDT.BINANCE
+            iid = InstrumentId.from_str(f"{sym}USDT.BINANCE")
+
+            instrument = self.cache.instrument(iid)
+            if instrument is None:
+                skipped.append(sym)
+                continue
+
+            bar_type = BarType(iid, bar_spec_5m)
+            self._bar_types[sym] = bar_type
+            self._instrument_ids[sym] = iid
+
+            buf_size = MIN_BUFFER_BARS + 50
+            self._close_buffers[sym]  = deque(maxlen=buf_size)
+            self._high_buffers[sym]   = deque(maxlen=buf_size)
+            self._low_buffers[sym]    = deque(maxlen=buf_size)
+            self._open_buffers[sym]   = deque(maxlen=buf_size)
+            self._volume_buffers[sym] = deque(maxlen=buf_size)
+            self._ts_ns_buffers[sym]  = deque(maxlen=buf_size)
+
+            self._subscribe_bars(bar_type)
+
+            if (i + 1) % self.SUBSCRIBE_BATCH_SIZE == 0:
+                self._nui_log("INFO", f"  Subscribed: {len(self._bar_types)}/{len(universe)}")
+
+        self._nui_log("INFO", f"  Complete: {len(self._bar_types)} active, {len(skipped)} skipped")
+
+        # ── Subscribe to 1h bar streams for ALL pairs (real 1h indicators) ──
+        self._nui_log("INFO", "[3/5] Subscribing to 1h bar streams for all pairs + BTC gates...")
+        bar_spec_1h = BarSpecification(1, BarAggregation.HOUR, PriceType.LAST)
+
+        for sym in list(self._bar_types.keys()):
+            iid = self._instrument_ids[sym]
+            bar_type_1h = BarType(iid, bar_spec_1h)
+            self._1h_bar_types[sym] = bar_type_1h
+
+            self._1h_open_buffers[sym]   = deque(maxlen=self._1H_BUF_SIZE)
+            self._1h_high_buffers[sym]   = deque(maxlen=self._1H_BUF_SIZE)
+            self._1h_low_buffers[sym]    = deque(maxlen=self._1H_BUF_SIZE)
+            self._1h_close_buffers[sym]  = deque(maxlen=self._1H_BUF_SIZE)
+            self._1h_volume_buffers[sym] = deque(maxlen=self._1H_BUF_SIZE)
+
+            self._subscribe_bars(bar_type_1h)
+
+        # BTC 1h also used for S13/S14 gate buffers (separate deque)
+        btc_iid = InstrumentId.from_str("BTCUSDT.BINANCE")
+        self._btc_bar_type_1h = BarType(btc_iid, bar_spec_1h)
+        # BTC already subscribed above via the universe loop
+        self._nui_log("INFO", f"  1h subscriptions: {len(self._1h_bar_types)} pairs (+ BTC gates)")
+
+        # ── Load historical data ────────────────────────────────────────
+        self._nui_log("INFO", "[4/5] Loading historical data from PostgreSQL (PG canonical)...")
+        self._load_historical_data()
+        btc_bars = len(self._close_buffers.get("BTC", []))
+        btc_1h_bars = len(self._btc_1h_close)
+        # Count pairs with enough 1h history for full indicator computation
+        pairs_1h_ready = sum(1 for s in self._1h_close_buffers if len(self._1h_close_buffers[s]) >= self._1H_WARMUP)
+        self._nui_log("INFO", f"  Warmup: {len(self._bar_types)} symbols | BTC 5m: {btc_bars} | BTC 1h: {btc_1h_bars}")
+        self._nui_log("INFO", f"  1h indicators: {pairs_1h_ready}/{len(self._1h_bar_types)} pairs ready (>={self._1H_WARMUP} bars)")
+
+        # ── Compute initial BTC gate state ──────────────────────────────
+        self._update_btc_gates()
+
+        # ── Heartbeat timer ─────────────────────────────────────────────
+        hb_m = self._cfg.nui_heartbeat_interval_m
+        self._nui_log("INFO", f"[5/5] Starting heartbeat ({hb_m}min)...")
+        self.clock.set_timer(name="ns4dca_heartbeat", interval=pd.Timedelta(minutes=hb_m))
+        self._nui_heartbeat()  # immediate first heartbeat → UI shows online
+
+        # ── Startup complete ────────────────────────────────────────────
+        elapsed = _time.time() - t0
+        warmup_status = "PASSED (instant from DB)" if self._bars_processed >= WARMUP_BARS else f"waiting ({WARMUP_BARS} bars needed)"
+        self._nui_log("INFO", f"━━━ STARTUP COMPLETE ({elapsed:.1f}s) ━━━")
+        self._nui_log("INFO", f"  BTC gate: bull={self._btc_ema200_bull}, slope_pos={self._btc_ema200_slope_pos}")
+        self._nui_log("INFO", f"  Warmup: {warmup_status}")
+        self._nui_log("INFO", f"  {'READY TO TRADE' if self._bars_processed >= WARMUP_BARS else 'Collecting live bars...'}")
+
+        # System-level startup-complete event (Redis → telegram-relay)
+        if self._redis_pub:
+            try:
+                self._redis_pub.online(
+                    equity=self._equity,
+                    open_positions=len(self._open_positions),
+                )
+            except Exception:
+                pass
+
+        # NTI-021: reconcile open positions against NT cache on restart
+        self._reconcile_open_positions()
+
+    # ═══════════════════════════════════════════════════════════════════
+    # on_bar — main event handler
+    # ═══════════════════════════════════════════════════════════════════
+
+    def on_bar(self, bar: Bar) -> None:
+        """
+        Process each incoming bar (5m for pairs, 1h for BTC gates).
+
+        Flow:
+          1. Identify symbol from bar_type
+          2. Buffer the bar
+          3. If BTC 1h: update gate state only
+          4. If 5m: increment bar counter, check exits, check entries
+        """
+        heartbeat()
+        bar_type = bar.bar_type
+
+        # ── 1h bar (per-pair indicators + BTC gates) ──────────────────
+        # Detect 1h bars by checking against the 1h bar_type registry
+        raw = bar_type.instrument_id.symbol.value  # e.g. "BTCUSDT"
+        base = raw.replace("USDT", "")
+        if base in self._1h_bar_types and bar_type == self._1h_bar_types[base]:
+            # Buffer 1h OHLCV for this pair
+            self._1h_open_buffers[base].append(float(bar.open))
+            self._1h_high_buffers[base].append(float(bar.high))
+            self._1h_low_buffers[base].append(float(bar.low))
+            self._1h_close_buffers[base].append(float(bar.close))
+            self._1h_volume_buffers[base].append(float(bar.volume))
+            # BTC 1h also feeds the gate buffers
+            if base == "BTC":
+                self._btc_1h_close.append(float(bar.close))
+                self._btc_1h_ts.append(bar.ts_event)
+                self._update_btc_gates()
+            return
+
+        # ── 5m bar → identify symbol ───────────────────────────────────
+        sym = self._bar_type_to_symbol(bar_type)
+        if sym is None:
+            return
+
+        # ── Buffer the bar ─────────────────────────────────────────────
+        self._open_buffers[sym].append(float(bar.open))
+        self._high_buffers[sym].append(float(bar.high))
+        self._low_buffers[sym].append(float(bar.low))
+        self._close_buffers[sym].append(float(bar.close))
+        self._volume_buffers[sym].append(float(bar.volume))
+        self._ts_ns_buffers[sym].append(bar.ts_event)
+
+        self._bars_processed += 1
+
+        # Warmup gate
+        if self._bars_processed < WARMUP_BARS:
+            return
+
+        if self._bars_processed == WARMUP_BARS:
+            self._nui_log("INFO", f"━━━ WARMUP COMPLETE ━━━ {WARMUP_BARS} bars reached — READY TO TRADE")
+            self._nui_log("INFO", f"  BTC gate: bull={self._btc_ema200_bull} | open={len(self._open_positions)}/{self._cfg.max_open_trades}")
+
+        # ── CHECK EXITS for this symbol ────────────────────────────────
+        if sym in self._open_positions:
+            self._check_exit(sym, float(bar.close))
+
+        # ── CHECK ENTRY for this symbol ────────────────────────────────
+        if sym not in self._open_positions:
+            if len(self._open_positions) < self._cfg.max_open_trades:
+                self._check_entry(sym)
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Exit logic
+    # ═══════════════════════════════════════════════════════════════════
+
+    def _check_exit(self, sym: str, current_close: float) -> None:
+        """Check all exit conditions for an open position."""
+        pos = self._open_positions[sym]
+
+        # Update running max
+        pos.peak_price = max(pos.peak_price, current_close)
+
+        profit = (current_close - pos.entry_price) / pos.entry_price
+        reason = None
+
+        # 1. Hard stoploss floor (-12%)
+        if profit <= STOPLOSS_FLOOR:
+            reason = "stoploss_floor"
+
+        # 2. Trail exits
+        if reason is None:
+            trail2, trail1 = sig_exit_trail(
+                open_rate=pos.entry_price,
+                max_rate=pos.peak_price,
+                current_profit=profit,
+                trail2_profit_min=PARAMS["trail2_profit_min"],
+                trail2_profit_max=PARAMS["trail2_profit_max"],
+                trail2_down=PARAMS["trail2_down"],
+                trail1_profit_min=PARAMS["trail1_profit_min"],
+                trail1_profit_max=PARAMS["trail1_profit_max"],
+                trail1_down=PARAMS["trail1_down"],
+            )
+            if trail1:
+                reason = "trail_target_1"
+            elif trail2:
+                reason = "trail_target_2"
+
+        # 3. Indicator-based exits (need full buffer)
+        if reason is None and len(self._close_buffers.get(sym, [])) >= WARMUP_BARS:
+            reason = self._check_indicator_exits(sym, current_close, profit)
+
+        if reason:
+            self._close_position(sym, current_close, reason)
+
+    def _check_indicator_exits(self, sym: str, close_val: float, profit: float) -> Optional[str]:
+        """Check EMA crossover, deadfish, fisher exits using indicator arrays."""
+        ind5m = self._get_5m_indicators(sym)
+        if ind5m is None:
+            return None
+        n = len(ind5m["close"])
+
+        idx = n - 1  # last bar
+
+        # sell1/sell2 (EMA crossover)
+        profit_pos = profit > 0
+        rsi_cross = ind5m["rsi_fast"][idx] > ind5m["rsi_slow"][idx]
+        above_hma = close_val > ind5m["hma_50"][idx]
+        sell1 = (profit_pos and above_hma
+                 and close_val > ind5m["ma_sell_22"][idx] * PARAMS["high_offset_2"]
+                 and ind5m["rsi"][idx] > 50 and rsi_cross)
+        sell2 = (profit_pos and above_hma
+                 and close_val > ind5m["ma_sell_22"][idx] * PARAMS["high_offset"]
+                 and rsi_cross)
+        if sell1 or sell2:
+            return "static_exit"
+
+        # Deadfish
+        if (profit < PARAMS["sell_deadfish_profit"]
+                and ind5m["bb_width"][idx] < PARAMS["sell_deadfish_bb_width"]
+                and close_val > ind5m["bb_middleband2"][idx] * PARAMS["sell_deadfish_bb_factor"]
+                and ind5m["volume_mean_12"][idx] < ind5m["volume_mean_24"][idx] * PARAMS["sell_deadfish_volume_factor"]
+                and close_val < ind5m["ema_200"][idx]
+                and ind5m["cmf"][idx] < 0.0):
+            return "static_exit"
+
+        # Fisher trend exit
+        if idx >= 2:
+            fisher_val = ind5m["fisher"][idx]
+            ha_high_cur = ind5m["ha_high"][idx]
+            ha_high_p1 = ind5m["ha_high"][idx - 1]
+            ha_high_p2 = ind5m["ha_high"][idx - 2]
+            ha_close_cur = ind5m["ha_close"][idx]
+            ha_close_p = ind5m["ha_close"][idx - 1]
+            ema_fast_val = ind5m["ema_fast"][idx]
+            bb_mid_val = ind5m["bb_middleband"][idx]
+            vol_val = ind5m["volume"][idx]
+
+            if (fisher_val > PARAMS["sell_fisher"]
+                    and ha_high_cur < ha_high_p1
+                    and ha_high_p1 < ha_high_p2
+                    and ha_close_cur < ha_close_p
+                    and ema_fast_val > ha_close_cur
+                    and ha_close_cur * PARAMS["sell_bbmiddle_close"] > bb_mid_val
+                    and vol_val > 0):
+                return "static_exit"
+
+        return None
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Entry logic
+    # ═══════════════════════════════════════════════════════════════════
+
+    def _check_entry(self, sym: str) -> None:
+        """Compute indicators and evaluate entry signals for one pair."""
+        if len(self._close_buffers.get(sym, [])) < WARMUP_BARS:
+            return
+
+        # Use cached indicators — recomputed only when a new bar was appended
+        ind5m = self._get_5m_indicators(sym)
+        if ind5m is None:
+            return
+
+        n = len(ind5m["close"])
+
+        # Compute 1h indicators for this pair (cached per 1h candle close)
+        ind1h = self._compute_1h_scalars_expanded(sym, n)
+
+        # Compute entry signals
+        sigs = compute_entry_signals(ind5m, ind1h, PARAMS)
+
+        # Check if any signal fires on the last bar
+        idx = n - 1
+        if idx >= len(sigs.get("entry", np.array([]))):
+            return
+        if not sigs["entry"][idx]:
+            return
+
+        # Determine entry tag (highest priority signal that fired)
+        tag = "unknown"
+        best_prio = -1
+        for sig_name, prio in _SIGNAL_PRIORITY.items():
+            if sig_name in sigs and idx < len(sigs[sig_name]) and sigs[sig_name][idx]:
+                if prio > best_prio:
+                    best_prio = prio
+                    tag = sig_name
+
+        # ── S13 clucha bear gate ────────────────────────────────────────
+        if tag == "clucha_signal" and not self._btc_ema200_bull:
+            # Find next best non-clucha signal
+            fallback_tag = None
+            for sig_name, prio in sorted(_SIGNAL_PRIORITY.items(), key=lambda x: -x[1]):
+                if sig_name == "clucha_signal":
+                    continue
+                if sig_name in sigs and idx < len(sigs[sig_name]) and sigs[sig_name][idx]:
+                    fallback_tag = sig_name
+                    break
+            if fallback_tag is None:
+                return  # no other signal, skip entry
+            tag = fallback_tag
+
+        # ── S14 nfix29 slope gate ───────────────────────────────────────
+        if tag == "nfix29" and not self._btc_ema200_slope_pos:
+            fallback_tag = None
+            for sig_name, prio in sorted(_SIGNAL_PRIORITY.items(), key=lambda x: -x[1]):
+                if sig_name in ("nfix29", "clucha_signal"):
+                    continue
+                if sig_name in sigs and idx < len(sigs[sig_name]) and sigs[sig_name][idx]:
+                    fallback_tag = sig_name
+                    break
+            if fallback_tag is None:
+                return
+            tag = fallback_tag
+
+        # ── Liquidity gate ──────────────────────────────────────────────
+        # NOTE: ind5m holds the current 5m close/volume arrays.
+        recent_notional = (
+            ind5m["close"][-LIQUIDITY_LOOKBACK_BARS:]
+            * ind5m["volume"][-LIQUIDITY_LOOKBACK_BARS:]
+        )
+        if recent_notional.mean() < STAKE_AMOUNT * LIQUIDITY_MULTIPLE_CTL:
+            return
+
+        # ── Execute entry ───────────────────────────────────────────────
+        entry_price = float(ind5m["close"][-1])
+        self._open_position(sym, entry_price, tag)
+
+    def _compute_1h_scalars_expanded(self, sym: str, n_5m: int) -> dict:
+        """
+        Compute real 1h indicators for a pair, take last-bar values,
+        and expand to 5m array length for signal evaluation.
+
+        Falls back to neutral defaults if insufficient 1h history (<480 bars).
+        """
+        _NEUTRAL_1H = {
+            "bb_width_1h": 1.5, "rocr_1h": 0.60, "rocr1_1h": 0.75,
+            "roc_1h": 5.0, "r_480_1h": -50.0, "cti_40_1h": -0.5,
+            "sup_level_1h": float("nan"),
+        }
+
+        close_1h = self._1h_close_buffers.get(sym)
+        if close_1h is None or len(close_1h) < self._1H_WARMUP:
+            # Not enough 1h history yet — use neutral fallback
+            return {k: np.full(n_5m, v) for k, v in _NEUTRAL_1H.items()}
+
+        # Cache: recompute only when a new 1h bar has arrived
+        last_1h_ts = close_1h[-1]
+        cached_1h = self._ind1h_cache.get(sym)
+        if cached_1h is not None and cached_1h[0] == last_1h_ts:
+            # Same 1h bar — re-expand cached scalars to current 5m length
+            return {k: np.full(n_5m, v) for k, v in cached_1h[1].items()}
+
+        # Build 1h arrays and compute real indicators
+        o_1h = np.array(self._1h_open_buffers[sym])
+        h_1h = np.array(self._1h_high_buffers[sym])
+        l_1h = np.array(self._1h_low_buffers[sym])
+        c_1h = np.array(close_1h)
+        v_1h = np.array(self._1h_volume_buffers[sym])
+
+        ind_1h = compute_all_1h(o_1h, h_1h, l_1h, c_1h, v_1h)
+
+        # Take last-bar scalar from each 1h indicator, expand to 5m array length
+        scalars = {}
+        for key, default in _NEUTRAL_1H.items():
+            if key in ind_1h:
+                val = ind_1h[key][-1]  # last 1h bar value
+                # NaN check: if indicator returns NaN (insufficient lookback), use default
+                if np.isnan(val):
+                    val = default
+                scalars[key] = val
+            else:
+                scalars[key] = default
+
+        self._ind1h_cache[sym] = (last_1h_ts, scalars)
+        return {k: np.full(n_5m, v) for k, v in scalars.items()}
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Position management
+    # ═══════════════════════════════════════════════════════════════════
+
+    def _open_position(self, sym: str, price: float, tag: str) -> None:
+        """Open a new spot long position."""
+        if self._cfg.dry_run:
+            # Dry-run: track internally only
+            self._open_positions[sym] = _OpenPosition(
+                symbol=sym,
+                entry_price=price,
+                entry_ts=pd.Timestamp.utcnow(),
+                size_usdt=STAKE_AMOUNT,
+                peak_price=price,
+                entry_tag=tag,
+            )
+            log.info(f"[ENTRY] {sym} @ {price:.6g} tag={tag} (dry-run, {len(self._open_positions)}/{self._cfg.max_open_trades} open)")
+            self._log_trade_entry(sym, price, tag)
+        else:
+            # Live: submit market buy order via NT
+            iid = self._instrument_ids.get(sym)
+            if iid is None:
+                log.warning(f"[ENTRY] {sym}: no instrument ID, skipping")
+                return
+
+            instrument = self.cache.instrument(iid)
+            if instrument is None:
+                log.warning(f"[ENTRY] {sym}: instrument not found in cache")
+                return
+
+            qty = STAKE_AMOUNT / price
+            # Round to instrument's size precision
+            qty = instrument.make_qty(qty)
+
+            order = self.order_factory.market(
+                instrument_id=iid,
+                order_side=OrderSide.BUY,
+                quantity=qty,
+                time_in_force=TimeInForce.IOC,
+            )
+
+            self._pending_entries[order.client_order_id.value] = sym
+            self.submit_order(order)
+            log.info(f"[ENTRY] {sym} @ ~{price:.6g} tag={tag} qty={qty} (order submitted)")
+
+    def _close_position(self, sym: str, price: float, reason: str) -> None:
+        """Close an open spot position."""
+        pos = self._open_positions.get(sym)
+        if pos is None:
+            return
+
+        profit_pct = (price / pos.entry_price - 1)
+        pnl = pos.size_usdt * profit_pct - pos.size_usdt * self._cfg.fee * 2
+
+        if self._cfg.dry_run:
+            # Dry-run: close internally
+            del self._open_positions[sym]
+            self._equity += pnl
+            self._peak_equity = max(self._peak_equity, self._equity)
+
+            log.info(
+                f"[EXIT] {sym} @ {price:.6g} reason={reason} "
+                f"pnl=${pnl:.2f} ({profit_pct:+.2%}) "
+                f"equity=${self._equity:.2f} ({len(self._open_positions)} open)"
+            )
+            self._log_trade_exit(sym, price, reason, pnl, profit_pct)
+            if self._pg:
+                entry_ns = int(pos.entry_ts.timestamp() * 1e9)
+                self._pg.log_trade_close(
+                    symbol=sym,
+                    entry_time_ns=entry_ns,
+                    exit_price=price,
+                    exit_time_ns=self.clock.timestamp_ns(),
+                    exit_reason=reason,
+                    pnl_pct=profit_pct,
+                )
+        else:
+            # Live: submit market sell order
+            iid = self._instrument_ids.get(sym)
+            if iid is None:
+                return
+
+            instrument = self.cache.instrument(iid)
+            if instrument is None:
+                return
+
+            qty = pos.size_usdt / price
+            qty = instrument.make_qty(qty)
+
+            order = self.order_factory.market(
+                instrument_id=iid,
+                order_side=OrderSide.SELL,
+                quantity=qty,
+                time_in_force=TimeInForce.IOC,
+            )
+
+            self._pending_exits[order.client_order_id.value] = sym
+            self.submit_order(order)
+            log.info(f"[EXIT] {sym} @ ~{price:.6g} reason={reason} (order submitted)")
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Event handlers
+    # ═══════════════════════════════════════════════════════════════════
+
+    def on_event(self, event) -> None:
+        """Handle order lifecycle events and the strategy heartbeat timer."""
+        if isinstance(event, OrderFilled):
+            coid = event.client_order_id.value
+            fill_price = float(event.last_px)
+
+            if coid in self._pending_entries:
+                sym = self._pending_entries.pop(coid)
+                self._open_positions[sym] = _OpenPosition(
+                    symbol=sym,
+                    entry_price=fill_price,
+                    entry_ts=pd.Timestamp.utcnow(),
+                    size_usdt=float(event.last_qty) * fill_price,
+                    peak_price=fill_price,
+                )
+                log.info(f"[FILL-ENTRY] {sym} @ {fill_price:.6g}")
+                if self._pg:
+                    self._pg.log_trade_open(
+                        symbol=sym, direction="long",
+                        entry_price=fill_price,
+                        entry_time_ns=int(event.ts_event),
+                        strategy_version=self._cfg.nui_version,
+                        month_key="",
+                        theta=0.0, alpha=0.0, l_val=0.0,
+                        is_sharpe=0.0,
+                        weight=float(event.last_qty) * fill_price,
+                        dry_run=False,
+                    )
+
+            elif coid in self._pending_exits:
+                sym = self._pending_exits.pop(coid)
+                pos = self._open_positions.pop(sym, None)
+                if pos:
+                    pnl_pct = (fill_price / pos.entry_price - 1)
+                    pnl = pos.size_usdt * pnl_pct
+                    self._equity += pnl
+                    self._peak_equity = max(self._peak_equity, self._equity)
+                    log.info(f"[FILL-EXIT] {sym} @ {fill_price:.6g} pnl=${pnl:.2f}")
+                    if self._pg:
+                        entry_ns = int(pos.entry_ts.timestamp() * 1e9)
+                        self._pg.log_trade_close(
+                            symbol=sym,
+                            entry_time_ns=entry_ns,
+                            exit_price=fill_price,
+                            exit_time_ns=int(event.ts_event),
+                            exit_reason="fill",
+                            pnl_pct=pnl_pct,
+                        )
+
+        elif isinstance(event, (OrderDenied, OrderRejected)):
+            coid = event.client_order_id.value
+            self._pending_entries.pop(coid, None)
+            self._pending_exits.pop(coid, None)
+            log.warning(f"[ORDER REJECTED] {coid}: {event}")
+
+        elif isinstance(event, TimeEvent) and event.name == "ns4dca_heartbeat":
+            heartbeat()                # Docker HEALTHCHECK file
+            self._nui_heartbeat()      # NautilusUI dashboard
+            n_open = len(self._open_positions)
+            log.info(
+                f"[HEARTBEAT] equity=${self._equity:.2f} open={n_open}/{self._cfg.max_open_trades} "
+                f"bars={self._bars_processed} btc_bull={self._btc_ema200_bull}"
+            )
+            # Scheduled GC: collect generation-2 garbage between candle closes
+            # (heartbeat fires every 3 min, well outside the 5m candle burst window).
+            # This prevents Python's automatic gen-2 GC from firing mid-burst and
+            # causing the periodic ~3.5h CPU spikes observed in production.
+            self._gc_counter += 1
+            if self._gc_counter % 4 == 0:   # every ~12 min
+                gc.collect()
+
+    def _current_equity(self) -> float:
+        """Return strategy equity — NT cache in live mode, self._equity in dry_run (NTI-012)."""
+        if self._cfg.dry_run:
+            return self._equity
+        strategy_id = getattr(self, "id", None)
+        equity = self._cfg.initial_equity
+        try:
+            for position in self.cache.positions(strategy_id=strategy_id):
+                rpnl = getattr(position, "realized_pnl", None)
+                if rpnl is not None:
+                    equity += float(rpnl.as_double())
+            for position in self.cache.positions_open(strategy_id=strategy_id):
+                last_close = float(getattr(position, "avg_px_open", 0.0))
+                sym = position.instrument_id.symbol.value.replace("USDT", "")
+                if self._close_buffers.get(sym):
+                    last_close = self._close_buffers[sym][-1]
+                if last_close > 0:
+                    try:
+                        instrument = self.cache.instrument(position.instrument_id)
+                        equity += float(
+                            position.unrealized_pnl(instrument.make_price(last_close)).as_double()
+                        )
+                    except Exception:
+                        pass
+        except Exception:
+            return self._equity
+        self._equity = equity
+        return equity
+
+    def on_save(self) -> dict[str, bytes]:
+        """Persist auxiliary live state for restart recovery (NTI-020)."""
+        import json
+        state: dict[str, bytes] = {
+            "state_schema_version": str(self._STATE_SCHEMA_VERSION).encode(),
+        }
+        allowed_syms = set(self._bar_types.keys()) if hasattr(self, "_bar_types") else set()
+        positions = {}
+        for sym, pos in self._open_positions.items():
+            if allowed_syms and sym not in allowed_syms:
+                continue
+            positions[sym] = {
+                "entry_price":  float(getattr(pos, "entry_price", 0.0)),
+                "entry_qty":    float(getattr(pos, "entry_qty",   0.0)),
+                "direction":    str(getattr(pos, "direction",    "long")),
+            }
+        if positions:
+            state["open_positions"] = json.dumps(positions).encode()
+        state["equity_snapshot"] = str(self._equity).encode()
+        return state
+
+    def on_load(self, state: dict[str, bytes]) -> None:
+        """Restore auxiliary live state after restart (NTI-020)."""
+        if not state:
+            return
+        allowed = {"state_schema_version", "open_positions", "equity_snapshot"}
+        unknown = set(state) - allowed
+        if unknown:
+            raise RuntimeError(f"S11 on_load: unknown state keys: {sorted(unknown)}")
+        schema_raw = state.get("state_schema_version")
+        if schema_raw is None:
+            raise RuntimeError("S11 on_load: missing state_schema_version")
+        if schema_raw.decode() != str(self._STATE_SCHEMA_VERSION):
+            raise RuntimeError(f"S11 on_load: unsupported schema {schema_raw.decode()!r}")
+        equity_raw = state.get("equity_snapshot")
+        if equity_raw:
+            try:
+                self._equity = float(equity_raw.decode())
+            except Exception:
+                pass
+        # Note: _open_positions is NOT blindly restored from saved state.
+        # NTI-021: reconciliation in on_start() re-derives open positions from NT cache.
+        # The saved positions are used only as a hint for equity restoration.
+
+    def _reconcile_open_positions(self) -> None:
+        """NTI-021/022: Reconcile _open_positions against NT cache on startup/restart."""
+        if self._cfg.dry_run:
+            return
+        strategy_id = getattr(self, "id", None)
+        try:
+            nt_open_syms = {
+                pos.instrument_id.symbol.value.replace("USDT", "")
+                for pos in self.cache.positions_open(strategy_id=strategy_id)
+            }
+        except Exception as exc:
+            log.warning(f"[S11] Reconcile skipped — cache query failed: {exc}")
+            return
+        # Remove local positions not in NT cache (stale after crash close)
+        stale = [sym for sym in list(self._open_positions) if sym not in nt_open_syms]
+        for sym in stale:
+            log.warning(f"[S11] Reconcile: removed stale local position for {sym!r}")
+            self._open_positions.pop(sym, None)
+        # Log NT positions not tracked locally (orphan recovery hint)
+        orphans = nt_open_syms - set(self._open_positions)
+        for sym in orphans:
+            log.warning(f"[S11] Reconcile: NT has position for {sym!r} not in _open_positions — orphan")
+
+    def on_stop(self) -> None:
+        """Graceful shutdown."""
+        log.info(f"[SHUTDOWN] Final equity: ${self._equity:.2f}, open positions: {len(self._open_positions)}")
+        if self._pg:
+            self._pg.close()
+        if self._trades_db:
+            self._trades_db.close()
+        # NTI-036: unsubscribe all tracked bars
+        for bar_type in self._subscribed_bar_types:
+            try:
+                self.unsubscribe_bars(bar_type)
+            except Exception:
+                pass
+        self._subscribed_bar_types.clear()
+
+    # ═══════════════════════════════════════════════════════════════════
+    # BTC gate helpers
+    # ═══════════════════════════════════════════════════════════════════
+
+    def _update_btc_gates(self) -> None:
+        """Update S13/S14 gate state from BTC 1h buffer."""
+        if len(self._btc_1h_close) < 210:
+            self._btc_ema200_bull = True
+            self._btc_ema200_slope_pos = True
+            return
+
+        btc_arr = np.array(self._btc_1h_close)
+        btc_ema200 = ema(btc_arr, 200)
+
+        # S13: BTC close > EMA200
+        self._btc_ema200_bull = bool(btc_arr[-1] > btc_ema200[-1])
+
+        # S14: EMA200 24-bar slope > 0
+        if len(btc_ema200) >= BTC_EMA200_SLOPE_BARS + 1:
+            self._btc_ema200_slope_pos = bool(
+                btc_ema200[-1] - btc_ema200[-BTC_EMA200_SLOPE_BARS - 1] > 0
+            )
+        else:
+            self._btc_ema200_slope_pos = True
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Array building + data loading
+    # ═══════════════════════════════════════════════════════════════════
+
+    def _build_arrays(self, sym: str) -> Optional[dict]:
+        """Convert deque buffers to numpy arrays for indicator computation."""
+        close_buf = self._close_buffers.get(sym)
+        if close_buf is None or len(close_buf) < WARMUP_BARS:
+            return None
+        return {
+            "open":   np.array(self._open_buffers[sym]),
+            "high":   np.array(self._high_buffers[sym]),
+            "low":    np.array(self._low_buffers[sym]),
+            "close":  np.array(close_buf),
+            "volume": np.array(self._volume_buffers[sym]),
+        }
+
+    def _get_5m_indicators(self, sym: str) -> Optional[dict]:
+        """Return compute_all_5m result for sym, using cache when buffer unchanged."""
+        ts_buf = self._ts_ns_buffers.get(sym)
+        if not ts_buf:
+            return None
+        last_ts = ts_buf[-1]
+        cached = self._ind5m_cache.get(sym)
+        if cached is not None and cached[0] == last_ts:
+            return cached[1]
+        arr = self._build_arrays(sym)
+        if arr is None:
+            return None
+        n = len(arr["close"])
+        ts_ns = np.zeros(n, dtype=np.int64)
+        ind = compute_all_5m(arr["open"], arr["high"], arr["low"], arr["close"], arr["volume"], ts_ns)
+        self._ind5m_cache[sym] = (last_ts, ind)
+        return ind
+
+    def _bar_type_to_symbol(self, bar_type: BarType) -> Optional[str]:
+        """Extract base symbol from bar_type (e.g. BTCUSDT.BINANCE → BTC)."""
+        raw = bar_type.instrument_id.symbol.value  # e.g. "BTCUSDT"
+        base = raw.replace("USDT", "")
+        if base in self._bar_types:
+            return base
+        return None
+
+    def _load_historical_data(self) -> None:
+        """Load historical bars from PostgreSQL for warmup.
+
+        Available timeframes in PG: '1h', '6h' (no 5m unless explicitly loaded).
+        symbol format: base only ('BTC', 'ETH' — no USDT suffix)
+
+        For warmup:
+          - 5m data: loaded from PG if available, otherwise warmup from live bars (~18h)
+          - BTC 1h: loaded for S13/S14 gates (needs 210 bars)
+        """
+        sys.path.insert(0, "/app/sdk")
+        try:
+            from pg_marketdata import (
+                load_candles_s11_btc_1h as _pg_btc_1h,
+                load_candles_s11_1h_pair as _pg_1h_pair,
+                load_candles_s11_5m_pair as _pg_5m_pair,
+                has_5m_candles as _pg_has_5m,
+            )
+        except ImportError:
+            log.warning("[HIST] pg_marketdata not available -- warmup from live bars only")
+            return
+
+        dsn = _read_pg_dsn()
+        if not dsn:
+            log.warning("[HIST] No PG DSN configured -- warmup from live bars only")
+            return
+
+        try:
+            # Load BTC 1h candles for S13/S14 gates
+            btc_1h_loaded = 0
+            try:
+                btc_rows = _pg_btc_1h(dsn, limit=300)
+                for ts_ns, c in btc_rows:
+                    self._btc_1h_close.append(float(c))
+                    self._btc_1h_ts.append(int(ts_ns))
+                btc_1h_loaded = len(btc_rows)
+            except Exception as e:
+                log.warning(f"[HIST] Failed to load BTC 1h: {e}")
+
+            # ── Load 1h OHLCV for all pairs (real 1h indicators) ──────────
+            loaded_1h = 0
+            for sym in self._1h_bar_types:
+                try:
+                    rows_1h_pair = _pg_1h_pair(dsn, sym, limit=self._1H_BUF_SIZE)
+                    if not rows_1h_pair:
+                        continue
+                    for ts_ns, open_price, high_price, low_price, close_price, volume in rows_1h_pair:
+                        self._1h_open_buffers[sym].append(float(open_price))
+                        self._1h_high_buffers[sym].append(float(high_price))
+                        self._1h_low_buffers[sym].append(float(low_price))
+                        self._1h_close_buffers[sym].append(float(close_price))
+                        self._1h_volume_buffers[sym].append(float(volume))
+                    loaded_1h += 1
+                except Exception as e:
+                    log.warning(f"[HIST] Failed to load 1h for {sym}: {e}")
+
+            # ── Load 5m candles (if available in PG) ───────────────────
+            loaded_5m = 0
+            has_5m = False
+            try:
+                has_5m = _pg_has_5m(dsn)
+            except Exception:
+                pass
+
+            if has_5m:
+                for sym in self._bar_types:
+                    try:
+                        rows = _pg_5m_pair(dsn, sym, limit=MIN_BUFFER_BARS)
+                        if not rows:
+                            continue
+                        for ts_ns, open_price, high_price, low_price, close_price, volume in rows:
+                            self._open_buffers[sym].append(float(open_price))
+                            self._high_buffers[sym].append(float(high_price))
+                            self._low_buffers[sym].append(float(low_price))
+                            self._close_buffers[sym].append(float(close_price))
+                            self._volume_buffers[sym].append(float(volume))
+                            self._ts_ns_buffers[sym].append(int(ts_ns))
+                        loaded_5m += 1
+                    except Exception as e:
+                        log.warning(f"[HIST] Failed to load 5m for {sym}: {e}")
+
+            # Count pre-loaded 5m bars so warmup gate passes immediately
+            if loaded_5m > 0:
+                min_5m_buf = min(
+                    (len(self._close_buffers[s]) for s in self._bar_types if len(self._close_buffers[s]) > 0),
+                    default=0,
+                )
+                if min_5m_buf >= WARMUP_BARS:
+                    self._bars_processed = WARMUP_BARS
+                    log.info(f"  5m DB warmup: {min_5m_buf} bars/sym → warmup gate PASSED (instant)")
+
+            log.info(
+                f"[HIST] BTC 1h: {btc_1h_loaded} bars | "
+                f"1h pairs: {loaded_1h}/{len(self._1h_bar_types)} | "
+                f"5m symbols: {loaded_5m}/{len(self._bar_types)} "
+                f"{'(no 5m in PG — warmup from live bars)' if not has_5m else ''}"
+            )
+
+        except Exception as e:
+            log.warning(f"[HIST] Failed to load from PostgreSQL: {e}")
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Trades DB
+    # ═══════════════════════════════════════════════════════════════════
+
+    def _init_trades_db(self) -> None:
+        """Trade logging now writes only to PostgreSQL via self._pg (PgDualWriter).
+        This method is retained for API compatibility but no longer opens a SQLite connection.
+        """
+        self._trades_db = None  # SQLite writes removed; PG is the sole trade log
+
+    def _log_trade_entry(self, sym: str, price: float, tag: str) -> None:
+        if self._pg:
+            entry_ns = self.clock.timestamp_ns()
+            self._pg.log_trade_open(
+                symbol=sym, direction="long",
+                entry_price=price,
+                entry_time_ns=entry_ns,
+                strategy_version=self._cfg.nui_version,
+                month_key="",
+                theta=0.0, alpha=0.0, l_val=0.0,
+                is_sharpe=0.0, weight=STAKE_AMOUNT,
+                dry_run=self._cfg.dry_run,
+            )
+
+    def _log_trade_exit(self, sym: str, price: float, reason: str, pnl: float, pnl_pct: float) -> None:
+        # Trade exit logging delegated to NautilusUI reporting path (_nui_report_close)
+        # which calls self._pg.log_trade_close() when PG is connected.
+        pass
+
+    # ═══════════════════════════════════════════════════════════════════
+    # 5m bar persistence (live bars → master DB for crash recovery)
+    # ═══════════════════════════════════════════════════════════════════
+
+    # ═══════════════════════════════════════════════════════════════════
+    # NautilusUI helpers
+    # ═══════════════════════════════════════════════════════════════════
+
+    def _init_nui(self) -> None:
+        """Initialize NautilusUI SDK client (optional)."""
+        db_path = self._cfg.nui_db_path or os.environ.get("NAUTILUS_UI_DB", "")
+        if not db_path:
+            return
+        null_client = _NullNUIClient()
+        try:
+            sys.path.insert(0, "/app/sdk")
+            from client import NautilusUIClient
+            self._nui_client = NautilusUIClient(
+                strategy_id=self._cfg.nui_strategy_id,
+                display_name=self._cfg.nui_display_name,
+                version=self._cfg.nui_version,
+                mode=self._cfg.nui_mode,
+                db_path=db_path,
+                trades_db_path=self._cfg.trades_db_path,
+                venue="BINANCE",
+                poll_interval_s=self._cfg.nui_heartbeat_interval_m * 60,
+            )
+            self._nui_client.register()
+            log.info(f"[NUI] Registered: {self._cfg.nui_strategy_id}")
+        except Exception as e:
+            log.warning(f"[NUI] Not available: {e}")
+            self._nui_client = null_client
+
+    def _init_pg(self) -> None:
+        """Initialize PostgreSQL dual-write (DBA C4). Graceful fallback."""
+        try:
+            sys.path.insert(0, "/app/sdk")
+            from pg_dual_write import PgDualWriter
+            self._pg = PgDualWriter(
+                strategy_id=self._cfg.nui_strategy_id,
+                venue=self._cfg.venue.upper(),
+            )
+            self._pg.connect()
+            if self._pg.connected:
+                log.info(f"[S11][PG] Dual-write enabled for {self._cfg.nui_strategy_id}")
+            else:
+                log.info("[S11][PG] No PG DSN configured — dual-write disabled")
+                self._pg = None
+        except ImportError:
+            log.info("[S11][PG] pg_dual_write module not available — dual-write disabled")
+            self._pg = None
+        except Exception as exc:
+            log.warning(f"[S11][PG] Init failed: {exc} — dual-write disabled")
+            self._pg = None
+
+    def _nui_heartbeat(self) -> None:
+        """Send heartbeat + equity + poll log to NautilusUI via SDK poll()."""
+        if self._nui_client:
+            try:
+                n_open = len(self._open_positions)
+                self._nui_client.poll(
+                    equity=self._equity,
+                    open_positions=n_open,
+                    extra=f"max={self._cfg.max_open_trades}  btc_bull={self._btc_ema200_bull}  bars={self._bars_processed}",
+                )
+            except Exception as e:
+                log.warning(f"[NUI] heartbeat failed: {e}")
+
+    def _nui_log(self, level: str, msg: str) -> None:
+        """Log to both Python logger and NautilusUI."""
+        getattr(log, level.lower(), log.info)(msg)
+        if self._nui_client:
+            try:
+                self._nui_client.log(level, msg)
+            except Exception:
+                pass

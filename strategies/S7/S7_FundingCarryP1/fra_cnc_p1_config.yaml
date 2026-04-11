@@ -1,0 +1,72 @@
+# FundingRateArb_Cnc_P1 — NautilusTrader config (Binance Spot + Futures)
+# Engine: NautilusTrader TradingNode (dual venue: spot + futures)
+# Runner: python run.py --config <this file> --demo
+
+# ── Runner fields (universal runner) ─────────────────────────────────────
+strategy_path: "Copy_FundingCarryP1:FundingRateArb_Cnc_P1"
+config_path:   "Copy_FundingCarryP1:FundingRateArb_Cnc_P1Config"
+account:       dual
+
+nt:
+  oms_type: MIXED
+  venue_oms_types:
+    BINANCE_SPOT: NETTING
+    BINANCE_FUTURES: HEDGING
+  capabilities: []
+  exec_engine:
+    reconciliation: true
+    open_check_interval_secs: 5.0
+    position_check_interval_secs: 30.0
+  risk_engine:
+    bypass: false
+    max_order_submit_rate: "5/00:00:01"
+
+strategy:
+  # ── Signal parameters (He et al. Table 3, High-fee no-arb bound) ──────────
+  entry_threshold: 1.7921    # ±179.2%/yr  (κ × log(1 + FEE_RT))
+  fee_rt:          0.001638  # 0.1638% RT  (maker: spot 0.0675% + fut 0.0144%)
+  both_directions: true      # enter both contango (long carry) and backwardation (short carry)
+
+  # ── Execution ──────────────────────────────────────────────────────────────
+  notional_usdt: 50          # USDT per leg per asset — $1000 total capital / 20 assets
+  warmup_bars:   24          # 1h bars required before signal activates (1 day)
+
+  # ── 20-asset universe (GATE 0.1 approved 16 + extended 4 approved 2026-03-18) ─
+  # BTC/ETH/ADA/DOGE/LTC/UNI: dormant in 2025 (ρ < ±179%/yr) — included for 2026+
+  # SNX/SEI/CRV/FET: backwardation leaders 2025 (holdout SR +7 to +11)
+  assets:
+    - BTC
+    - ETH
+    - XRP
+    - LTC
+    - ADA
+    - DOGE
+    - LINK
+    - UNI
+    - AAVE
+    - ETC
+    - ATOM
+    - NEAR
+    - DOT
+    - AVAX
+    - FIL
+    - BCH
+    - SNX
+    - SEI
+    - CRV
+    - FET
+
+  # ── Per-asset trade start overrides ────────────────────────────────────────
+  # FIL: skip 2020 extreme listing-period basis artifacts (BUG-S7-002)
+  asset_trade_starts:
+    FIL: "2021-01-01"
+
+# ── NautilusUI dashboard integration ─────────────────────────────────────────
+# Set db_path to the mounted NautilusUI SQLite path.
+# Leave db_path empty to disable dashboard reporting.
+nui:
+  strategy_id:  "fra_cnc_p1"
+  display_name: "FundingRateArb Cnc P1"
+  version:      "1.0.0"
+  db_path:      "/app/nui_db/nautilus_ui.sqlite"
+  heartbeat_interval_m: 3

@@ -948,6 +948,8 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
             self._pending_entries.pop(coid, None)
             self._pending_exits.pop(coid, None)
             log.warning(f"[ORDER REJECTED] {coid}: {event}")
+            from strategies._binance_error_classifier import notify_rejection
+            notify_rejection(event, self._redis_pub)
 
         elif isinstance(event, TimeEvent) and event.name == "ns4dca_heartbeat":
             heartbeat()                # Docker HEALTHCHECK file
@@ -1300,6 +1302,7 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
                 trades_db_path=self._cfg.trades_db_path,
                 venue="BINANCE",
                 poll_interval_s=self._cfg.nui_heartbeat_interval_m * 60,
+                initial_equity=float(self._cfg.initial_equity),
             )
             self._nui_client.register()
             log.info(f"[NUI] Registered: {self._cfg.nui_strategy_id}")

@@ -1511,6 +1511,8 @@ class FundingRateArb_Cnc_P1(Strategy):
             f"[{sym}] Order REJECTED: client_order_id={cid_str}  reason={reason_str}"
         )
         self._abort_pending_entry(sym, reason=f"REJECTED({reason_str})")
+        from strategies._binance_error_classifier import notify_rejection
+        notify_rejection(event, self._redis_pub)
 
     def on_order_denied(self, event: OrderDenied) -> None:
         """
@@ -1542,6 +1544,8 @@ class FundingRateArb_Cnc_P1(Strategy):
             f"[{sym}] Order DENIED: client_order_id={cid_str}  reason={reason_str}"
         )
         self._abort_pending_entry(sym, reason=f"DENIED({reason_str})")
+        from strategies._binance_error_classifier import notify_rejection
+        notify_rejection(event, self._redis_pub)
 
     # ── Diagnostics ────────────────────────────────────────────────────────────
 

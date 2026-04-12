@@ -1586,6 +1586,8 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             pos = self._open_positions.get(rejected_sym)
             if pos is not None:
                 pos.exit_pending = False
+        from strategies._binance_error_classifier import notify_rejection
+        notify_rejection(event, self._redis_pub)
 
     def on_order_denied(self, event: OrderDenied) -> None:
         oid = event.client_order_id.value
@@ -1599,6 +1601,8 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             pos = self._open_positions.get(rejected_sym)
             if pos is not None:
                 pos.exit_pending = False
+        from strategies._binance_error_classifier import notify_rejection
+        notify_rejection(event, self._redis_pub)
 
     def on_event(self, event) -> None:
         if isinstance(event, TimeEvent):
@@ -1836,6 +1840,11 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
                         venue="BINANCE",
                         poll_interval_s=self._cfg.nui_heartbeat_interval_m * 60,
                         data_interval_s=3600,
+                        # Capital truth source: pass config-declared initial_equity
+                        # so SDK.register() can detect mid-session capital edits and
+                        # atomically reset equity_peak + peak_seeded_at. See
+                        # ops/docs/system/CAPITAL_TRUTH_SOURCE.md.
+                        initial_equity=float(self._cfg.initial_equity),
                     )
                     self._nui_client.register()
                     return

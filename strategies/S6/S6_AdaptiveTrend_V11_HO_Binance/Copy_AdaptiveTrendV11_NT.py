@@ -1957,6 +1957,8 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
         log.warning(f"[NT] ORDER REJECTED: {coid} — {reason}")
         self._pending_entries.pop(coid, None)
         self._pending_exits.pop(coid, None)
+        from strategies._binance_error_classifier import notify_rejection
+        notify_rejection(event, self._redis_pub)
 
     def on_order_denied(self, event: OrderDenied) -> None:
         coid = str(event.client_order_id)
@@ -1964,6 +1966,8 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
         log.warning(f"[NT] ORDER DENIED: {coid} — {reason}")
         self._pending_entries.pop(coid, None)
         self._pending_exits.pop(coid, None)
+        from strategies._binance_error_classifier import notify_rejection
+        notify_rejection(event, self._redis_pub)
 
     # ── Timer events ───────────────────────────────────────────────────────
 
@@ -2841,6 +2845,7 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 trades_db_path = self._cfg.trades_db_path,
                 venue          = "BINANCE",
                 poll_interval_s = getattr(self._cfg, 'nui_heartbeat_interval_m', 3) * 60,
+                initial_equity = float(self._cfg.initial_equity),
             )
 
             self._nui_client.register()

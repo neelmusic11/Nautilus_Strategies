@@ -83,6 +83,12 @@ class AdaptiveTrendV11_NTConfig(StrategyConfig, frozen=True):
     max_long_trades:  int = 10
     max_short_trades: int = 5
 
+    # ── Risk state persistence (P02 / G4) ────────────────────────────────
+    # When True, _peak_equity and _halted are persisted to Redis so that
+    # container restarts do not reset the drawdown baseline. Default False
+    # so the feature is additive and flag-rollback is possible per-strategy.
+    risk_state_persistence_enabled: bool = False
+
     # ── NautilusUI ───────────────────────────────────────────────────────
     nui_db_path:      str = ""
     nui_strategy_id:  str = "at_v11_ho_binance_nt"
@@ -117,6 +123,13 @@ from nautilus_trader.model.enums import (
 from nautilus_trader.model.events import OrderDenied, OrderFilled, OrderRejected
 from nautilus_trader.model.identifiers import ClientOrderId, InstrumentId
 from nautilus_trader.trading.strategy import Strategy
+
+from strategies.shared.risk_state import (
+    load_halted,
+    load_peak,
+    save_halted,
+    save_peak,
+)
 
 log = logging.getLogger(__name__)
 
@@ -1747,6 +1760,23 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
         self._calibrate(now)
         AdaptiveTrendV11_NTStrategy._recover_open_positions_from_cache(self)
 
+        # ── Restart-safe risk state (P02 / G4) ──────────────────────────
+        # Rehydrate _peak_equity (HWM used by drawdown circuit breaker) and
+        # _halted (kill-switch flag) from Redis. Without this, __init__'s
+        # hard-reset makes the drawdown gate measure from the wrong baseline
+        # after any container restart. Flag-gated so rollback = restart with
+        # flag off. Helper is fail-safe: Redis unavailable → keep __init__
+        # values (today's behaviour).
+        if self._cfg.risk_state_persistence_enabled:
+            sid = self._cfg.nui_strategy_id
+            old_peak = self._peak_equity
+            self._peak_equity = load_peak(sid, fallback=self._cfg.initial_equity)
+            self._halted      = load_halted(sid, fallback=False)
+            log.info(
+                "[NT] risk_state restored: peak %.2f -> %.2f  halted=%s",
+                old_peak, self._peak_equity, self._halted,
+            )
+
         # Set up NUI heartbeat timer (configurable, default 3 min)
         _hb_m = getattr(self._cfg, 'nui_heartbeat_interval_m', 3)
         self.clock.set_timer(
@@ -1920,7 +1950,10 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 fill_price = float(event.last_px)
                 pnl = self._calc_pnl(pos, fill_price)
                 self._equity += pnl
-                self._peak_equity = max(self._peak_equity, self._equity)
+                _new_peak = max(self._peak_equity, self._equity)
+                if self._cfg.risk_state_persistence_enabled and _new_peak > self._peak_equity:
+                    save_peak(self._cfg.nui_strategy_id, _new_peak)
+                self._peak_equity = _new_peak
                 self._last_exit[sym] = AdaptiveTrendV11_NTStrategy._entry_after_from_exit_time(
                     self,
                     unix_nanos_to_dt(event.ts_event),
@@ -2357,7 +2390,10 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
             # Simulate fill for dry-run
             pnl = self._calc_pnl(pos, exit_price)
             self._equity += pnl
-            self._peak_equity = max(self._peak_equity, self._equity)
+            _new_peak = max(self._peak_equity, self._equity)
+            if self._cfg.risk_state_persistence_enabled and _new_peak > self._peak_equity:
+                save_peak(self._cfg.nui_strategy_id, _new_peak)
+            self._peak_equity = _new_peak
             self._open_positions.pop(sym, None)
             self._last_exit[sym] = AdaptiveTrendV11_NTStrategy._entry_after_from_exit_time(self, bar_ts)
 
@@ -2365,6 +2401,8 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
             dd = (self._equity - self._peak_equity) / self._peak_equity
             if dd <= -0.25 and not self._halted:
                 self._halted = True
+                if self._cfg.risk_state_persistence_enabled:
+                    save_halted(self._cfg.nui_strategy_id, True)
                 log.warning(
                     f"[NT] CIRCUIT BREAKER: equity={self._equity:.2f} "
                     f"peak={self._peak_equity:.2f} dd={dd:.2%} — halting new entries"

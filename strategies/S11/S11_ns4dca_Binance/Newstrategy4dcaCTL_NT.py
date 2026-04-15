@@ -89,6 +89,8 @@ from nautilus_trader.model.events import OrderDenied, OrderFilled, OrderRejected
 from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.trading.strategy import Strategy
 
+from strategies.shared.risk_state import load_peak, save_peak
+
 # Strategy-specific imports (core/ is a sibling directory)
 _S13_DIR = _Path(__file__).parent
 if str(_S13_DIR) not in sys.path:
@@ -187,6 +189,12 @@ class Newstrategy4dcaCTL_NTConfig(StrategyConfig, frozen=True):
     dry_run:        bool  = True
     max_open_trades: int  = 15
     fee:            float = 0.001   # 0.10% per side (Binance spot)
+
+    # ── Risk-state persistence (P02 / G4) ────────────────────────────────
+    # When true, _peak_equity is persisted to Redis so a container restart
+    # does not reset the drawdown HWM baseline. Default false → additive,
+    # rollback by flipping to false and restarting.
+    risk_state_persistence_enabled: bool = False
 
     # ── NautilusUI ───────────────────────────────────────────────────────
     nui_db_path:      str = ""
@@ -460,6 +468,16 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
 
         # ── Compute initial BTC gate state ──────────────────────────────
         self._update_btc_gates()
+
+        # ── P02 / G4: rehydrate drawdown HWM from Redis (flag-gated) ────
+        if self._cfg.risk_state_persistence_enabled:
+            sid = self._cfg.nui_strategy_id
+            old_peak = self._peak_equity
+            self._peak_equity = load_peak(sid, fallback=self._cfg.initial_equity)
+            self._nui_log(
+                "INFO",
+                f"[risk_state] peak rehydrated: {old_peak:,.2f} -> {self._peak_equity:,.2f}",
+            )
 
         # ── Heartbeat timer ─────────────────────────────────────────────
         hb_m = self._cfg.nui_heartbeat_interval_m
@@ -839,7 +857,10 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
             # Dry-run: close internally
             del self._open_positions[sym]
             self._equity += pnl
-            self._peak_equity = max(self._peak_equity, self._equity)
+            _new_peak = max(self._peak_equity, self._equity)
+            if self._cfg.risk_state_persistence_enabled and _new_peak > self._peak_equity:
+                save_peak(self._cfg.nui_strategy_id, _new_peak)
+            self._peak_equity = _new_peak
 
             log.info(
                 f"[EXIT] {sym} @ {price:.6g} reason={reason} "
@@ -923,7 +944,10 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
                     pnl_pct = (fill_price / pos.entry_price - 1)
                     pnl = pos.size_usdt * pnl_pct
                     self._equity += pnl
-                    self._peak_equity = max(self._peak_equity, self._equity)
+                    _new_peak = max(self._peak_equity, self._equity)
+                    if self._cfg.risk_state_persistence_enabled and _new_peak > self._peak_equity:
+                        save_peak(self._cfg.nui_strategy_id, _new_peak)
+                    self._peak_equity = _new_peak
                     log.info(f"[FILL-EXIT] {sym} @ {fill_price:.6g} pnl=${pnl:.2f}")
                     if self._pg:
                         entry_ns = int(pos.entry_ts.timestamp() * 1e9)

@@ -39,6 +39,12 @@ strategy:
   # Override here to restrict pairs:
   universe: []
 
+  # ── Risk-state persistence (P02 / G4) ────────────────────────────────
+  # When true, _peak_equity is persisted to Redis so a container restart
+  # does not reset the drawdown HWM baseline. Default false → additive,
+  # rollback by flipping to false and restarting.
+  risk_state_persistence_enabled: false
+
 nui:
   db_path: /app/nui_db/nautilus_ui.sqlite
   strategy_id: ns4dca_ctl_binance_nt

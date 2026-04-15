@@ -437,12 +437,12 @@ class FundingRateArb_Cnc_P1(Strategy):
         # ── Redis event publisher ────────────────────────────────────────────
         # ONLINE/OFFLINE alerts are sent by the telegram-relay container from
         # Docker daemon events — no strategy-side init/teardown calls needed.
-        self._events = None
+        self._redis_pub = None
         _RedisEventPublisher = _try_import_events()
         if _RedisEventPublisher is not None:
             dry = os.environ.get("STRATEGY_DRY_RUN", "true").lower() == "true"
             try:
-                self._events = _RedisEventPublisher(
+                self._redis_pub = _RedisEventPublisher(
                     strategy_id = config.nui_strategy_id,
                     venue       = "BINANCE",
                     dry_run     = dry,
@@ -571,9 +571,9 @@ class FundingRateArb_Cnc_P1(Strategy):
         self._on_nui_heartbeat(None)
 
         # System-level startup-complete event (Redis → telegram-relay)
-        if self._events:
+        if self._redis_pub:
             try:
-                self._events.online(
+                self._redis_pub.online(
                     equity=self.config.notional_usdt * len(self._assets),
                     open_positions=sum(1 for s in self._assets.values() if s.pos_dir != 0),
                 )
@@ -1190,9 +1190,9 @@ class FundingRateArb_Cnc_P1(Strategy):
             except Exception:
                 pass
 
-        if self._events:
+        if self._redis_pub:
             try:
-                self._events.trade_entry(
+                self._redis_pub.trade_entry(
                     sym       = sym,
                     direction = pending.direction,
                     price     = pending.fut_entry_px,
@@ -1257,9 +1257,9 @@ class FundingRateArb_Cnc_P1(Strategy):
             except Exception:
                 pass
 
-        if self._events:
+        if self._redis_pub:
             try:
-                self._events.trade_exit(
+                self._redis_pub.trade_exit(
                     sym=sym,
                     direction=direction,
                     entry_price=entry_fut_px,

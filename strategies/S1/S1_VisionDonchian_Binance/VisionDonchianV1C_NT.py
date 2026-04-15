@@ -189,6 +189,12 @@ class VisionDonchianV1C_NTConfig(StrategyConfig, frozen=True):
     regime_vol_threshold: float = 0.40   # < 40th pctl = "stable"
     regime_atr_hist_bars: int   = 8760   # 1 year at 1h
 
+    # ── Risk state persistence (P02 / G4) ────────────────────────────────
+    # When True, _peak_equity is persisted to Redis so that container
+    # restarts do not reset the drawdown HWM baseline. Default False;
+    # flag-gated per-strategy for independent canaries.
+    risk_state_persistence_enabled: bool = False
+
     # ── NautilusUI ───────────────────────────────────────────────────────
     nui_db_path:      str = ""
     nui_strategy_id:  str = "s1_vd_binance_nt"
@@ -229,6 +235,8 @@ from nautilus_trader.model.events import OrderDenied, OrderFilled, OrderRejected
 from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.model.identifiers import ClientOrderId, InstrumentId, PositionId
 from nautilus_trader.trading.strategy import Strategy
+
+from strategies.shared.risk_state import load_peak, save_peak
 
 log = logging.getLogger(__name__)
 
@@ -563,6 +571,19 @@ class VisionDonchianV1C_NTStrategy(Strategy):
 
         if not self._cfg.dry_run:
             self._reconcile_loaded_auxiliary_state()
+
+        # ── Restart-safe risk state (P02 / G4) ───────────────────────
+        # Rehydrate _peak_equity from Redis so the drawdown HWM survives
+        # container restart. Flag-gated; default off. Fail-safe: Redis
+        # unavailable → keep __init__ value (today's behaviour).
+        if self._cfg.risk_state_persistence_enabled:
+            sid = self._cfg.nui_strategy_id
+            old_peak = self._peak_equity
+            self._peak_equity = load_peak(sid, fallback=self._cfg.initial_equity)
+            self._nui_log(
+                "INFO",
+                f"[risk_state] peak rehydrated: {old_peak:,.2f} -> {self._peak_equity:,.2f}",
+            )
 
         # ── STEP 7: Start heartbeat timer ─────────────────────────────
         hb_m = self._cfg.nui_heartbeat_interval_m
@@ -1363,6 +1384,8 @@ class VisionDonchianV1C_NTStrategy(Strategy):
             self._equity += pnl_usdt
             if self._equity > self._peak_equity:
                 self._peak_equity = self._equity
+                if self._cfg.risk_state_persistence_enabled:
+                    save_peak(self._cfg.nui_strategy_id, self._peak_equity)
             log.info(
                 f"[S1] DRY-RUN exit: {sym} reason={reason} "
                 f"entry={pos.entry_price:.4f} exit={effective_exit:.4f} "

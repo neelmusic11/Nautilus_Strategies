@@ -223,7 +223,8 @@ def _read_binance_credentials() -> tuple[str, str, str]:
     Resolve Binance USD-M futures REST credentials + base URL.
 
     Resolution order (same Docker-first pattern as _read_pg_dsn):
-      1. Docker secrets /run/secrets/binance_demo_api_key|secret
+      1. Docker secrets /run/secrets/binance_api_key|secret
+         (or legacy /run/secrets/binance_demo_api_key|secret)
       2. Env vars BINANCE_API_KEY_FILE / BINANCE_API_SECRET_FILE -> read file
       3. Env vars BINANCE_API_KEY / BINANCE_API_SECRET
     Base URL from env BINANCE_FUTURES_BASE_URL or mainnet default.
@@ -256,12 +257,14 @@ def _read_binance_credentials() -> tuple[str, str, str]:
         return ""
 
     api_key = (
-        _try_secret("binance_demo_api_key")
+        _try_secret("binance_api_key")
+        or _try_secret("binance_demo_api_key")
         or _try_env_file("BINANCE_API_KEY_FILE")
         or _os.environ.get("BINANCE_API_KEY", "")
     )
     api_secret = (
-        _try_secret("binance_demo_api_secret")
+        _try_secret("binance_api_secret")
+        or _try_secret("binance_demo_api_secret")
         or _try_env_file("BINANCE_API_SECRET_FILE")
         or _os.environ.get("BINANCE_API_SECRET", "")
     )

@@ -294,27 +294,29 @@ def _read_binance_credentials() -> tuple[str, str, str]:
     """Resolve Binance futures API credentials for B2 dynamic leverage.
 
     Resolution order:
-      1. Docker secrets /run/secrets/binance_demo_api_{key,secret}
+      1. Docker secrets /run/secrets/binance_api_{key,secret}
+         (or legacy /run/secrets/binance_demo_api_{key,secret})
       2. Env var BINANCE_API_KEY / BINANCE_API_SECRET
     base_url defaults to production fapi; override via BINANCE_FAPI_BASE_URL.
     Returns ("","","") if nothing is available — leverage configuration is
     then SKIPPED so the strategy can still boot in dry-run/backtest.
     """
     from pathlib import Path as _Path3
-    api_key = ""
-    api_secret = ""
-    key_secret = _Path3("/run/secrets/binance_demo_api_key")
-    sec_secret = _Path3("/run/secrets/binance_demo_api_secret")
-    if key_secret.exists():
-        try:
-            api_key = key_secret.read_text().strip()
-        except (OSError, PermissionError):
-            pass
-    if sec_secret.exists():
-        try:
-            api_secret = sec_secret.read_text().strip()
-        except (OSError, PermissionError):
-            pass
+
+    def _read_first(candidates: list[str]) -> str:
+        for name in candidates:
+            p = _Path3(f"/run/secrets/{name}")
+            if p.exists():
+                try:
+                    v = p.read_text().strip()
+                    if v:
+                        return v
+                except (OSError, PermissionError):
+                    pass
+        return ""
+
+    api_key = _read_first(["binance_api_key", "binance_demo_api_key"])
+    api_secret = _read_first(["binance_api_secret", "binance_demo_api_secret"])
     if not api_key:
         api_key = os.environ.get("BINANCE_API_KEY", "")
     if not api_secret:

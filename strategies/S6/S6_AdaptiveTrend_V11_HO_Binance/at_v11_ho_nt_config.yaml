@@ -12,6 +12,7 @@ nt:
   capabilities:
     - native_stop
     - native_trailing_stop
+    - external_order_claims   # NT-native strategy_id attribution for venue-reconciled positions
   exec_engine:
     reconciliation: true
     open_check_interval_secs: 5.0

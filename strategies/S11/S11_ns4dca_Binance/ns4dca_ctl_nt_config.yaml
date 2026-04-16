@@ -13,7 +13,8 @@ account:       spot
 
 nt:
   oms_type: NETTING
-  capabilities: []
+  capabilities:
+    - external_order_claims   # NT-native strategy_id attribution for venue-reconciled positions
   exec_engine:
     reconciliation: true
     open_check_interval_secs: 5.0

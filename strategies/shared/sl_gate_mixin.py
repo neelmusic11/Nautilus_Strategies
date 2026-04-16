@@ -37,6 +37,7 @@ Conventions:
 """
 from __future__ import annotations
 
+import bisect
 import logging
 import math
 import sqlite3
@@ -65,8 +66,23 @@ class SLGateMixin:
         Initialise data structures for extended gates.
         Call once at the end of on_start(), AFTER the BTC close buffer is created.
         Strategies may use _btc_closes, _btc_sma_buf, or _btc_1h — we auto-detect.
+
+        G8 / F15.2 — idempotency guard: calling this after the first bar has
+        been processed is almost always a bug (config hot-reload path, or
+        accidental double-invocation). We warn loudly instead of silently
+        re-seeding rolling state that would then be off-by-n-bars.
         """
         cfg = self.cfg  # type: ignore[attr-defined]
+
+        # F15.2 late-call guard: _sl_reg_prev_close is the earliest flag that
+        # flips non-None (on the first BTC bar), so it's a reliable sentinel.
+        if getattr(self, "_sl_reg_prev_close", None) is not None:
+            log.warning(
+                "[SL-GATES] G8/F15.2: _sl_gates_init() called after bars have "
+                "been processed — rolling state will be reset. This is almost "
+                "always a bug; expect percentile-rank history to drift for "
+                "~atr_hist bars while the deques refill."
+            )
 
         # Auto-detect BTC close buffer name and create unified alias
         for attr in ("_btc_closes", "_btc_sma_buf", "_btc_1h"):
@@ -84,7 +100,9 @@ class SLGateMixin:
             self._btc_highs: deque = deque(maxlen=maxlen)
             self._btc_lows: deque = deque(maxlen=maxlen)
 
-        # Expand BTC closes buffer maxlen if needed for REG-V11
+        # Expand BTC closes buffer maxlen if needed for REG-V11. G8/F15.2:
+        # build a NEW deque — never mutate `.maxlen` in place (CPython does
+        # not support that anyway, but future readers shouldn't try).
         btc_closes = getattr(self, self._sl_btc_closes_ref, None)
         if btc_closes is not None:
             needed = getattr(cfg, "btc_sma_bars", 4800) + 9000
@@ -92,7 +110,9 @@ class SLGateMixin:
                 old = list(btc_closes)
                 setattr(self, self._sl_btc_closes_ref, deque(old, maxlen=needed))
 
-        # REG-V11 rolling state (incremental — O(1) per bar, O(atr_hist) per query)
+        # REG-V11 rolling state. G8 / F15.3: per-bar cost drops from
+        # O(atr_hist=8760) to O(log n) by mirroring the ATR history in a
+        # sorted list; percentile rank is then a single ``bisect_left``.
         self._sl_reg_sma_bars = getattr(cfg, "btc_sma_bars", 4800)
         self._sl_reg_atr_period = 168
         self._sl_reg_atr_hist_len = 8760
@@ -101,6 +121,10 @@ class SLGateMixin:
         self._sl_reg_tr_deque: deque = deque(maxlen=self._sl_reg_atr_period)
         self._sl_reg_tr_sum = 0.0
         self._sl_reg_atr_hist: deque = deque(maxlen=self._sl_reg_atr_hist_len + 1)
+        # F15.3 sorted mirror of _sl_reg_atr_hist — kept in sync by
+        # ``_sl_on_btc_bar`` via bisect.insort and a remove() on the element
+        # that falls out when the deque is at capacity.
+        self._sl_reg_atr_sorted: list[float] = []
 
         # If closes deque already has pre-loaded bars, seed SMA sum
         if btc_closes is not None and len(btc_closes) > 0:
@@ -265,7 +289,19 @@ class SLGateMixin:
             tr_deque.append(tr)
             self._sl_reg_tr_sum += tr
             if len(tr_deque) == atr_period:
-                self._sl_reg_atr_hist.append(self._sl_reg_tr_sum / atr_period)
+                # G8 / F15.3: maintain sorted mirror for O(log n) percentile.
+                # If the deque is at capacity, append() will evict the oldest
+                # element — remove that value from the sorted list BEFORE the
+                # append so the mirror stays in lockstep.
+                atr_hist = self._sl_reg_atr_hist
+                sorted_mirror = self._sl_reg_atr_sorted
+                if len(atr_hist) == atr_hist.maxlen:
+                    evicted = atr_hist[0]
+                    idx = bisect.bisect_left(sorted_mirror, evicted)
+                    del sorted_mirror[idx]
+                new_atr = self._sl_reg_tr_sum / atr_period
+                atr_hist.append(new_atr)
+                bisect.insort(sorted_mirror, new_atr)
         self._sl_reg_prev_close = close
 
     # ── Entry block gates (return True if blocked) ───────────────────────────
@@ -461,16 +497,16 @@ class SLGateMixin:
         sma = self._sl_reg_sma_sum / sma_bars
         is_bull = closes[-1] > sma
 
-        # Vol: percentile rank of current ATR in prior history
+        # Vol: percentile rank of current ATR in prior history.
+        # G8 / F15.3: use the sorted mirror for O(log n) rank instead of a
+        # linear scan of up to 8760 elements per bar. ``bisect_left`` counts
+        # strictly-less values, which is bit-identical to the old loop
+        # (duplicates of ``current_atr`` shouldn't count, and they don't here
+        # because bisect_left returns the leftmost insertion point).
         current_atr = atr_hist[-1]
-        # Linear scan of the prior values (excluding current, which is the last appended)
-        count_less = 0
+        sorted_mirror = self._sl_reg_atr_sorted
+        count_less = bisect.bisect_left(sorted_mirror, current_atr)
         last_idx = len(atr_hist) - 1
-        for i, v in enumerate(atr_hist):
-            if i == last_idx:
-                break
-            if v < current_atr:
-                count_less += 1
         pct_rank = count_less / max(last_idx, 1)
         is_stable = pct_rank < 0.40
 

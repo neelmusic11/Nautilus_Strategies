@@ -5,8 +5,8 @@
 # Runner: python run.py --config <this file> --demo
 
 # ── Runner fields (universal runner) ─────────────────────────────────────
-strategy_path: "Copy_VisionDonchianV1C_NT:VisionDonchianV1C_NTStrategy"
-config_path:   "Copy_VisionDonchianV1C_NT:VisionDonchianV1C_NTConfig"
+strategy_path: "VisionDonchianV1C_NT:VisionDonchianV1C_NTStrategy"
+config_path:   "VisionDonchianV1C_NT:VisionDonchianV1C_NTConfig"
 account:       futures
 
 nt:

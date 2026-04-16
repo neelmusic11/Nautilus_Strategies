@@ -1970,8 +1970,8 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
         if self._redis_pub:
             try:
                 self._redis_pub.online(
-                    equity=0.0,
-                    open_positions=0,
+                    equity=float(getattr(self, "_equity", self._cfg.initial_equity) or 0.0),
+                    open_positions=len(getattr(self, "_open_positions", {}) or {}),
                     regime=self._regime_state if hasattr(self, '_regime_state') else '?',
                 )
             except Exception:

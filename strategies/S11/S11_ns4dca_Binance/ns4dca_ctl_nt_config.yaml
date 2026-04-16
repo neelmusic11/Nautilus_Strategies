@@ -30,7 +30,7 @@ strategy:
   # trades_db_path removed — PG is authoritative; NUI audit_log writes to NUI DB only.
 
   # Execution
-  initial_equity: 4000.0
+  initial_equity: 4097.0    # Binance spot wallet (net $5k cap)
   dry_run: false  # Demo mode — submits paper orders to Binance demo environment
   max_open_trades: 15
   fee: 0.001            # 0.10% per side (Binance spot)

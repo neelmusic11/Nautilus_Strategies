@@ -192,7 +192,7 @@ class Newstrategy4dcaCTL_NTConfig(StrategyConfig, frozen=True):
     trades_db_path: str = ""    # trade logging
 
     # ── Execution ────────────────────────────────────────────────────────
-    initial_equity: float = 4000.0
+    initial_equity: float = 4097.0
     dry_run:        bool  = True
     max_open_trades: int  = 15
     fee:            float = 0.001   # 0.10% per side (Binance spot)
@@ -993,6 +993,7 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
                     self._pg.log_trade_open(
                         symbol=sym, direction="long",
                         entry_price=fill_price,
+                        qty=float(event.last_qty),
                         entry_time_ns=int(event.ts_event),
                         strategy_version=self._cfg.nui_version,
                         month_key="",
@@ -1420,6 +1421,7 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
             self._pg.log_trade_open(
                 symbol=sym, direction="long",
                 entry_price=price,
+                qty=(STAKE_AMOUNT / price) if price > 0 else 0.0,
                 entry_time_ns=entry_ns,
                 strategy_version=self._cfg.nui_version,
                 month_key="",

@@ -95,7 +95,7 @@ class VisionDonchianV1_2_NTConfig(StrategyConfig, frozen=True):
     g9_monthly_universes: dict | None = None
 
     # ── Execution ────────────────────────────────────────────────────────
-    initial_equity: float = 4000.0
+    initial_equity: float = 1000.0
     dry_run:        bool  = True
 
     # ── Long Donchian signal (immutable — WF validated) ──────────────────
@@ -1512,7 +1512,9 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
                     _pg_open_kwargs["nt_position_id"] = str(dry_pid)
                 self._pg.log_trade_open(
                     symbol=sym, direction="long",
-                    entry_price=price, entry_time_ns=int(ts.value),
+                    entry_price=price,
+                    qty=(size_usdt / price) if price > 0 else 0.0,
+                    entry_time_ns=int(ts.value),
                     strategy_version=self._cfg.nui_version,
                     month_key="", theta=0.0, alpha=0.0, l_val=0.0,
                     is_sharpe=0.0, weight=size_usdt, dry_run=True,
@@ -1611,7 +1613,9 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
                     _pg_open_kwargs["nt_position_id"] = str(dry_pid)
                 self._pg.log_trade_open(
                     symbol=sym, direction="short",
-                    entry_price=price, entry_time_ns=int(ts.value),
+                    entry_price=price,
+                    qty=(size_usdt / price) if price > 0 else 0.0,
+                    entry_time_ns=int(ts.value),
                     strategy_version=self._cfg.nui_version,
                     month_key="", theta=0.0, alpha=0.0, l_val=0.0,
                     is_sharpe=0.0, weight=size_usdt, dry_run=True,
@@ -2323,9 +2327,12 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             _pg_open_kwargs = {}
             if self._cfg.pg_nt_position_id_enabled and pid_str:
                 _pg_open_kwargs["nt_position_id"] = pid_str
+            fill_qty = float(getattr(event, "last_qty", 0.0) or 0.0)
             self._pg.log_trade_open(
                 symbol=sym, direction=direction,
-                entry_price=fill_price, entry_time_ns=entry_ns,
+                entry_price=fill_price,
+                qty=fill_qty,
+                entry_time_ns=entry_ns,
                 strategy_version=self._cfg.nui_version,
                 month_key="", theta=0.0, alpha=0.0, l_val=0.0,
                 is_sharpe=0.0,

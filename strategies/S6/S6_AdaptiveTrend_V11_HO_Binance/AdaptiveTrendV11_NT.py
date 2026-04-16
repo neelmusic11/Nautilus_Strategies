@@ -77,7 +77,7 @@ class AdaptiveTrendV11_NTConfig(StrategyConfig, frozen=True):
     trades_db_path: str = ""
 
     # ── Execution ────────────────────────────────────────────────────────
-    initial_equity: float = 2500.0
+    initial_equity: float = 1500.0
     dry_run:        bool  = True
 
     # ── Carry gate (AJ hyperopt — immutable) ─────────────────────────────
@@ -2117,6 +2117,7 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 self._pg.log_trade_open(
                     symbol=sym, direction=direction,
                     entry_price=fill_price,
+                    qty=fill_qty,
                     entry_time_ns=int(event.ts_event),
                     strategy_version=self._cfg.nui_version,
                     month_key=self._current_month,
@@ -2672,6 +2673,7 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 self._pg.log_trade_open(
                     symbol=sym, direction=direction,
                     entry_price=entry_price,
+                    qty=float(qty),
                     entry_time_ns=int(bar_ts.value),
                     strategy_version=self._cfg.nui_version,
                     month_key=self._current_month,

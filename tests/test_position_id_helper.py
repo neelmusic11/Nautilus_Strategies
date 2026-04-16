@@ -65,16 +65,16 @@ def test_non_enum_side_rejected():
 
 _LIVE_CALL_SITES = [
     # (prefix, symbol, sequence, side, expected_str)
-    # S1_VisionDonchianV1C_NT.py:1317
+    # VisionDonchianV1C_NT.py
     ("S1",    "BTCUSDT", 0,  PositionSide.LONG,  "S1-BTCUSDT-0-LONG"),
     ("S1",    "ETHUSDT", 42, PositionSide.LONG,  "S1-ETHUSDT-42-LONG"),
-    # S1_VisionDonchianV1_2_NT.py:1334
+    # VisionDonchianV1_2_NT.py (long side)
     ("V12",   "BTCUSDT", 0,  PositionSide.LONG,  "V12-BTCUSDT-0-LONG"),
     ("V12",   "ETHUSDT", 9,  PositionSide.LONG,  "V12-ETHUSDT-9-LONG"),
-    # S1_VisionDonchianV1_2_NT.py:1406
+    # VisionDonchianV1_2_NT.py (short side)
     ("V12",   "BTCUSDT", 3,  PositionSide.SHORT, "V12-BTCUSDT-3-SHORT"),
     ("V12",   "ETHUSDT", 11, PositionSide.SHORT, "V12-ETHUSDT-11-SHORT"),
-    # S6_AdaptiveTrendV11_HO_NT.py:2360
+    # AdaptiveTrendV11_NT.py
     ("ATV11", "BTCUSDT", 1,  PositionSide.LONG,  "ATV11-BTCUSDT-1-LONG"),
     ("ATV11", "ETHUSDT", 5,  PositionSide.SHORT, "ATV11-ETHUSDT-5-SHORT"),
 ]

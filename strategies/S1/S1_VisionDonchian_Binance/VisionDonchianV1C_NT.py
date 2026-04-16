@@ -124,7 +124,7 @@ class VisionDonchianV1C_NTConfig(StrategyConfig, frozen=True):
     g9_monthly_universes: dict | None = None
 
     # ── Execution ────────────────────────────────────────────────────────
-    initial_equity: float = 4000.0
+    initial_equity: float = 1000.0
     dry_run:        bool  = True
 
     # ── Donchian signal ──────────────────────────────────────────────────
@@ -1490,6 +1490,7 @@ class VisionDonchianV1C_NTStrategy(Strategy):
                 self._pg.log_trade_open(
                     symbol=sym, direction="long",
                     entry_price=price,
+                    qty=(size_usdt / price) if price > 0 else 0.0,
                     entry_time_ns=int(ts.value),
                     strategy_version=self._cfg.nui_version,
                     month_key="",
@@ -2339,9 +2340,11 @@ class VisionDonchianV1C_NTStrategy(Strategy):
             _pg_open_kwargs = {}
             if self._cfg.pg_nt_position_id_enabled and pid_str:
                 _pg_open_kwargs["nt_position_id"] = pid_str
+            fill_qty = float(getattr(event, "last_qty", 0.0) or 0.0)
             self._pg.log_trade_open(
                 symbol=sym, direction="long",
                 entry_price=fill_price,
+                qty=fill_qty,
                 entry_time_ns=entry_ns,
                 strategy_version=self._cfg.nui_version,
                 month_key="",

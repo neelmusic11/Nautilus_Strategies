@@ -7,8 +7,8 @@
 # Gates: clucha bear gate + nfix29 slope gate
 
 # ── Runner fields (universal runner) ─────────────────────────────────────
-strategy_path: "Copy_Newstrategy4dcaCTL_NT:Newstrategy4dcaCTL_NTStrategy"
-config_path:   "Copy_Newstrategy4dcaCTL_NT:Newstrategy4dcaCTL_NTConfig"
+strategy_path: "Newstrategy4dcaCTL_NT:Newstrategy4dcaCTL_NTStrategy"
+config_path:   "Newstrategy4dcaCTL_NT:Newstrategy4dcaCTL_NTConfig"
 account:       spot
 
 nt:

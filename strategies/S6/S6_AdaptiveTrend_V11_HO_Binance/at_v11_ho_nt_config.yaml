@@ -3,8 +3,8 @@
 # Runner: python run.py --config <this file> --demo
 
 # ── Runner fields (universal runner) ─────────────────────────────────────
-strategy_path: "Copy_AdaptiveTrendV11_NT:AdaptiveTrendV11_NTStrategy"
-config_path:   "Copy_AdaptiveTrendV11_NT:AdaptiveTrendV11_NTConfig"
+strategy_path: "AdaptiveTrendV11_NT:AdaptiveTrendV11_NTStrategy"
+config_path:   "AdaptiveTrendV11_NT:AdaptiveTrendV11_NTConfig"
 account:       futures
 
 nt:

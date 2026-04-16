@@ -16,10 +16,11 @@ Run through this before first live (or demo) deployment of a new strategy, and a
 
 ## Order persistence and reconciliation
 
-- [ ] Every `self._pg.log_trade_open(...)` call passes a positive-float `qty`:
-  - Live path: `qty=float(event.last_qty)` from the fill event.
-  - Dry-run path: `qty=size_usdt / entry_price` (not `0.0`).
-  `PgDualWriter.log_trade_open()` raises `ValueError` on None/≤0 since 2026-04-16.
+- [ ] Trade-open persistence routes through `strategies.shared.trade_logging.record_open()` — **never** call `self._pg.log_trade_open(...)` directly. The wrapper:
+  - Live path: pass `qty=float(event.last_qty)` from the fill event.
+  - Dry-run path: pass `size_usdt=...` and `entry_price=...`; the wrapper computes `qty = size_usdt / entry_price`.
+  - Treats `pg=None` as a silent no-op so callers can drop the `if self._pg:` guard.
+  Backstopped by `tests/test_no_legacy_log_trade_open.py` (greps every active strategy module) and `tests/test_shared_trade_logging.py` (locks the wrapper contract). `PgDualWriter.log_trade_open()` raises `ValueError` on None/≤0 since 2026-04-16.
 - [ ] If the strategy mints structured ClientOrderIds (`{PREFIX}-{sym}-{seq}`), set `seq_recovery_enabled: true` in YAML so `_order_seq` is rehydrated from the NT cache on restart (G1 / K-07). Strategies using NT-auto CIDs leave it off.
 - [ ] `nt.capabilities` in YAML includes `external_order_claims` when the strategy needs per-strategy attribution on venue-reconciled positions.
 
@@ -27,7 +28,11 @@ Run through this before first live (or demo) deployment of a new strategy, and a
 
 - [ ] `on_start()` clears or rehydrates any in-memory pending-order tracking (`_exit_pending`, `_pending_entries`, `_pending_closes`) from the NT cache or PG. Empty dicts after restart cause deadlocks on stale venue positions.
 - [ ] `on_order_canceled()` / `on_order_rejected()` handlers release the per-symbol exit-in-flight lock. The NT default no-op handler will deadlock the exit gate after a cancellation.
-- [ ] Recovery handler is named `_recover_open_positions_from_cache` (canonical name — see `shared/position_recovery.py`).
+- [ ] Position recovery on restart is wired to one of three legitimate patterns — pick the one that matches the strategy's persistence model, do **not** force a single canonical name:
+  - **Recover** (S6 `AdaptiveTrendV11`): `_recover_open_positions_from_cache()` rebuilds full in-memory `_open_positions` from NT cache + PG trades on `on_start()`. Use when the strategy holds rich per-position state (entry stop, bar buffers, theta/alpha) that must survive restart.
+  - **Defer to `on_load`** (S1 `VisionDonchianV1C` / `VisionDonchianV1_2`): no separate recovery method; rehydration happens lazily inside `on_load(state)` via NT's standard state-snapshot pathway. Use when per-position state is small enough to round-trip through NT's strategy state pickle.
+  - **Reconcile** (S11 `Newstrategy4dcaCTL`): `_reconcile_open_positions()` audits/cleans drift between NT cache, PG `live_trades`, and the dynamic universe — semantically different from "recover" because it can *close* stale rows, not just rebuild them. Use when the universe rotates and orphaned rows are a real failure mode.
+  - All three live under or beside `shared/position_recovery.py`; the helper module is opt-in.
 
 ## Equity and risk state
 

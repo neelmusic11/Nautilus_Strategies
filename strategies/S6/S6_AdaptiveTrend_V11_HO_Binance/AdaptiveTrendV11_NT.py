@@ -2669,22 +2669,25 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 f"weight={weight:.4f} stop={initial_stop:.2f} pid={pid}"
             )
             self._nui_report_open(sym, pos)
-            if self._pg:
-                _pg_kwargs = {}
-                if self._cfg.pg_nt_position_id_enabled:
-                    _pg_kwargs["nt_position_id"] = str(pid)
-                self._pg.log_trade_open(
-                    symbol=sym, direction=direction,
-                    entry_price=entry_price,
-                    qty=float(qty),
-                    entry_time_ns=int(bar_ts.value),
-                    strategy_version=self._cfg.nui_version,
-                    month_key=self._current_month,
-                    theta=theta, alpha=alpha, l_val=L,
-                    is_sharpe=is_sharpe, weight=weight,
-                    stop_at_entry=initial_stop, dry_run=True,
-                    **_pg_kwargs,
-                )
+            _pg_nt_pid = str(pid) if self._cfg.pg_nt_position_id_enabled else None
+            record_open(
+                self._pg,
+                symbol=sym,
+                direction=direction,
+                entry_price=entry_price,
+                qty=float(qty),
+                entry_time_ns=int(bar_ts.value),
+                strategy_version=self._cfg.nui_version,
+                month_key=self._current_month,
+                theta=theta,
+                alpha=alpha,
+                l_val=L,
+                is_sharpe=is_sharpe,
+                weight=weight,
+                stop_at_entry=initial_stop,
+                dry_run=True,
+                nt_position_id=_pg_nt_pid,
+            )
         else:
             # Live mode — submit via NautilusTrader
             order = self.order_factory.market(

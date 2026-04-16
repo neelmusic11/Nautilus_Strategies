@@ -227,7 +227,8 @@ def _read_binance_credentials() -> tuple[str, str, str]:
          (or legacy /run/secrets/binance_demo_api_key|secret)
       2. Env vars BINANCE_API_KEY_FILE / BINANCE_API_SECRET_FILE -> read file
       3. Env vars BINANCE_API_KEY / BINANCE_API_SECRET
-    Base URL from env BINANCE_FUTURES_BASE_URL or mainnet default.
+    Base URL from env BINANCE_FAPI_BASE_URL (materialized by run.py via
+    shared/environment_loader.apply_env_defaults) or mainnet default.
     Returns ("", "", "") if either credential is missing; caller must
     handle the empty case and skip leverage configuration.
     """
@@ -269,7 +270,7 @@ def _read_binance_credentials() -> tuple[str, str, str]:
         or _os.environ.get("BINANCE_API_SECRET", "")
     )
     base_url = _os.environ.get(
-        "BINANCE_FUTURES_BASE_URL", "https://fapi.binance.com",
+        "BINANCE_FAPI_BASE_URL", "https://fapi.binance.com",
     )
     if not api_key or not api_secret:
         return "", "", ""

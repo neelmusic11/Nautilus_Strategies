@@ -89,10 +89,10 @@ class VisionDonchianV1_2_NTConfig(StrategyConfig, frozen=True):
     preload_end_ts_ns: int | None = None
     fixed_regime_state: str = ""
     fixed_regime_leverage: float = 0.0
-    funding_gate_contract: dict[str, dict[str, float]] = field(default_factory=dict)
+    funding_gate_contract: dict[str, dict[str, float]] | None = None
 
     g9_mode: str = "rolling"
-    g9_monthly_universes: dict = field(default_factory=dict)
+    g9_monthly_universes: dict | None = None
 
     # ── Execution ────────────────────────────────────────────────────────
     initial_equity: float = 4000.0

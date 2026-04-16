@@ -114,14 +114,14 @@ class VisionDonchianV1C_NTConfig(StrategyConfig, frozen=True):
     preload_end_ts_ns: int | None = None  # Backtest-only preload cutoff for SQLite startup data
     fixed_regime_state: str = ""
     fixed_regime_leverage: float = 0.0
-    funding_gate_contract: dict[str, dict[str, float]] = field(default_factory=dict)
+    funding_gate_contract: dict[str, dict[str, float]] | None = None
 
     # G9 universe gate mode: "rolling" (per-bar 720-bar avg), "monthly" (reselect each month),
     # "none" (no G9 gate).  "rolling" is the NT-native live behavior.
     g9_mode: str = "rolling"
     # For g9_mode="monthly": precomputed {YYYY-MM: [canonical_symbols]} dict.
     # Built by s1_backtest_run.py from the same DB used for backtest data.
-    g9_monthly_universes: dict = field(default_factory=dict)
+    g9_monthly_universes: dict | None = None
 
     # ── Execution ────────────────────────────────────────────────────────
     initial_equity: float = 4000.0
@@ -892,7 +892,7 @@ class VisionDonchianV1C_NTStrategy(Strategy):
                 return
         elif self._cfg.g9_mode == "monthly":
             month_key = bar_ts.strftime("%Y-%m")
-            monthly_univ = self._cfg.g9_monthly_universes.get(month_key, [])
+            monthly_univ = (self._cfg.g9_monthly_universes or {}).get(month_key, [])
             if sym not in monthly_univ:
                 return
         # g9_mode == "none": pass through unconditionally
@@ -1169,7 +1169,7 @@ class VisionDonchianV1C_NTStrategy(Strategy):
 
         win = self._cfg.funding_rolling_win
         preload_end_ts_ns = getattr(self._cfg, "preload_end_ts_ns", None)
-        funding_gate_contract = getattr(self._cfg, "funding_gate_contract", {}) or {}
+        funding_gate_contract = getattr(self._cfg, "funding_gate_contract", None) or {}
 
         for db_sym, grp in df.groupby("symbol"):
             # Map DB name to canonical name: 1000SHIB → SHIB, so keys match on_bar sym

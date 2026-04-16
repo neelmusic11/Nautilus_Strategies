@@ -78,7 +78,7 @@ import pandas as pd
 
 from nautilus_trader.config import StrategyConfig
 from nautilus_trader.common.events import TimeEvent
-from nautilus_trader.model.data import Bar, BarSpecification, BarType
+from nautilus_trader.model.data import Bar, BarSpecification, BarType, QuoteTick
 from nautilus_trader.model.enums import (
     BarAggregation,
     OrderSide,
@@ -93,6 +93,7 @@ from nautilus_trader.model.events import (
     OrderRejected,
 )
 from nautilus_trader.model.identifiers import InstrumentId
+from nautilus_trader.model.objects import Price
 from nautilus_trader.trading.strategy import Strategy
 
 from strategies.shared.risk_state import load_peak, save_peak
@@ -209,6 +210,14 @@ class Newstrategy4dcaCTL_NTConfig(StrategyConfig, frozen=True):
     nui_version:      str = "1.0.0"
     nui_mode:         str = "dry"
     nui_heartbeat_interval_m: int = 3
+
+    # ── UPL-1: push-driven uPnL via quote-tick stream (spot) ────────────
+    # Binance spot has no @markPrice stream, so we subscribe to
+    # @bookTicker (best bid/ask) and cache the midpoint. _current_equity
+    # prefers the pushed quote over the last 5m bar close so uPnL tracks
+    # live market rather than the last completed bar. Fixes the "stuck
+    # UPNL" bug family that shows zero uPnL between bar boundaries.
+    quote_tick_enabled: bool = True
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -357,6 +366,17 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
         # NTI-036: track subscribed BarTypes for clean teardown in on_stop()
         self._subscribed_bar_types: list[BarType] = []
 
+        # ── UPL-1 + F08 recovery guard ──────────────────────────────────
+        # _latest_mark: push-driven mark cache keyed by InstrumentId,
+        #   updated by on_quote_tick with the bid/ask midpoint. Preferred
+        #   over last-close buffers when computing uPnL.
+        # _recovery_complete: flipped True at the end of on_start once
+        #   state-load + reconciliation finishes. _open_position refuses
+        #   entries while False so a restart mid-fill cannot duplicate a
+        #   position before NT cache has caught up.
+        self._latest_mark: dict[InstrumentId, Price] = {}
+        self._recovery_complete: bool = False
+
     # ── Subscription helper (NTI-036) ────────────────────────────────────────
 
     def _subscribe_bars(self, bar_type: BarType) -> None:
@@ -433,6 +453,13 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
             self._ts_ns_buffers[sym]  = deque(maxlen=buf_size)
 
             self._subscribe_bars(bar_type)
+
+            # UPL-1: @bookTicker quote stream for push-driven uPnL (spot).
+            if self._cfg.quote_tick_enabled:
+                try:
+                    self.subscribe_quote_ticks(iid)
+                except Exception as exc:
+                    log.warning(f"[S11] quote_tick subscribe failed for {sym}: {exc}")
 
             if (i + 1) % self.SUBSCRIBE_BATCH_SIZE == 0:
                 self._nui_log("INFO", f"  Subscribed: {len(self._bar_types)}/{len(universe)}")
@@ -511,6 +538,12 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
 
         # NTI-021: reconcile open positions against NT cache on restart
         self._reconcile_open_positions()
+
+        # ── F08 recovery guard: flip AFTER all state-loading finishes ──
+        # _open_position refuses entries while False; prevents a restart
+        # mid-fill from duplicating a position before NT cache catches up.
+        self._recovery_complete = True
+        self._nui_log("INFO", "[S11] recovery_complete = True")
 
     # ═══════════════════════════════════════════════════════════════════
     # on_bar — main event handler
@@ -809,6 +842,13 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
 
     def _open_position(self, sym: str, price: float, tag: str) -> None:
         """Open a new spot long position."""
+        # F08 recovery guard: refuse entries until on_start's state load +
+        # _reconcile_open_positions finish. Prevents a restart mid-fill
+        # from duplicating a position before NT cache has reconciled.
+        if not self._recovery_complete:
+            log.warning(f"[S11] Entry {sym} skipped — recovery not complete")
+            return
+
         if self._cfg.dry_run:
             # Dry-run: track internally only
             self._open_positions[sym] = _OpenPosition(
@@ -1052,6 +1092,17 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
                 if rpnl is not None:
                     equity += float(rpnl.as_double())
             for position in self.cache.positions_open(strategy_id=strategy_id):
+                # UPL-1: prefer pushed quote midpoint (subscribe_quote_ticks)
+                # over last 5m close. Quote stream updates on every book
+                # change so uPnL tracks live market rather than the last
+                # completed bar — fixes the "stuck UPNL" bug family.
+                mark_price = self._latest_mark.get(position.instrument_id)
+                if mark_price is not None:
+                    try:
+                        equity += float(position.unrealized_pnl(mark_price).as_double())
+                    except Exception:
+                        pass
+                    continue
                 last_close = float(getattr(position, "avg_px_open", 0.0))
                 sym = position.instrument_id.symbol.value.replace("USDT", "")
                 if self._close_buffers.get(sym):
@@ -1145,6 +1196,22 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
                 log.warning(f"[S11] Reconcile: dust position {sym} notional=${notional:.2f} < ${MIN_NOTIONAL_USDT} — removing from local tracking")
                 self._open_positions.pop(sym, None)
 
+    def on_quote_tick(self, tick: QuoteTick) -> None:
+        """Cache best-bid/ask midpoint as the latest mark for push-driven uPnL.
+
+        Binance spot @bookTicker fires on every top-of-book change.
+        Consumers (_current_equity) read from _latest_mark without any
+        additional I/O; the dashboard heartbeat emits at its own cadence
+        so the stream never pressures the UI path.
+        """
+        # NT provides an .extract_price() helper; fall back to bid_price
+        # if the instrument makes us construct a Price manually.
+        try:
+            mid = tick.extract_price(PriceType.MID)
+        except Exception:
+            mid = tick.bid_price
+        self._latest_mark[tick.instrument_id] = mid
+
     def on_stop(self) -> None:
         """Graceful shutdown."""
         log.info(f"[SHUTDOWN] Final equity: ${self._equity:.2f}, open positions: {len(self._open_positions)}")
@@ -1159,6 +1226,14 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
             except Exception:
                 pass
         self._subscribed_bar_types.clear()
+        # UPL-1: symmetric quote-tick teardown. Avoids stale subscriptions
+        # on hot-restart pointing at a fresh strategy instance.
+        if self._cfg.quote_tick_enabled:
+            for sym, iid in self._instrument_ids.items():
+                try:
+                    self.unsubscribe_quote_ticks(iid)
+                except Exception:
+                    pass
 
     # ═══════════════════════════════════════════════════════════════════
     # BTC gate helpers

@@ -97,6 +97,7 @@ from nautilus_trader.model.objects import Price
 from nautilus_trader.trading.strategy import Strategy
 
 from strategies.shared.risk_state import load_peak, save_peak
+from strategies.shared.trade_logging import record_open
 
 # Strategy-specific imports (core/ is a sibling directory)
 _S13_DIR = _Path(__file__).parent
@@ -989,19 +990,16 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
                     peak_price=fill_price,
                 )
                 log.info(f"[FILL-ENTRY] {sym} @ {fill_price:.6g}")
-                if self._pg:
-                    self._pg.log_trade_open(
-                        symbol=sym, direction="long",
-                        entry_price=fill_price,
-                        qty=float(event.last_qty),
-                        entry_time_ns=int(event.ts_event),
-                        strategy_version=self._cfg.nui_version,
-                        month_key="",
-                        theta=0.0, alpha=0.0, l_val=0.0,
-                        is_sharpe=0.0,
-                        weight=float(event.last_qty) * fill_price,
-                        dry_run=False,
-                    )
+                record_open(
+                    self._pg,
+                    symbol=sym, direction="long",
+                    entry_price=fill_price,
+                    qty=float(event.last_qty),
+                    entry_time_ns=int(event.ts_event),
+                    strategy_version=self._cfg.nui_version,
+                    weight=float(event.last_qty) * fill_price,
+                    dry_run=False,
+                )
 
             elif coid in self._pending_exits:
                 sym = self._pending_exits.pop(coid)
@@ -1416,19 +1414,17 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
         self._trades_db = None  # SQLite writes removed; PG is the sole trade log
 
     def _log_trade_entry(self, sym: str, price: float, tag: str) -> None:
-        if self._pg:
-            entry_ns = self.clock.timestamp_ns()
-            self._pg.log_trade_open(
-                symbol=sym, direction="long",
-                entry_price=price,
-                qty=(STAKE_AMOUNT / price) if price > 0 else 0.0,
-                entry_time_ns=entry_ns,
-                strategy_version=self._cfg.nui_version,
-                month_key="",
-                theta=0.0, alpha=0.0, l_val=0.0,
-                is_sharpe=0.0, weight=STAKE_AMOUNT,
-                dry_run=self._cfg.dry_run,
-            )
+        entry_ns = self.clock.timestamp_ns()
+        record_open(
+            self._pg,
+            symbol=sym, direction="long",
+            entry_price=price,
+            size_usdt=STAKE_AMOUNT,
+            entry_time_ns=entry_ns,
+            strategy_version=self._cfg.nui_version,
+            weight=STAKE_AMOUNT,
+            dry_run=self._cfg.dry_run,
+        )
 
     def _log_trade_exit(self, sym: str, price: float, reason: str, pnl: float, pnl_pct: float) -> None:
         # Trade exit logging delegated to NautilusUI reporting path (_nui_report_close)

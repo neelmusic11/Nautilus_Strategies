@@ -1,3 +1,8 @@
+# ruff: noqa: PLR0913
+# G10 — PLR0913 waived: the `SharedGates.__init__` carries the full gate
+# configuration (G1/G2/G9, regime, BTC EMA200, liquidity, RC1, S13/S14).
+# Each parameter is a first-class tunable driving a distinct gate, and
+# keyword-only usage on the call-sites avoids positional-argument errors.
 """
 shared/gates.py — Canonical gate stack for Strategy League NT ports.
 
@@ -32,7 +37,7 @@ from __future__ import annotations
 import math
 import sqlite3
 from collections import deque
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 

@@ -1,3 +1,8 @@
+# ruff: noqa: ERA001
+# G10 — ERA001 waived: the Borrageiro-sizer formula comments and `Shape:
+# {(sym, "entry"|"close"): ...}` data-shape comment are algorithm / type
+# documentation, not commented-out code. Ruff false-positives on the
+# colon/arithmetic-operator tokens.
 """
 Copy_FundingCarryP1.py — S7 FundingCarryP1 strategy (LIVE copy).
 

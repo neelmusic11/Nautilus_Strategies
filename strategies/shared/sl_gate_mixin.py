@@ -572,8 +572,7 @@ class SLGateMixin:
         if st is None:
             return 1.0
 
-        # Try to get close history from vol_not or a closes buffer
-        vol_not = getattr(st, "vol_not", None) or getattr(st, "vol_notional", None)
+        # VSCORE needs close history; see fallback below.
         closes_buf = getattr(st, "closes", None)
 
         # For VSCORE we need close prices, not notionals.

@@ -209,7 +209,6 @@ class VisionDonchianV1C_NTConfig(StrategyConfig, frozen=True):
 # ═══════════════════════════════════════════════════════════════════════════
 import json
 import logging
-import sqlite3
 import math
 import os
 import sys
@@ -227,7 +226,6 @@ from nautilus_trader.model.data import Bar, BarSpecification, BarType
 from nautilus_trader.model.enums import (
     BarAggregation,
     OrderSide,
-    PositionSide,
     PriceType,
     TimeInForce,
 )
@@ -674,7 +672,7 @@ class VisionDonchianV1C_NTStrategy(Strategy):
             return
 
         bar_ts = unix_nanos_to_dt(bar.ts_event)
-        o = float(bar.open)
+        o = float(bar.open)  # noqa: F841 — OHLC tuple kept for symmetry with debug-log paths
         h = float(bar.high)
         l = float(bar.low)
         c = float(bar.close)

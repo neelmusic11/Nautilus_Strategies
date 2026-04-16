@@ -1,3 +1,7 @@
+# ruff: noqa: ERA001
+# G10 — ERA001 waived: the `# PnL: direction-aware` style comments in this
+# module are section headers, not commented-out code. Ruff false-positives
+# on the colon-separated identifier.
 from __future__ import annotations
 
 """

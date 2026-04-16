@@ -1,3 +1,6 @@
+# ruff: noqa: ERA001
+# G10 — ERA001 waived: Borrageiro-sizer formula comments are algorithm
+# documentation, not commented-out code.
 from __future__ import annotations
 
 """
@@ -28,7 +31,6 @@ def is_alive() -> bool:
 # ═══════════════════════════════════════════════════════════════════════════
 # SECTION B — Config
 # ═══════════════════════════════════════════════════════════════════════════
-from decimal import Decimal
 from nautilus_trader.config import StrategyConfig
 
 
@@ -175,7 +177,6 @@ def _try_import_health():
 def _try_import_sdk():
     # Use standard import (same pattern as V11) — importlib.util breaks dataclass
     # field introspection in NautilusTrader's Cython environment.
-    import sys
     for search in [Path(__file__).parent.parent, Path("/app")]:
         sdk_dir = search / "sdk"
         if (sdk_dir / "client.py").exists():
@@ -191,7 +192,6 @@ def _try_import_sdk():
 
 
 def _try_import_liveness():
-    import sys
     for search in [Path(__file__).parent.parent, Path("/app")]:
         sdk_dir = search / "sdk"
         if (sdk_dir / "liveness.py").exists():

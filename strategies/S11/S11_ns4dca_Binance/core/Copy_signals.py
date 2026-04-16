@@ -1,3 +1,12 @@
+# ruff: noqa: ERA001, PLR0913
+# G10 — ERA001 waived module-wide: the `#   rmi < buy_rmi (49)`-style comments
+# throughout this file are Freqtrade-spec inline documentation of each signal's
+# exact trigger conditions, not commented-out code. They are the single source
+# of truth pinning the port to the reference implementation and must not be
+# removed. PLR0913 waived module-wide: every `sig_*` function takes a fixed
+# feature-vector whose arity is determined by the Freqtrade signal definition.
+# Collapsing these into a dataclass would obscure the 1:1 mapping to the
+# reference code without any structural benefit.
 """
 core/signals.py — Entry and exit signal logic for newstrategy4dca.
 

@@ -1,3 +1,10 @@
+# ruff: noqa: PLR0913
+# G10 — PLR0913 waived module-wide: `simulate_strategy_month`, the short /
+# stable-vol quality-filter helpers, and `_submit_entry` take the full trade /
+# calibration parameter vector (direction, windows, thresholds, cooldowns,
+# regime bands, stop, weight). Each argument is a first-class concept from
+# the V11 hyperopt spec; collapsing them into a dataclass would add an
+# indirection layer without any structural benefit.
 from __future__ import annotations
 
 """
@@ -101,12 +108,9 @@ class AdaptiveTrendV11_NTConfig(StrategyConfig, frozen=True):
 # SECTION C — Strategy
 # ═══════════════════════════════════════════════════════════════════════════
 import logging
-import sqlite3
-import os
 import sys
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 
 import numpy as np
 import pandas as pd
@@ -127,7 +131,7 @@ from nautilus_trader.model.events import (
     OrderFilled,
     OrderRejected,
 )
-from nautilus_trader.model.identifiers import ClientOrderId, InstrumentId
+from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.trading.strategy import Strategy
 
 from strategies.shared.risk_state import (
@@ -385,7 +389,6 @@ import itertools
 import re
 import warnings
 from collections import defaultdict
-from pathlib import Path
 
 warnings.filterwarnings("ignore", category=FutureWarning, module="pandas")
 
@@ -1646,7 +1649,6 @@ def _try_import_sdk():
             if str(search) not in sys.path:
                 sys.path.insert(0, str(search))
             try:
-                from sdk.client import NautilusUIClient
                 import sdk.client as mod
                 return mod
             except Exception:

@@ -1092,7 +1092,6 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
 
     def on_load(self, state: dict[str, bytes]) -> None:
         """Restore auxiliary live state after restart (NTI-020)."""
-        import json
         if not state:
             return
         allowed = {"state_schema_version", "open_positions", "equity_snapshot"}

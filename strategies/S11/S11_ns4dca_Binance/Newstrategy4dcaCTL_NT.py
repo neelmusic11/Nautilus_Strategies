@@ -85,7 +85,13 @@ from nautilus_trader.model.enums import (
     PriceType,
     TimeInForce,
 )
-from nautilus_trader.model.events import OrderDenied, OrderFilled, OrderRejected
+from nautilus_trader.model.events import (
+    OrderCanceled,
+    OrderDenied,
+    OrderExpired,
+    OrderFilled,
+    OrderRejected,
+)
 from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.trading.strategy import Strategy
 
@@ -884,6 +890,25 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
             if iid is None:
                 return
 
+            # ── Exit gate (G2 / K-08 NT-core integration) ───────────────
+            # Short-circuit if a SELL on this instrument is already live in
+            # the NT cache (orders_open covers open | inflight |
+            # pending_cancel). Prevents submitting a duplicate reduce while
+            # a prior exit is still in flight — on spot the venue would
+            # reject the second order, but the pending maps would drift.
+            open_exits = [
+                o for o in self.cache.orders_open(
+                    strategy_id=self.id, instrument_id=iid,
+                )
+                if o.side == OrderSide.SELL
+            ]
+            if open_exits:
+                log.info(
+                    f"[EXIT] {sym} skipped reason={reason} — "
+                    f"exit already open ({len(open_exits)} order(s))"
+                )
+                return
+
             instrument = self.cache.instrument(iid)
             if instrument is None:
                 return
@@ -968,6 +993,21 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
             from strategies._binance_error_classifier import notify_rejection
             notify_rejection(event, self._redis_pub)
 
+        elif isinstance(event, (OrderCanceled, OrderExpired)):
+            # G2 / K-08 NT-core integration — venue-emitted cancels (post-only
+            # rejections, TIF expiries, partial-IOC tail cancels) bypass the
+            # rejected/denied path. Without this branch, canceled orders leak
+            # in the shadow maps until process restart.
+            coid = event.client_order_id.value
+            sym = self._pending_entries.pop(coid, None) \
+                or self._pending_exits.pop(coid, None)
+            if sym is None:
+                order = self.cache.order(event.client_order_id)
+                if order is not None:
+                    sym = self._sym_from_instrument_id(order.instrument_id)
+            label = "EXPIRED" if isinstance(event, OrderExpired) else "CANCELED"
+            log.info(f"[ORDER {label}] {coid}: sym={sym}")
+
         elif isinstance(event, TimeEvent) and event.name == "ns4dca_heartbeat":
             heartbeat()                # Docker HEALTHCHECK file
             self._nui_heartbeat()      # NautilusUI dashboard
@@ -983,6 +1023,22 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
             self._gc_counter += 1
             if self._gc_counter % 4 == 0:   # every ~12 min
                 gc.collect()
+
+    def _sym_from_instrument_id(self, instrument_id) -> str | None:
+        """Resolve a logical S11 symbol from a NT instrument_id.
+
+        Used by the OrderCanceled / OrderExpired branch in ``on_event`` when
+        a cid was never pre-registered in ``_pending_entries`` /
+        ``_pending_exits`` (e.g. a venue-generated cid for a partial-IOC
+        tail cancel). Walks ``_instrument_ids`` — small dict, O(n) is fine
+        for the cancel-event frequency.
+        """
+        if instrument_id is None:
+            return None
+        for sym, iid in self._instrument_ids.items():
+            if iid is instrument_id or str(iid) == str(instrument_id):
+                return sym
+        return None
 
     def _current_equity(self) -> float:
         """Return strategy equity — NT cache in live mode, self._equity in dry_run (NTI-012)."""

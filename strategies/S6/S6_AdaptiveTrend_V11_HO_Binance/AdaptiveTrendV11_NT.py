@@ -120,7 +120,13 @@ from nautilus_trader.model.enums import (
     PriceType,
     TimeInForce,
 )
-from nautilus_trader.model.events import OrderDenied, OrderFilled, OrderRejected
+from nautilus_trader.model.events import (
+    OrderCanceled,
+    OrderDenied,
+    OrderExpired,
+    OrderFilled,
+    OrderRejected,
+)
 from nautilus_trader.model.identifiers import ClientOrderId, InstrumentId
 from nautilus_trader.trading.strategy import Strategy
 
@@ -2001,6 +2007,39 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
         from strategies._binance_error_classifier import notify_rejection
         notify_rejection(event, self._redis_pub)
 
+    def on_order_canceled(self, event: OrderCanceled) -> None:
+        """Cancel cleanup (G2 / K-08 NT-core integration).
+
+        Venue-emitted cancels (post-only rejections, TIF expiries, partial-IOC
+        tail cancels) bypass on_order_rejected/denied. Without this handler,
+        shadow-state entries for canceled orders would leak until process
+        restart. Shadow maps are keyed by client_order_id; cache fallback
+        covers NT-auto-minted cids (e.g. close_position, if ever adopted).
+        """
+        coid = str(event.client_order_id)
+        pending_entry = self._pending_entries.pop(coid, None)
+        if pending_entry is not None:
+            sym = (pending_entry.get("sym")
+                   if isinstance(pending_entry, dict)
+                   else str(pending_entry))
+            log.info(f"[NT] ENTRY CANCELED: {sym} coid={coid}")
+            return
+        sym = self._pending_exits.pop(coid, None)
+        if sym is not None:
+            log.info(f"[NT] EXIT CANCELED: {sym} coid={coid}")
+            return
+        # NT-auto cid fallback (S6 does not use close_position today, but
+        # this future-proofs against partial-IOC tail cancels with cids
+        # that were never pre-registered in the shadow maps).
+        order = self.cache.order(event.client_order_id)
+        if order is not None:
+            sym = self._sym_from_instrument_id(order.instrument_id)
+            log.info(f"[NT] Order {coid} canceled (cache-resolved): {sym}")
+
+    def on_order_expired(self, event: OrderExpired) -> None:
+        """TIF expiry cleanup — identical to cancel (terminal-but-not-filled)."""
+        self.on_order_canceled(event)
+
     # ── Timer events ───────────────────────────────────────────────────────
 
     def on_event(self, event) -> None:
@@ -2425,12 +2464,33 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 )
         else:
             # Live mode — submit exit order
+            side = OrderSide.SELL if pos.direction == "long" else OrderSide.BUY
+
+            # ── Exit gate (G2 / K-08 NT-core integration) ───────────────
+            # Short-circuit if an exit on this side is already live in the
+            # NT cache (orders_open covers open | inflight | pending_cancel).
+            # Without this, a second signal bar can submit a duplicate reduce
+            # while a prior exit is still in flight — in HEDGING mode that
+            # can double-close. Hoisted above the instrument lookup so a
+            # skipped exit never pays for the cache walk.
+            open_exits = [
+                o for o in self.cache.orders_open(
+                    strategy_id=self.id, instrument_id=iid,
+                )
+                if o.side == side
+            ]
+            if open_exits:
+                log.info(
+                    f"[NT] EXIT SKIPPED: {sym} reason={reason} — "
+                    f"exit already open ({len(open_exits)} order(s))"
+                )
+                return
+
             instrument = self.cache.instrument(iid)
             if instrument is None:
                 return
             raw_qty = pos.entry_qty if pos.entry_qty > 0 else pos.weight * self._equity / exit_price
             qty = instrument.make_qty(raw_qty)
-            side = OrderSide.SELL if pos.direction == "long" else OrderSide.BUY
 
             order = self.order_factory.market(
                 instrument_id=iid,
@@ -2637,6 +2697,22 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
         if instrument_id is None:
             return None
 
+        iid_str = str(instrument_id)
+        base = iid_str.split("USDT")[0] if "USDT" in iid_str else None
+        if base is None:
+            return None
+        return _FUTURES_SYMBOL_REVERSE.get(base, base)
+
+    def _sym_from_instrument_id(self, instrument_id) -> str | None:
+        """Extract logical symbol from a NT instrument_id (cache.order path).
+
+        Used by on_order_canceled / on_order_expired to resolve the symbol
+        for cids that were not pre-registered in the shadow maps (future-
+        proof against NT-auto-minted cids if this strategy ever adopts
+        ``close_position()`` for exits).
+        """
+        if instrument_id is None:
+            return None
         iid_str = str(instrument_id)
         base = iid_str.split("USDT")[0] if "USDT" in iid_str else None
         if base is None:

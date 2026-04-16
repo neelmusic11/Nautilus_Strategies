@@ -224,7 +224,13 @@ from nautilus_trader.model.enums import (
     PriceType,
     TimeInForce,
 )
-from nautilus_trader.model.events import OrderDenied, OrderFilled, OrderRejected
+from nautilus_trader.model.events import (
+    OrderCanceled,
+    OrderDenied,
+    OrderExpired,
+    OrderFilled,
+    OrderRejected,
+)
 from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.model.identifiers import ClientOrderId, InstrumentId, PositionId
 from nautilus_trader.trading.strategy import Strategy
@@ -1599,33 +1605,42 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
 
     def on_order_rejected(self, event: OrderRejected) -> None:
         oid = event.client_order_id.value
-        rejected_sym = self._pop_pending_order_symbol(oid)
+        sym, kind = self._resolve_order_sym_and_kind(event)
         reason = getattr(event, "reason", "unknown")
-        log.warning(f"[V1.2] Order {oid} rejected: {rejected_sym} — {reason}")
-        if rejected_sym and "ENTRY" in oid:
-            self._pending_entry_context.pop(rejected_sym, None)
-        elif rejected_sym and "EXIT" in oid:
-            self._pending_exit_reasons.pop(rejected_sym, None)
-            pos = self._open_positions.get(rejected_sym)
-            if pos is not None:
-                pos.exit_pending = False
+        log.warning(f"[V1.2] Order {oid} rejected: {sym} kind={kind} — {reason}")
+        self._cleanup_pending_for_kind(sym, kind)
         from strategies._binance_error_classifier import notify_rejection
         notify_rejection(event, self._redis_pub)
 
     def on_order_denied(self, event: OrderDenied) -> None:
         oid = event.client_order_id.value
-        rejected_sym = self._pop_pending_order_symbol(oid)
+        sym, kind = self._resolve_order_sym_and_kind(event)
         reason = getattr(event, "reason", "unknown")
-        log.warning(f"[V1.2] Order {oid} denied: {rejected_sym} — {reason}")
-        if rejected_sym and "ENTRY" in oid:
-            self._pending_entry_context.pop(rejected_sym, None)
-        elif rejected_sym and "EXIT" in oid:
-            self._pending_exit_reasons.pop(rejected_sym, None)
-            pos = self._open_positions.get(rejected_sym)
-            if pos is not None:
-                pos.exit_pending = False
+        log.warning(f"[V1.2] Order {oid} denied: {sym} kind={kind} — {reason}")
+        self._cleanup_pending_for_kind(sym, kind)
         from strategies._binance_error_classifier import notify_rejection
         notify_rejection(event, self._redis_pub)
+
+    def on_order_canceled(self, event: OrderCanceled) -> None:
+        """Cancel cleanup (G2 / K-08).
+
+        Venue-emitted cancels bypass on_order_rejected/denied. Without this
+        handler, pos.exit_pending stays True forever on a canceled exit and
+        the position can never exit again. Cancels for close_position()
+        live exits use NT-auto-generated cids, so we resolve the symbol via
+        the cache when shadow maps miss.
+        """
+        oid = event.client_order_id.value
+        sym, kind = self._resolve_order_sym_and_kind(event)
+        log.info(f"[V1.2] Order {oid} canceled: {sym} kind={kind}")
+        self._cleanup_pending_for_kind(sym, kind)
+
+    def on_order_expired(self, event: OrderExpired) -> None:
+        """TIF expiry cleanup — identical to cancel (terminal-but-not-filled)."""
+        oid = event.client_order_id.value
+        sym, kind = self._resolve_order_sym_and_kind(event)
+        log.info(f"[V1.2] Order {oid} expired: {sym} kind={kind}")
+        self._cleanup_pending_for_kind(sym, kind)
 
     def on_event(self, event) -> None:
         if isinstance(event, TimeEvent):
@@ -1837,6 +1852,53 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
         if oid in self._pending_exits:
             return self._pending_exits.pop(oid)
         return None
+
+    def _resolve_order_sym_and_kind(self, event) -> tuple[Optional[str], Optional[str]]:
+        """Resolve (sym, kind) for an order lifecycle event.
+
+        Shadow maps take priority (structured entry cids like
+        ``V12-LENTRY-<sym>-<seq>`` / ``V12-SENTRY-...`` / ``V12-EXIT-...``
+        live in ``_pending_entries`` / ``_pending_exits``). For unknown cids
+        — notably the NT-auto-minted cids produced by ``close_position()``
+        for live exits — the cache is authoritative:
+        ``cache.order(cid).instrument_id`` maps to the symbol and
+        ``is_reduce_only`` classifies entry vs exit (``close_position``
+        sets ``reduce_only=True`` internally).
+
+        Returns
+        -------
+        (sym, kind) : tuple[str | None, {'entry', 'exit'} | None]
+            Both ``None`` when the event cannot be resolved (cache miss).
+        """
+        oid = event.client_order_id.value
+        if oid in self._pending_entries:
+            return self._pending_entries.pop(oid), "entry"
+        if oid in self._pending_exits:
+            return self._pending_exits.pop(oid), "exit"
+        order = self.cache.order(event.client_order_id)
+        if order is None:
+            return None, None
+        sym = self._sym_from_instrument_id(order.instrument_id)
+        kind = "exit" if bool(getattr(order, "is_reduce_only", False)) else "entry"
+        return sym, kind
+
+    def _cleanup_pending_for_kind(self, sym: Optional[str], kind: Optional[str]) -> None:
+        """Reset shadow state for a terminal-but-not-filled order.
+
+        Shared by on_order_canceled / on_order_expired / on_order_rejected /
+        on_order_denied — all four leave the order unfilled and must release
+        pending-side locks (``_pending_entry_context`` for entries,
+        ``_pending_exit_reasons`` + ``pos.exit_pending`` for exits).
+        """
+        if not sym or kind is None:
+            return
+        if kind == "entry":
+            self._pending_entry_context.pop(sym, None)
+        elif kind == "exit":
+            self._pending_exit_reasons.pop(sym, None)
+            pos = self._open_positions.get(sym)
+            if pos is not None:
+                pos.exit_pending = False
 
     # ═══════════════════════════════════════════════════════════════════
     # NautilusUI Integration

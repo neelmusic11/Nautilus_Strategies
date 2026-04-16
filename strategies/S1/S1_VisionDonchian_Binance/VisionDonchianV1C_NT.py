@@ -266,6 +266,7 @@ from strategies.shared.futures_risk import (
 )
 from strategies.shared.position_id import build_hedging_position_id
 from strategies.shared.risk_state import load_peak, save_peak
+from strategies.shared.trade_logging import record_open
 
 log = logging.getLogger(__name__)
 
@@ -1483,22 +1484,20 @@ class VisionDonchianV1C_NTStrategy(Strategy):
                 f"size=${size_usdt:,.0f} leverage={self._regime_leverage:.1f}× "
                 f"stop={stop_frac:.4f}"
             )
-            if self._pg:
-                _pg_open_kwargs = {}
-                if self._cfg.pg_nt_position_id_enabled:
-                    _pg_open_kwargs["nt_position_id"] = str(dry_pid)
-                self._pg.log_trade_open(
-                    symbol=sym, direction="long",
-                    entry_price=price,
-                    qty=(size_usdt / price) if price > 0 else 0.0,
-                    entry_time_ns=int(ts.value),
-                    strategy_version=self._cfg.nui_version,
-                    month_key="",
-                    theta=0.0, alpha=0.0, l_val=0.0,
-                    is_sharpe=0.0, weight=size_usdt,
-                    dry_run=True, stop_at_entry=stop_frac,
-                    **_pg_open_kwargs,
-                )
+            _pg_nt_pid = (
+                str(dry_pid) if self._cfg.pg_nt_position_id_enabled else None
+            )
+            record_open(
+                self._pg,
+                symbol=sym, direction="long",
+                entry_price=price,
+                size_usdt=size_usdt,
+                entry_time_ns=int(ts.value),
+                strategy_version=self._cfg.nui_version,
+                weight=size_usdt,
+                dry_run=True, stop_at_entry=stop_frac,
+                nt_position_id=_pg_nt_pid,
+            )
 
     def _exit_position(self, sym: str, reason: str, exit_price: float | None = None) -> None:
         """Submit a market sell order to close a long position.
@@ -2335,26 +2334,23 @@ class VisionDonchianV1C_NTStrategy(Strategy):
             size_usdt=pending.size_usdt if pending is not None else 0.0,
             nt_position_id=pid_str,
         )
-        if self._pg:
-            entry_ns = int(event.ts_opened) if hasattr(event, "ts_opened") else self.clock.timestamp_ns()
-            _pg_open_kwargs = {}
-            if self._cfg.pg_nt_position_id_enabled and pid_str:
-                _pg_open_kwargs["nt_position_id"] = pid_str
-            fill_qty = float(getattr(event, "last_qty", 0.0) or 0.0)
-            self._pg.log_trade_open(
-                symbol=sym, direction="long",
-                entry_price=fill_price,
-                qty=fill_qty,
-                entry_time_ns=entry_ns,
-                strategy_version=self._cfg.nui_version,
-                month_key="",
-                theta=0.0, alpha=0.0, l_val=0.0,
-                is_sharpe=0.0,
-                weight=pending.size_usdt if pending is not None else 0.0,
-                dry_run=False,
-                stop_at_entry=pending.stop_fraction if pending is not None else None,
-                **_pg_open_kwargs,
-            )
+        entry_ns = int(event.ts_opened) if hasattr(event, "ts_opened") else self.clock.timestamp_ns()
+        _pg_nt_pid = (
+            pid_str if self._cfg.pg_nt_position_id_enabled and pid_str else None
+        )
+        fill_qty = float(getattr(event, "last_qty", 0.0) or 0.0)
+        record_open(
+            self._pg,
+            symbol=sym, direction="long",
+            entry_price=fill_price,
+            qty=fill_qty,
+            entry_time_ns=entry_ns,
+            strategy_version=self._cfg.nui_version,
+            weight=pending.size_usdt if pending is not None else 0.0,
+            dry_run=False,
+            stop_at_entry=pending.stop_fraction if pending is not None else None,
+            nt_position_id=_pg_nt_pid,
+        )
 
     def on_position_closed(self, event) -> None:
         """Clear local auxiliary state only after Nautilus confirms the close."""

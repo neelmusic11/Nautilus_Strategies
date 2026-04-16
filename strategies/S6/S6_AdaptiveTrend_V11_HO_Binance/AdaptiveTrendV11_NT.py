@@ -103,6 +103,37 @@ class AdaptiveTrendV11_NTConfig(StrategyConfig, frozen=True):
     nui_version:      str = "1.0.0"
     nui_mode:         str = "dry"
 
+    # ── UPL-1 push-driven mark-price streaming ───────────────────────────
+    # When True, subscribe to Binance USDT-M @markPrice@1s streams and
+    # maintain a per-instrument mark cache used for live uPnL and for
+    # mark-to-market equity (get_strategy_equity). Rollback = flag off.
+    mark_price_enabled: bool = True
+
+    # ── B2 dynamic regime-based leverage ─────────────────────────────────
+    # Binance-side leverage applied per symbol via set_symbol_leverage().
+    # Mapping follows the 4-state regime classifier (A=stable-bull,
+    # B=mixed, C=choppy, D=bear+chaotic). Margin type is ISOLATED so a
+    # per-symbol liquidation cannot cascade into the cross wallet.
+    leverage_enabled:       bool = True
+    leverage_state_a:       int  = 3
+    leverage_state_b:       int  = 3
+    leverage_state_c:       int  = 2
+    leverage_state_d:       int  = 1
+    leverage_margin_type:   str  = "ISOLATED"
+
+    # ── Margin buffer (pre-sizing budget reducer) ────────────────────────
+    # Fraction of live equity reserved as margin headroom before slot
+    # sizing. trading_pool = live_equity * (1 - margin_buffer_pct).
+    # 0.30 keeps 30% free so three concurrent liquidations cannot empty
+    # the isolated-margin pool.
+    margin_buffer_pct: float = 0.30
+
+    # ── PG dual-write nt_position_id threading ───────────────────────────
+    # When True, strategy-minted HEDGING PositionId strings are written
+    # into live_trades.nt_position_id. Enables reliable reconcile matching
+    # even when the same (symbol, side) is held by multiple opens.
+    pg_nt_position_id_enabled: bool = True
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # SECTION C — Strategy
@@ -117,10 +148,11 @@ import pandas as pd
 
 from nautilus_trader.core.datetime import unix_nanos_to_dt
 from nautilus_trader.common.events import TimeEvent
-from nautilus_trader.model.data import Bar, BarSpecification, BarType
+from nautilus_trader.model.data import Bar, BarSpecification, BarType, MarkPriceUpdate
 from nautilus_trader.model.enums import (
     BarAggregation,
     OrderSide,
+    PositionSide,
     PriceType,
     TimeInForce,
 )
@@ -131,9 +163,17 @@ from nautilus_trader.model.events import (
     OrderFilled,
     OrderRejected,
 )
-from nautilus_trader.model.identifiers import InstrumentId
+from nautilus_trader.model.identifiers import InstrumentId, PositionId
+from nautilus_trader.model.objects import Price
 from nautilus_trader.trading.strategy import Strategy
 
+from strategies.shared.futures_risk import (
+    FuturesRiskError,
+    configure as _fr_configure,
+    get_strategy_equity,
+    set_symbol_leverage,
+)
+from strategies.shared.position_id import build_hedging_position_id
 from strategies.shared.risk_state import (
     load_halted,
     load_peak,
@@ -176,6 +216,61 @@ def _read_pg_dsn() -> str:
             pass
     # Direct env var
     return _os.environ.get("POSTGRES_DSN", "")
+
+
+def _read_binance_credentials() -> tuple[str, str, str]:
+    """
+    Resolve Binance USD-M futures REST credentials + base URL.
+
+    Resolution order (same Docker-first pattern as _read_pg_dsn):
+      1. Docker secrets /run/secrets/binance_demo_api_key|secret
+      2. Env vars BINANCE_API_KEY_FILE / BINANCE_API_SECRET_FILE -> read file
+      3. Env vars BINANCE_API_KEY / BINANCE_API_SECRET
+    Base URL from env BINANCE_FUTURES_BASE_URL or mainnet default.
+    Returns ("", "", "") if either credential is missing; caller must
+    handle the empty case and skip leverage configuration.
+    """
+    import os as _os
+    from pathlib import Path as _Path2
+
+    def _try_secret(name: str) -> str:
+        secret = _Path2(f"/run/secrets/{name}")
+        if secret.exists():
+            try:
+                v = secret.read_text().strip()
+                if v:
+                    return v
+            except (OSError, PermissionError):
+                pass
+        return ""
+
+    def _try_env_file(env_name: str) -> str:
+        path = _os.environ.get(env_name, "")
+        if path:
+            try:
+                v = _Path2(path).read_text().strip()
+                if v:
+                    return v
+            except OSError:
+                pass
+        return ""
+
+    api_key = (
+        _try_secret("binance_demo_api_key")
+        or _try_env_file("BINANCE_API_KEY_FILE")
+        or _os.environ.get("BINANCE_API_KEY", "")
+    )
+    api_secret = (
+        _try_secret("binance_demo_api_secret")
+        or _try_env_file("BINANCE_API_SECRET_FILE")
+        or _os.environ.get("BINANCE_API_SECRET", "")
+    )
+    base_url = _os.environ.get(
+        "BINANCE_FUTURES_BASE_URL", "https://fapi.binance.com",
+    )
+    if not api_key or not api_secret:
+        return "", "", ""
+    return api_key, api_secret, base_url
 
 
 # ── Binance Futures symbol mapping ──────────────────────────────────────
@@ -243,6 +338,7 @@ class OpenPosition:
     equity_at_entry: float = 0.0
     bar_buffer:  list[dict] = field(default_factory=list)
     bars_held:   int = 0      # bars elapsed since entry
+    nt_position_id: str = ""  # HEDGING-mode NT PositionId; empty until live fill
 
 
 @dataclass
@@ -1723,11 +1819,43 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
         self._redis_pub = None
 
         # ── Pending orders (for live mode fill tracking) ─────────────────
-        self._pending_entries: dict[str, object] = {}   # client_order_id -> {"sym", "initial_stop"}
+        self._pending_entries: dict[str, object] = {}   # client_order_id -> {"sym", "initial_stop", "nt_position_id"}
         self._pending_exits:  dict[str, str] = {}    # client_order_id -> sym
 
         # ── PostgreSQL dual-write (DBA C4 — fire-and-forget) ──────────
         self._pg = None
+
+        # ── UPL-1: push-driven mark-price cache (Binance @markPrice@1s) ─
+        # Populated by on_mark_price(); consumed by _compute_open_upnl()
+        # for heartbeat uPnL and by futures_risk.get_strategy_equity()
+        # for per-strategy mark-to-market sizing. Positions without a
+        # fresh mark are OMITTED from uPnL aggregation, never guessed.
+        self._latest_mark: dict[InstrumentId, Price] = {}
+
+        # ── Per-strategy realised PnL tally (for get_strategy_equity) ──
+        # Strategy-local running sum of realised fills. Does NOT include
+        # initial_equity — the equity helper adds that separately. Kept
+        # alongside the legacy self._equity tracker during canary.
+        self._realized_pnl_tally: float = 0.0
+
+        # ── F08 recovery guard ─────────────────────────────────────────
+        # False until on_start finishes loading history + recovering open
+        # positions from the NT cache. Sizing paths refuse to submit
+        # entries while False so a restart can't race the recovery path
+        # and open duplicate positions before state is known.
+        self._recovery_complete: bool = False
+
+        # ── HEDGING PositionId monotonic sequence ──────────────────────
+        # Incremented per entry. Pairs with strategies.shared.position_id
+        # to mint Binance-suffix-compliant PositionIds. Restarts reset to
+        # 0; uniqueness is enforced by the symbol+side+sequence tuple.
+        self._pid_sequence: int = 0
+
+        # ── Process-singleton futures-risk client availability ─────────
+        # True once _fr_configure() has run successfully in on_start.
+        # Guards set_symbol_leverage calls so a missing-credentials boot
+        # does not crash the strategy (degrades to "leverage unchanged").
+        self._fr_ready: bool = False
 
     # ── on_start ───────────────────────────────────────────────────────────
 
@@ -1752,6 +1880,14 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
             self.subscribe_bars(bar_type)
             log.info(f"[NT] Subscribed: {bar_type} (logical={sym})")
 
+            # UPL-1: subscribe @markPrice@1s for push-driven uPnL
+            if self._cfg.mark_price_enabled:
+                try:
+                    self.subscribe_mark_prices(iid)
+                    log.info(f"[NT] Subscribed mark-price: {iid} (logical={sym})")
+                except Exception as exc:
+                    log.warning(f"[NT] mark_price subscribe failed for {sym}: {exc}")
+
         # Load historical data from SQLite to warm up bar buffers
         self._load_historical_data()
 
@@ -1761,12 +1897,43 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
         # Init PostgreSQL dual-write (DBA C4)
         self._init_pg()
 
+        # ── B2 dynamic leverage: configure FuturesRiskClient ─────────────
+        # Credentials are read from Docker secrets (preferred) or env. If
+        # missing, leverage configuration is SKIPPED — strategy keeps
+        # running at the venue's default leverage. This lets dry-run and
+        # backtest containers start without futures credentials.
+        if self._cfg.leverage_enabled:
+            api_key, api_secret, base_url = _read_binance_credentials()
+            if api_key and api_secret:
+                try:
+                    _fr_configure(
+                        api_key=api_key,
+                        api_secret=api_secret,
+                        base_url=base_url,
+                    )
+                    self._fr_ready = True
+                    log.info(f"[NT] FuturesRiskClient configured base_url={base_url}")
+                except Exception as exc:
+                    log.warning(f"[NT] FuturesRiskClient configure failed: {exc}")
+                    self._fr_ready = False
+            else:
+                log.warning(
+                    "[NT] Binance credentials not found "
+                    "(/run/secrets/binance_demo_api_{key,secret} or env); "
+                    "leverage configuration skipped"
+                )
+
         # Initial calibration — compute plan immediately from DB history so the
         # strategy can trade on the very first bar, not wait until next month.
         # Matches ccxt StrategyRuntime behaviour (calibrates on startup).
         now = pd.Timestamp.utcnow()
         self._calibrate(now)
         AdaptiveTrendV11_NTStrategy._recover_open_positions_from_cache(self)
+
+        # Apply initial per-symbol leverage based on the calibrated regime.
+        # Idempotent: subsequent calls with the same (sym, lev, mt) are no-ops.
+        if self._cfg.leverage_enabled and self._fr_ready:
+            self._apply_regime_leverage_all()
 
         # ── Restart-safe risk state (P02 / G4) ──────────────────────────
         # Rehydrate _peak_equity (HWM used by drawdown circuit breaker) and
@@ -1811,6 +1978,13 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
             f"carry_gate={'ACTIVE' if self._signal and self._signal._funding_data else 'DISABLED'}, "
             f"plan={'SET' if self._current_plan else 'NONE'}"
         )
+
+        # ── F08 recovery guard: flip AFTER all state-loading finishes ──
+        # Sizing paths (_submit_entry) refuse entries while False; this
+        # prevents a restart mid-fill from duplicating a position that
+        # the NT cache has not yet caught up on.
+        self._recovery_complete = True
+        log.info("[NT] recovery_complete = True")
 
     # ── on_bar ─────────────────────────────────────────────────────────────
 
@@ -1881,9 +2055,11 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
 
         if coid in self._pending_entries:
             pending_entry = self._pending_entries.pop(coid)
+            nt_position_id = ""
             if isinstance(pending_entry, dict):
                 sym = str(pending_entry.get("sym", ""))
                 initial_stop = float(pending_entry.get("initial_stop", 0.0) or 0.0)
+                nt_position_id = str(pending_entry.get("nt_position_id", "") or "")
             else:
                 sym = str(pending_entry)
                 initial_stop = 0.0
@@ -1920,6 +2096,7 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 stop_level  = initial_stop,
                 equity_at_entry = self._equity,
                 bar_buffer  = list(self._bar_buffers.get(sym, [])),
+                nt_position_id = nt_position_id,
             )
             self._open_positions[sym] = pos
             self._entered_this_month.add(sym)
@@ -1930,6 +2107,9 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
             )
             self._nui_report_open(sym, pos)
             if self._pg:
+                _pg_open_kwargs = {}
+                if self._cfg.pg_nt_position_id_enabled and nt_position_id:
+                    _pg_open_kwargs["nt_position_id"] = nt_position_id
                 self._pg.log_trade_open(
                     symbol=sym, direction=direction,
                     entry_price=fill_price,
@@ -1939,6 +2119,7 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                     theta=theta, alpha=alpha, l_val=L,
                     is_sharpe=is_sharpe, weight=weight,
                     dry_run=False,
+                    **_pg_open_kwargs,
                 )
             if self._nui_client:
                 try:
@@ -1958,6 +2139,7 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 fill_price = float(event.last_px)
                 pnl = self._calc_pnl(pos, fill_price)
                 self._equity += pnl
+                self._realized_pnl_tally += pnl
                 _new_peak = max(self._peak_equity, self._equity)
                 if self._cfg.risk_state_persistence_enabled and _new_peak > self._peak_equity:
                     save_peak(self._cfg.nui_strategy_id, _new_peak)
@@ -1973,6 +2155,9 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 )
                 self._nui_report_close(sym, pos, fill_price, pnl)
                 if self._pg:
+                    _pg_close_kwargs = {}
+                    if self._cfg.pg_nt_position_id_enabled and pos.nt_position_id:
+                        _pg_close_kwargs["nt_position_id"] = pos.nt_position_id
                     self._pg.log_trade_close(
                         symbol=sym,
                         entry_time_ns=int(pos.entry_time.value),
@@ -1980,6 +2165,7 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                         exit_time_ns=int(event.ts_event),
                         exit_reason="fill",
                         pnl_pct=pnl / (self._equity - pnl) if (self._equity - pnl) > 0 else 0.0,
+                        **_pg_close_kwargs,
                     )
                 if self._nui_client:
                     try:
@@ -2042,6 +2228,83 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
         """TIF expiry cleanup — identical to cancel (terminal-but-not-filled)."""
         self.on_order_canceled(event)
 
+    # ── UPL-1: mark-price push handler ─────────────────────────────────────
+
+    def on_mark_price(self, mark: MarkPriceUpdate) -> None:
+        """UPL-1: cache latest mark price for push-driven uPnL.
+
+        Binance USDT-M @markPrice@1s emits one update per symbol per
+        second. This handler stores the latest Price per InstrumentId;
+        consumers (_compute_open_upnl, get_strategy_equity) read it
+        without any additional I/O. No per-tick work beyond the cache
+        write — emission is done on the NUI heartbeat timer to avoid
+        spamming the dashboard at 1Hz.
+        """
+        self._latest_mark[mark.instrument_id] = mark.value
+
+    def _compute_open_upnl(self) -> float:
+        """Sum unrealised PnL over this strategy's open positions.
+
+        Uses the push-driven UPL-1 mark cache. Positions without a
+        fresh mark are OMITTED rather than priced from stale bar data,
+        so a stuck subscription shows up as falling aggregated uPnL
+        (under-report) rather than drift.
+        """
+        total = 0.0
+        try:
+            positions = self.cache.positions_open(strategy_id=self.id)
+        except Exception:
+            return 0.0
+        for pos in positions:
+            mark = self._latest_mark.get(pos.instrument_id)
+            if mark is None:
+                continue
+            try:
+                total += float(pos.unrealized_pnl(mark).as_double())
+            except Exception:
+                continue
+        return total
+
+    # ── B2 dynamic leverage helpers ────────────────────────────────────────
+
+    def _leverage_for_regime(self) -> int:
+        """Map current plan.regime_state -> configured leverage integer."""
+        state = "A"
+        if self._current_plan is not None:
+            state = (self._current_plan.regime_state or "A").upper()
+        return int(
+            getattr(
+                self._cfg,
+                f"leverage_state_{state.lower()}",
+                self._cfg.leverage_state_a,
+            )
+        )
+
+    def _apply_regime_leverage_all(self) -> None:
+        """Apply regime-derived leverage + margin type to every tracked symbol.
+
+        Idempotent inside FuturesRiskClient. Called at start-up and
+        after each monthly calibration that may transition the regime.
+        """
+        if not self._fr_ready:
+            return
+        lev = self._leverage_for_regime()
+        margin_type = self._cfg.leverage_margin_type
+        for sym, iid in self._instrument_ids.items():
+            # Binance futures symbol token: strip "-PERP" and venue
+            base = str(iid.symbol).split("-")[0]  # "BTCUSDT-PERP" -> "BTCUSDT"
+            try:
+                set_symbol_leverage(
+                    symbol=base,
+                    leverage=lev,
+                    margin_type=margin_type,
+                )
+            except FuturesRiskError as exc:
+                log.warning(
+                    f"[NT] set_symbol_leverage({base}, {lev}, {margin_type}) "
+                    f"failed: {exc}"
+                )
+
     # ── Timer events ───────────────────────────────────────────────────────
 
     def on_event(self, event) -> None:
@@ -2056,8 +2319,17 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
     def on_stop(self) -> None:
         log.info(
             f"[NT] on_stop — {len(self._open_positions)} open positions, "
-            f"equity={self._equity:.2f}"
+            f"equity={self._equity:.2f}  realized_tally={self._realized_pnl_tally:+.2f}"
         )
+
+        # UPL-1: unsubscribe mark-price streams (symmetric with on_start).
+        if self._cfg.mark_price_enabled:
+            for iid in list(self._instrument_ids.values()):
+                try:
+                    self.unsubscribe_mark_prices(iid)
+                except Exception:
+                    pass
+
         if self._pg:
             self._pg.close()
         heartbeat()
@@ -2153,6 +2425,14 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
 
             # Update bar subscriptions to match calibrated universe
             self._update_subscriptions_for_plan(plan)
+
+            # B2 dynamic leverage: re-apply regime leverage to all subscribed
+            # symbols. Idempotent — symbols whose (sym, lev, mt) key is still
+            # cached are no-ops; a regime transition produces a new key and
+            # re-issues the REST call so exchange-side leverage tracks the
+            # strategy-side sizing model.
+            if self._cfg.leverage_enabled and self._fr_ready:
+                self._apply_regime_leverage_all()
 
         except Exception as exc:
             # Fail closed on calibration errors: keep the previous month key so
@@ -2301,13 +2581,33 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
         if iid is None:
             return
 
+        # F08 recovery guard: refuse entries until on_start has finished
+        # loading history + recovering open positions from the NT cache.
+        # Prevents a restart mid-fill from duplicating a position.
+        if not self._recovery_complete:
+            log.info(f"[NT] {sym}: entry deferred (recovery_complete=False)")
+            return
+
         instrument = self.cache.instrument(iid)
         if instrument is None:
             log.warning(f"[NT] No instrument for {iid} — skipping entry")
             return
 
-        # Position size: weight × equity / price (same as StrategyRuntime)
-        notional = self._equity * weight
+        # Position size: mark-to-market per-strategy equity × weight / price.
+        # Pre-sizing margin buffer: trading_pool = equity × (1 - buffer).
+        # See futures_risk.get_strategy_equity — it filters by strategy_id
+        # so S1/S6/S11 sharing one Binance account size independently.
+        if self._cfg.mark_price_enabled:
+            try:
+                live_equity = get_strategy_equity(self)
+            except Exception as exc:
+                log.warning(f"[NT] get_strategy_equity failed ({exc}); falling back to _equity")
+                live_equity = self._equity
+        else:
+            live_equity = self._equity
+        buffer_pct = float(getattr(self._cfg, "margin_buffer_pct", 0.0) or 0.0)
+        trading_pool = live_equity * max(0.0, 1.0 - buffer_pct)
+        notional = trading_pool * weight
         if entry_price <= 0:
             return
         qty = instrument.make_qty(notional / entry_price)
@@ -2318,6 +2618,20 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
         side = OrderSide.BUY if direction == "long" else OrderSide.SELL
 
         _, theta, alpha, L, is_sharpe = plan_entry[:5]
+
+        # Mint HEDGING-mode PositionId. Binance futures HEDGING OMS
+        # REQUIRES the suffix to end in LONG or SHORT; see adapter
+        # contract at binance/common/enums.py:666-675. Sequence is
+        # per-process monotonic, reset on restart (symbol+side+seq is
+        # the uniqueness tuple so collisions are impossible).
+        self._pid_sequence += 1
+        position_side = PositionSide.LONG if direction == "long" else PositionSide.SHORT
+        pid = build_hedging_position_id(
+            prefix="ATV11",
+            symbol=sym,
+            sequence=self._pid_sequence,
+            side=position_side,
+        )
 
         if self._cfg.dry_run:
             # Simulate fill for dry-run (same as production StrategyRuntime)
@@ -2336,6 +2650,7 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 stop_level  = initial_stop,
                 equity_at_entry = self._equity,
                 bar_buffer  = list(self._bar_buffers.get(sym, [])),
+                nt_position_id = str(pid),
             )
             self._open_positions[sym] = pos
             self._entered_this_month.add(sym)
@@ -2343,10 +2658,13 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
             log.info(
                 f"[NT] DRY-RUN ENTRY: {sym} {direction} "
                 f"qty={float(qty):.4f} @ ~{entry_price:.2f} "
-                f"weight={weight:.4f} stop={initial_stop:.2f}"
+                f"weight={weight:.4f} stop={initial_stop:.2f} pid={pid}"
             )
             self._nui_report_open(sym, pos)
             if self._pg:
+                _pg_kwargs = {}
+                if self._cfg.pg_nt_position_id_enabled:
+                    _pg_kwargs["nt_position_id"] = str(pid)
                 self._pg.log_trade_open(
                     symbol=sym, direction=direction,
                     entry_price=entry_price,
@@ -2356,6 +2674,7 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                     theta=theta, alpha=alpha, l_val=L,
                     is_sharpe=is_sharpe, weight=weight,
                     stop_at_entry=initial_stop, dry_run=True,
+                    **_pg_kwargs,
                 )
         else:
             # Live mode — submit via NautilusTrader
@@ -2369,11 +2688,15 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
             self._pending_entries[coid] = {
                 "sym": sym,
                 "initial_stop": float(initial_stop),
+                "nt_position_id": str(pid),
             }
-            self.submit_order(order)
+            # HEDGING OMS requires an explicit position_id; NT execution
+            # raises PyCondition.not_none when HEDGING + None (see
+            # nautilus_trader/adapters/binance/execution.py:744-750).
+            self.submit_order(order, position_id=pid)
             log.info(
                 f"[NT] ENTRY SUBMITTED: {sym} {direction} "
-                f"qty={float(qty):.4f} side={side.name} coid={coid}"
+                f"qty={float(qty):.4f} side={side.name} coid={coid} pid={pid}"
             )
 
     # ═══════════════════════════════════════════════════════════════════════
@@ -2456,6 +2779,9 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
             )
             self._nui_report_close(sym, pos, exit_price, pnl)
             if self._pg:
+                _pg_close_kwargs = {}
+                if self._cfg.pg_nt_position_id_enabled and pos.nt_position_id:
+                    _pg_close_kwargs["nt_position_id"] = pos.nt_position_id
                 self._pg.log_trade_close(
                     symbol=sym,
                     entry_time_ns=int(pos.entry_time.value),
@@ -2463,6 +2789,7 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                     exit_time_ns=int(bar_ts.value),
                     exit_reason=reason,
                     pnl_pct=pnl / (self._equity - pnl) if (self._equity - pnl) > 0 else 0.0,
+                    **_pg_close_kwargs,
                 )
         else:
             # Live mode — submit exit order
@@ -2502,7 +2829,10 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
             )
             coid = str(order.client_order_id)
             self._pending_exits[coid] = sym
-            self.submit_order(order)
+            if pos.nt_position_id:
+                self.submit_order(order, position_id=PositionId(pos.nt_position_id))
+            else:
+                self.submit_order(order)
             log.info(
                 f"[NT] EXIT SUBMITTED: {sym} {pos.direction} "
                 f"reason={reason} coid={coid}"
@@ -2669,6 +2999,29 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 log.info(f"[NT] New subscription: {bar_type} (logical={sym})")
             except Exception as exc:
                 log.warning(f"[NT] Failed to subscribe {sym}: {exc}")
+
+            # UPL-1: mark-price subscription for push-driven uPnL
+            if self._cfg.mark_price_enabled:
+                try:
+                    self.subscribe_mark_prices(iid)
+                    log.info(f"[NT] New mark-price subscription: {iid} (logical={sym})")
+                except Exception as exc:
+                    log.warning(f"[NT] mark_price subscribe failed for {sym}: {exc}")
+
+            # B2 leverage: apply current regime leverage for the new symbol.
+            if self._cfg.leverage_enabled and self._fr_ready:
+                try:
+                    lev = self._leverage_for_regime()
+                    futures_sym = str(iid.symbol).split("-")[0]
+                    set_symbol_leverage(
+                        symbol=futures_sym,
+                        leverage=lev,
+                        margin_type=self._cfg.leverage_margin_type,
+                    )
+                except FuturesRiskError as exc:
+                    log.warning(f"[NT] set_symbol_leverage failed for {sym}: {exc}")
+                except Exception as exc:
+                    log.warning(f"[NT] set_symbol_leverage unexpected error for {sym}: {exc}")
 
         if new_subs:
             log.info(f"[NT] Added {new_subs} new bar subscriptions after calibration")
@@ -3015,13 +3368,20 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
         if self._peak_equity > 0:
             dd_pct = (self._equity - self._peak_equity) / self._peak_equity
         regime = self._current_plan.regime_state if self._current_plan else "?"
+        # UPL-1: live uPnL sourced from push-driven mark-price cache.
+        # Replaces the hardcoded 0.0 that made the dashboard UPNL panel
+        # appear stuck — see bug thread S952/S955/S961.
+        try:
+            open_pnl = self._compute_open_upnl()
+        except Exception:
+            open_pnl = 0.0
         try:
             self._nui_client.poll(
                 equity=self._equity,
-                open_pnl=0.0,
+                open_pnl=open_pnl,
                 open_positions=len(self._open_positions),
                 drawdown_pct=dd_pct,
-                extra=f"regime={regime}  dd={dd_pct*100:+.1f}%",
+                extra=f"regime={regime}  dd={dd_pct*100:+.1f}%  uPnL={open_pnl:+.2f}",
             )
         except Exception:
             pass

@@ -180,6 +180,7 @@ from strategies.shared.risk_state import (
     save_halted,
     save_peak,
 )
+from strategies.shared.trade_logging import record_open
 
 log = logging.getLogger(__name__)
 
@@ -2110,22 +2111,24 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 f"qty={fill_qty:.4f} @ {fill_price:.2f} weight={weight:.4f}"
             )
             self._nui_report_open(sym, pos)
-            if self._pg:
-                _pg_open_kwargs = {}
-                if self._cfg.pg_nt_position_id_enabled and nt_position_id:
-                    _pg_open_kwargs["nt_position_id"] = nt_position_id
-                self._pg.log_trade_open(
-                    symbol=sym, direction=direction,
-                    entry_price=fill_price,
-                    qty=fill_qty,
-                    entry_time_ns=int(event.ts_event),
-                    strategy_version=self._cfg.nui_version,
-                    month_key=self._current_month,
-                    theta=theta, alpha=alpha, l_val=L,
-                    is_sharpe=is_sharpe, weight=weight,
-                    dry_run=False,
-                    **_pg_open_kwargs,
-                )
+            _pg_nt_pid = (
+                nt_position_id
+                if self._cfg.pg_nt_position_id_enabled and nt_position_id
+                else None
+            )
+            record_open(
+                self._pg,
+                symbol=sym, direction=direction,
+                entry_price=fill_price,
+                qty=fill_qty,
+                entry_time_ns=int(event.ts_event),
+                strategy_version=self._cfg.nui_version,
+                month_key=self._current_month,
+                theta=theta, alpha=alpha, l_val=L,
+                is_sharpe=is_sharpe, weight=weight,
+                dry_run=False,
+                nt_position_id=_pg_nt_pid,
+            )
             if self._nui_client:
                 try:
                     regime = self._current_plan.regime_state if self._current_plan else "?"

@@ -138,6 +138,7 @@ class AdaptiveTrendV11_NTConfig(StrategyConfig, frozen=True):
 # ═══════════════════════════════════════════════════════════════════════════
 # SECTION C — Strategy
 # ═══════════════════════════════════════════════════════════════════════════
+import json
 import logging
 import sys
 from collections import deque
@@ -2322,6 +2323,131 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 self._nui_heartbeat()
                 heartbeat()
 
+    # ── on_save / on_load — persist open-position state across restarts ──
+
+    _STATE_SCHEMA_VERSION = 1
+    _PERSISTED_KEYS = frozenset({"state_schema_version", "open_positions", "pid_sequence", "entered_this_month"})
+
+    def on_save(self) -> dict[str, bytes]:
+        """Persist open positions + HEDGING PositionIds for crash recovery."""
+        state: dict[str, bytes] = {
+            "state_schema_version": str(self._STATE_SCHEMA_VERSION).encode(),
+            "pid_sequence": str(self._pid_sequence).encode(),
+        }
+        allowed_symbols = set(self._cfg.universe)
+        open_positions = {}
+        for sym, pos in self._open_positions.items():
+            if sym not in allowed_symbols:
+                continue
+            open_positions[sym] = {
+                "symbol": pos.symbol,
+                "direction": pos.direction,
+                "theta": pos.theta,
+                "alpha": pos.alpha,
+                "L": pos.L,
+                "is_sharpe": pos.is_sharpe,
+                "weight": pos.weight,
+                "month_key": pos.month_key,
+                "entry_time": pos.entry_time.isoformat(),
+                "entry_price": pos.entry_price,
+                "stop_level": pos.stop_level,
+                "entry_qty": pos.entry_qty,
+                "equity_at_entry": pos.equity_at_entry,
+                "bars_held": pos.bars_held,
+                "nt_position_id": pos.nt_position_id,
+            }
+        if open_positions:
+            state["open_positions"] = json.dumps(open_positions).encode()
+        entered = [s for s in self._entered_this_month if s in allowed_symbols]
+        if entered:
+            state["entered_this_month"] = json.dumps(entered).encode()
+        return state
+
+    def on_load(self, state: dict[str, bytes]) -> None:
+        """Restore open positions + HEDGING PositionIds from persisted state."""
+        if not state:
+            return
+
+        version_raw = state.get("state_schema_version", b"0")
+        try:
+            version = int(version_raw.decode())
+        except Exception:
+            log.warning("[NT] on_load: unparseable schema version — skipping restore")
+            return
+        if version != self._STATE_SCHEMA_VERSION:
+            log.warning(f"[NT] on_load: schema version {version} != {self._STATE_SCHEMA_VERSION} — skipping restore")
+            return
+
+        # Reject unknown keys (fail closed)
+        unknown = set(state.keys()) - self._PERSISTED_KEYS
+        if unknown:
+            log.warning(f"[NT] on_load: unknown keys {unknown} — skipping restore")
+            return
+
+        allowed_symbols = set(self._cfg.universe)
+
+        # Restore pid_sequence
+        pid_raw = state.get("pid_sequence", b"0")
+        try:
+            self._pid_sequence = max(self._pid_sequence, int(pid_raw.decode()))
+        except Exception:
+            pass
+
+        # Restore entered_this_month
+        entered_raw = state.get("entered_this_month")
+        if entered_raw:
+            try:
+                for sym in json.loads(entered_raw.decode()):
+                    if sym in allowed_symbols:
+                        self._entered_this_month.add(sym)
+            except Exception:
+                pass
+
+        # Restore open positions
+        positions_raw = state.get("open_positions")
+        if not positions_raw:
+            return
+        try:
+            positions_data = json.loads(positions_raw.decode())
+        except Exception:
+            log.warning("[NT] on_load: failed to parse open_positions JSON")
+            return
+
+        restored = 0
+        for sym, payload in positions_data.items():
+            if sym not in allowed_symbols:
+                continue
+            try:
+                entry_time = pd.Timestamp(payload["entry_time"])
+                if entry_time.tzinfo is None:
+                    entry_time = entry_time.tz_localize("UTC")
+                pos = OpenPosition(
+                    symbol=payload["symbol"],
+                    direction=payload["direction"],
+                    theta=float(payload.get("theta", 0.0)),
+                    alpha=float(payload.get("alpha", ALPHA_FLOOR)),
+                    L=int(payload.get("L", 0)),
+                    is_sharpe=float(payload.get("is_sharpe", 0.0)),
+                    weight=float(payload.get("weight", 0.0)),
+                    month_key=payload.get("month_key", ""),
+                    entry_time=entry_time,
+                    entry_price=float(payload["entry_price"]),
+                    stop_level=float(payload["stop_level"]),
+                    entry_qty=float(payload.get("entry_qty", 0.0)),
+                    equity_at_entry=float(payload.get("equity_at_entry", 0.0)),
+                    bars_held=int(payload.get("bars_held", 0)),
+                    nt_position_id=payload.get("nt_position_id", ""),
+                )
+                self._open_positions[sym] = pos
+                self._entered_this_month.add(sym)
+                restored += 1
+            except Exception as exc:
+                log.warning(f"[NT] on_load: skipping {sym}: {exc}")
+                continue
+
+        if restored:
+            log.info(f"[NT] on_load restored {restored} open position(s) from persisted state")
+
     # ── on_stop ────────────────────────────────────────────────────────────
 
     def on_stop(self) -> None:
@@ -2487,6 +2613,11 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
         if plan is None:
             return
 
+        # Gate -1: operator controls (entries only)
+        if self._nui_client is not None and self._nui_client.is_paused:
+            log.debug(f"[ENTRY] {sym}: skip — entries paused by operator")
+            return
+
         # Gate 0: Circuit breaker
         if self._halted:
             log.debug(f"[ENTRY] {sym}: skip — circuit breaker active")
@@ -2514,6 +2645,11 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
 
         is_short   = any(t[0] == sym for t in plan.short_plan)
         direction  = "short" if is_short else "long"
+
+        # Gate 4.5: pair locks (entries only; exits always allowed)
+        if self._nui_client is not None and self._nui_client.is_pair_locked(sym, direction):
+            log.debug(f"[ENTRY] {sym}: skip — pair lock active ({direction})")
+            return
 
         # Gate 5: Regime multiplier check
         regime_mult = plan.short_mult if is_short else plan.long_mult
@@ -3251,6 +3387,14 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 raw_weight = getattr(plan, "w_short", 0.0) if direction == "short" else getattr(plan, "w_long", 0.0)
                 weight = float(raw_weight or 0.0)
 
+            # Recover HEDGING PositionId from NT cache so exits can
+            # route to the correct position after a container restart.
+            recovered_pid = ""
+            try:
+                recovered_pid = str(cache_pos.id)
+            except Exception:
+                pass
+
             pos = OpenPosition(
                 symbol=sym,
                 direction=direction,
@@ -3266,6 +3410,7 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 entry_qty=qty,
                 bar_buffer=bar_buffer,
                 bars_held=bars_held,
+                nt_position_id=recovered_pid,
             )
             self._open_positions[sym] = pos
             self._entered_this_month.add(sym)
@@ -3276,11 +3421,18 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
 
             log.info(
                 f"[NT] RECOVERED OPEN POSITION: {sym} {direction} "
-                f"qty={qty:.4f} entry={entry_price:.4f} stop={stop_level:.4f}"
+                f"qty={qty:.4f} entry={entry_price:.4f} stop={stop_level:.4f} "
+                f"pid={recovered_pid or '(none)'}"
             )
 
         if recovered:
-            log.info(f"[NT] Restart recovery restored {recovered} open position(s) from Nautilus cache")
+            # Advance _pid_sequence past any recovered positions so new
+            # entries don't collide with existing HEDGING PositionIds.
+            self._pid_sequence = max(self._pid_sequence, recovered)
+            log.info(
+                f"[NT] Restart recovery restored {recovered} open position(s) "
+                f"from Nautilus cache (pid_sequence={self._pid_sequence})"
+            )
 
     def _calc_pnl(self, pos: OpenPosition, exit_price: float) -> float:
         """Calculate PnL for a position exit using equity at entry time."""
@@ -3336,6 +3488,9 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 "max_long_trades": self._cfg.max_long_trades,
                 "max_short_trades": self._cfg.max_short_trades,
             })
+            # Capability flags: enable only controls that this strategy enforces.
+            self._nui_client.set_metadata("cap_pause_entries", "true")
+            self._nui_client.set_metadata("cap_pair_locks", "true")
             log.info(f"[NT] NautilusUI registered: {self._cfg.nui_strategy_id}")
         except Exception as exc:
             log.warning(f"[NT] NautilusUI init failed: {exc}")

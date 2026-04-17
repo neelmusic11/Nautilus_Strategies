@@ -157,15 +157,15 @@ class MyNTStrategy(Strategy):
         # Always use _subscribe_bars() below instead of self.subscribe_bars() directly.
         self._subscribed_bar_types: list = []
 
-        # ── Redis event publisher (system-level startup/shutdown alerts) ───
-        self._redis_pub = None
+        # ── PG event publisher (system-level startup/shutdown alerts) ────
+        self._redis_pub = None  # legacy name kept for minimal diff
         try:
-            from strategies.redis_events import RedisEventPublisher
-            self._redis_pub = RedisEventPublisher(
+            from strategies.pg_events import PgEventPublisher
+            self._redis_pub = PgEventPublisher(
                 strategy_id=config.nui_strategy_id
             )
         except Exception:
-            pass  # Non-fatal: relay not available outside Docker
+            pass  # Non-fatal: PG not available outside Docker
 
         # ── NautilusUI dashboard client ───────────────────────────────────
         # IMPORTANT: always pass initial_equity so the SDK can detect config

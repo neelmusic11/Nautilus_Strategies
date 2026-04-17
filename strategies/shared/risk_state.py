@@ -19,25 +19,25 @@ Concrete failure mode (S6 V11):
 
 Fix
 ---
-Persist ``_peak_equity`` and ``_halted`` to Redis. On ``on_start()`` load the
-last-known values; on every in-memory update, write through. The Redis
-connection, URL resolution, timeouts, and fail-safe policy mirror
-``redis_events.RedisEventPublisher``.
+Persist ``_peak_equity`` and ``_halted`` to the PG ``risk_state`` table.
+On ``on_start()`` load the last-known values; on every in-memory update,
+write through via UPSERT.
 
-Schema
+Schema (in trading_ops database, created by 14_event_system.sql)
 ------
-Keys use the strategy id as the partitioning dimension (same id passed to the
-NautilusUI SDK and the Redis event publisher)::
+::
 
-    risk:{strategy_id}:peak       string, float serialized with repr()
-    risk:{strategy_id}:halted     string, "1" or "0"
-
-No TTL. Risk state must never expire silently.
+    CREATE TABLE IF NOT EXISTS risk_state (
+        strategy_id     TEXT            PRIMARY KEY,
+        peak_equity     DOUBLE PRECISION,
+        halted          BOOLEAN         NOT NULL DEFAULT FALSE,
+        updated_at      TIMESTAMPTZ     NOT NULL DEFAULT NOW()
+    );
 
 Fail-safe policy
 ----------------
-Every function returns the caller's ``fallback`` on ANY Redis error
-(connection timeout, parse error, key missing). The helper never raises.
+Every function returns the caller's ``fallback`` on ANY PG error
+(connection timeout, parse error, row missing). The helper never raises.
 Worst-case behaviour is today's behaviour (fresh ``__init__`` values) — this
 is strictly additive.
 
@@ -74,9 +74,9 @@ Example (S6)::
 Container reachability
 ----------------------
 All live strategy containers mount ``user_data/strategies/`` at
-``/app/strategies`` and set ``REDIS_URL_FILE=/run/secrets/redis_url``. The
-helper reuses the env-var resolution used by ``redis_events.py`` so no new
-infra wiring is required.
+``/app/strategies`` and set ``TRADING_OPS_DSN`` (or mount
+``/run/secrets/trading_ops_dsn``). The helper reuses the same DSN resolution
+used by ``pg_events.py`` so no new infra wiring is required.
 """
 from __future__ import annotations
 
@@ -90,79 +90,102 @@ from typing import Any
 log = logging.getLogger(__name__)
 
 
-_KEY_PEAK   = "risk:{sid}:peak"
-_KEY_HALTED = "risk:{sid}:halted"
 _WARN_INTERVAL_S = 60.0
 
-
-# ── Redis URL resolution (mirror redis_events._resolve_redis_url) ─────────────
-
-def _resolve_redis_url() -> str:
-    file_path = os.environ.get("REDIS_URL_FILE", "").strip()
-    if file_path:
-        p = Path(file_path)
-        if p.exists():
-            return p.read_text().strip()
-    direct = os.environ.get("REDIS_URL", "").strip()
-    if direct and "/" in direct:
-        p = Path(direct)
-        if p.exists():
-            return p.read_text().strip()
-    return direct
+_SELECT_PEAK_SQL = "SELECT peak_equity FROM risk_state WHERE strategy_id = %s"
+_SELECT_HALTED_SQL = "SELECT halted FROM risk_state WHERE strategy_id = %s"
+_UPSERT_PEAK_SQL = (
+    "INSERT INTO risk_state (strategy_id, peak_equity, updated_at) "
+    "VALUES (%s, %s, NOW()) "
+    "ON CONFLICT (strategy_id) DO UPDATE SET peak_equity = EXCLUDED.peak_equity, updated_at = NOW()"
+)
+_UPSERT_HALTED_SQL = (
+    "INSERT INTO risk_state (strategy_id, halted, updated_at) "
+    "VALUES (%s, %s, NOW()) "
+    "ON CONFLICT (strategy_id) DO UPDATE SET halted = EXCLUDED.halted, updated_at = NOW()"
+)
 
 
-# ── Process-wide lazy client ──────────────────────────────────────────────────
+# ── PG DSN resolution (mirrors pg_events._resolve_pg_dsn) ───────────────────
+
+def _resolve_pg_dsn() -> str:
+    for secret_path in (
+        "/run/secrets/trading_ops_dsn",
+        "/run/secrets/pg_strategy_dsn",
+    ):
+        try:
+            text = Path(secret_path).read_text().strip()
+            if text:
+                return text
+        except (OSError, PermissionError):
+            pass
+    for env_var in ("TRADING_OPS_DSN", "POSTGRES_DSN"):
+        val = os.environ.get(env_var, "").strip()
+        if val:
+            return val
+    return ""
+
+
+# ── Process-wide lazy connection ─────────────────────────────────────────────
 
 _lock = threading.Lock()
-_client: Any = None
+_conn: Any = None
 _last_warn_ts: float = 0.0
 
 
-def _get_client() -> Any:
-    """Return a cached redis.Redis client, or None if Redis is unavailable.
+def _get_conn() -> Any:
+    """Return a cached psycopg2 connection, or None if PG is unavailable.
 
     Never raises. On failure, logs at most once per ``_WARN_INTERVAL_S``.
     """
-    global _client, _last_warn_ts
+    global _conn, _last_warn_ts
     with _lock:
-        if _client is not None:
-            return _client
-        url = _resolve_redis_url()
-        if not url:
+        if _conn is not None:
+            try:
+                _conn.cursor().execute("SELECT 1")
+                return _conn
+            except Exception:
+                _close_conn()
+        dsn = _resolve_pg_dsn()
+        if not dsn:
             return None
         try:
-            import redis as _redis
-            c = _redis.from_url(
-                url,
-                socket_connect_timeout = 3,
-                socket_timeout         = 3,
-                decode_responses       = True,
-            )
-            c.ping()
-            _client = c
-            return _client
+            import psycopg2
+            c = psycopg2.connect(dsn, connect_timeout=5)
+            c.autocommit = True
+            _conn = c
+            return _conn
         except Exception as exc:
             now = time.time()
             if now - _last_warn_ts >= _WARN_INTERVAL_S:
                 _last_warn_ts = now
                 log.warning(
-                    "[risk_state] Redis connect failed (%s: %s) — using fallbacks",
+                    "[risk_state] PG connect failed (%s: %s) — using fallbacks",
                     type(exc).__name__, exc,
                 )
             return None
 
 
-def _invalidate_client() -> None:
-    global _client
-    with _lock:
-        _client = None
+def _close_conn() -> None:
+    global _conn
+    if _conn is not None:
+        try:
+            _conn.close()
+        except Exception:
+            pass
+        _conn = None
 
 
-# Test/diagnostic hook — replace the cached client with a fake during tests.
-def _set_client_for_test(fake: Any) -> None:
-    global _client
+def _invalidate_conn() -> None:
     with _lock:
-        _client = fake
+        _close_conn()
+
+
+# Test/diagnostic hook — replace the cached connection with a fake during tests.
+def _set_conn_for_test(fake: Any) -> None:
+    global _conn
+    with _lock:
+        _conn = fake
 
 
 # ── Public API ────────────────────────────────────────────────────────────────
@@ -170,28 +193,30 @@ def _set_client_for_test(fake: Any) -> None:
 def load_peak(strategy_id: str, *, fallback: float) -> float:
     """Return the persisted equity HWM for ``strategy_id``.
 
-    Falls back to ``fallback`` when Redis is unavailable, the key is missing,
+    Falls back to ``fallback`` when PG is unavailable, the row is missing,
     or the stored value cannot be parsed. Never raises.
     """
     if not strategy_id:
         return float(fallback)
-    c = _get_client()
+    c = _get_conn()
     if c is None:
         return float(fallback)
     try:
-        raw = c.get(_KEY_PEAK.format(sid=strategy_id))
+        with c.cursor() as cur:
+            cur.execute(_SELECT_PEAK_SQL, (strategy_id,))
+            row = cur.fetchone()
     except Exception as exc:
-        log.debug("[risk_state] GET peak failed: %s", type(exc).__name__)
-        _invalidate_client()
+        log.debug("[risk_state] SELECT peak failed: %s", type(exc).__name__)
+        _invalidate_conn()
         return float(fallback)
-    if raw is None:
+    if row is None or row[0] is None:
         return float(fallback)
     try:
-        return float(raw)
+        return float(row[0])
     except (TypeError, ValueError) as exc:
         log.warning(
             "[risk_state] peak value unparseable for %s: %r (%s) — using fallback",
-            strategy_id, raw, exc,
+            strategy_id, row[0], exc,
         )
         return float(fallback)
 
@@ -203,15 +228,16 @@ def save_peak(strategy_id: str, peak: float) -> bool:
     """
     if not strategy_id:
         return False
-    c = _get_client()
+    c = _get_conn()
     if c is None:
         return False
     try:
-        c.set(_KEY_PEAK.format(sid=strategy_id), repr(float(peak)))
+        with c.cursor() as cur:
+            cur.execute(_UPSERT_PEAK_SQL, (strategy_id, float(peak)))
         return True
     except Exception as exc:
-        log.debug("[risk_state] SET peak failed: %s", type(exc).__name__)
-        _invalidate_client()
+        log.debug("[risk_state] UPSERT peak failed: %s", type(exc).__name__)
+        _invalidate_conn()
         return False
 
 
@@ -222,18 +248,20 @@ def load_halted(strategy_id: str, *, fallback: bool) -> bool:
     """
     if not strategy_id:
         return bool(fallback)
-    c = _get_client()
+    c = _get_conn()
     if c is None:
         return bool(fallback)
     try:
-        raw = c.get(_KEY_HALTED.format(sid=strategy_id))
+        with c.cursor() as cur:
+            cur.execute(_SELECT_HALTED_SQL, (strategy_id,))
+            row = cur.fetchone()
     except Exception as exc:
-        log.debug("[risk_state] GET halted failed: %s", type(exc).__name__)
-        _invalidate_client()
+        log.debug("[risk_state] SELECT halted failed: %s", type(exc).__name__)
+        _invalidate_conn()
         return bool(fallback)
-    if raw is None:
+    if row is None or row[0] is None:
         return bool(fallback)
-    return raw == "1"
+    return bool(row[0])
 
 
 def save_halted(strategy_id: str, halted: bool) -> bool:
@@ -243,13 +271,14 @@ def save_halted(strategy_id: str, halted: bool) -> bool:
     """
     if not strategy_id:
         return False
-    c = _get_client()
+    c = _get_conn()
     if c is None:
         return False
     try:
-        c.set(_KEY_HALTED.format(sid=strategy_id), "1" if halted else "0")
+        with c.cursor() as cur:
+            cur.execute(_UPSERT_HALTED_SQL, (strategy_id, bool(halted)))
         return True
     except Exception as exc:
-        log.debug("[risk_state] SET halted failed: %s", type(exc).__name__)
-        _invalidate_client()
+        log.debug("[risk_state] UPSERT halted failed: %s", type(exc).__name__)
+        _invalidate_conn()
         return False

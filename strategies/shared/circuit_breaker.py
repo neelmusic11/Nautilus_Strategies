@@ -1,0 +1,203 @@
+"""RR-W1-006: Portfolio-level circuit breaker delegating to NT RiskEngine.
+
+Provides a process-wide binding to the NT RiskEngine so that strategies
+can trigger HALTED/REDUCING/ACTIVE state changes without holding a direct
+reference to the engine object.
+
+The binding is set once from run.py after ``node.build()``::
+
+    from strategies.shared.circuit_breaker import bind_risk_engine
+    bind_risk_engine(node.kernel.risk_engine)
+
+Strategies then call the public API::
+
+    from strategies.shared.circuit_breaker import (
+        check_drawdown_and_halt,
+        is_halted,
+    )
+
+    # In exit processing (after PnL update):
+    check_drawdown_and_halt(equity, peak_equity, threshold=-0.08)
+
+    # In entry gate (fast-path -- RiskEngine also denies, but avoids log noise):
+    if is_halted():
+        return
+
+NT RiskEngine behaviour when HALTED:
+  - All SubmitOrder / SubmitOrderList commands are DENIED (OrderDenied event)
+  - ModifyOrder commands are REJECTED
+  - Cancel commands still pass through (positions can be closed)
+  - TradingStateChanged event published on "events.risk" topic
+
+NT core refs:
+  - RiskEngine.set_trading_state:  risk/engine.pyx:229
+  - TradingState enum:             core/rust/model (ACTIVE, REDUCING, HALTED)
+  - TradingStateChanged event:     common/messages.pyx
+  - Deny on HALTED:                risk/engine.pyx:546, 1119
+"""
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+log = logging.getLogger(__name__)
+
+# ── Process-wide RiskEngine binding ──────────────────────────────────────────
+
+_risk_engine: Any = None
+
+
+def bind_risk_engine(engine: Any) -> None:
+    """Bind the NT RiskEngine instance. Call once from run.py after node.build().
+
+    Parameters
+    ----------
+    engine : RiskEngine
+        The kernel's risk engine (``node.kernel.risk_engine``).
+    """
+    global _risk_engine
+    _risk_engine = engine
+    log.info("[circuit_breaker] RiskEngine bound — portfolio circuit breaker active")
+
+
+def _get_engine() -> Any:
+    """Return the bound RiskEngine or None."""
+    return _risk_engine
+
+
+# ── Public API ───────────────────────────────────────────────────────────────
+
+def is_halted() -> bool:
+    """Check if the RiskEngine is in HALTED state.
+
+    Returns False if no engine is bound (dry-run / test).
+    """
+    engine = _get_engine()
+    if engine is None:
+        return False
+    try:
+        from nautilus_trader.core.rust.model import TradingState
+        return engine.trading_state == TradingState.HALTED
+    except Exception:
+        return False
+
+
+def is_reducing() -> bool:
+    """Check if the RiskEngine is in REDUCING state."""
+    engine = _get_engine()
+    if engine is None:
+        return False
+    try:
+        from nautilus_trader.core.rust.model import TradingState
+        return engine.trading_state == TradingState.REDUCING
+    except Exception:
+        return False
+
+
+def halt_trading(reason: str = "") -> bool:
+    """Set the RiskEngine to HALTED state.
+
+    All new orders will be denied at the engine level. Only cancel
+    commands pass through, allowing positions to be closed.
+
+    Parameters
+    ----------
+    reason : str
+        Human-readable reason for the halt (logged).
+
+    Returns
+    -------
+    bool
+        True if state was changed, False if already halted or no engine.
+    """
+    engine = _get_engine()
+    if engine is None:
+        log.warning("[circuit_breaker] halt_trading called but no RiskEngine bound")
+        return False
+    try:
+        from nautilus_trader.core.rust.model import TradingState
+        if engine.trading_state == TradingState.HALTED:
+            return False  # already halted
+        engine.set_trading_state(TradingState.HALTED)
+        log.critical(
+            "[circuit_breaker] TRADING HALTED — %s",
+            reason or "no reason given",
+        )
+        return True
+    except Exception as exc:
+        log.error("[circuit_breaker] failed to halt: %s", exc)
+        return False
+
+
+def resume_trading(reason: str = "") -> bool:
+    """Set the RiskEngine back to ACTIVE state.
+
+    Parameters
+    ----------
+    reason : str
+        Human-readable reason for resuming (logged).
+
+    Returns
+    -------
+    bool
+        True if state was changed, False if already active or no engine.
+    """
+    engine = _get_engine()
+    if engine is None:
+        return False
+    try:
+        from nautilus_trader.core.rust.model import TradingState
+        if engine.trading_state == TradingState.ACTIVE:
+            return False
+        engine.set_trading_state(TradingState.ACTIVE)
+        log.info("[circuit_breaker] TRADING RESUMED — %s", reason or "manual")
+        return True
+    except Exception as exc:
+        log.error("[circuit_breaker] failed to resume: %s", exc)
+        return False
+
+
+def check_drawdown_and_halt(
+    equity: float,
+    peak_equity: float,
+    threshold: float = -0.08,
+) -> bool:
+    """Check portfolio drawdown and trigger HALTED if threshold breached.
+
+    Parameters
+    ----------
+    equity : float
+        Current portfolio equity.
+    peak_equity : float
+        High-water mark equity.
+    threshold : float
+        Drawdown fraction to trigger halt (default -0.08 = -8%).
+
+    Returns
+    -------
+    bool
+        True if halt was triggered this call, False otherwise.
+    """
+    if peak_equity <= 0:
+        return False
+    dd = (equity - peak_equity) / peak_equity
+    if dd <= threshold:
+        return halt_trading(
+            reason=f"Portfolio drawdown {dd:.1%} breached {threshold:.0%} "
+            f"(equity={equity:.2f}, peak={peak_equity:.2f})"
+        )
+    return False
+
+
+# ── Test support ─────────────────────────────────────────────────────────────
+
+def _bind_for_test(fake_engine: Any) -> None:
+    """Replace the bound engine with a fake for testing. Not for production."""
+    global _risk_engine
+    _risk_engine = fake_engine
+
+
+def _unbind() -> None:
+    """Remove the engine binding. Used in test teardown."""
+    global _risk_engine
+    _risk_engine = None

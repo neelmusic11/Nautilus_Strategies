@@ -578,16 +578,6 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
         self._nui_client = None
         self._nui_sdk    = None
 
-        # ── Redis event publisher (system-level startup/lifecycle events) ──
-        self._redis_pub = None
-        try:
-            from strategies.redis_events import RedisEventPublisher
-            self._redis_pub = RedisEventPublisher(
-                strategy_id=self._cfg.nui_strategy_id,
-            )
-        except Exception:
-            pass
-
         # ── Regime recompute tracking ───────────────────────────────────
         self._last_regime_date: str = ""
 
@@ -814,17 +804,6 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
                     "warmup_s":      round(elapsed, 1),
                     "equity":        current_equity,
                 })
-            except Exception:
-                pass
-
-        # System-level startup-complete event (Redis → telegram-relay)
-        if self._redis_pub:
-            try:
-                self._redis_pub.online(
-                    equity=current_equity,
-                    open_positions=open_count,
-                    regime=self._regime_state,
-                )
             except Exception:
                 pass
 
@@ -1859,7 +1838,7 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
         log.warning(f"[S1] Order {oid} rejected: {sym} kind={kind} — {reason}")
         self._cleanup_pending_for_kind(sym, kind)
         from strategies._binance_error_classifier import notify_rejection
-        notify_rejection(event, self._redis_pub)
+        notify_rejection(event, strategy_id=self._cfg.nui_strategy_id)
 
     def on_order_denied(self, event: OrderDenied) -> None:
         oid = event.client_order_id.value
@@ -1868,7 +1847,7 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
         log.warning(f"[S1] Order {oid} denied: {sym} kind={kind} — {reason}")
         self._cleanup_pending_for_kind(sym, kind)
         from strategies._binance_error_classifier import notify_rejection
-        notify_rejection(event, self._redis_pub)
+        notify_rejection(event, strategy_id=self._cfg.nui_strategy_id)
 
     def on_order_canceled(self, event: OrderCanceled) -> None:
         """Cancel cleanup (G2 / K-08).

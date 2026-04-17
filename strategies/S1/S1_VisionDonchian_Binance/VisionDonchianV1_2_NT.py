@@ -491,16 +491,6 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
         self._nui_client = None
         self._nui_sdk    = None
 
-        # ── Redis event publisher ───────────────────────────────────────
-        self._redis_pub = None
-        try:
-            from strategies.redis_events import RedisEventPublisher
-            self._redis_pub = RedisEventPublisher(
-                strategy_id=self._cfg.nui_strategy_id,
-            )
-        except Exception:
-            pass
-
         # ── Regime recompute tracking ───────────────────────────────────
         self._last_regime_date: str = ""
 
@@ -693,16 +683,6 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
                     "warmup_s": round(elapsed, 1),
                     "equity": self._current_equity(),
                 })
-            except Exception:
-                pass
-
-        if self._redis_pub:
-            try:
-                self._redis_pub.online(
-                    equity=self._current_equity(),
-                    open_positions=self._current_open_position_count(),
-                    regime=self._regime_state,
-                )
             except Exception:
                 pass
 
@@ -1809,7 +1789,7 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
         log.warning(f"[V1.2] Order {oid} rejected: {sym} kind={kind} — {reason}")
         self._cleanup_pending_for_kind(sym, kind)
         from strategies._binance_error_classifier import notify_rejection
-        notify_rejection(event, self._redis_pub)
+        notify_rejection(event, strategy_id=self._cfg.nui_strategy_id)
 
     def on_order_denied(self, event: OrderDenied) -> None:
         oid = event.client_order_id.value
@@ -1818,7 +1798,7 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
         log.warning(f"[V1.2] Order {oid} denied: {sym} kind={kind} — {reason}")
         self._cleanup_pending_for_kind(sym, kind)
         from strategies._binance_error_classifier import notify_rejection
-        notify_rejection(event, self._redis_pub)
+        notify_rejection(event, strategy_id=self._cfg.nui_strategy_id)
 
     def on_order_canceled(self, event: OrderCanceled) -> None:
         """Cancel cleanup (G2 / K-08).

@@ -433,16 +433,6 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
         # ── NautilusUI ──────────────────────────────────────────────────
         self._nui_client = None
 
-        # ── Redis event publisher (system-level startup/lifecycle events) ──
-        self._redis_pub = None
-        try:
-            from strategies.redis_events import RedisEventPublisher
-            self._redis_pub = RedisEventPublisher(
-                strategy_id=config.nui_strategy_id,
-            )
-        except Exception:
-            pass
-
         # ── Bar counter (warmup gate) ───────────────────────────────────
         self._bars_processed: int = 0
 
@@ -614,16 +604,6 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
         self._nui_log("INFO", f"  BTC gate: bull={self._btc_ema200_bull}, slope_pos={self._btc_ema200_slope_pos}")
         self._nui_log("INFO", f"  Warmup: {warmup_status}")
         self._nui_log("INFO", f"  {'READY TO TRADE' if self._bars_processed >= WARMUP_BARS else 'Collecting live bars...'}")
-
-        # System-level startup-complete event (Redis → telegram-relay)
-        if self._redis_pub:
-            try:
-                self._redis_pub.online(
-                    equity=self._equity,
-                    open_positions=self._get_open_count(),
-                )
-            except Exception:
-                pass
 
         # NTI-021: reconcile open positions against NT cache on restart
         self._reconcile_open_positions()
@@ -1180,7 +1160,7 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
             self.clear_pending_order(coid)  # RR-W1-001: clean mixin state
             log.warning(f"[ORDER REJECTED] {coid}: {event}")
             from strategies._binance_error_classifier import notify_rejection
-            notify_rejection(event, self._redis_pub)
+            notify_rejection(event, strategy_id=self._cfg.nui_strategy_id)
 
         elif isinstance(event, (OrderCanceled, OrderExpired)):
             # G2 / K-08 NT-core integration — venue-emitted cancels

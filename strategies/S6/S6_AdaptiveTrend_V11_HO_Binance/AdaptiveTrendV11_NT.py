@@ -1784,14 +1784,6 @@ def _try_import_sdk():
     return None
 
 
-def _try_import_events():
-    """Return RedisEventPublisher class if importable, else None."""
-    try:
-        from strategies.redis_events import RedisEventPublisher
-        return RedisEventPublisher
-    except Exception:
-        return None
-
 
 # ═══════════════════════════════════════════════════════════════════════════
 # SECTION D — NautilusTrader Strategy
@@ -1939,7 +1931,6 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
         # ── NautilusUI SDK ──────────────────────────────────────────────
         self._nui_client = None
         self._nui_sdk = None
-        self._redis_pub = None
 
         # ── Pending orders (for live mode fill tracking) ─────────────────
         self._pending_entries: dict[str, object] = {}   # client_order_id -> {"sym", "initial_stop", "nt_position_id"}
@@ -2104,17 +2095,6 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
 
         # Force initial heartbeat so NUI shows green immediately
         self._nui_heartbeat()
-
-        # System-level startup-complete event (Redis → telegram-relay)
-        if self._redis_pub:
-            try:
-                self._redis_pub.online(
-                    equity=float(getattr(self, "_equity", self._cfg.initial_equity) or 0.0),
-                    open_positions=len(getattr(self, "_open_positions", {}) or {}),
-                    regime=self._regime_state if hasattr(self, '_regime_state') else '?',
-                )
-            except Exception:
-                pass
 
         log.info(
             f"[NT] on_start complete — {len(self._bar_types)} subscriptions, "
@@ -2336,7 +2316,7 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
         self._pending_entries.pop(coid, None)
         self._pending_exits.pop(coid, None)
         from strategies._binance_error_classifier import notify_rejection
-        notify_rejection(event, self._redis_pub)
+        notify_rejection(event, strategy_id=self._cfg.nui_strategy_id)
 
     def on_order_denied(self, event: OrderDenied) -> None:
         coid = str(event.client_order_id)
@@ -2345,7 +2325,7 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
         self._pending_entries.pop(coid, None)
         self._pending_exits.pop(coid, None)
         from strategies._binance_error_classifier import notify_rejection
-        notify_rejection(event, self._redis_pub)
+        notify_rejection(event, strategy_id=self._cfg.nui_strategy_id)
 
     def on_order_canceled(self, event: OrderCanceled) -> None:
         """Cancel cleanup (G2 / K-08 NT-core integration).
@@ -3791,16 +3771,6 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
         except Exception as exc:
             log.warning(f"[NT] NautilusUI init failed: {exc}")
             self._nui_client = None
-
-        # Redis events publisher
-        RedisEventPublisher = _try_import_events()
-        if RedisEventPublisher is not None:
-            try:
-                self._redis_pub = RedisEventPublisher(
-                    strategy_id=self._cfg.nui_strategy_id
-                )
-            except Exception:
-                pass
 
     def _init_pg(self) -> None:
         """Initialize PostgreSQL trade writer (W2-004). Graceful fallback."""

@@ -157,16 +157,6 @@ class MyNTStrategy(Strategy):
         # Always use _subscribe_bars() below instead of self.subscribe_bars() directly.
         self._subscribed_bar_types: list = []
 
-        # ── PG event publisher (system-level startup/shutdown alerts) ────
-        self._redis_pub = None  # legacy name kept for minimal diff
-        try:
-            from strategies.pg_events import PgEventPublisher
-            self._redis_pub = PgEventPublisher(
-                strategy_id=config.nui_strategy_id
-            )
-        except Exception:
-            pass  # Non-fatal: PG not available outside Docker
-
         # ── NautilusUI dashboard client ───────────────────────────────────
         # IMPORTANT: always pass initial_equity so the SDK can detect config
         # edits and reset equity_peak atomically (capital-truth-source fix).
@@ -272,7 +262,7 @@ class MyNTStrategy(Strategy):
         # self._upnl_streamer = UpnlStreamer(
         #     strategy_id=config.nui_strategy_id,
         #     venue="BINANCE",
-        #     redis_pub=self._redis_pub,
+        #     redis_pub=None,  # deprecated: notifications are trigger-driven
         #     enabled=config.nui_upnl_stream_enabled,
         #     min_interval_ms=config.nui_upnl_stream_interval_ms,
         # )
@@ -301,16 +291,6 @@ class MyNTStrategy(Strategy):
         # for sym in self.config.universe:
         #     exch_sym = {"PEPE": "1000PEPE"}.get(sym, sym) + "USDT"
         #     set_symbol_leverage(exch_sym, leverage=1, margin_type="ISOLATED")
-
-        # System-level startup event (Redis -> telegram-relay -> Telegram)
-        if self._redis_pub:
-            try:
-                self._redis_pub.online(
-                    equity=self.config.initial_equity,
-                    open_positions=0,
-                )
-            except Exception:
-                pass
 
         # Write initial health stamp
         _write_health()
@@ -349,17 +329,17 @@ class MyNTStrategy(Strategy):
 
     # ── Order rejection notifications (all tiers) ─────────────────────────
     # One-line integration: classify the Binance error code and publish to
-    # Telegram via Redis. Unknown or NT-handled codes are silently ignored.
+    # Telegram via PG trigger. Unknown or NT-handled codes are silently ignored.
 
     def on_order_rejected(self, event) -> None:
         self.log.warning(f"Order rejected: {event.client_order_id} — {getattr(event, 'reason', '?')}")
         from strategies._binance_error_classifier import notify_rejection
-        notify_rejection(event, self._redis_pub)
+        notify_rejection(event, strategy_id=self.config.nui_strategy_id)
 
     def on_order_denied(self, event) -> None:
         self.log.warning(f"Order denied: {event.client_order_id} — {getattr(event, 'reason', '?')}")
         from strategies._binance_error_classifier import notify_rejection
-        notify_rejection(event, self._redis_pub)
+        notify_rejection(event, strategy_id=self.config.nui_strategy_id)
 
     # ── UPL-1 live uPnL / LTP — mark-price handler ───────────────────────────
     # Called at venue push cadence (Binance futures: ~1 Hz). Cache the latest

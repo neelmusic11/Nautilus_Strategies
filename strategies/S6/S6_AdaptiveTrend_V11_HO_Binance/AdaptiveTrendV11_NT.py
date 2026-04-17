@@ -175,6 +175,7 @@ from strategies.shared.futures_risk import (
     set_symbol_leverage,
 )
 from strategies.shared.position_id import build_hedging_position_id
+from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.risk_state import (
     load_halted,
     load_peak,
@@ -345,6 +346,31 @@ class OpenPosition:
     bar_buffer:  list[dict] = field(default_factory=list)
     bars_held:   int = 0      # bars elapsed since entry
     nt_position_id: str = ""  # HEDGING-mode NT PositionId; empty until live fill
+
+
+@dataclass
+class _S6EntryMetadata:
+    """RR-W1-001: Strategy-specific metadata for open positions.
+
+    NT Position provides: instrument_id, avg_px_open, quantity, side, ts_opened.
+    This dataclass stores only what NT doesn't track natively. Fields mirror
+    OpenPosition for duck-type compat with signal delegate (compute_new_stop,
+    should_exit).
+    """
+    direction:      str = "long"     # "long" | "short"
+    theta:          float = 0.0
+    alpha:          float = 0.0
+    L:              int = 0
+    is_sharpe:      float = 0.0
+    weight:         float = 0.0
+    month_key:      str = ""
+    entry_price:    float = 0.0      # duplicate of NT avg_px_open for delegate compat
+    entry_time:     pd.Timestamp = field(default_factory=lambda: pd.Timestamp("NaT"))
+    stop_level:     float = 0.0
+    entry_qty:      float = 0.0
+    equity_at_entry: float = 0.0
+    bar_buffer:     list[dict] = field(default_factory=list)
+    bars_held:      int = 0
 
 
 @dataclass
@@ -1771,9 +1797,13 @@ def _try_import_events():
 # SECTION D — NautilusTrader Strategy
 # ═══════════════════════════════════════════════════════════════════════════
 
-class AdaptiveTrendV11_NTStrategy(Strategy):
+class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
     """
     NautilusTrader execution layer wrapping the full AdaptiveTrendV11HO signal pipeline.
+
+    RR-W1-001: Inherits PositionMetadataMixin for NT-native position tracking.
+    Live mode: mixin metadata keyed by NT PositionId, cache is canonical.
+    Dry-run: legacy _open_positions dict (no change in behavior).
 
     This replicates StrategyRuntime._process_bar() gates 0-6 exactly:
       Gate 0: Circuit breaker (max drawdown halt)
@@ -1792,6 +1822,91 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
       - NautilusUI dashboard integration
     """
 
+    def _metadata_class(self) -> type:
+        return _S6EntryMetadata
+
+    # ── RR-W1-001: Symbol-based position helpers ────────────────────────
+    def _has_open_position(self, sym: str) -> bool:
+        if self._cfg.dry_run:
+            return sym in self._open_positions
+        iid = self._instrument_ids.get(sym)
+        if iid is None:
+            return False
+        return not self.portfolio.is_flat(iid)
+
+    def _get_open_count(self) -> int:
+        if self._cfg.dry_run:
+            return len(self._open_positions)
+        return self.open_position_count()
+
+    def _get_sym_metadata(self, sym: str) -> _S6EntryMetadata | None:
+        """Get metadata for a symbol. Dry-run: constructs from OpenPosition (COPY).
+        Live: returns actual mixin reference (mutable)."""
+        if self._cfg.dry_run:
+            pos = self._open_positions.get(sym)
+            if pos is None:
+                return None
+            return _S6EntryMetadata(
+                direction=pos.direction, theta=pos.theta, alpha=pos.alpha,
+                L=pos.L, is_sharpe=pos.is_sharpe, weight=pos.weight,
+                month_key=pos.month_key, entry_price=pos.entry_price,
+                entry_time=pos.entry_time, stop_level=pos.stop_level,
+                entry_qty=pos.entry_qty, equity_at_entry=pos.equity_at_entry,
+                bar_buffer=pos.bar_buffer, bars_held=pos.bars_held,
+            )
+        iid = self._instrument_ids.get(sym)
+        if iid is None:
+            return None
+        positions = self.cache.positions_open(
+            strategy_id=self.id, instrument_id=iid,
+        )
+        if not positions:
+            return None
+        return self.get_metadata(positions[0].id.value)
+
+    def _get_sym_position_and_metadata(self, sym: str):
+        """Get NT Position + metadata. Live mode only."""
+        iid = self._instrument_ids.get(sym)
+        if iid is None:
+            return None, None
+        positions = self.cache.positions_open(
+            strategy_id=self.id, instrument_id=iid,
+        )
+        if not positions:
+            return None, None
+        pos = positions[0]
+        meta = self.get_metadata(pos.id.value)
+        return pos, meta
+
+    def _get_long_short_counts(self) -> tuple[int, int]:
+        """Count long and short positions."""
+        if self._cfg.dry_run:
+            n_long = sum(1 for p in self._open_positions.values() if p.direction == "long")
+            n_short = sum(1 for p in self._open_positions.values() if p.direction == "short")
+            return n_long, n_short
+        n_long = n_short = 0
+        for _pos, meta in self.iter_open_positions():
+            if meta is not None:
+                if meta.direction == "long":
+                    n_long += 1
+                elif meta.direction == "short":
+                    n_short += 1
+        return n_long, n_short
+
+    def _current_open_position_symbols(self) -> set[str]:
+        """Return set of symbols with open positions."""
+        if not self._cfg.dry_run:
+            try:
+                result: set[str] = set()
+                for pos in self.cache.positions_open(strategy_id=self.id):
+                    sym = AdaptiveTrendV11_NTStrategy._sym_from_position(self, pos)
+                    if sym:
+                        result.add(sym)
+                return result
+            except Exception:
+                return set()
+        return set(self._open_positions)
+
     def __init__(self, config: AdaptiveTrendV11_NTConfig) -> None:
         super().__init__(config)
         self._cfg = config   # self.config is read-only on NT Strategy base
@@ -1806,7 +1921,9 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
 
         # ── State (mirrors StrategyRuntime) ─────────────────────────────
         self._bar_buffers: dict[str, deque] = {}   # sym -> deque of bar dicts
-        self._open_positions: dict[str, OpenPosition] = {}
+        # RR-W1-001: Live uses mixin metadata. Dry-run uses _open_positions dict.
+        self._init_metadata_mixin()
+        self._open_positions: dict[str, OpenPosition] = {}  # dry-run only
         self._current_month: str = ""
         self._current_plan:  MonthPlan | None = None
         self._entered_this_month: set[str] = set()
@@ -1936,6 +2053,26 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
         self._calibrate(now)
         AdaptiveTrendV11_NTStrategy._recover_open_positions_from_cache(self)
 
+        # ── L3: Validate all open positions have a HEDGING position_id ────
+        # Belt-and-suspenders: sweep any positions recovered from cache or
+        # on_load that ended up with an empty nt_position_id. Resolve from
+        # NT cache before the first bar arrives.
+        for sym, pos in self._open_positions.items():
+            if pos.nt_position_id:
+                continue
+            iid = self._instrument_ids.get(sym)
+            if iid is None:
+                continue
+            resolved = self._resolve_position_id_from_cache(iid, pos.direction)
+            if resolved:
+                pos.nt_position_id = resolved
+                log.info(f"[NT] Startup: resolved missing position_id for {sym}: {resolved}")
+            else:
+                log.warning(
+                    f"[NT] Startup: {sym} has no position_id — "
+                    f"exits will attempt cache fallback at submit time"
+                )
+
         # Apply initial per-symbol leverage based on the calibrated regime.
         # Idempotent: subsequent calls with the same (sym, lev, mt) are no-ops.
         if self._cfg.leverage_enabled and self._fr_ready:
@@ -2038,7 +2175,7 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
             m_end = bar_ts.replace(month=bar_ts.month + 1, day=1) - pd.Timedelta(seconds=1)
 
         # ─── Branch A: Manage open position ─────────────────────────────
-        if sym in self._open_positions:
+        if self._has_open_position(sym):
             self._process_exit(sym, bar_dict, bar_ts)
             if sym == "BTC":
                 heartbeat()
@@ -2087,8 +2224,12 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
             # Compute weight (same as entry gate)
             weight = self._compute_entry_weight(sym, direction)
 
-            pos = OpenPosition(
-                symbol      = sym,
+            # RR-W1-001: attach metadata via mixin (keyed by NT PositionId)
+            evt_pid = getattr(event, "position_id", None)
+            pid_str = str(evt_pid) if evt_pid is not None else nt_position_id
+            entry_time = unix_nanos_to_dt(event.ts_event)
+
+            meta = _S6EntryMetadata(
                 direction   = direction,
                 theta       = theta,
                 alpha       = alpha,
@@ -2096,25 +2237,24 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 is_sharpe   = is_sharpe,
                 weight      = weight,
                 month_key   = self._current_month,
-                entry_time  = unix_nanos_to_dt(event.ts_event),
                 entry_price = fill_price,
+                entry_time  = entry_time,
                 entry_qty   = fill_qty,
                 stop_level  = initial_stop,
                 equity_at_entry = self._equity,
                 bar_buffer  = list(self._bar_buffers.get(sym, [])),
-                nt_position_id = nt_position_id,
             )
-            self._open_positions[sym] = pos
+            self.attach_metadata(pid_str, meta)
             self._entered_this_month.add(sym)
 
             log.info(
                 f"[NT] ENTRY FILLED: {sym} {direction} "
                 f"qty={fill_qty:.4f} @ {fill_price:.2f} weight={weight:.4f}"
             )
-            self._nui_report_open(sym, pos)
+            self._nui_report_open(sym, meta)
             _pg_nt_pid = (
-                nt_position_id
-                if self._cfg.pg_nt_position_id_enabled and nt_position_id
+                pid_str
+                if self._cfg.pg_nt_position_id_enabled and pid_str
                 else None
             )
             record_open(
@@ -2143,10 +2283,13 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
 
         elif coid in self._pending_exits:
             sym = self._pending_exits.pop(coid)
-            if sym in self._open_positions:
-                pos = self._open_positions.pop(sym)
+            # RR-W1-001: detach metadata on exit fill (live mode)
+            evt_pid = getattr(event, "position_id", None)
+            pid_str = str(evt_pid) if evt_pid is not None else ""
+            meta = self.detach_metadata(pid_str) if pid_str else None
+            if meta is not None:
                 fill_price = float(event.last_px)
-                pnl = self._calc_pnl(pos, fill_price)
+                pnl = self._calc_pnl(meta, fill_price)
                 self._equity += pnl
                 self._realized_pnl_tally += pnl
                 _new_peak = max(self._peak_equity, self._equity)
@@ -2159,17 +2302,17 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 )
 
                 log.info(
-                    f"[NT] EXIT FILLED: {sym} {pos.direction} "
+                    f"[NT] EXIT FILLED: {sym} {meta.direction} "
                     f"@ {fill_price:.2f}  PnL={pnl:+.2f}  equity={self._equity:.2f}"
                 )
-                self._nui_report_close(sym, pos, fill_price, pnl)
+                self._nui_report_close(sym, meta, fill_price, pnl)
                 if self._pg:
                     _pg_close_kwargs = {}
-                    if self._cfg.pg_nt_position_id_enabled and pos.nt_position_id:
-                        _pg_close_kwargs["nt_position_id"] = pos.nt_position_id
+                    if self._cfg.pg_nt_position_id_enabled and pid_str:
+                        _pg_close_kwargs["nt_position_id"] = pid_str
                     self._pg.log_trade_close(
                         symbol=sym,
-                        entry_time_ns=int(pos.entry_time.value),
+                        entry_time_ns=int(meta.entry_time.value),
                         exit_price=fill_price,
                         exit_time_ns=int(event.ts_event),
                         exit_reason="fill",
@@ -2179,7 +2322,7 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 if self._nui_client:
                     try:
                         self._nui_client.log("INFO", (
-                            f"[CLOSE] {pos.direction.upper()} {sym}  "
+                            f"[CLOSE] {meta.direction.upper()} {sym}  "
                             f"exit={fill_price:.5g}  PnL={pnl:+.2f}  "
                             f"equity={self._equity:.2f}"
                         ))
@@ -2325,8 +2468,11 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
 
     # ── on_save / on_load — persist open-position state across restarts ──
 
-    _STATE_SCHEMA_VERSION = 1
-    _PERSISTED_KEYS = frozenset({"state_schema_version", "open_positions", "pid_sequence", "entered_this_month"})
+    _STATE_SCHEMA_VERSION = 2  # v2: RR-W1-001 mixin metadata
+    _PERSISTED_KEYS = frozenset({
+        "state_schema_version", "open_positions", "position_metadata",
+        "pid_sequence", "entered_this_month",
+    })
 
     def on_save(self) -> dict[str, bytes]:
         """Persist open positions + HEDGING PositionIds for crash recovery."""
@@ -2358,6 +2504,8 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
             }
         if open_positions:
             state["open_positions"] = json.dumps(open_positions).encode()
+        # RR-W1-001: save mixin metadata (live mode)
+        state.update(self._save_metadata_state())
         entered = [s for s in self._entered_this_month if s in allowed_symbols]
         if entered:
             state["entered_this_month"] = json.dumps(entered).encode()
@@ -2374,8 +2522,8 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
         except Exception:
             log.warning("[NT] on_load: unparseable schema version — skipping restore")
             return
-        if version != self._STATE_SCHEMA_VERSION:
-            log.warning(f"[NT] on_load: schema version {version} != {self._STATE_SCHEMA_VERSION} — skipping restore")
+        if version not in (1, 2):
+            log.warning(f"[NT] on_load: schema version {version} unsupported — skipping restore")
             return
 
         # Reject unknown keys (fail closed)
@@ -2448,11 +2596,17 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
         if restored:
             log.info(f"[NT] on_load restored {restored} open position(s) from persisted state")
 
+        # RR-W1-001 v2: load mixin metadata (live mode)
+        if version >= 2:
+            meta_count = self._load_metadata_state(state)
+            if meta_count:
+                log.info(f"[NT] Restored {meta_count} position metadata entries from v2 state")
+
     # ── on_stop ────────────────────────────────────────────────────────────
 
     def on_stop(self) -> None:
         log.info(
-            f"[NT] on_stop — {len(self._open_positions)} open positions, "
+            f"[NT] on_stop — {self._get_open_count()} open positions, "
             f"equity={self._equity:.2f}  realized_tally={self._realized_pnl_tally:+.2f}"
         )
 
@@ -2534,7 +2688,7 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                     self._nui_client.log("INFO", (
                         f"[MONTH] New month: {month_str}  regime=State {plan.regime_state}  "
                         f"L×{plan.long_mult:.2f}  S×{plan.short_mult:.2f}  "
-                        f"{len(self._open_positions)} positions carry over"
+                        f"{self._get_open_count()} positions carry over"
                     ))
                     long_summary = "  ".join(
                         f"{t[0]}(θ={t[1]:.2f},L={t[3]},IS={t[4]:.2f})" for t in plan.long_plan
@@ -2660,9 +2814,8 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
             )
             return
 
-        # Position limit check
-        n_long  = sum(1 for p in self._open_positions.values() if p.direction == "long")
-        n_short = sum(1 for p in self._open_positions.values() if p.direction == "short")
+        # Position limit check (RR-W1-001: dry-run/live split)
+        n_long, n_short = self._get_long_short_counts()
         if direction == "long" and n_long >= self._cfg.max_long_trades:
             return
         if direction == "short" and n_short >= self._cfg.max_short_trades:
@@ -2860,7 +3013,13 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
           3. Check exit via strategy.should_exit()
           4. Close if triggered
         """
-        pos = self._open_positions.get(sym)
+        # RR-W1-001: dry-run uses OpenPosition (mutable ref), live uses metadata (mutable ref).
+        # Both have bar_buffer, bars_held, stop_level, direction, alpha, entry_price
+        # — duck-typed for signal delegate compat.
+        if self._cfg.dry_run:
+            pos = self._open_positions.get(sym)
+        else:
+            pos = self._get_sym_metadata(sym)
         if pos is None:
             return
 
@@ -2889,16 +3048,18 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
             self._submit_exit(sym, float(bar["close"]), bar_ts, exit_reason)
 
     def _submit_exit(self, sym: str, exit_price: float, bar_ts: pd.Timestamp, reason: str) -> None:
-        """Submit a market order exit via NautilusTrader."""
-        pos = self._open_positions.get(sym)
-        if pos is None:
-            return
+        """Submit a market order exit via NautilusTrader.
 
+        RR-W1-001: dry-run uses OpenPosition dict. Live uses metadata + NT Position.
+        """
         iid = self._instrument_ids.get(sym)
         if iid is None:
             return
 
         if self._cfg.dry_run:
+            pos = self._open_positions.get(sym)
+            if pos is None:
+                return
             # Simulate fill for dry-run
             pnl = self._calc_pnl(pos, exit_price)
             self._equity += pnl
@@ -2940,16 +3101,13 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                     **_pg_close_kwargs,
                 )
         else:
-            # Live mode — submit exit order
-            side = OrderSide.SELL if pos.direction == "long" else OrderSide.BUY
+            # RR-W1-001: Live mode — use NT Position + metadata
+            nt_pos, meta = self._get_sym_position_and_metadata(sym)
+            if meta is None:
+                return
+            side = OrderSide.SELL if meta.direction == "long" else OrderSide.BUY
 
             # ── Exit gate (G2 / K-08 NT-core integration) ───────────────
-            # Short-circuit if an exit on this side is already live in the
-            # NT cache (orders_open covers open | inflight | pending_cancel).
-            # Without this, a second signal bar can submit a duplicate reduce
-            # while a prior exit is still in flight — in HEDGING mode that
-            # can double-close. Hoisted above the instrument lookup so a
-            # skipped exit never pays for the cache walk.
             open_exits = [
                 o for o in self.cache.orders_open(
                     strategy_id=self.id, instrument_id=iid,
@@ -2966,7 +3124,7 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
             instrument = self.cache.instrument(iid)
             if instrument is None:
                 return
-            raw_qty = pos.entry_qty if pos.entry_qty > 0 else pos.weight * self._equity / exit_price
+            raw_qty = meta.entry_qty if meta.entry_qty > 0 else meta.weight * self._equity / exit_price
             qty = instrument.make_qty(raw_qty)
 
             order = self.order_factory.market(
@@ -2977,13 +3135,28 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
             )
             coid = str(order.client_order_id)
             self._pending_exits[coid] = sym
-            if pos.nt_position_id:
-                self.submit_order(order, position_id=PositionId(pos.nt_position_id))
+
+            # RR-W1-001: HEDGING position_id from NT Position (canonical)
+            exit_pid = str(nt_pos.id) if nt_pos is not None else ""
+            if not exit_pid:
+                exit_pid = self._resolve_position_id_from_cache(iid, meta.direction)
+                if exit_pid:
+                    log.warning(
+                        f"[NT] EXIT position_id resolved from cache for {sym}: {exit_pid}"
+                    )
+            if exit_pid:
+                self.submit_order(order, position_id=PositionId(exit_pid))
             else:
-                self.submit_order(order)
+                log.error(
+                    f"[NT] EXIT BLOCKED: no position_id for {sym} {meta.direction} "
+                    f"reason={reason} — close manually on exchange"
+                )
+                del self._pending_exits[coid]
+                return
+
             log.info(
                 f"[NT] EXIT SUBMITTED: {sym} {pos.direction} "
-                f"reason={reason} coid={coid}"
+                f"reason={reason} coid={coid} pid={exit_pid}"
             )
 
     # ═══════════════════════════════════════════════════════════════════════
@@ -3125,7 +3298,8 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
             plan_syms.add(entry[0])
         for entry in plan.short_plan:
             plan_syms.add(entry[0])
-        plan_syms.update(self._open_positions.keys())
+        # RR-W1-001: include symbols from cache (live) or dict (dry-run)
+        plan_syms.update(self._current_open_position_symbols())
         # Always subscribe BTC for regime computation
         plan_syms.add("BTC")
 
@@ -3244,6 +3418,38 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
         except Exception:
             return 0.0
 
+    def _resolve_position_id_from_cache(
+        self,
+        instrument_id,
+        direction: str,
+    ) -> str:
+        """Resolve HEDGING position_id from NT cache for an instrument.
+
+        After a container restart, NT reconciliation assigns venue-generated
+        position IDs (e.g. ``BTCUSDT-PERP.BINANCE-LONG``).  This helper
+        queries the cache for open positions matching the instrument and
+        direction, returning the first valid PositionId string.
+
+        Returns empty string if no matching position is found.
+        """
+        if instrument_id is None:
+            return ""
+        suffix = "LONG" if direction == "long" else "SHORT"
+        try:
+            cache_positions = list(
+                self.cache.positions_open(instrument_id=instrument_id)
+            )
+            for cp in cache_positions:
+                pid_obj = cp.id
+                if pid_obj is None:
+                    continue
+                pid_str = getattr(pid_obj, "value", "") or str(pid_obj)
+                if pid_str and pid_str.endswith(suffix):
+                    return pid_str
+        except Exception as exc:
+            log.warning(f"[NT] _resolve_position_id_from_cache failed: {exc}")
+        return ""
+
     def _estimate_recovery_stop(
         self,
         sym: str,
@@ -3301,10 +3507,15 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
         return exit_time + cooldown
 
     def _recover_open_positions_from_cache(self) -> None:
-        """Rebuild `_open_positions` from Nautilus cache on restart."""
+        """Rebuild position metadata from Nautilus cache on restart.
+
+        RR-W1-001: Creates mixin metadata entries (not OpenPosition) for
+        live mode. Uses on_load legacy data for v1→v2 upgrade.
+        """
         if self._cfg.dry_run:
             return
-        if self._open_positions:
+        # Skip if mixin already has metadata (on_load v2 restored it)
+        if self.open_metadata_count > 0:
             return
 
         cache = getattr(self, "cache", None)
@@ -3389,35 +3600,68 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
 
             # Recover HEDGING PositionId from NT cache so exits can
             # route to the correct position after a container restart.
+            # NT reconciliation assigns venue-generated IDs (e.g.
+            # "BTCUSDT-PERP.BINANCE-LONG") which replace the original
+            # custom IDs ("ATV11-BTC-1-LONG"). Both formats are valid
+            # — the Binance adapter only checks the -LONG/-SHORT suffix.
             recovered_pid = ""
             try:
-                recovered_pid = str(cache_pos.id)
-            except Exception:
-                pass
+                pid_obj = cache_pos.id
+                if pid_obj is not None:
+                    recovered_pid = getattr(pid_obj, "value", "") or str(pid_obj)
+            except Exception as exc:
+                log.warning(f"[NT] cache_pos.id extraction failed for {sym}: {exc}")
+            if not recovered_pid:
+                recovered_pid = self._resolve_position_id_from_cache(
+                    getattr(cache_pos, "instrument_id", None), direction,
+                )
+                if recovered_pid:
+                    log.info(f"[NT] Resolved position_id from cache for {sym}: {recovered_pid}")
 
-            pos = OpenPosition(
-                symbol=sym,
-                direction=direction,
-                theta=float(theta or 0.0),
-                alpha=float(alpha or ALPHA_FLOOR),
-                L=int(L or 0),
-                is_sharpe=float(is_sharpe or 0.0),
-                weight=weight,
-                month_key=entry_time.strftime("%Y-%m"),
-                entry_time=entry_time,
-                entry_price=entry_price,
-                stop_level=stop_level,
-                entry_qty=qty,
-                bar_buffer=bar_buffer,
-                bars_held=bars_held,
-                nt_position_id=recovered_pid,
-            )
-            self._open_positions[sym] = pos
+            if self._dry_run:
+                pos = OpenPosition(
+                    symbol=sym,
+                    direction=direction,
+                    theta=float(theta or 0.0),
+                    alpha=float(alpha or ALPHA_FLOOR),
+                    L=int(L or 0),
+                    is_sharpe=float(is_sharpe or 0.0),
+                    weight=weight,
+                    month_key=entry_time.strftime("%Y-%m"),
+                    entry_time=entry_time,
+                    entry_price=entry_price,
+                    stop_level=stop_level,
+                    entry_qty=qty,
+                    bar_buffer=bar_buffer,
+                    bars_held=bars_held,
+                    nt_position_id=recovered_pid,
+                )
+                self._open_positions[sym] = pos
+            else:
+                # RR-W1-001: live recovery uses mixin metadata
+                meta = _S6EntryMetadata(
+                    direction=direction,
+                    theta=float(theta or 0.0),
+                    alpha=float(alpha or ALPHA_FLOOR),
+                    L=int(L or 0),
+                    is_sharpe=float(is_sharpe or 0.0),
+                    weight=weight,
+                    month_key=entry_time.strftime("%Y-%m"),
+                    entry_price=entry_price,
+                    entry_time=entry_time,
+                    stop_level=stop_level,
+                    entry_qty=qty,
+                    equity_at_entry=self._equity,
+                    bar_buffer=bar_buffer,
+                    bars_held=bars_held,
+                )
+                self.attach_metadata(recovered_pid, meta)
             self._entered_this_month.add(sym)
             recovered += 1
 
             if self._nui_client:
-                self._nui_report_open(sym, pos)
+                _report_obj = pos if self._dry_run else meta
+                self._nui_report_open(sym, _report_obj)
 
             log.info(
                 f"[NT] RECOVERED OPEN POSITION: {sym} {direction} "
@@ -3434,8 +3678,12 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 f"from Nautilus cache (pid_sequence={self._pid_sequence})"
             )
 
-    def _calc_pnl(self, pos: OpenPosition, exit_price: float) -> float:
-        """Calculate PnL for a position exit using equity at entry time."""
+    def _calc_pnl(self, pos, exit_price: float) -> float:
+        """Calculate PnL for a position exit using equity at entry time.
+
+        Accepts OpenPosition (dry-run) or _S6EntryMetadata (live).
+        Both expose: equity_at_entry, entry_qty, entry_price, weight, direction.
+        """
         equity_at_entry = pos.equity_at_entry if pos.equity_at_entry > 0 else self._cfg.initial_equity
         if pos.entry_qty > 0:
             qty = pos.entry_qty
@@ -3546,14 +3794,14 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
             self._nui_client.poll(
                 equity=self._equity,
                 open_pnl=open_pnl,
-                open_positions=len(self._open_positions),
+                open_positions=self._get_open_count(),
                 drawdown_pct=dd_pct,
                 extra=f"regime={regime}  dd={dd_pct*100:+.1f}%  uPnL={open_pnl:+.2f}",
             )
         except Exception:
             pass
 
-    def _nui_report_open(self, sym: str, pos: OpenPosition) -> None:
+    def _nui_report_open(self, sym: str, pos) -> None:
         if self._nui_client is None:
             return
         try:
@@ -3565,7 +3813,7 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
         except Exception:
             pass
 
-    def _nui_report_close(self, sym: str, pos: OpenPosition, exit_price: float, pnl: float) -> None:
+    def _nui_report_close(self, sym: str, pos, exit_price: float, pnl: float) -> None:
         if self._nui_client is None:
             return
         try:

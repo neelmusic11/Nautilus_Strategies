@@ -96,6 +96,7 @@ from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.model.objects import Price
 from nautilus_trader.trading.strategy import Strategy
 
+from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.risk_state import load_peak, save_peak
 from strategies.shared.trade_logging import record_open
 
@@ -256,7 +257,7 @@ BLACKLIST = frozenset(UNIVERSE_BLACKLIST)
 
 @dataclass
 class _OpenPosition:
-    """Track a single open long spot position."""
+    """DEPRECATED — kept for dry-run mode only. Live mode uses PositionMetadataMixin."""
     symbol:        str
     entry_price:   float
     entry_ts:      pd.Timestamp
@@ -265,11 +266,23 @@ class _OpenPosition:
     entry_tag:     str = ""
 
 
+@dataclass
+class _S11EntryMetadata:
+    """RR-W1-001: Strategy-specific metadata for open positions.
+
+    NT Position provides: instrument_id, avg_px_open, quantity, ts_opened, side.
+    This dataclass stores only what NT doesn't track natively.
+    """
+    entry_tag:   str = ""       # signal tag (dca_signal, nfi_7, etc.)
+    peak_price:  float = 0.0    # running max for trailing stop
+    size_usdt:   float = 0.0    # notional at entry (qty * price)
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # SECTION D — NautilusTrader Strategy
 # ═══════════════════════════════════════════════════════════════════════════
 
-class Newstrategy4dcaCTL_NTStrategy(Strategy):
+class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
     """
     NautilusTrader execution for ns4dca CTL on Binance Spot.
 
@@ -285,7 +298,78 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
     """
 
     SUBSCRIBE_BATCH_SIZE = 50
-    _STATE_SCHEMA_VERSION: int = 1  # NTI-023
+    _STATE_SCHEMA_VERSION: int = 2  # RR-W1-001: bumped for metadata mixin
+
+    def _metadata_class(self) -> type:
+        return _S11EntryMetadata
+
+    # ── RR-W1-001: Symbol-based position helpers ────────────────────────
+    # S11 logic is symbol-keyed (string). These translate to NT cache queries.
+
+    def _has_open_position(self, sym: str) -> bool:
+        """Check if we have an open position for a symbol.
+
+        Dry-run: checks _open_positions dict.
+        Live: checks NT cache via portfolio.is_flat().
+        """
+        if self._cfg.dry_run:
+            return sym in self._open_positions
+        iid = self._instrument_ids.get(sym)
+        if iid is None:
+            return False
+        return not self.portfolio.is_flat(iid)
+
+    def _get_open_count(self) -> int:
+        """Count open positions.
+
+        Dry-run: len(_open_positions).
+        Live: NT cache positions_open count.
+        """
+        if self._cfg.dry_run:
+            return len(self._open_positions)
+        return self.open_position_count()
+
+    def _get_sym_metadata(self, sym: str) -> _S11EntryMetadata | None:
+        """Get metadata for a symbol's position.
+
+        Dry-run: translates from _open_positions dict.
+        Live: looks up via NT Position → PositionId → metadata.
+        """
+        if self._cfg.dry_run:
+            pos = self._open_positions.get(sym)
+            if pos is None:
+                return None
+            return _S11EntryMetadata(
+                entry_tag=pos.entry_tag,
+                peak_price=pos.peak_price,
+                size_usdt=pos.size_usdt,
+            )
+        iid = self._instrument_ids.get(sym)
+        if iid is None:
+            return None
+        positions = self.cache.positions_open(
+            strategy_id=self.id, instrument_id=iid,
+        )
+        if not positions:
+            return None
+        return self.get_metadata(positions[0].id.value)
+
+    def _get_sym_position_and_metadata(self, sym: str):
+        """Get (NT Position, metadata) for a symbol. Live only.
+
+        Returns (None, None) if not found.
+        """
+        iid = self._instrument_ids.get(sym)
+        if iid is None:
+            return None, None
+        positions = self.cache.positions_open(
+            strategy_id=self.id, instrument_id=iid,
+        )
+        if not positions:
+            return None, None
+        pos = positions[0]
+        meta = self.get_metadata(pos.id.value)
+        return pos, meta
 
     def __init__(self, config: Newstrategy4dcaCTL_NTConfig) -> None:
         super().__init__(config)
@@ -327,8 +411,11 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
         self._btc_ema200_bull:      bool = True   # S13: BTC close > EMA200
         self._btc_ema200_slope_pos: bool = True   # S14: EMA200 slope > 0
 
-        # ── Open positions ──────────────────────────────────────────────
-        self._open_positions: dict[str, _OpenPosition] = {}
+        # ── Open positions (RR-W1-001) ─────────────────────────────────
+        # Live: NT cache is canonical truth. Mixin stores metadata only.
+        # Dry-run: still uses _open_positions dict (no NT cache in dry-run).
+        self._init_metadata_mixin()
+        self._open_positions: dict[str, _OpenPosition] = {}  # dry-run only
 
         # ── Bar subscription tracking ───────────────────────────────────
         self._bar_types:      dict[str, BarType] = {}
@@ -338,9 +425,10 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
         self._equity:      float = config.initial_equity
         self._peak_equity: float = config.initial_equity
 
-        # ── Pending orders ──────────────────────────────────────────────
-        self._pending_entries: dict[str, str] = {}   # client_order_id -> sym
-        self._pending_exits:  dict[str, str] = {}
+        # ── Pending orders (RR-W1-001: mixin manages live pending context,
+        #    _pending_entries/_pending_exits kept for dry-run) ──────────
+        self._pending_entries: dict[str, str] = {}   # client_order_id -> sym (dry-run)
+        self._pending_exits:  dict[str, str] = {}    # client_order_id -> sym (dry-run)
 
         # ── NautilusUI ──────────────────────────────────────────────────
         self._nui_client = None
@@ -532,7 +620,7 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
             try:
                 self._redis_pub.online(
                     equity=self._equity,
-                    open_positions=len(self._open_positions),
+                    open_positions=self._get_open_count(),
                 )
             except Exception:
                 pass
@@ -602,15 +690,15 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
 
         if self._bars_processed == WARMUP_BARS:
             self._nui_log("INFO", f"━━━ WARMUP COMPLETE ━━━ {WARMUP_BARS} bars reached — READY TO TRADE")
-            self._nui_log("INFO", f"  BTC gate: bull={self._btc_ema200_bull} | open={len(self._open_positions)}/{self._cfg.max_open_trades}")
+            self._nui_log("INFO", f"  BTC gate: bull={self._btc_ema200_bull} | open={self._get_open_count()}/{self._cfg.max_open_trades}")
 
         # ── CHECK EXITS for this symbol ────────────────────────────────
-        if sym in self._open_positions:
+        if self._has_open_position(sym):
             self._check_exit(sym, float(bar.close))
 
         # ── CHECK ENTRY for this symbol ────────────────────────────────
-        if sym not in self._open_positions:
-            if len(self._open_positions) < self._cfg.max_open_trades:
+        if not self._has_open_position(sym):
+            if self._get_open_count() < self._cfg.max_open_trades:
                 self._check_entry(sym)
 
     # ═══════════════════════════════════════════════════════════════════
@@ -619,12 +707,21 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
 
     def _check_exit(self, sym: str, current_close: float) -> None:
         """Check all exit conditions for an open position."""
-        pos = self._open_positions[sym]
+        # RR-W1-001: Get entry_price from NT Position (live) or shadow dict (dry-run)
+        if self._cfg.dry_run:
+            pos = self._open_positions[sym]
+            pos.peak_price = max(pos.peak_price, current_close)
+            entry_price = pos.entry_price
+            peak_price = pos.peak_price
+        else:
+            nt_pos, meta = self._get_sym_position_and_metadata(sym)
+            if nt_pos is None or meta is None:
+                return
+            entry_price = nt_pos.avg_px_open
+            meta.peak_price = max(meta.peak_price, current_close)
+            peak_price = meta.peak_price
 
-        # Update running max
-        pos.peak_price = max(pos.peak_price, current_close)
-
-        profit = (current_close - pos.entry_price) / pos.entry_price
+        profit = (current_close - entry_price) / entry_price
         reason = None
 
         # 1. Hard stoploss floor (-12%)
@@ -634,8 +731,8 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
         # 2. Trail exits
         if reason is None:
             trail2, trail1 = sig_exit_trail(
-                open_rate=pos.entry_price,
-                max_rate=pos.peak_price,
+                open_rate=entry_price,
+                max_rate=peak_price,
                 current_profit=profit,
                 trail2_profit_min=PARAMS["trail2_profit_min"],
                 trail2_profit_max=PARAMS["trail2_profit_max"],
@@ -887,21 +984,25 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
                 time_in_force=TimeInForce.IOC,
             )
 
-            self._pending_entries[order.client_order_id.value] = sym
+            # RR-W1-001: Register pending entry context with metadata
+            coid = order.client_order_id.value
+            self._pending_entries[coid] = sym  # backward compat for symbol lookup
+            self.register_pending_entry(coid, _S11EntryMetadata(
+                entry_tag=tag,
+                peak_price=price,
+                size_usdt=float(qty) * price,
+            ))
             self.submit_order(order)
             log.info(f"[ENTRY] {sym} @ ~{price:.6g} tag={tag} qty={qty} (order submitted)")
 
     def _close_position(self, sym: str, price: float, reason: str) -> None:
         """Close an open spot position."""
-        pos = self._open_positions.get(sym)
-        if pos is None:
-            return
-
-        profit_pct = (price / pos.entry_price - 1)
-        pnl = pos.size_usdt * profit_pct - pos.size_usdt * self._cfg.fee * 2
-
         if self._cfg.dry_run:
-            # Dry-run: close internally
+            pos = self._open_positions.get(sym)
+            if pos is None:
+                return
+            profit_pct = (price / pos.entry_price - 1)
+            pnl = pos.size_usdt * profit_pct - pos.size_usdt * self._cfg.fee * 2
             del self._open_positions[sym]
             self._equity += pnl
             _new_peak = max(self._peak_equity, self._equity)
@@ -926,17 +1027,16 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
                     pnl_pct=profit_pct,
                 )
         else:
-            # Live: submit market sell order
-            iid = self._instrument_ids.get(sym)
-            if iid is None:
+            # RR-W1-001: Live — use NT Position + metadata
+            nt_pos, meta = self._get_sym_position_and_metadata(sym)
+            if nt_pos is None:
                 return
 
+            iid = nt_pos.instrument_id
+            entry_price = nt_pos.avg_px_open
+            size_usdt = meta.size_usdt if meta else float(nt_pos.quantity) * entry_price
+
             # ── Exit gate (G2 / K-08 NT-core integration) ───────────────
-            # Short-circuit if a SELL on this instrument is already live in
-            # the NT cache (orders_open covers open | inflight |
-            # pending_cancel). Prevents submitting a duplicate reduce while
-            # a prior exit is still in flight — on spot the venue would
-            # reject the second order, but the pending maps would drift.
             open_exits = [
                 o for o in self.cache.orders_open(
                     strategy_id=self.id, instrument_id=iid,
@@ -954,7 +1054,7 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
             if instrument is None:
                 return
 
-            qty = pos.size_usdt / price
+            qty = size_usdt / price
             qty = instrument.make_qty(qty)
             if qty <= 0:
                 return
@@ -966,7 +1066,9 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
                 time_in_force=TimeInForce.IOC,
             )
 
-            self._pending_exits[order.client_order_id.value] = sym
+            coid = order.client_order_id.value
+            self._pending_exits[coid] = sym  # backward compat
+            self.register_pending_exit(coid, sym)
             self.submit_order(order)
             log.info(f"[EXIT] {sym} @ ~{price:.6g} reason={reason} (order submitted)")
 
@@ -982,13 +1084,34 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
 
             if coid in self._pending_entries:
                 sym = self._pending_entries.pop(coid)
-                self._open_positions[sym] = _OpenPosition(
-                    symbol=sym,
-                    entry_price=fill_price,
-                    entry_ts=pd.Timestamp.utcnow(),
-                    size_usdt=float(event.last_qty) * fill_price,
-                    peak_price=fill_price,
-                )
+                # RR-W1-001: Attach metadata to the position via mixin (live)
+                # or write to shadow dict (dry-run).
+                if self._cfg.dry_run:
+                    self._open_positions[sym] = _OpenPosition(
+                        symbol=sym,
+                        entry_price=fill_price,
+                        entry_ts=pd.Timestamp.utcnow(),
+                        size_usdt=float(event.last_qty) * fill_price,
+                        peak_price=fill_price,
+                    )
+                else:
+                    # Pop metadata from pending context (registered at order submit)
+                    meta = self.pop_pending_entry_context(coid)
+                    if meta is None:
+                        meta = _S11EntryMetadata(
+                            peak_price=fill_price,
+                            size_usdt=float(event.last_qty) * fill_price,
+                        )
+                    else:
+                        # Update with actual fill values
+                        meta.size_usdt = float(event.last_qty) * fill_price
+                        meta.peak_price = fill_price
+                    # Attach to position using NT PositionId
+                    if event.position_id is not None:
+                        self.attach_metadata(event.position_id.value, meta)
+                    else:
+                        log.warning(f"[FILL-ENTRY] {sym}: no position_id on fill event")
+
                 log.info(f"[FILL-ENTRY] {sym} @ {fill_price:.6g}")
                 record_open(
                     self._pg,
@@ -998,48 +1121,73 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
                     entry_time_ns=int(event.ts_event),
                     strategy_version=self._cfg.nui_version,
                     weight=float(event.last_qty) * fill_price,
-                    dry_run=False,
+                    dry_run=self._cfg.dry_run,
                 )
 
             elif coid in self._pending_exits:
                 sym = self._pending_exits.pop(coid)
-                pos = self._open_positions.pop(sym, None)
-                if pos:
-                    pnl_pct = (fill_price / pos.entry_price - 1)
-                    pnl = pos.size_usdt * pnl_pct
+                self.pop_pending_exit_context(coid)  # clean mixin state
+
+                if self._cfg.dry_run:
+                    pos = self._open_positions.pop(sym, None)
+                    if pos:
+                        pnl_pct = (fill_price / pos.entry_price - 1)
+                        pnl = pos.size_usdt * pnl_pct
+                        self._equity += pnl
+                        _new_peak = max(self._peak_equity, self._equity)
+                        if self._cfg.risk_state_persistence_enabled and _new_peak > self._peak_equity:
+                            save_peak(self._cfg.nui_strategy_id, _new_peak)
+                        self._peak_equity = _new_peak
+                        log.info(f"[FILL-EXIT] {sym} @ {fill_price:.6g} pnl=${pnl:.2f}")
+                else:
+                    # RR-W1-001: Detach metadata, compute PnL from NT Position
+                    meta = None
+                    if event.position_id is not None:
+                        meta = self.detach_metadata(event.position_id.value)
+                    entry_price = float(event.order.avg_px) if hasattr(event, 'order') else fill_price
+                    # Use NT Position's avg_px_open for precise PnL
+                    nt_pos = self.cache.position(event.position_id) if event.position_id else None
+                    if nt_pos is not None:
+                        entry_price = nt_pos.avg_px_open
+                    size_usdt = meta.size_usdt if meta else 0.0
+                    if entry_price > 0 and size_usdt > 0:
+                        pnl_pct = (fill_price / entry_price - 1)
+                        pnl = size_usdt * pnl_pct
+                    else:
+                        pnl_pct = 0.0
+                        pnl = 0.0
                     self._equity += pnl
                     _new_peak = max(self._peak_equity, self._equity)
                     if self._cfg.risk_state_persistence_enabled and _new_peak > self._peak_equity:
                         save_peak(self._cfg.nui_strategy_id, _new_peak)
                     self._peak_equity = _new_peak
                     log.info(f"[FILL-EXIT] {sym} @ {fill_price:.6g} pnl=${pnl:.2f}")
-                    if self._pg:
-                        entry_ns = int(pos.entry_ts.timestamp() * 1e9)
-                        self._pg.log_trade_close(
-                            symbol=sym,
-                            entry_time_ns=entry_ns,
-                            exit_price=fill_price,
-                            exit_time_ns=int(event.ts_event),
-                            exit_reason="fill",
-                            pnl_pct=pnl_pct,
-                        )
+
+                if self._pg and not self._cfg.dry_run:
+                    self._pg.log_trade_close(
+                        symbol=sym,
+                        entry_time_ns=int(nt_pos.ts_opened) if nt_pos else int(event.ts_event),
+                        exit_price=fill_price,
+                        exit_time_ns=int(event.ts_event),
+                        exit_reason="fill",
+                        pnl_pct=pnl_pct,
+                    )
 
         elif isinstance(event, (OrderDenied, OrderRejected)):
             coid = event.client_order_id.value
             self._pending_entries.pop(coid, None)
             self._pending_exits.pop(coid, None)
+            self.clear_pending_order(coid)  # RR-W1-001: clean mixin state
             log.warning(f"[ORDER REJECTED] {coid}: {event}")
             from strategies._binance_error_classifier import notify_rejection
             notify_rejection(event, self._redis_pub)
 
         elif isinstance(event, (OrderCanceled, OrderExpired)):
-            # G2 / K-08 NT-core integration — venue-emitted cancels (post-only
-            # rejections, TIF expiries, partial-IOC tail cancels) bypass the
-            # rejected/denied path. Without this branch, canceled orders leak
-            # in the shadow maps until process restart.
+            # G2 / K-08 NT-core integration — venue-emitted cancels
             coid = event.client_order_id.value
             sym = self._pending_entries.pop(coid, None) \
                 or self._pending_exits.pop(coid, None)
+            self.clear_pending_order(coid)  # RR-W1-001: clean mixin state
             if sym is None:
                 order = self.cache.order(event.client_order_id)
                 if order is not None:
@@ -1050,7 +1198,7 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
         elif isinstance(event, TimeEvent) and event.name == "ns4dca_heartbeat":
             heartbeat()                # Docker HEALTHCHECK file
             self._nui_heartbeat()      # NautilusUI dashboard
-            n_open = len(self._open_positions)
+            n_open = self._get_open_count()
             log.info(
                 f"[HEARTBEAT] equity=${self._equity:.2f} open={n_open}/{self._cfg.max_open_trades} "
                 f"bars={self._bars_processed} btc_bull={self._btc_ema200_bull}"
@@ -1120,80 +1268,67 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
         return equity
 
     def on_save(self) -> dict[str, bytes]:
-        """Persist auxiliary live state for restart recovery (NTI-020)."""
-        import json
+        """Persist auxiliary live state for restart recovery.
+
+        RR-W1-001: Uses PositionMetadataMixin for metadata persistence.
+        Schema version 2 stores metadata via mixin + equity snapshot.
+        """
         state: dict[str, bytes] = {
             "state_schema_version": str(self._STATE_SCHEMA_VERSION).encode(),
         }
-        allowed_syms = set(self._bar_types.keys()) if hasattr(self, "_bar_types") else set()
-        positions = {}
-        for sym, pos in self._open_positions.items():
-            if allowed_syms and sym not in allowed_syms:
-                continue
-            positions[sym] = {
-                "entry_price":  float(getattr(pos, "entry_price", 0.0)),
-                "entry_qty":    float(getattr(pos, "entry_qty",   0.0)),
-                "direction":    str(getattr(pos, "direction",    "long")),
-            }
-        if positions:
-            state["open_positions"] = json.dumps(positions).encode()
+        # RR-W1-001: Persist position metadata via mixin
+        state.update(self._save_metadata_state())
         state["equity_snapshot"] = str(self._equity).encode()
         return state
 
     def on_load(self, state: dict[str, bytes]) -> None:
-        """Restore auxiliary live state after restart (NTI-020)."""
+        """Restore auxiliary live state after restart.
+
+        RR-W1-001: Loads metadata via mixin. Schema v1 data is ignored
+        (positions are reconciled from NT cache, not restored from state).
+        """
         if not state:
             return
-        allowed = {"state_schema_version", "open_positions", "equity_snapshot"}
-        unknown = set(state) - allowed
-        if unknown:
-            raise RuntimeError(f"S11 on_load: unknown state keys: {sorted(unknown)}")
         schema_raw = state.get("state_schema_version")
         if schema_raw is None:
-            raise RuntimeError("S11 on_load: missing state_schema_version")
-        if schema_raw.decode() != str(self._STATE_SCHEMA_VERSION):
-            raise RuntimeError(f"S11 on_load: unsupported schema {schema_raw.decode()!r}")
+            log.warning("S11 on_load: missing state_schema_version — skipping")
+            return
+        schema_ver = schema_raw.decode()
+        # Accept both v1 (legacy) and v2 (mixin) schemas
+        if schema_ver not in ("1", "2"):
+            log.warning(f"S11 on_load: unknown schema {schema_ver!r} — skipping")
+            return
         equity_raw = state.get("equity_snapshot")
         if equity_raw:
             try:
                 self._equity = float(equity_raw.decode())
             except Exception:
                 pass
-        # Note: _open_positions is NOT blindly restored from saved state.
-        # NTI-021: reconciliation in on_start() re-derives open positions from NT cache.
-        # The saved positions are used only as a hint for equity restoration.
+        # RR-W1-001: Restore metadata from mixin state
+        if schema_ver == "2":
+            count = self._load_metadata_state(state)
+            log.info(f"[S11] on_load: restored {count} position metadata entries")
+        # Note: positions are NOT blindly restored. Reconciliation in on_start()
+        # re-derives open positions from NT cache. Metadata is a hint only.
 
     def _reconcile_open_positions(self) -> None:
-        """NTI-021/022: Reconcile _open_positions against NT cache on startup/restart."""
+        """Reconcile position metadata against NT cache on startup/restart.
+
+        RR-W1-001: Uses mixin's reconcile_metadata_with_cache() for live mode.
+        """
         if self._cfg.dry_run:
             return
-        strategy_id = getattr(self, "id", None)
-        try:
-            nt_open_syms = {
-                pos.instrument_id.symbol.value.replace("USDT", "")
-                for pos in self.cache.positions_open(strategy_id=strategy_id)
-            }
-        except Exception as exc:
-            log.warning(f"[S11] Reconcile skipped — cache query failed: {exc}")
-            return
-        # Remove local positions not in NT cache (stale after crash close)
-        stale = [sym for sym in list(self._open_positions) if sym not in nt_open_syms]
-        for sym in stale:
-            log.warning(f"[S11] Reconcile: removed stale local position for {sym!r}")
-            self._open_positions.pop(sym, None)
-        # Log NT positions not tracked locally (orphan recovery hint)
-        orphans = nt_open_syms - set(self._open_positions)
-        for sym in orphans:
-            log.warning(f"[S11] Reconcile: NT has position for {sym!r} not in _open_positions — orphan")
-        # Dust cleanup: remove local tracking for positions below min notional.
-        # NT cache may still hold the dust position (venue reconciliation owns that),
-        # but we stop our strategy from managing it.
-        for pos in list(self.cache.positions_open(strategy_id=strategy_id)):
-            sym = pos.instrument_id.symbol.value.replace("USDT", "")
-            notional = float(pos.quantity) * float(pos.avg_px_open)
+        stale, orphans = self.reconcile_metadata_with_cache()
+        if stale or orphans:
+            log.info(f"[S11] Metadata reconcile: {stale} stale removed, {orphans} orphans")
+
+        # Dust cleanup: remove metadata for positions below min notional
+        for pos in list(self.cache.positions_open(strategy_id=self.id)):
+            notional = float(pos.quantity) * pos.avg_px_open
             if notional < MIN_NOTIONAL_USDT:
-                log.warning(f"[S11] Reconcile: dust position {sym} notional=${notional:.2f} < ${MIN_NOTIONAL_USDT} — removing from local tracking")
-                self._open_positions.pop(sym, None)
+                sym = pos.instrument_id.symbol.value.replace("USDT", "")
+                log.warning(f"[S11] Reconcile: dust position {sym} notional=${notional:.2f} < ${MIN_NOTIONAL_USDT}")
+                self.detach_metadata(pos.id.value)
 
     def on_quote_tick(self, tick: QuoteTick) -> None:
         """Cache best-bid/ask midpoint as the latest mark for push-driven uPnL.
@@ -1213,7 +1348,7 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
 
     def on_stop(self) -> None:
         """Graceful shutdown."""
-        log.info(f"[SHUTDOWN] Final equity: ${self._equity:.2f}, open positions: {len(self._open_positions)}")
+        log.info(f"[SHUTDOWN] Final equity: ${self._equity:.2f}, open positions: {self._get_open_count()}")
         if self._pg:
             self._pg.close()
         if self._trades_db:
@@ -1495,7 +1630,7 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
         """Send heartbeat + equity + poll log to NautilusUI via SDK poll()."""
         if self._nui_client:
             try:
-                n_open = len(self._open_positions)
+                n_open = self._get_open_count()
                 self._nui_client.poll(
                     equity=self._equity,
                     open_positions=n_open,

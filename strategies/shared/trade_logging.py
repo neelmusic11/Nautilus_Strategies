@@ -1,5 +1,5 @@
 """
-shared/trade_logging.py — thin wrapper around PgDualWriter.log_trade_open().
+shared/trade_logging.py — thin wrapper around PgTradeWriter.log_trade_open().
 
 The SDK's ``log_trade_open`` raises ``ValueError`` on a missing or
 non-positive ``qty`` (a boundary contract introduced after BUG-CONFIG-VIS-001
@@ -47,7 +47,7 @@ def record_open(
 
     Parameters
     ----------
-    pg : PgDualWriter | None
+    pg : PgTradeWriter | None
         The strategy's PG handle (``self._pg``). ``None`` makes the call
         a silent no-op so callers don't need a ``if self._pg:`` guard.
     qty : float, optional

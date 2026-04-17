@@ -2386,24 +2386,24 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
         self._nui_client = null_client
 
     def _init_pg(self) -> None:
-        """Initialize PostgreSQL dual-write (DBA C4). Graceful fallback."""
+        """Initialize PostgreSQL trade writer (W2-004). Graceful fallback."""
         try:
-            from sdk.pg_dual_write import PgDualWriter
-            self._pg = PgDualWriter(
+            from sdk.pg_trade_writer import PgTradeWriter
+            self._pg = PgTradeWriter(
                 strategy_id=self._cfg.nui_strategy_id,
                 venue=self._cfg.venue.upper(),
             )
             self._pg.connect()
             if self._pg.connected:
-                log.info(f"[S1][PG] Dual-write enabled for {self._cfg.nui_strategy_id}")
+                log.info(f"[S1][PG] Trade writer enabled for {self._cfg.nui_strategy_id}")
             else:
-                log.info("[S1][PG] No PG DSN configured — dual-write disabled")
+                log.info("[S1][PG] No PG DSN configured — trade writer disabled")
                 self._pg = None
         except ImportError:
-            log.info("[S1][PG] pg_dual_write module not available — dual-write disabled")
+            log.info("[S1][PG] pg_trade_writer module not available — trade writer disabled")
             self._pg = None
         except Exception as exc:
-            log.warning(f"[S1][PG] Init failed: {exc} — dual-write disabled")
+            log.warning(f"[S1][PG] Init failed: {exc} — trade writer disabled")
             self._pg = None
 
     def _nui_log(self, level: str, message: str) -> None:

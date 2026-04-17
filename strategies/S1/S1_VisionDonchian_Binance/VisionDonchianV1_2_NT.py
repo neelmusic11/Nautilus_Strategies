@@ -2197,9 +2197,10 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
         self._nui_client = null_client
 
     def _init_pg(self) -> None:
+        """Initialize PostgreSQL trade writer (W2-004). Graceful fallback."""
         try:
-            from sdk.pg_dual_write import PgDualWriter
-            self._pg = PgDualWriter(
+            from sdk.pg_trade_writer import PgTradeWriter
+            self._pg = PgTradeWriter(
                 strategy_id=self._cfg.nui_strategy_id,
                 venue=self._cfg.venue.upper(),
             )

@@ -3803,24 +3803,24 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
                 pass
 
     def _init_pg(self) -> None:
-        """Initialize PostgreSQL dual-write (DBA C4). Graceful fallback."""
+        """Initialize PostgreSQL trade writer (W2-004). Graceful fallback."""
         try:
-            from sdk.pg_dual_write import PgDualWriter
-            self._pg = PgDualWriter(
+            from sdk.pg_trade_writer import PgTradeWriter
+            self._pg = PgTradeWriter(
                 strategy_id=self._cfg.nui_strategy_id,
                 venue=self._cfg.venue.upper(),
             )
             self._pg.connect()
             if self._pg.connected:
-                log.info(f"[NT][PG] Dual-write enabled for {self._cfg.nui_strategy_id}")
+                log.info(f"[NT][PG] Trade writer enabled for {self._cfg.nui_strategy_id}")
             else:
-                log.info("[NT][PG] No PG DSN configured — dual-write disabled")
+                log.info("[NT][PG] No PG DSN configured — trade writer disabled")
                 self._pg = None
         except ImportError:
-            log.info("[NT][PG] pg_dual_write module not available — dual-write disabled")
+            log.info("[NT][PG] pg_trade_writer module not available — trade writer disabled")
             self._pg = None
         except Exception as exc:
-            log.warning(f"[NT][PG] Init failed: {exc} — dual-write disabled")
+            log.warning(f"[NT][PG] Init failed: {exc} — trade writer disabled")
             self._pg = None
 
     def _nui_heartbeat(self) -> None:

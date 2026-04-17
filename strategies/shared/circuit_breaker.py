@@ -38,6 +38,8 @@ NT core refs:
 from __future__ import annotations
 
 import logging
+import sqlite3
+import time
 from typing import Any
 
 log = logging.getLogger(__name__)
@@ -123,6 +125,7 @@ def halt_trading(reason: str = "") -> bool:
             "[circuit_breaker] TRADING HALTED — %s",
             reason or "no reason given",
         )
+        publish_risk_state()
         return True
     except Exception as exc:
         log.error("[circuit_breaker] failed to halt: %s", exc)
@@ -151,6 +154,7 @@ def resume_trading(reason: str = "") -> bool:
             return False
         engine.set_trading_state(TradingState.ACTIVE)
         log.info("[circuit_breaker] TRADING RESUMED — %s", reason or "manual")
+        publish_risk_state()
         return True
     except Exception as exc:
         log.error("[circuit_breaker] failed to resume: %s", exc)
@@ -187,6 +191,54 @@ def check_drawdown_and_halt(
             f"(equity={equity:.2f}, peak={peak_equity:.2f})"
         )
     return False
+
+
+# ── NUI metadata publishing (RR-W2-003) ─────────────────────────────────────
+
+_nui_db_path: str = ""
+_nui_strategy_id: str = ""
+
+
+def bind_nui_metadata(db_path: str, strategy_id: str) -> None:
+    """Bind NUI DB coordinates for risk state publishing. Call from run.py."""
+    global _nui_db_path, _nui_strategy_id
+    _nui_db_path = db_path
+    _nui_strategy_id = strategy_id
+    log.info("[circuit_breaker] NUI metadata bound — risk state will publish to dashboard")
+
+
+def get_trading_state_str() -> str:
+    """Return the current RiskEngine trading state as a string."""
+    engine = _get_engine()
+    if engine is None:
+        return "UNBOUND"
+    try:
+        return str(engine.trading_state).split(".")[-1]  # e.g. "ACTIVE"
+    except Exception:
+        return "UNKNOWN"
+
+
+def publish_risk_state() -> None:
+    """Publish current risk state to NUI metadata (called after state changes)."""
+    if not _nui_db_path or not _nui_strategy_id:
+        return
+    try:
+        state = get_trading_state_str()
+        conn = sqlite3.connect(_nui_db_path, timeout=30)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            now = time.time()
+            conn.execute("""
+                INSERT INTO metadata (strategy_id, key, value, updated_at)
+                VALUES (?,?,?,?)
+                ON CONFLICT(strategy_id, key) DO UPDATE SET
+                    value=excluded.value, updated_at=excluded.updated_at
+            """, (_nui_strategy_id, "risk_trading_state", state, now))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as exc:
+        log.warning("[circuit_breaker] NUI risk state publish failed: %s", exc)
 
 
 # ── Test support ─────────────────────────────────────────────────────────────

@@ -1197,10 +1197,12 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
 
         elif isinstance(event, TimeEvent) and event.name == "ns4dca_heartbeat":
             heartbeat()                # Docker HEALTHCHECK file
+            # RR-W1-003: refresh equity from NT cache before reporting
+            equity = self._current_equity()
             self._nui_heartbeat()      # NautilusUI dashboard
             n_open = self._get_open_count()
             log.info(
-                f"[HEARTBEAT] equity=${self._equity:.2f} open={n_open}/{self._cfg.max_open_trades} "
+                f"[HEARTBEAT] equity=${equity:.2f} open={n_open}/{self._cfg.max_open_trades} "
                 f"bars={self._bars_processed} btc_bull={self._btc_ema200_bull}"
             )
             # Scheduled GC: collect generation-2 garbage between candle closes
@@ -1631,6 +1633,7 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
         if self._nui_client:
             try:
                 n_open = self._get_open_count()
+                # RR-W1-003: use fresh equity (already refreshed by caller)
                 self._nui_client.poll(
                     equity=self._equity,
                     open_positions=n_open,

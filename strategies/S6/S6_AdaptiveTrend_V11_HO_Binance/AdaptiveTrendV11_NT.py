@@ -2417,6 +2417,54 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
                 continue
         return total
 
+    def _current_equity(self) -> float:
+        """Return strategy equity — NT cache in live mode, self._equity in dry_run.
+
+        RR-W1-003: Recomputes from initial_equity + realized PnL + unrealized PnL
+        using NT cache positions and push-driven mark prices. Updates self._equity
+        as side-effect so heartbeat/peak tracking stay fresh.
+        """
+        if self._cfg.dry_run:
+            return self._equity
+
+        strategy_id = getattr(self, "id", None)
+        equity = self._cfg.initial_equity
+
+        try:
+            for position in self.cache.positions(strategy_id=strategy_id):
+                rpnl = getattr(position, "realized_pnl", None)
+                if rpnl is not None:
+                    equity += float(rpnl.as_double())
+
+            for position in self.cache.positions_open(strategy_id=strategy_id):
+                # UPL-1: prefer pushed mark price over last bar close
+                mark_price = self._latest_mark.get(position.instrument_id)
+                if mark_price is not None:
+                    try:
+                        equity += float(position.unrealized_pnl(mark_price).as_double())
+                    except Exception:
+                        pass
+                    continue
+                # Fallback: last close from bar buffer
+                sym = self._sym_from_instrument_id(position.instrument_id)
+                last_close = None
+                if sym is not None and self._bar_buffers.get(sym):
+                    last_bar = self._bar_buffers[sym][-1]
+                    last_close = float(last_bar.get("close", 0.0))
+                if last_close and last_close > 0:
+                    try:
+                        instrument = self.cache.instrument(position.instrument_id)
+                        equity += float(
+                            position.unrealized_pnl(instrument.make_price(last_close)).as_double()
+                        )
+                    except Exception:
+                        pass
+        except Exception:
+            return self._equity
+
+        self._equity = equity
+        return equity
+
     # ── B2 dynamic leverage helpers ────────────────────────────────────────
 
     def _leverage_for_regime(self) -> int:
@@ -3779,9 +3827,11 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
         """Send heartbeat + equity + poll log to NautilusUI via SDK poll()."""
         if self._nui_client is None:
             return
+        # RR-W1-003: refresh equity from NT cache before reporting
+        equity = self._current_equity()
         dd_pct = 0.0
         if self._peak_equity > 0:
-            dd_pct = (self._equity - self._peak_equity) / self._peak_equity
+            dd_pct = (equity - self._peak_equity) / self._peak_equity
         regime = self._current_plan.regime_state if self._current_plan else "?"
         # UPL-1: live uPnL sourced from push-driven mark-price cache.
         # Replaces the hardcoded 0.0 that made the dashboard UPNL panel
@@ -3792,7 +3842,7 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
             open_pnl = 0.0
         try:
             self._nui_client.poll(
-                equity=self._equity,
+                equity=equity,
                 open_pnl=open_pnl,
                 open_positions=self._get_open_count(),
                 drawdown_pct=dd_pct,

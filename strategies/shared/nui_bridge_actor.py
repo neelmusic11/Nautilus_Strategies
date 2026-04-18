@@ -46,6 +46,7 @@ from nautilus_trader.model.events.order import (
     OrderUpdated,
 )
 from nautilus_trader.model.events.position import (
+    PositionAdjusted,
     PositionChanged,
     PositionClosed,
     PositionOpened,
@@ -273,10 +274,28 @@ class NUIBridgeActor(Actor):
     # ── Order Events ────────────────────────────────────────────────────
 
     def _on_order_event(self, event) -> None:
-        """Handle any OrderEvent — persist to order_events table + NOTIFY."""
+        """Handle any OrderEvent — persist to order_events table + NOTIFY.
+
+        AL-P1-SAFE-007: Skip external orders (manual trades on shared account).
+        AL-P1-OEVT-001: Enrich with cum_qty/avg_px from Order cache.
+        """
+        # AL-P1-SAFE-007: filter external orders from reconciliation
+        if hasattr(event, "strategy_id") and event.strategy_id.is_external():
+            self.log.info(
+                f"[NUIBridge] External order detected: "
+                f"coid={event.client_order_id}, voi={getattr(event, 'venue_order_id', '')}"
+            )
+            self._pg_notify("EXTERNAL_ORDER", {
+                "event_type": _ORDER_EVENT_TYPE_MAP.get(type(event), type(event).__name__),
+                "client_order_id": str(event.client_order_id),
+                "venue_order_id": str(event.venue_order_id) if event.venue_order_id else None,
+                "instrument_id": str(event.instrument_id),
+            })
+            return  # do not persist to strategy order_events
+
         event_type = _ORDER_EVENT_TYPE_MAP.get(type(event), type(event).__name__)
 
-        # Extract common fields
+        # Extract common fields (all optional columns default to None)
         row = {
             "event_type": event_type,
             "trader_id": str(event.trader_id) if hasattr(event, "trader_id") else "",
@@ -290,6 +309,14 @@ class NUIBridgeActor(Actor):
             "quantity": float(event.quantity) if hasattr(event, "quantity") and event.quantity else None,
             "price": float(event.price) if hasattr(event, "price") and event.price else None,
             "trigger_price": float(event.trigger_price) if hasattr(event, "trigger_price") and event.trigger_price else None,
+            "reason": None,
+            "last_qty": None,
+            "last_px": None,
+            "cum_qty": None,
+            "avg_px": None,
+            "commission": None,
+            "liquidity_side": None,
+            "reconciliation": False,
             "ts_event": event.ts_event,
             "ts_init": event.ts_init,
         }
@@ -302,28 +329,63 @@ class NUIBridgeActor(Actor):
             row["liquidity_side"] = str(event.liquidity_side) if event.liquidity_side else None
             row["reconciliation"] = getattr(event, "reconciliation", False)
 
+        # AL-P1-OEVT-001: enrich with cumulative fill data from Order cache
+        order = self.cache.order(event.client_order_id)
+        if order is not None:
+            row["cum_qty"] = float(order.filled_qty) if order.filled_qty else None
+            row["avg_px"] = order.avg_px if order.avg_px > 0 else None
+
         # Rejection reason
         if hasattr(event, "reason") and event.reason:
             row["reason"] = str(event.reason)
 
         self._insert_order_event(row)
-        self._pg_notify("ORDER_EVENT", {
+
+        # AL-P1-RECON-001: separate NOTIFY for reconciliation events
+        is_recon = getattr(event, "reconciliation", False)
+        notify_type = "RECON_ORDER_EVENT" if is_recon else "ORDER_EVENT"
+        self._pg_notify(notify_type, {
             "event_type": event_type,
             "strategy_id": row["strategy_id"],
             "instrument_id": row["instrument_id"],
             "client_order_id": row["client_order_id"],
+            "reconciliation": is_recon,
         })
 
     # ── Position Events ─────────────────────────────────────────────────
 
     def _on_position_event(self, event) -> None:
-        """Handle PositionOpened/Changed/Closed — NOTIFY only.
+        """Handle PositionOpened/Changed/Closed/Adjusted events.
 
-        PG live_trades writes are still handled by the strategy's
-        PgTradeWriter during the transition period. The Actor adds
-        real-time NOTIFY delivery so the NUI Manager can push SSE
-        immediately instead of polling every 2 seconds.
+        AL-P1-POS-002: PositionChanged updates live_trades (qty, avg_px).
+        AL-P1-POS-003: Uses position_id as key (works for HEDGING + NETTING).
+        AL-P1-POSADJ-001: PositionAdjusted(FUNDING) → funding_adjustments table.
+
+        Note: PositionAdjusted inherits Event not PositionEvent, but NT core
+        publishes it on the same events.position.{strategy_id} topic (verified
+        in execution/engine.pyx:869), so our wildcard subscription catches it.
         """
+        # AL-P1-POSADJ-001: PositionAdjusted (funding/commission) — separate path
+        if isinstance(event, PositionAdjusted):
+            adj_type = int(event.adjustment_type)  # 1=COMMISSION, 2=FUNDING
+            pnl_change = float(event.pnl_change.as_double()) if event.pnl_change else 0.0
+            self._insert_funding_adjustment({
+                "position_id": str(event.position_id),
+                "strategy_id": str(event.strategy_id),
+                "instrument_id": str(event.instrument_id),
+                "adjustment_type": adj_type,
+                "pnl_change": pnl_change,
+                "ts_event": event.ts_event,
+                "ts_init": event.ts_init,
+            })
+            self._pg_notify("POSITION_ADJUSTED", {
+                "strategy_id": str(event.strategy_id),
+                "position_id": str(event.position_id),
+                "adjustment_type": "FUNDING" if adj_type == 2 else "COMMISSION",
+                "pnl_change": str(pnl_change),
+            })
+            return
+
         if isinstance(event, PositionOpened):
             self._pg_notify("TRADE_ENTRY", {
                 "strategy_id": str(event.strategy_id),
@@ -335,12 +397,17 @@ class NUIBridgeActor(Actor):
             self._subscribe_instrument_data(event.instrument_id)
 
         elif isinstance(event, PositionChanged):
+            # AL-P1-POS-002: update live_trades with current qty + avg price
+            # AL-P1-POS-003: route by nt_position_id (works for both HEDGING + NETTING)
+            self._update_live_trade_position(event)
             self._pg_notify("POSITION_CHANGED", {
                 "strategy_id": str(event.strategy_id),
                 "instrument_id": str(event.instrument_id),
                 "position_id": str(event.position_id),
                 "quantity": str(event.quantity),
+                "avg_px_open": str(event.avg_px_open),
                 "unrealized_pnl": str(event.unrealized_pnl) if event.unrealized_pnl else None,
+                "realized_pnl": str(event.realized_pnl) if event.realized_pnl else None,
             })
         elif isinstance(event, PositionClosed):
             self._pg_notify("TRADE_EXIT", {
@@ -385,12 +452,39 @@ class NUIBridgeActor(Actor):
     # ── Mark Price / Funding Rate (data subscriptions) ──────────────────
 
     def on_mark_price(self, mark_price) -> None:
-        """Handle mark price updates for uPnL calculation."""
-        self._pg_notify("MARK_PRICE", {
-            "instrument_id": str(mark_price.instrument_id),
-            "value": str(mark_price.value),
-            "ts_event": mark_price.ts_event,
-        })
+        """Handle mark price updates — compute uPnL for all open positions.
+
+        AL-P1-UPNL-001: Real-time uPnL via mark price tick (replaces polling).
+        For each open position on this instrument, compute unrealized_pnl(mark_price)
+        and push an SSE-ready NOTIFY with per-position uPnL data.
+        """
+        iid = mark_price.instrument_id
+        positions = self.cache.positions_open(instrument_id=iid)
+        if not positions:
+            return  # no open positions — skip NOTIFY entirely
+
+        upnl_data = []
+        for pos in positions:
+            try:
+                upnl = pos.unrealized_pnl(mark_price.value)
+                upnl_data.append({
+                    "strategy_id": str(pos.strategy_id),
+                    "position_id": str(pos.id),
+                    "instrument_id": str(iid),
+                    "upnl": str(upnl),
+                    "side": str(pos.side),
+                    "quantity": str(pos.quantity),
+                })
+            except Exception:
+                pass
+
+        if upnl_data:
+            self._pg_notify("UPNL_TICK", {
+                "instrument_id": str(iid),
+                "mark_price": str(mark_price.value),
+                "positions": upnl_data,
+                "ts_event": mark_price.ts_event,
+            })
 
     def on_funding_rate(self, funding_rate) -> None:
         """Handle funding rate updates."""
@@ -484,7 +578,7 @@ class NUIBridgeActor(Actor):
             self._pg_available = False
 
     def _insert_order_event(self, row: dict[str, Any]) -> None:
-        """INSERT a row into order_events table."""
+        """INSERT a row into order_events table (AL-P1-OEVT-001)."""
         if not self._pg_available:
             return
         try:
@@ -495,19 +589,71 @@ class NUIBridgeActor(Actor):
                         (event_type, trader_id, strategy_id, instrument_id,
                          client_order_id, venue_order_id, account_id,
                          side, order_type, quantity, price, trigger_price,
-                         reason, last_qty, last_px, commission, liquidity_side,
+                         reason, last_qty, last_px, cum_qty, avg_px,
+                         commission, liquidity_side,
                          reconciliation, ts_event, ts_init)
                     VALUES
                         (%(event_type)s, %(trader_id)s, %(strategy_id)s, %(instrument_id)s,
                          %(client_order_id)s, %(venue_order_id)s, %(account_id)s,
                          %(side)s, %(order_type)s, %(quantity)s, %(price)s, %(trigger_price)s,
-                         %(reason)s, %(last_qty)s, %(last_px)s, %(commission)s, %(liquidity_side)s,
+                         %(reason)s, %(last_qty)s, %(last_px)s, %(cum_qty)s, %(avg_px)s,
+                         %(commission)s, %(liquidity_side)s,
                          %(reconciliation)s, %(ts_event)s, %(ts_init)s)
                     """,
                     row,
                 )
         except Exception as exc:
             self.log.warning(f"[NUIBridge] insert order_event failed: {exc}")
+            self._reconnect_pg()
+
+    def _insert_funding_adjustment(self, row: dict[str, Any]) -> None:
+        """INSERT a funding/commission adjustment (AL-P1-POSADJ-001)."""
+        if not self._pg_available:
+            return
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO funding_adjustments
+                        (position_id, strategy_id, instrument_id,
+                         adjustment_type, pnl_change, ts_event, ts_init)
+                    VALUES
+                        (%(position_id)s, %(strategy_id)s, %(instrument_id)s,
+                         %(adjustment_type)s, %(pnl_change)s, %(ts_event)s, %(ts_init)s)
+                    """,
+                    row,
+                )
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] insert funding_adjustment failed: {exc}")
+            self._reconnect_pg()
+
+    def _update_live_trade_position(self, event) -> None:
+        """UPDATE live_trades on PositionChanged (AL-P1-POS-002 + POS-003).
+
+        Uses nt_position_id as the routing key — correct for both
+        HEDGING (multiple positions per instrument) and NETTING
+        (single position, but position_id is still unique).
+        """
+        if not self._pg_available:
+            return
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE live_trades
+                    SET qty = %(qty)s,
+                        entry_price = %(avg_px_open)s
+                    WHERE nt_position_id = %(nt_position_id)s
+                      AND status = 'open'
+                    """,
+                    {
+                        "nt_position_id": str(event.position_id),
+                        "qty": float(event.quantity),
+                        "avg_px_open": event.avg_px_open,
+                    },
+                )
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] update live_trade failed: {exc}")
             self._reconnect_pg()
 
     def _pg_notify(self, event_type: str, payload: dict) -> None:

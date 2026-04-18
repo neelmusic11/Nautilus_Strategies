@@ -86,6 +86,9 @@ _ALLOWED_EXEC_ENGINE_KEYS = frozenset({
     "position_check_interval_secs",
     "position_check_lookback_mins",
     "purge_closed_orders_interval_mins",  # RR-W0-007: NT live/config.py:222 PositiveInt|None
+    "snapshot_orders",                     # AL-P1-CFG-004: order state snapshots for audit trail
+    "snapshot_positions",                  # AL-P1-CFG-004: position state snapshots
+    "snapshot_positions_interval_secs",    # AL-P1-CFG-004: position snapshot interval
 })
 _ALLOWED_RISK_ENGINE_KEYS = frozenset({
     "bypass",

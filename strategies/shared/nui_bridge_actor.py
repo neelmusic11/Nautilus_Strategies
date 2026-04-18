@@ -116,6 +116,7 @@ class NUIBridgeConfig(ActorConfig, frozen=True):
     notify_channel: str = "nautilus_events"
     order_event_batch_ms: int = 0
     quote_throttle_ms: int = 500         # AL-P2-DATA-001: max 1 quote NOTIFY per instrument per interval
+    trade_throttle_ms: int = 1000        # AL-P2-DATA-002: max 1 LTP NOTIFY per instrument per interval
     stats_calc_interval_min: int = 15    # AL-P2-STAT-001: recalculate portfolio stats every N minutes
 
 
@@ -146,6 +147,9 @@ class NUIBridgeActor(Actor):
         # AL-P2-DATA-001/007: quote tick throttle tracking (instrument_id → last_notify_ns)
         self._quote_last_notify_ns: dict = {}
         self._quote_throttle_ns: int = config.quote_throttle_ms * 1_000_000
+        # AL-P2-DATA-002: trade tick (LTP) throttle tracking
+        self._trade_last_notify_ns: dict = {}
+        self._trade_throttle_ns: int = config.trade_throttle_ms * 1_000_000
         # AL-P2-DATA-004: instruments with status subscriptions
         self._status_subscribed: set = set()
         # AL-P2-STAT-001: PortfolioAnalyzer instance (created on start)
@@ -639,6 +643,31 @@ class NUIBridgeActor(Actor):
             "ts_event": now_ns,
         })
 
+    # ── TradeTick / LTP (AL-P2-DATA-002) ────────────────────────────────
+
+    def on_trade_tick(self, tick) -> None:
+        """Handle trade ticks — forward LTP (Last Traded Price) to NUI.
+
+        AL-P2-DATA-002: TradeTick display in NUI (price, size, aggressor side).
+        Throttled to max 1 NOTIFY per instrument per trade_throttle_ms.
+        """
+        iid_str = str(tick.instrument_id)
+        now_ns = tick.ts_event
+
+        # Throttle: skip if within throttle window
+        last_ns = self._trade_last_notify_ns.get(iid_str, 0)
+        if now_ns - last_ns < self._trade_throttle_ns:
+            return
+        self._trade_last_notify_ns[iid_str] = now_ns
+
+        self._pg_notify("TRADE_TICK", {
+            "instrument_id": iid_str,
+            "price": str(float(tick.price)),
+            "size": str(float(tick.size)),
+            "aggressor_side": str(tick.aggressor_side).split(".")[-1],
+            "ts_event": now_ns,
+        })
+
     # ── Instrument Status (AL-P2-DATA-004) ────────────────────────────
 
     def on_instrument_status(self, data) -> None:
@@ -826,6 +855,11 @@ class NUIBridgeActor(Actor):
             self.subscribe_quote_ticks(iid)
         except Exception as exc:
             self.log.debug(f"[NUIBridge] quote tick subscribe skipped for {iid}: {exc}")
+        # AL-P2-DATA-002: subscribe to trade ticks for LTP display
+        try:
+            self.subscribe_trade_ticks(iid)
+        except Exception as exc:
+            self.log.debug(f"[NUIBridge] trade tick subscribe skipped for {iid}: {exc}")
         # AL-P2-DATA-004: subscribe to instrument status for HALT/SUSPEND alerts
         if iid not in self._status_subscribed:
             try:
@@ -860,6 +894,12 @@ class NUIBridgeActor(Actor):
         except Exception:
             pass
         self._quote_last_notify_ns.pop(str(iid), None)
+        # AL-P2-DATA-002: unsubscribe trade ticks
+        try:
+            self.unsubscribe_trade_ticks(iid)
+        except Exception:
+            pass
+        self._trade_last_notify_ns.pop(str(iid), None)
         # AL-P2-DATA-004: unsubscribe instrument status
         if iid in self._status_subscribed:
             try:

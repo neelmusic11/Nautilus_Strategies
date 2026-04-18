@@ -433,6 +433,11 @@ def _build_strategy_config_dict(
         strategy_config_dict["manage_contingent_orders"] = True
     if "managed_gtd" in nt_contract["capabilities"]:
         strategy_config_dict["manage_gtd_expiry"] = True
+    # AL-P1-CFG-001: native_stop → manage_stop=True
+    # NT auto-calls market_exit() on strategy.stop(), ensuring positions are
+    # flattened before shutdown. market_exit_reduce_only defaults to True.
+    if "native_stop" in nt_contract["capabilities"]:
+        strategy_config_dict["manage_stop"] = True
     if "external_order_claims" in nt_contract["capabilities"]:
         claims = _build_external_order_claims(cfg)
         if claims:

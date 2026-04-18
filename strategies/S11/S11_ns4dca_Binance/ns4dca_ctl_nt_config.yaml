@@ -14,6 +14,7 @@ account:       spot
 nt:
   oms_type: NETTING
   capabilities:
+    - native_stop             # AL-P1-CFG-001: manage_stop=True for graceful shutdown position flattening
     - external_order_claims   # NT-native strategy_id attribution for venue-reconciled positions
   exec_engine:
     reconciliation: true

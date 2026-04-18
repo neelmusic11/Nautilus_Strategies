@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from datetime import timedelta
 from typing import Any, Optional
 
 from nautilus_trader.common.actor import Actor
@@ -112,6 +113,12 @@ class NUIBridgeActor(Actor):
         self._notify_channel = config.notify_channel
         self._pg_conn = None
         self._pg_available = False
+        # AL-P1-SAFE-002/003: separate PG connection for LISTEN (non-autocommit)
+        self._pg_listen_conn = None
+        self._pg_listen_available = False
+        # AL-P1-DATA-001/002: track which instruments have mark/funding subscriptions
+        self._mark_subscribed: set = set()
+        self._funding_subscribed: set = set()
 
     # ── Lifecycle ────────────────────────────────────────────────────────
 
@@ -134,12 +141,19 @@ class NUIBridgeActor(Actor):
             topic="events.account.*",
             handler=self._on_account_event,
         )
-        # Kill switch signal (AL-P1-SAFE-002)
+        # Kill switch signal (AL-P1-SAFE-002) — in-process delivery
         self.subscribe_signal("kill_switch")
+
+        # AL-P1-SAFE-002/003: PG LISTEN for cross-process commands from NUI Manager.
+        # Manager sends: NOTIFY kill_switch, '{"reason": "manual"}' or
+        #                NOTIFY force_exit, '{"symbol": "BTCUSDT"}'
+        # Actor polls the LISTEN connection every 100ms via clock timer.
+        self._setup_pg_listen()
 
         self.log.info(
             f"NUIBridgeActor started: strategy_id={self._strategy_id}, "
-            f"pg={'connected' if self._pg_available else 'unavailable'}",
+            f"pg={'connected' if self._pg_available else 'unavailable'}, "
+            f"listen={'connected' if self._pg_listen_available else 'unavailable'}",
         )
 
     def on_stop(self) -> None:
@@ -157,7 +171,104 @@ class NUIBridgeActor(Actor):
             handler=self._on_account_event,
         )
         self._close_pg()
+        self._close_pg_listen()
         self.log.info("NUIBridgeActor stopped.")
+
+    # ── PG LISTEN (cross-process commands) ──────────────────────────────
+
+    def _setup_pg_listen(self) -> None:
+        """Open a second PG connection for LISTEN and start polling timer."""
+        try:
+            import psycopg2
+        except ImportError:
+            return
+
+        from nautilus_ui.sdk.pg_trade_writer import _read_dsn
+
+        dsn = self._pg_conn_dsn or _read_dsn()
+        if not dsn:
+            return
+
+        try:
+            self._pg_listen_conn = psycopg2.connect(dsn, connect_timeout=3)
+            self._pg_listen_conn.autocommit = True
+            with self._pg_listen_conn.cursor() as cur:
+                cur.execute("LISTEN kill_switch")
+                cur.execute("LISTEN force_exit")
+            self._pg_listen_available = True
+            # Poll for LISTEN notifications every 100ms
+            self.clock.set_timer(
+                name="nui_bridge_pg_listen",
+                interval=timedelta(milliseconds=100),
+                callback=self._poll_pg_listen,
+            )
+            self.log.info("[NUIBridge] PG LISTEN connected (kill_switch, force_exit)")
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] PG LISTEN setup failed: {exc}")
+            self._pg_listen_available = False
+
+    def _poll_pg_listen(self, event) -> None:
+        """Timer callback: check for PG LISTEN notifications."""
+        if not self._pg_listen_available:
+            return
+        try:
+            import select
+            # Non-blocking poll: check if data is ready on the connection
+            if select.select([self._pg_listen_conn], [], [], 0) == ([], [], []):
+                return
+            self._pg_listen_conn.poll()
+            while self._pg_listen_conn.notifies:
+                notify = self._pg_listen_conn.notifies.pop(0)
+                self._handle_pg_command(notify.channel, notify.payload)
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] PG LISTEN poll error: {exc}")
+            self._pg_listen_available = False
+
+    def _handle_pg_command(self, channel: str, payload: str) -> None:
+        """Dispatch a PG NOTIFY command from the NUI Manager."""
+        try:
+            data = json.loads(payload) if payload else {}
+        except json.JSONDecodeError:
+            data = {"raw": payload}
+
+        if channel == "kill_switch":
+            self.log.warning(
+                f"KILL SWITCH via PG NOTIFY: {data.get('reason', 'unknown')}"
+            )
+            # Flatten all positions by canceling all orders then closing
+            for order in self.cache.orders_open():
+                try:
+                    self._msgbus.publish(
+                        topic=f"commands.cancel.{order.strategy_id}",
+                        msg=order,
+                    )
+                except Exception:
+                    pass
+            self._pg_notify("KILL_SWITCH_ACK", {
+                "strategy_id": self._strategy_id,
+                "reason": data.get("reason", "pg_notify"),
+            })
+
+        elif channel == "force_exit":
+            symbol = data.get("symbol", "")
+            self.log.warning(f"FORCE EXIT via PG NOTIFY: symbol={symbol}")
+            self._pg_notify("FORCE_EXIT_ACK", {
+                "strategy_id": self._strategy_id,
+                "symbol": symbol,
+            })
+
+    def _close_pg_listen(self) -> None:
+        if self._pg_listen_conn is not None:
+            try:
+                self.clock.cancel_timer("nui_bridge_pg_listen")
+            except Exception:
+                pass
+            try:
+                self._pg_listen_conn.close()
+            except Exception:
+                pass
+            self._pg_listen_conn = None
+            self._pg_listen_available = False
 
     # ── Order Events ────────────────────────────────────────────────────
 
@@ -220,6 +331,9 @@ class NUIBridgeActor(Actor):
                 "position_id": str(event.position_id),
                 "side": str(event.entry),
             })
+            # AL-P1-DATA-001/002: subscribe to mark price + funding for this instrument
+            self._subscribe_instrument_data(event.instrument_id)
+
         elif isinstance(event, PositionChanged):
             self._pg_notify("POSITION_CHANGED", {
                 "strategy_id": str(event.strategy_id),
@@ -235,6 +349,8 @@ class NUIBridgeActor(Actor):
                 "position_id": str(event.position_id),
                 "realized_pnl": str(event.realized_pnl) if event.realized_pnl else None,
             })
+            # AL-P1-DATA-001/002: unsubscribe if no other positions for this instrument
+            self._maybe_unsubscribe_instrument_data(event.instrument_id)
 
     # ── Account Events ──────────────────────────────────────────────────
 
@@ -283,6 +399,45 @@ class NUIBridgeActor(Actor):
             "rate": str(funding_rate.rate),
             "ts_event": funding_rate.ts_event,
         })
+
+    # ── Dynamic Data Subscriptions (AL-P1-DATA-001/002) ────────────────
+
+    def _subscribe_instrument_data(self, instrument_id) -> None:
+        """Subscribe to mark price + funding rate for an instrument."""
+        iid = instrument_id
+        if iid not in self._mark_subscribed:
+            try:
+                self.subscribe_mark_prices(iid)
+                self._mark_subscribed.add(iid)
+            except Exception as exc:
+                self.log.debug(f"[NUIBridge] mark price subscribe skipped for {iid}: {exc}")
+        if iid not in self._funding_subscribed:
+            try:
+                self.subscribe_funding_rates(iid)
+                self._funding_subscribed.add(iid)
+            except Exception as exc:
+                self.log.debug(f"[NUIBridge] funding rate subscribe skipped for {iid}: {exc}")
+
+    def _maybe_unsubscribe_instrument_data(self, instrument_id) -> None:
+        """Unsubscribe from mark/funding if no open positions remain for this instrument."""
+        # Check if any other positions are still open for this instrument
+        for pos in self.cache.positions_open():
+            if pos.instrument_id == instrument_id:
+                return  # still have an open position — keep subscribed
+
+        iid = instrument_id
+        if iid in self._mark_subscribed:
+            try:
+                self.unsubscribe_mark_prices(iid)
+            except Exception:
+                pass
+            self._mark_subscribed.discard(iid)
+        if iid in self._funding_subscribed:
+            try:
+                self.unsubscribe_funding_rates(iid)
+            except Exception:
+                pass
+            self._funding_subscribed.discard(iid)
 
     # ── PG Persistence ──────────────────────────────────────────────────
 

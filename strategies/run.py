@@ -938,6 +938,7 @@ def build_trading_node(
     from nautilus_trader.config import (
         TradingNodeConfig,
         ImportableStrategyConfig,
+        ImportableActorConfig,
         LoggingConfig,
         LiveDataEngineConfig,
         LiveExecEngineConfig,
@@ -1084,6 +1085,18 @@ def build_trading_node(
         data_engine=_build_data_engine_config(nt_cfg),
         logging=LoggingConfig(log_level=log_level),
     )
+
+    # AL-P0-ARCH-001: NUIBridgeActor — event-driven bridge to PG + NOTIFY.
+    # Only enabled when nui.strategy_id is configured (all production strategies).
+    nui_bridge_strategy_id = str((cfg.get("nui", {}) or {}).get("strategy_id", "") or "")
+    if nui_bridge_strategy_id:
+        node_config_kwargs["actors"] = [
+            ImportableActorConfig(
+                actor_path="strategies.shared.nui_bridge_actor:NUIBridgeActor",
+                config_path="strategies.shared.nui_bridge_actor:NUIBridgeConfig",
+                config={"strategy_id": nui_bridge_strategy_id},
+            )
+        ]
 
     # Kernel timeouts — optional overrides from nt: section.
     for timeout_key in (

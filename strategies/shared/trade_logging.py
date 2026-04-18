@@ -42,6 +42,9 @@ def record_open(
     weight: float = 0.0,
     stop_at_entry: Optional[float] = None,
     nt_position_id: Optional[str] = None,
+    # AL-P1-DATA-004: Exchange-assigned IDs
+    venue_order_id: Optional[str] = None,
+    trade_id: Optional[str] = None,
 ) -> None:
     """Insert an open row into ``live_trades``.
 
@@ -90,6 +93,10 @@ def record_open(
         kwargs["stop_at_entry"] = stop_at_entry
     if nt_position_id is not None:
         kwargs["nt_position_id"] = nt_position_id
+    if venue_order_id is not None:
+        kwargs["venue_order_id"] = venue_order_id
+    if trade_id is not None:
+        kwargs["trade_id"] = trade_id
 
     pg.log_trade_open(
         symbol=symbol,

@@ -1128,6 +1128,45 @@ def build_trading_node(
         from nautilus_trader.portfolio.config import PortfolioConfig
         node_config_kwargs["portfolio"] = PortfolioConfig(**raw_portfolio)
 
+    # AL-P2-ARCH-003: Streaming config for live event persistence to Feather files.
+    # Enable via nt.streaming.catalog_path in YAML. Creates StreamingConfig that
+    # wires the kernel to write live events to Parquet/Feather catalog.
+    raw_streaming = nt_cfg.get("streaming") or {}
+    if isinstance(raw_streaming, dict) and raw_streaming.get("catalog_path"):
+        try:
+            from nautilus_trader.config import StreamingConfig
+            streaming_kwargs = {
+                "catalog_path": str(raw_streaming["catalog_path"]),
+            }
+            if raw_streaming.get("fs_protocol"):
+                streaming_kwargs["fs_protocol"] = str(raw_streaming["fs_protocol"])
+            if raw_streaming.get("flush_interval_ms"):
+                streaming_kwargs["flush_interval_ms"] = int(raw_streaming["flush_interval_ms"])
+            node_config_kwargs["streaming"] = StreamingConfig(**streaming_kwargs)
+            log.info(f"[runner] StreamingConfig: catalog_path={streaming_kwargs['catalog_path']}")
+        except ImportError:
+            log.warning("[runner] StreamingConfig import failed — streaming disabled")
+
+    # AL-P2-ARCH-003: Per-component log levels from nt.log_component_levels YAML dict.
+    # E.g. nt.log_component_levels: { DataEngine: WARNING, RiskEngine: INFO }
+    raw_log_levels = nt_cfg.get("log_component_levels") or {}
+    if isinstance(raw_log_levels, dict) and raw_log_levels:
+        # Validate all values are valid log level strings
+        _valid_levels = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+        validated = {}
+        for comp, level in raw_log_levels.items():
+            level_upper = str(level).upper()
+            if level_upper in _valid_levels:
+                validated[str(comp)] = level_upper
+            else:
+                log.warning(f"[runner] Invalid log level '{level}' for component '{comp}', skipping")
+        if validated:
+            node_config_kwargs["logging"] = LoggingConfig(
+                log_level=log_level,
+                log_component_levels=validated,
+            )
+            log.info(f"[runner] log_component_levels: {validated}")
+
     node_config = TradingNodeConfig(**node_config_kwargs)
 
     # ── Build node + register Binance factories ───────────────────────────

@@ -28,6 +28,7 @@ from typing import Any, Optional
 
 from nautilus_trader.common.actor import Actor
 from nautilus_trader.common.config import ActorConfig
+from nautilus_trader.common.enums import ComponentState
 from nautilus_trader.model.events.order import (
     OrderAccepted,
     OrderCanceled,
@@ -54,6 +55,24 @@ from nautilus_trader.model.events.position import (
 )
 
 log = logging.getLogger(__name__)
+
+# AL-P2-ARCH-002: ComponentState → display color/severity mapping
+_COMPONENT_STATE_SEVERITY: dict[str, str] = {
+    "PRE_INITIALIZED": "grey",
+    "READY": "blue",
+    "STARTING": "blue",
+    "RUNNING": "green",
+    "STOPPING": "blue",
+    "STOPPED": "grey",
+    "RESUMING": "blue",
+    "RESETTING": "blue",
+    "DISPOSING": "grey",
+    "DISPOSED": "grey",
+    "DEGRADING": "yellow",
+    "DEGRADED": "yellow",
+    "FAULTING": "red",
+    "FAULTED": "red",
+}
 
 # Maps NT OrderEvent subclass names → short event_type strings for PG.
 _ORDER_EVENT_TYPE_MAP: dict[type, str] = {
@@ -96,6 +115,8 @@ class NUIBridgeConfig(ActorConfig, frozen=True):
     pg_dsn: str = ""
     notify_channel: str = "nautilus_events"
     order_event_batch_ms: int = 0
+    quote_throttle_ms: int = 500         # AL-P2-DATA-001: max 1 quote NOTIFY per instrument per interval
+    stats_calc_interval_min: int = 15    # AL-P2-STAT-001: recalculate portfolio stats every N minutes
 
 
 class NUIBridgeActor(Actor):
@@ -122,6 +143,13 @@ class NUIBridgeActor(Actor):
         # AL-P1-DATA-001/002: track which instruments have mark/funding subscriptions
         self._mark_subscribed: set = set()
         self._funding_subscribed: set = set()
+        # AL-P2-DATA-001/007: quote tick throttle tracking (instrument_id → last_notify_ns)
+        self._quote_last_notify_ns: dict = {}
+        self._quote_throttle_ns: int = config.quote_throttle_ms * 1_000_000
+        # AL-P2-DATA-004: instruments with status subscriptions
+        self._status_subscribed: set = set()
+        # AL-P2-STAT-001: PortfolioAnalyzer instance (created on start)
+        self._analyzer = None
 
     # ── Lifecycle ────────────────────────────────────────────────────────
 
@@ -160,6 +188,23 @@ class NUIBridgeActor(Actor):
             callback=self._purge_account_events,
         )
 
+        # AL-P2-ARCH-002: subscribe to component state changes
+        self._msgbus.subscribe(
+            topic="events.component.*",
+            handler=self._on_component_state_changed,
+        )
+
+        # AL-P2-STAT-001/002: set up PortfolioAnalyzer with built-in statistics
+        self._setup_portfolio_analyzer()
+
+        # AL-P2-STAT-001: periodic statistics recalculation
+        stats_interval = getattr(self.config, "stats_calc_interval_min", 15) or 15
+        self.clock.set_timer(
+            name="nui_bridge_calc_stats",
+            interval=timedelta(minutes=stats_interval),
+            callback=self._calc_portfolio_stats,
+        )
+
         self.log.info(
             f"NUIBridgeActor started: strategy_id={self._strategy_id}, "
             f"pg={'connected' if self._pg_available else 'unavailable'}, "
@@ -180,6 +225,17 @@ class NUIBridgeActor(Actor):
             topic="events.account.*",
             handler=self._on_account_event,
         )
+        self._msgbus.unsubscribe(
+            topic="events.component.*",
+            handler=self._on_component_state_changed,
+        )
+        # AL-P2-DATA-004: unsubscribe instrument status
+        for iid in list(self._status_subscribed):
+            try:
+                self.unsubscribe_instrument_status(iid)
+            except Exception:
+                pass
+        self._status_subscribed.clear()
         self._close_pg()
         self._close_pg_listen()
         self.log.info("NUIBridgeActor stopped.")
@@ -476,6 +532,233 @@ class NUIBridgeActor(Actor):
                 "reason": str(getattr(signal, "reason", "manual")),
             })
 
+    # ── Component Lifecycle FSM (AL-P2-ARCH-002) ────────────────────────
+
+    def _on_component_state_changed(self, event) -> None:
+        """Handle ComponentStateChanged — persist to PG + NOTIFY for NUI health badge.
+
+        AL-P2-ARCH-002: Maps all 14 NT ComponentState values to color-coded
+        status indicators. DEGRADED and FAULTED trigger Telegram-relay-ready
+        NOTIFY payloads.
+        """
+        state_str = str(event.state).split(".")[-1]  # e.g. "RUNNING" from ComponentState.RUNNING
+        severity = _COMPONENT_STATE_SEVERITY.get(state_str, "grey")
+
+        row = {
+            "trader_id": str(event.trader_id),
+            "component_id": str(event.component_id),
+            "component_type": str(event.component_type),
+            "state": state_str,
+            "ts_event": event.ts_event,
+            "ts_init": event.ts_init,
+        }
+        self._insert_component_state(row)
+
+        notify_type = "COMPONENT_STATE"
+        # DEGRADED/FAULTED → elevated alert for Telegram relay
+        if state_str in ("DEGRADED", "FAULTED", "DEGRADING", "FAULTING"):
+            notify_type = "COMPONENT_ALERT"
+
+        self._pg_notify(notify_type, {
+            **row,
+            "severity": severity,
+        })
+
+    # ── Lifecycle Hooks (AL-P2-ARCH-006) ──────────────────────────────
+
+    def on_degrade(self) -> None:
+        """Called when this Actor enters DEGRADED state.
+
+        AL-P2-ARCH-006: Push SSE event + Telegram-ready NOTIFY.
+        """
+        self.log.warning(f"[NUIBridge] Actor DEGRADED: {self._strategy_id}")
+        self._pg_notify("COMPONENT_ALERT", {
+            "component_id": str(self.id),
+            "component_type": "NUIBridgeActor",
+            "state": "DEGRADED",
+            "severity": "yellow",
+            "strategy_id": self._strategy_id,
+        })
+
+    def on_fault(self) -> None:
+        """Called when this Actor enters FAULTED state.
+
+        AL-P2-ARCH-006: Push critical alert NOTIFY for immediate Telegram notification.
+        """
+        self.log.critical(f"[NUIBridge] Actor FAULTED: {self._strategy_id}")
+        self._pg_notify("COMPONENT_ALERT", {
+            "component_id": str(self.id),
+            "component_type": "NUIBridgeActor",
+            "state": "FAULTED",
+            "severity": "red",
+            "strategy_id": self._strategy_id,
+        })
+
+    # ── QuoteTick Display + Spread Monitoring (AL-P2-DATA-001/007) ────
+
+    def on_quote_tick(self, tick) -> None:
+        """Handle quote ticks — forward bid/ask/spread to NUI with throttle.
+
+        AL-P2-DATA-001: QuoteTick display in NUI (bid/ask/spread).
+        AL-P2-DATA-007: L1 spread monitoring from quote ticks.
+        Throttled to max 1 NOTIFY per instrument per quote_throttle_ms.
+        """
+        iid_str = str(tick.instrument_id)
+        now_ns = tick.ts_event
+
+        # Throttle: skip if within throttle window
+        last_ns = self._quote_last_notify_ns.get(iid_str, 0)
+        if now_ns - last_ns < self._quote_throttle_ns:
+            return
+        self._quote_last_notify_ns[iid_str] = now_ns
+
+        bid = float(tick.bid_price)
+        ask = float(tick.ask_price)
+        spread = ask - bid
+        mid = (bid + ask) / 2.0
+        spread_bps = (spread / mid * 10_000) if mid > 0 else 0.0
+
+        # Upsert quote snapshot to PG
+        self._upsert_quote_snapshot({
+            "instrument_id": iid_str,
+            "bid_price": bid,
+            "ask_price": ask,
+            "bid_size": float(tick.bid_size) if hasattr(tick, "bid_size") else None,
+            "ask_size": float(tick.ask_size) if hasattr(tick, "ask_size") else None,
+            "spread": spread,
+            "spread_bps": spread_bps,
+            "ts_event": now_ns,
+        })
+
+        self._pg_notify("QUOTE_TICK", {
+            "instrument_id": iid_str,
+            "bid": str(bid),
+            "ask": str(ask),
+            "spread": f"{spread:.8f}",
+            "spread_bps": f"{spread_bps:.2f}",
+            "ts_event": now_ns,
+        })
+
+    # ── Instrument Status (AL-P2-DATA-004) ────────────────────────────
+
+    def on_instrument_status(self, data) -> None:
+        """Handle InstrumentStatus — alert on HALT/SUSPEND, persist to PG.
+
+        AL-P2-DATA-004: Forward HALT/SUSPEND/RESUME to NUI as alert banners.
+        """
+        action_str = str(data.action).split(".")[-1]  # e.g. "HALT" from MarketStatusAction.HALT
+
+        row = {
+            "instrument_id": str(data.instrument_id),
+            "action": action_str,
+            "reason": str(data.reason) if data.reason else None,
+            "trading_event": str(data.trading_event) if data.trading_event else None,
+            "is_trading": data.is_trading,
+            "is_quoting": data.is_quoting,
+            "ts_event": data.ts_event,
+        }
+        self._insert_instrument_status(row)
+
+        # HALT/SUSPEND → elevated alert
+        notify_type = "INSTRUMENT_ALERT" if action_str in ("HALT", "SUSPEND", "PAUSE") else "INSTRUMENT_STATUS"
+        self._pg_notify(notify_type, row)
+
+    # ── Portfolio Statistics (AL-P2-STAT-001/002) ─────────────────────
+
+    def _setup_portfolio_analyzer(self) -> None:
+        """Create PortfolioAnalyzer and register all 20 built-in Rust statistics."""
+        try:
+            from nautilus_trader.analysis.analyzer import PortfolioAnalyzer
+            from nautilus_trader.analysis import (
+                CAGR, AvgLoser, AvgWinner, CalmarRatio, Expectancy,
+                LongRatio, MaxDrawdown, MaxLoser, MaxWinner, MinLoser,
+                MinWinner, ProfitFactor, ReturnsAverage, ReturnsAverageLoss,
+                ReturnsAverageWin, ReturnsVolatility, RiskReturnRatio,
+                SharpeRatio, SortinoRatio, WinRate,
+            )
+        except ImportError as exc:
+            self.log.warning(f"[NUIBridge] PortfolioAnalyzer import failed: {exc}")
+            return
+
+        self._analyzer = PortfolioAnalyzer()
+        stats = [
+            SharpeRatio(), SortinoRatio(), ReturnsVolatility(), ReturnsAverage(),
+            ReturnsAverageLoss(), ReturnsAverageWin(), ProfitFactor(),
+            RiskReturnRatio(), CalmarRatio(), CAGR(), MaxDrawdown(), WinRate(),
+            Expectancy(), AvgWinner(), MaxWinner(), MinWinner(),
+            AvgLoser(), MaxLoser(), MinLoser(), LongRatio(),
+        ]
+        for stat in stats:
+            self._analyzer.register_statistic(stat)
+        self.log.info(f"[NUIBridge] PortfolioAnalyzer: {len(stats)} statistics registered")
+
+    def _calc_portfolio_stats(self, event=None) -> None:
+        """Timer callback: recalculate portfolio statistics and persist to PG.
+
+        AL-P2-STAT-001: Uses PortfolioAnalyzer.calculate_statistics() with
+        positions from cache + account from cache.
+        """
+        if self._analyzer is None:
+            return
+
+        accounts = self.cache.accounts()
+        if not accounts:
+            return
+        account = accounts[0]  # primary account
+
+        # Gather all closed positions for statistics
+        positions = list(self.cache.positions())
+        if not positions:
+            return
+
+        try:
+            self._analyzer.calculate_statistics(account, positions)
+
+            # Collect all stats
+            stats_returns = self._analyzer.get_performance_stats_returns()
+            stats_general = self._analyzer.get_performance_stats_general()
+
+            all_stats = {}
+            all_stats.update(stats_returns)
+            all_stats.update(stats_general)
+
+            # Persist to PG
+            ts_now = self.clock.timestamp_ns()
+            for name, value in all_stats.items():
+                if isinstance(value, (int, float)):
+                    self._insert_portfolio_stat({
+                        "strategy_id": self._strategy_id,
+                        "stat_name": name,
+                        "stat_value": float(value),
+                        "currency": None,
+                        "ts_calculated": ts_now,
+                    })
+
+            # PnL stats per currency
+            for currency in self._analyzer.currencies:
+                pnl_stats = self._analyzer.get_performance_stats_pnls(
+                    currency=currency,
+                    unrealized_pnl=None,
+                )
+                for name, value in pnl_stats.items():
+                    if isinstance(value, (int, float)):
+                        self._insert_portfolio_stat({
+                            "strategy_id": self._strategy_id,
+                            "stat_name": name,
+                            "stat_value": float(value),
+                            "currency": str(currency),
+                            "ts_calculated": ts_now,
+                        })
+
+            self._pg_notify("STATS_CALCULATED", {
+                "strategy_id": self._strategy_id,
+                "stat_count": len(all_stats),
+            })
+            self.log.debug(f"[NUIBridge] Portfolio stats calculated: {len(all_stats)} metrics")
+
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] Portfolio stats calculation failed: {exc}")
+
     # ── Mark Price / Funding Rate (data subscriptions) ──────────────────
 
     def on_mark_price(self, mark_price) -> None:
@@ -524,7 +807,7 @@ class NUIBridgeActor(Actor):
     # ── Dynamic Data Subscriptions (AL-P1-DATA-001/002) ────────────────
 
     def _subscribe_instrument_data(self, instrument_id) -> None:
-        """Subscribe to mark price + funding rate for an instrument."""
+        """Subscribe to mark price + funding rate + quote ticks + instrument status."""
         iid = instrument_id
         if iid not in self._mark_subscribed:
             try:
@@ -538,9 +821,21 @@ class NUIBridgeActor(Actor):
                 self._funding_subscribed.add(iid)
             except Exception as exc:
                 self.log.debug(f"[NUIBridge] funding rate subscribe skipped for {iid}: {exc}")
+        # AL-P2-DATA-001/007: subscribe to quote ticks for bid/ask/spread display
+        try:
+            self.subscribe_quote_ticks(iid)
+        except Exception as exc:
+            self.log.debug(f"[NUIBridge] quote tick subscribe skipped for {iid}: {exc}")
+        # AL-P2-DATA-004: subscribe to instrument status for HALT/SUSPEND alerts
+        if iid not in self._status_subscribed:
+            try:
+                self.subscribe_instrument_status(iid)
+                self._status_subscribed.add(iid)
+            except Exception as exc:
+                self.log.debug(f"[NUIBridge] instrument status subscribe skipped for {iid}: {exc}")
 
     def _maybe_unsubscribe_instrument_data(self, instrument_id) -> None:
-        """Unsubscribe from mark/funding if no open positions remain for this instrument."""
+        """Unsubscribe from mark/funding/quotes/status if no open positions remain."""
         # Check if any other positions are still open for this instrument
         for pos in self.cache.positions_open():
             if pos.instrument_id == instrument_id:
@@ -559,6 +854,19 @@ class NUIBridgeActor(Actor):
             except Exception:
                 pass
             self._funding_subscribed.discard(iid)
+        # AL-P2-DATA-001: unsubscribe quote ticks
+        try:
+            self.unsubscribe_quote_ticks(iid)
+        except Exception:
+            pass
+        self._quote_last_notify_ns.pop(str(iid), None)
+        # AL-P2-DATA-004: unsubscribe instrument status
+        if iid in self._status_subscribed:
+            try:
+                self.unsubscribe_instrument_status(iid)
+            except Exception:
+                pass
+            self._status_subscribed.discard(iid)
 
     # ── PG Persistence ──────────────────────────────────────────────────
 
@@ -731,6 +1039,97 @@ class NUIBridgeActor(Actor):
                 )
         except Exception as exc:
             self.log.warning(f"[NUIBridge] update live_trade close fields failed: {exc}")
+            self._reconnect_pg()
+
+    def _insert_component_state(self, row: dict[str, Any]) -> None:
+        """INSERT a component state transition (AL-P2-ARCH-002)."""
+        if not self._pg_available:
+            return
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO component_state_log
+                        (trader_id, component_id, component_type, state, ts_event, ts_init)
+                    VALUES
+                        (%(trader_id)s, %(component_id)s, %(component_type)s,
+                         %(state)s, %(ts_event)s, %(ts_init)s)
+                    """,
+                    row,
+                )
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] insert component_state failed: {exc}")
+            self._reconnect_pg()
+
+    def _upsert_quote_snapshot(self, row: dict[str, Any]) -> None:
+        """UPSERT latest quote for an instrument (AL-P2-DATA-001/007)."""
+        if not self._pg_available:
+            return
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO quote_snapshots
+                        (instrument_id, bid_price, ask_price, bid_size, ask_size,
+                         spread, spread_bps, ts_event, updated_at)
+                    VALUES
+                        (%(instrument_id)s, %(bid_price)s, %(ask_price)s, %(bid_size)s,
+                         %(ask_size)s, %(spread)s, %(spread_bps)s, %(ts_event)s, now())
+                    ON CONFLICT (instrument_id) DO UPDATE SET
+                        bid_price  = EXCLUDED.bid_price,
+                        ask_price  = EXCLUDED.ask_price,
+                        bid_size   = EXCLUDED.bid_size,
+                        ask_size   = EXCLUDED.ask_size,
+                        spread     = EXCLUDED.spread,
+                        spread_bps = EXCLUDED.spread_bps,
+                        ts_event   = EXCLUDED.ts_event,
+                        updated_at = now()
+                    """,
+                    row,
+                )
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] upsert quote_snapshot failed: {exc}")
+            self._reconnect_pg()
+
+    def _insert_instrument_status(self, row: dict[str, Any]) -> None:
+        """INSERT instrument status event (AL-P2-DATA-004)."""
+        if not self._pg_available:
+            return
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO instrument_status_log
+                        (instrument_id, action, reason, trading_event,
+                         is_trading, is_quoting, ts_event)
+                    VALUES
+                        (%(instrument_id)s, %(action)s, %(reason)s, %(trading_event)s,
+                         %(is_trading)s, %(is_quoting)s, %(ts_event)s)
+                    """,
+                    row,
+                )
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] insert instrument_status failed: {exc}")
+            self._reconnect_pg()
+
+    def _insert_portfolio_stat(self, row: dict[str, Any]) -> None:
+        """INSERT a portfolio statistic value (AL-P2-STAT-001)."""
+        if not self._pg_available:
+            return
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO portfolio_stats
+                        (strategy_id, stat_name, stat_value, currency, ts_calculated)
+                    VALUES
+                        (%(strategy_id)s, %(stat_name)s, %(stat_value)s,
+                         %(currency)s, %(ts_calculated)s)
+                    """,
+                    row,
+                )
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] insert portfolio_stat failed: {exc}")
             self._reconnect_pg()
 
     def _pg_notify(self, event_type: str, payload: dict) -> None:

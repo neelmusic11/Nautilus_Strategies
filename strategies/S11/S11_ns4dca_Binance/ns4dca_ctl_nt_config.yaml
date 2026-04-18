@@ -16,10 +16,17 @@ nt:
   capabilities:
     - native_stop             # AL-P1-CFG-001: manage_stop=True for graceful shutdown position flattening
     - external_order_claims   # NT-native strategy_id attribution for venue-reconciled positions
+  # AL-P1-ADPT-001: map Binance EXPIRED → NT CANCELED for cleanup safety
+  adapter:
+    treat_expired_as_canceled: true
   exec_engine:
     reconciliation: true
     open_check_interval_secs: 5.0
     position_check_interval_secs: 300.0  # 5min — was 30s, caused 2700+ WARN/day for dust positions
+    # AL-P1-ADPT-003: 4 processes share one Binance account — filter cross-process positions
+    filter_position_reports: true
+    # AL-P1-ADPT-004: periodic audit own vs public order books (detect missed fills)
+    own_books_audit_interval_secs: 30
   risk_engine:
     bypass: false
     max_order_submit_rate: "5/00:00:01"

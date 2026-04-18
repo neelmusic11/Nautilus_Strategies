@@ -89,6 +89,7 @@ _ALLOWED_EXEC_ENGINE_KEYS = frozenset({
     "snapshot_orders",                     # AL-P1-CFG-004: order state snapshots for audit trail
     "snapshot_positions",                  # AL-P1-CFG-004: position state snapshots
     "snapshot_positions_interval_secs",    # AL-P1-CFG-004: position snapshot interval
+    "own_books_audit_interval_secs",       # AL-P1-ADPT-004: periodic audit own vs public order books
 })
 _ALLOWED_RISK_ENGINE_KEYS = frozenset({
     "bypass",
@@ -108,6 +109,13 @@ _REQUIRED_LIVE_RISK_KEYS: tuple[str, ...] = (
     "max_order_modify_rate",
     "max_notional_per_order",
 )
+# AL-P1-ADPT-001..002: BinanceExecClientConfig keys exposed via nt.adapter YAML.
+# These are adapter-level (not exec-engine-level) and passed through to the
+# BinanceExecClientConfig constructor in _build_exec_clients().
+_ALLOWED_ADAPTER_KEYS = frozenset({
+    "treat_expired_as_canceled",           # AL-P1-ADPT-001: map EXPIRED → CANCELED for GTD cleanup
+    "use_position_ids",                    # AL-P1-ADPT-002: hedge-mode position IDs (default True)
+})
 _SINGLE_ACCOUNT_OMS_TYPES = {
     "futures": "HEDGING",
     "spot": "NETTING",
@@ -213,6 +221,13 @@ def build_nt_platform_contract(
     if not isinstance(raw_risk_engine, dict):
         raise ValueError("nt.risk_engine must be a mapping")
 
+    # AL-P1-ADPT-001..002: adapter-level overrides for BinanceExecClientConfig.
+    raw_adapter = nt_cfg.get("adapter") or {}
+    if not isinstance(raw_adapter, dict):
+        raise ValueError("nt.adapter must be a mapping")
+    adapter = dict(raw_adapter)
+    _validate_known_keys("nt.adapter", adapter, _ALLOWED_ADAPTER_KEYS)
+
     exec_engine = dict(raw_exec_engine)
     risk_engine = dict(raw_risk_engine)
     _validate_known_keys("nt.exec_engine", exec_engine, _ALLOWED_EXEC_ENGINE_KEYS)
@@ -285,6 +300,7 @@ def build_nt_platform_contract(
         "capabilities": capabilities,
         "exec_engine": exec_engine,
         "risk_engine": risk_engine,
+        "adapter": adapter,
         "dry_run": dry_run,
     }
 
@@ -799,6 +815,7 @@ def _build_exec_clients(
     *,
     futures_leverages: dict | None = None,
     futures_margin_types: dict | None = None,
+    adapter_overrides: dict | None = None,
 ) -> dict:
     """Build BinanceExecClientConfig dict keyed by venue string.
 
@@ -806,6 +823,10 @@ def _build_exec_clients(
     to BinanceExecClientConfig for explicit leverage/margin control.
     NT types: dict[BinanceSymbol, PositiveInt] and
     dict[BinanceSymbol, BinanceFuturesMarginType] (adapters/binance/config.py:220-221).
+
+    AL-P1-ADPT-001..002: adapter_overrides are validated keys from nt.adapter
+    YAML section, passed through to BinanceExecClientConfig constructor
+    (e.g. treat_expired_as_canceled, use_position_ids).
     """
     from nautilus_trader.adapters.binance.config import BinanceExecClientConfig
     from nautilus_trader.adapters.binance.common.enums import BinanceAccountType
@@ -814,6 +835,7 @@ def _build_exec_clients(
     from nautilus_trader.model.venues import Venue
 
     clients: dict = {}
+    adpt_kw: dict = dict(adapter_overrides or {})
 
     # Pin HTTP only; leave WS at NT defaults (see URL constants above).
     fut_http = None
@@ -844,6 +866,7 @@ def _build_exec_clients(
             use_reduce_only=False,
             base_url_http=fut_http,
             **fut_kwargs,
+            **adpt_kw,
         )
 
     elif account == "spot":
@@ -853,6 +876,7 @@ def _build_exec_clients(
             account_type=BinanceAccountType.SPOT,
             instrument_provider=InstrumentProviderConfig(load_all=True),
             environment=environment,
+            **adpt_kw,
         )
 
     elif account == "dual":
@@ -863,6 +887,7 @@ def _build_exec_clients(
             venue=Venue("BINANCE_SPOT"),
             instrument_provider=InstrumentProviderConfig(load_all=True),
             environment=environment,
+            **adpt_kw,
         )
         clients["BINANCE_FUTURES"] = BinanceExecClientConfig(
             api_key=api_key,
@@ -876,6 +901,7 @@ def _build_exec_clients(
             use_reduce_only=False,
             base_url_http=fut_http,
             **fut_kwargs,
+            **adpt_kw,
         )
 
     return clients
@@ -990,6 +1016,11 @@ def build_trading_node(
         # NT types: dict[BinanceSymbol, PositiveInt] and
         # dict[BinanceSymbol, BinanceFuturesMarginType].
         nt_cfg = cfg.get("nt", {})
+        # AL-P1-ADPT-001..002: adapter-level overrides validated in
+        # build_nt_platform_contract() — pass through to exec client config.
+        nt_contract = build_nt_platform_contract(
+            cfg, dry_run=dry_run, demo=demo, testnet=testnet,
+        )
         exec_clients = _build_exec_clients(
             account=account,
             api_key=api_key,
@@ -997,6 +1028,7 @@ def build_trading_node(
             environment=environment,
             futures_leverages=nt_cfg.get("futures_leverages"),
             futures_margin_types=nt_cfg.get("futures_margin_types"),
+            adapter_overrides=nt_contract.get("adapter"),
         )
         # Wire the shared futures_risk helper so strategies can set per-symbol
         # leverage and margin type dynamically from within on_start / signal

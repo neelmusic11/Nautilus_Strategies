@@ -25,6 +25,9 @@ nt:
   # AL-P1-CFG-002: Use mark price for futures uPnL (matches exchange margin calc)
   portfolio:
     use_mark_prices: true
+  # AL-P1-CFG-003: Skip partial startup bar to prevent false signals
+  data_engine:
+    time_bars_skip_first_non_full_bar: true
 
 strategy:
   # Dynamic universe: empty = auto-discover from DB + exchange.

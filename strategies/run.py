@@ -468,6 +468,29 @@ def _build_strategy_config_dict(
     return strategy_config_dict
 
 
+# AL-P1-CFG-003: Data engine config from YAML nt.data_engine section
+_ALLOWED_DATA_ENGINE_KEYS = frozenset({
+    "time_bars_skip_first_non_full_bar",
+    "time_bars_interval_type",
+    "time_bars_timestamp_on_close",
+    "time_bars_build_with_no_updates",
+    "time_bars_origin_offset",
+    "time_bars_build_delay",
+})
+
+
+def _build_data_engine_config(nt_cfg: dict) -> LiveDataEngineConfig:
+    """Build LiveDataEngineConfig from nt.data_engine YAML section."""
+    raw = nt_cfg.get("data_engine") or {}
+    if not isinstance(raw, dict) or not raw:
+        return LiveDataEngineConfig()
+    filtered = {k: v for k, v in raw.items() if k in _ALLOWED_DATA_ENGINE_KEYS}
+    unknown = sorted(set(raw) - _ALLOWED_DATA_ENGINE_KEYS)
+    if unknown:
+        log.warning(f"[runner] nt.data_engine ignoring unknown keys: {', '.join(unknown)}")
+    return LiveDataEngineConfig(**filtered)
+
+
 def build_nui_runtime_metadata(
     cfg: dict,
     dry_run: bool,
@@ -1023,7 +1046,7 @@ def build_trading_node(
                 config=strategy_config_dict,
             )
         ],
-        data_engine=LiveDataEngineConfig(),
+        data_engine=_build_data_engine_config(nt_cfg),
         logging=LoggingConfig(log_level=log_level),
     )
 

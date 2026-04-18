@@ -23,6 +23,9 @@ nt:
   risk_engine:
     bypass: false
     max_order_submit_rate: "5/00:00:01"
+  # AL-P1-CFG-003: Skip partial startup bar to prevent false signals
+  data_engine:
+    time_bars_skip_first_non_full_bar: true
 
 strategy:
   venue: binance

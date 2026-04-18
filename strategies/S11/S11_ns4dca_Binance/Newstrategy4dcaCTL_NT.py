@@ -96,6 +96,10 @@ from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.model.objects import Price
 from nautilus_trader.trading.strategy import Strategy
 
+from strategies.shared.hard_floor_stop import (
+    submit_hard_floor_stop,
+    cancel_hard_floor_stop,
+)
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.risk_state import load_peak, save_peak
 from strategies.shared.trade_logging import record_open
@@ -204,6 +208,11 @@ class Newstrategy4dcaCTL_NTConfig(StrategyConfig, frozen=True):
     # does not reset the drawdown HWM baseline. Default false → additive,
     # rollback by flipping to false and restarting.
     risk_state_persistence_enabled: bool = False
+
+    # ── AL-P1-ORD-001: Hard floor stop (exchange-level catastrophic protection) ──
+    # Fraction of entry price for the hard floor stop. 0.12 = 12% (matches STOPLOSS_FLOOR).
+    # Set to 0.0 to disable. Spot does NOT support reduce_only — uses reduce_only=False.
+    hard_floor_pct: float = 0.12
 
     # ── NautilusUI ───────────────────────────────────────────────────────
     nui_db_path:      str = ""
@@ -1104,9 +1113,25 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
                     dry_run=self._cfg.dry_run,
                 )
 
+                # AL-P1-ORD-001: Submit exchange-level hard floor stop (catastrophic protection)
+                if self._cfg.hard_floor_pct > 0:
+                    submit_hard_floor_stop(
+                        strategy=self,
+                        instrument_id=event.instrument_id,
+                        direction="long",
+                        entry_price=fill_price,
+                        quantity=float(event.last_qty),
+                        position_key=sym,
+                        floor_pct=self._cfg.hard_floor_pct,
+                        reduce_only=False,  # Spot does not support reduce_only
+                    )
+
             elif coid in self._pending_exits:
                 sym = self._pending_exits.pop(coid)
                 self.pop_pending_exit_context(coid)  # clean mixin state
+
+                # AL-P1-ORD-001: Cancel hard floor stop on normal exit
+                cancel_hard_floor_stop(strategy=self, position_key=sym)
 
                 if self._cfg.dry_run:
                     pos = self._open_positions.pop(sym, None)

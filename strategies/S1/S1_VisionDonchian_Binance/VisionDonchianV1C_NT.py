@@ -219,6 +219,12 @@ class VisionDonchianV1C_NTConfig(StrategyConfig, frozen=True):
     leverage_margin_type: str = "ISOLATED"
     pg_nt_position_id_enabled: bool = True
 
+    # ── AL-P1-ORD-001: Hard floor stop (exchange-level catastrophic protection) ──
+    # Fraction of entry price for the hard floor stop. 0.20 = 20% from entry.
+    # Set to 0.0 to disable. The stop lives on the exchange and survives
+    # process crashes.
+    hard_floor_pct: float = 0.20
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # SECTION C — Constants & Data Types
@@ -258,6 +264,10 @@ from nautilus_trader.model.identifiers import ClientOrderId, InstrumentId, Posit
 from nautilus_trader.model.objects import Price
 from nautilus_trader.trading.strategy import Strategy
 
+from strategies.shared.hard_floor_stop import (
+    submit_hard_floor_stop,
+    cancel_hard_floor_stop,
+)
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.futures_risk import (
     FuturesRiskError,
@@ -2530,6 +2540,21 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
             nt_position_id=_pg_nt_pid,
         )
 
+        # AL-P1-ORD-001: Submit exchange-level hard floor stop (catastrophic protection)
+        if self._cfg.hard_floor_pct > 0:
+            _stop_pid = PositionId(pid_str) if pid_str else None
+            submit_hard_floor_stop(
+                strategy=self,
+                instrument_id=event.instrument_id,
+                direction="long",
+                entry_price=fill_price,
+                quantity=fill_qty,
+                position_id=_stop_pid,
+                position_key=sym,
+                floor_pct=self._cfg.hard_floor_pct,
+                reduce_only=True,
+            )
+
     def on_position_closed(self, event) -> None:
         """Clear local auxiliary state only after Nautilus confirms the close.
 
@@ -2540,6 +2565,9 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
         sym = self._sym_from_instrument_id(event.instrument_id)
         if sym is None:
             return
+
+        # AL-P1-ORD-001: Cancel hard floor stop on normal position close
+        cancel_hard_floor_stop(strategy=self, position_key=sym)
 
         # RR-W1-001: detach metadata keyed by NT PositionId
         evt_pid = getattr(event, "position_id", None)

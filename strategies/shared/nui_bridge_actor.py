@@ -33,6 +33,7 @@ from nautilus_trader.model.events.order import (
     OrderCanceled,
     OrderCancelRejected,
     OrderDenied,
+    OrderEmulated,
     OrderExpired,
     OrderFilled,
     OrderInitialized,
@@ -71,6 +72,7 @@ _ORDER_EVENT_TYPE_MAP: dict[type, str] = {
     OrderModifyRejected: "MODIFY_REJECTED",
     OrderCancelRejected: "CANCEL_REJECTED",
     OrderReleased:       "RELEASED",
+    OrderEmulated:       "EMULATED",
 }
 
 
@@ -150,6 +152,13 @@ class NUIBridgeActor(Actor):
         #                NOTIFY force_exit, '{"symbol": "BTCUSDT"}'
         # Actor polls the LISTEN connection every 100ms via clock timer.
         self._setup_pg_listen()
+
+        # AL-P2-ACCT-002: periodic purge of account events to bound memory
+        self.clock.set_timer(
+            name="nui_bridge_purge_account_events",
+            interval=timedelta(minutes=60),
+            callback=self._purge_account_events,
+        )
 
         self.log.info(
             f"NUIBridgeActor started: strategy_id={self._strategy_id}, "
@@ -410,11 +419,15 @@ class NUIBridgeActor(Actor):
                 "realized_pnl": str(event.realized_pnl) if event.realized_pnl else None,
             })
         elif isinstance(event, PositionClosed):
+            # AL-P2-POS-001: extract position detail fields at close time
+            self._update_live_trade_close_fields(event)
             self._pg_notify("TRADE_EXIT", {
                 "strategy_id": str(event.strategy_id),
                 "instrument_id": str(event.instrument_id),
                 "position_id": str(event.position_id),
                 "realized_pnl": str(event.realized_pnl) if event.realized_pnl else None,
+                "realized_return": event.realized_return,
+                "duration_ns": event.duration_ns,
             })
             # AL-P1-DATA-001/002: unsubscribe if no other positions for this instrument
             self._maybe_unsubscribe_instrument_data(event.instrument_id)
@@ -436,6 +449,20 @@ class NUIBridgeActor(Actor):
             "account_id": str(event.account_id),
             "balances": balances,
         })
+
+    def _purge_account_events(self, event) -> None:
+        """Periodically purge accumulated account events to bound memory (AL-P2-ACCT-002)."""
+        for account in self.cache.accounts():
+            try:
+                count_before = len(account.events)
+                account.purge_account_events()
+                purged = count_before - len(account.events)
+                if purged > 0:
+                    self.log.debug(
+                        f"[NUIBridge] purged {purged} account events for {account.id}"
+                    )
+            except Exception as exc:
+                self.log.debug(f"[NUIBridge] purge_account_events skipped: {exc}")
 
     # ── Signal Handlers ─────────────────────────────────────────────────
 
@@ -654,6 +681,56 @@ class NUIBridgeActor(Actor):
                 )
         except Exception as exc:
             self.log.warning(f"[NUIBridge] update live_trade failed: {exc}")
+            self._reconnect_pg()
+
+    def _update_live_trade_close_fields(self, event) -> None:
+        """UPDATE live_trades with position detail fields on close (AL-P2-POS-001).
+
+        Extracts peak_qty, duration_ns, avg_px_close, realized_return from the
+        PositionClosed event. Commissions come from the Position object in cache.
+        """
+        if not self._pg_available:
+            return
+
+        # Build commissions JSONB from Position cache (Position.commissions() → list[Money])
+        commissions_json = None
+        pos = self.cache.position(event.position_id)
+        if pos is not None:
+            try:
+                comm_list = pos.commissions()
+                if comm_list:
+                    commissions_json = json.dumps(
+                        {str(m.currency): float(m.as_double()) for m in comm_list}
+                    )
+            except Exception:
+                pass
+
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE live_trades
+                    SET peak_qty        = %(peak_qty)s,
+                        duration_ns     = %(duration_ns)s,
+                        avg_px_close    = %(avg_px_close)s,
+                        realized_return = %(realized_return)s,
+                        commissions     = %(commissions)s::jsonb,
+                        pnl_currency    = %(pnl_currency)s
+                    WHERE nt_position_id = %(nt_position_id)s
+                      AND status = 'open'
+                    """,
+                    {
+                        "nt_position_id": str(event.position_id),
+                        "peak_qty": float(event.peak_qty),
+                        "duration_ns": event.duration_ns,
+                        "avg_px_close": event.avg_px_close,
+                        "realized_return": event.realized_return,
+                        "commissions": commissions_json,
+                        "pnl_currency": str(event.currency) if event.currency else "USDT",
+                    },
+                )
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] update live_trade close fields failed: {exc}")
             self._reconnect_pg()
 
     def _pg_notify(self, event_type: str, payload: dict) -> None:

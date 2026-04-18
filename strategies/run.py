@@ -90,6 +90,7 @@ _ALLOWED_EXEC_ENGINE_KEYS = frozenset({
     "snapshot_positions",                  # AL-P1-CFG-004: position state snapshots
     "snapshot_positions_interval_secs",    # AL-P1-CFG-004: position snapshot interval
     "own_books_audit_interval_secs",       # AL-P1-ADPT-004: periodic audit own vs public order books
+    "allow_overfills",                     # AL-P2-ACCT-005: graceful overfill handling (log warning, don't crash)
 })
 _ALLOWED_RISK_ENGINE_KEYS = frozenset({
     "bypass",

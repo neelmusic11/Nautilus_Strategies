@@ -1050,6 +1050,12 @@ def build_trading_node(
     if risk_engine_cfg is not None:
         node_config_kwargs["risk_engine"] = risk_engine_cfg
 
+    # AL-P1-CFG-002: Portfolio config — use_mark_prices for futures uPnL accuracy
+    raw_portfolio = nt_cfg.get("portfolio") or {}
+    if isinstance(raw_portfolio, dict) and raw_portfolio:
+        from nautilus_trader.portfolio.config import PortfolioConfig
+        node_config_kwargs["portfolio"] = PortfolioConfig(**raw_portfolio)
+
     node_config = TradingNodeConfig(**node_config_kwargs)
 
     # ── Build node + register Binance factories ───────────────────────────

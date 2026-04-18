@@ -23,6 +23,9 @@ nt:
   risk_engine:
     bypass: false
     max_order_submit_rate: "5/00:00:01"
+  # AL-P1-CFG-002: Use mark price for futures uPnL (matches exchange margin calc)
+  portfolio:
+    use_mark_prices: true
 
 strategy:
   universe: []

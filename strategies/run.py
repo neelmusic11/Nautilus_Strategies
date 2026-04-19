@@ -83,9 +83,11 @@ _ALLOWED_EXEC_ENGINE_KEYS = frozenset({
     "filter_position_reports",
     "open_check_interval_secs",
     "open_check_lookback_mins",
+    "open_check_threshold_ms",             # AL-P2-MISC-001: open order age threshold before alert (ms)
     "position_check_interval_secs",
     "position_check_lookback_mins",
     "purge_closed_orders_interval_mins",  # RR-W0-007: NT live/config.py:222 PositiveInt|None
+    "purge_closed_positions_interval_mins",  # AL-P2-CACHE-004: prevent memory growth from closed positions
     "snapshot_orders",                     # AL-P1-CFG-004: order state snapshots for audit trail
     "snapshot_positions",                  # AL-P1-CFG-004: position state snapshots
     "snapshot_positions_interval_secs",    # AL-P1-CFG-004: position snapshot interval
@@ -116,6 +118,14 @@ _REQUIRED_LIVE_RISK_KEYS: tuple[str, ...] = (
 _ALLOWED_ADAPTER_KEYS = frozenset({
     "treat_expired_as_canceled",           # AL-P1-ADPT-001: map EXPIRED → CANCELED for GTD cleanup
     "use_position_ids",                    # AL-P1-ADPT-002: hedge-mode position IDs (default True)
+})
+# AL-P2-DENG-004: MessageBusConfig keys exposed via nt.message_bus YAML section.
+# NT core ref: common/config.py:360-418 — MessageBusConfig params.
+_ALLOWED_MESSAGE_BUS_KEYS = frozenset({
+    "heartbeat_interval_secs",             # AL-P2-DENG-004: periodic liveness signal (PositiveInt|None)
+    "buffer_interval_ms",                  # MessageBusConfig: buffer events before publishing
+    "autotrim_mins",                       # MessageBusConfig: auto-trim stream length
+    "timestamps_as_iso8601",               # MessageBusConfig: ISO 8601 timestamp encoding
 })
 _SINGLE_ACCOUNT_OMS_TYPES = {
     "futures": "HEDGING",
@@ -496,11 +506,17 @@ _ALLOWED_DATA_ENGINE_KEYS = frozenset({
     "time_bars_build_with_no_updates",
     "time_bars_origin_offset",
     "time_bars_build_delay",
+    "validate_data_sequence",              # AL-P2-DENG-001: reject out-of-order data in live mode
+    "buffer_deltas",                       # AL-P2-DATA-003: buffer order book deltas until F_LAST
+    "emit_quotes_from_book",               # DataEngineConfig: emit quotes from order book updates
+    "emit_quotes_from_book_depths",        # DataEngineConfig: emit quotes from depth updates
 })
 
 
-def _build_data_engine_config(nt_cfg: dict) -> LiveDataEngineConfig:
+def _build_data_engine_config(nt_cfg: dict):
     """Build LiveDataEngineConfig from nt.data_engine YAML section."""
+    from nautilus_trader.config import LiveDataEngineConfig
+
     raw = nt_cfg.get("data_engine") or {}
     if not isinstance(raw, dict) or not raw:
         return LiveDataEngineConfig()
@@ -509,6 +525,32 @@ def _build_data_engine_config(nt_cfg: dict) -> LiveDataEngineConfig:
     if unknown:
         log.warning(f"[runner] nt.data_engine ignoring unknown keys: {', '.join(unknown)}")
     return LiveDataEngineConfig(**filtered)
+
+
+# AL-P2-DENG-004: MessageBusConfig from nt.message_bus YAML section.
+# NT core ref: common/config.py:360-418.
+def _build_message_bus_config(nt_cfg: dict):
+    """Build MessageBusConfig from nt.message_bus YAML section.
+
+    Returns None if no message_bus section is configured (NT uses defaults).
+    """
+    raw = nt_cfg.get("message_bus") or {}
+    if not isinstance(raw, dict) or not raw:
+        return None
+    filtered = {k: v for k, v in raw.items() if k in _ALLOWED_MESSAGE_BUS_KEYS}
+    unknown = sorted(set(raw) - _ALLOWED_MESSAGE_BUS_KEYS)
+    if unknown:
+        log.warning(f"[runner] nt.message_bus ignoring unknown keys: {', '.join(unknown)}")
+    if not filtered:
+        return None
+    try:
+        from nautilus_trader.common.config import MessageBusConfig
+        msg_bus_cfg = MessageBusConfig(**filtered)
+        log.info(f"[runner] MessageBusConfig: {filtered}")
+        return msg_bus_cfg
+    except ImportError:
+        log.warning("[runner] MessageBusConfig import failed — using defaults")
+        return None
 
 
 def build_nui_runtime_metadata(
@@ -1121,6 +1163,11 @@ def build_trading_node(
         node_config_kwargs["exec_engine"] = exec_engine_cfg
     if risk_engine_cfg is not None:
         node_config_kwargs["risk_engine"] = risk_engine_cfg
+
+    # AL-P2-DENG-004: MessageBus config — heartbeat, buffering from nt.message_bus YAML.
+    msg_bus_cfg = _build_message_bus_config(nt_cfg)
+    if msg_bus_cfg is not None:
+        node_config_kwargs["message_bus"] = msg_bus_cfg
 
     # AL-P1-CFG-002: Portfolio config — use_mark_prices for futures uPnL accuracy
     raw_portfolio = nt_cfg.get("portfolio") or {}

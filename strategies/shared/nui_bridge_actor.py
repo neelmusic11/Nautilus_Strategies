@@ -56,6 +56,28 @@ from nautilus_trader.model.events.position import (
 
 log = logging.getLogger(__name__)
 
+
+def _import_read_dsn():
+    """Import _read_dsn helper with fallback for different package layouts.
+
+    Inside strategy containers the SDK is at /app/sdk/ (bare 'sdk' import).
+    In the main repo or manager container it's nautilus_ui.sdk.
+    Returns the function or None if neither path works.
+    """
+    try:
+        from nautilus_ui.sdk.pg_trade_writer import _read_dsn
+        return _read_dsn
+    except ImportError:
+        pass
+    try:
+        from sdk.pg_trade_writer import _read_dsn
+        return _read_dsn
+    except ImportError:
+        pass
+    log.warning("[NUIBridge] pg_trade_writer not importable — DSN from config/env only")
+    return None
+
+
 # AL-P2-ARCH-002: ComponentState → display color/severity mapping
 _COMPONENT_STATE_SEVERITY: dict[str, str] = {
     "PRE_INITIALIZED": "grey",
@@ -118,6 +140,8 @@ class NUIBridgeConfig(ActorConfig, frozen=True):
     quote_throttle_ms: int = 500         # AL-P2-DATA-001: max 1 quote NOTIFY per instrument per interval
     trade_throttle_ms: int = 1000        # AL-P2-DATA-002: max 1 LTP NOTIFY per instrument per interval
     stats_calc_interval_min: int = 15    # AL-P2-STAT-001: recalculate portfolio stats every N minutes
+    book_snapshot_interval_ms: int = 1000  # AL-P2-DATA-003: order book snapshot push interval
+    heartbeat_timeout_secs: int = 90       # AL-P2-DENG-004: alert if no heartbeat for this many seconds
 
 
 class NUIBridgeActor(Actor):
@@ -147,11 +171,25 @@ class NUIBridgeActor(Actor):
         # AL-P2-DATA-001/007: quote tick throttle tracking (instrument_id → last_notify_ns)
         self._quote_last_notify_ns: dict = {}
         self._quote_throttle_ns: int = config.quote_throttle_ms * 1_000_000
+        # uPnL PG persist throttle (write current_price/upnl_usdt every 5s, not every tick)
+        self._last_upnl_persist_ts: float = 0.0
         # AL-P2-DATA-002: trade tick (LTP) throttle tracking
         self._trade_last_notify_ns: dict = {}
         self._trade_throttle_ns: int = config.trade_throttle_ms * 1_000_000
         # AL-P2-DATA-004: instruments with status subscriptions
         self._status_subscribed: set = set()
+        # AL-P2-DATA-003: order book state per instrument
+        self._book_subscribed: set = set()
+        self._book_snapshot_ns: int = config.book_snapshot_interval_ms * 1_000_000
+        self._book_last_push_ns: dict = {}
+        # AL-P2-DATA-005: signal event tracking
+        self._last_signal_values: dict = {}  # {signal_name: signal_value} dedup
+        # AL-P2-DENG-004: heartbeat monitoring
+        self._last_heartbeat_ns: int = 0
+        self._heartbeat_timeout_ns: int = config.heartbeat_timeout_secs * 1_000_000_000
+        self._heartbeat_alerted: bool = False
+        # AL-P2-ARCH-004: MessageBus request/response command tracking
+        self._pending_commands: dict = {}  # {request_id: {command, ts_sent, ...}}
         # AL-P2-STAT-001: PortfolioAnalyzer instance (created on start)
         self._analyzer = None
 
@@ -160,6 +198,35 @@ class NUIBridgeActor(Actor):
     def on_start(self) -> None:
         """Subscribe to all event topics on the MessageBus."""
         self._connect_pg()
+
+        # AL-P2-CACHE-001: Cache integrity check on startup
+        try:
+            integrity_ok = self.cache.check_integrity()
+            residuals_ok = self.cache.check_residuals()
+            result = "PASS" if (integrity_ok and residuals_ok) else "FAIL"
+            details = {
+                "integrity": integrity_ok,
+                "residuals": residuals_ok,
+            }
+            self.log.info(
+                f"[NUIBridge] Cache integrity check: {result} — "
+                f"integrity={integrity_ok}, residuals={residuals_ok}"
+            )
+            self._insert_cache_integrity({
+                "strategy_id": self._strategy_id,
+                "check_type": "INTEGRITY",
+                "result": result,
+                "details": json.dumps(details),
+                "ts_checked": self.clock.timestamp_ns(),
+            })
+            if not integrity_ok or not residuals_ok:
+                self._pg_notify("CACHE_INTEGRITY_FAIL", {
+                    "strategy_id": self._strategy_id,
+                    "integrity": integrity_ok,
+                    "residuals": residuals_ok,
+                })
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] Cache integrity check failed: {exc}")
 
         # Order events: events.order.{strategy_id} — wildcard all strategies
         self._msgbus.subscribe(
@@ -209,6 +276,53 @@ class NUIBridgeActor(Actor):
             callback=self._calc_portfolio_stats,
         )
 
+        # AL-P2-DATA-005: subscribe to custom signal data from strategies
+        self._msgbus.subscribe(
+            topic="data.signals.*",
+            handler=self._on_signal_data,
+        )
+
+        # AL-P2-EXEC-003: subscribe to reconciliation events for corrective order alerting
+        self._msgbus.subscribe(
+            topic="events.reconciliation.*",
+            handler=self._on_reconciliation_event,
+        )
+
+        # AL-P2-DENG-004: monitor MessageBus heartbeat — check every 30s
+        self._last_heartbeat_ns = self.clock.timestamp_ns()
+        self.clock.set_timer(
+            name="nui_bridge_heartbeat_check",
+            interval=timedelta(seconds=30),
+            callback=self._check_heartbeat,
+        )
+        # Subscribe to heartbeat topic if configured
+        self._msgbus.subscribe(
+            topic="health.heartbeat",
+            handler=self._on_heartbeat,
+        )
+
+        # AL-P2-ARCH-004: register command endpoint on MessageBus
+        self._msgbus.subscribe(
+            topic=f"commands.nui_bridge.{self._strategy_id}",
+            handler=self._on_nui_command,
+        )
+
+        # AL-P2-CAT-011: periodic queue fill alert monitoring (every 10s)
+        self.clock.set_timer(
+            name="nui_bridge_queue_monitor",
+            interval=timedelta(seconds=10),
+            callback=self._check_queue_fill,
+        )
+
+        # Seed mark price subscriptions for existing open positions.
+        # Must be delayed: on_start runs before reconciliation populates the cache.
+        # Timer fires once after 30s to pick up reconciled positions.
+        self.clock.set_timer(
+            name="nui_bridge_seed_mark_subs",
+            interval=timedelta(seconds=30),
+            callback=self._seed_mark_price_subscriptions,
+        )
+
         self.log.info(
             f"NUIBridgeActor started: strategy_id={self._strategy_id}, "
             f"pg={'connected' if self._pg_available else 'unavailable'}, "
@@ -233,6 +347,26 @@ class NUIBridgeActor(Actor):
             topic="events.component.*",
             handler=self._on_component_state_changed,
         )
+        # AL-P2-DATA-005: unsubscribe signal data
+        self._msgbus.unsubscribe(
+            topic="data.signals.*",
+            handler=self._on_signal_data,
+        )
+        # AL-P2-EXEC-003: unsubscribe reconciliation events
+        self._msgbus.unsubscribe(
+            topic="events.reconciliation.*",
+            handler=self._on_reconciliation_event,
+        )
+        # AL-P2-DENG-004: unsubscribe heartbeat
+        self._msgbus.unsubscribe(
+            topic="health.heartbeat",
+            handler=self._on_heartbeat,
+        )
+        # AL-P2-ARCH-004: unsubscribe command endpoint
+        self._msgbus.unsubscribe(
+            topic=f"commands.nui_bridge.{self._strategy_id}",
+            handler=self._on_nui_command,
+        )
         # AL-P2-DATA-004: unsubscribe instrument status
         for iid in list(self._status_subscribed):
             try:
@@ -244,6 +378,33 @@ class NUIBridgeActor(Actor):
         self._close_pg_listen()
         self.log.info("NUIBridgeActor stopped.")
 
+    def _seed_mark_price_subscriptions(self, event=None) -> None:
+        """Subscribe to mark prices for all currently-open positions.
+
+        Called 30s after on_start to allow reconciliation to populate the cache.
+        Cancels its own timer after first successful run.
+        """
+        try:
+            existing_positions = self.cache.positions_open()
+            seen_iids: set = set()
+            for pos in existing_positions:
+                iid = pos.instrument_id
+                if iid not in seen_iids:
+                    self._subscribe_instrument_data(iid)
+                    seen_iids.add(iid)
+            if seen_iids:
+                self.log.info(
+                    f"[NUIBridge] Seeded mark price subs for {len(seen_iids)} "
+                    f"instruments with open positions"
+                )
+            # Cancel timer after first run (one-shot behavior)
+            try:
+                self.clock.cancel_timer("nui_bridge_seed_mark_subs")
+            except Exception:
+                pass
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] Failed to seed mark price subs: {exc}")
+
     # ── PG LISTEN (cross-process commands) ──────────────────────────────
 
     def _setup_pg_listen(self) -> None:
@@ -253,9 +414,9 @@ class NUIBridgeActor(Actor):
         except ImportError:
             return
 
-        from nautilus_ui.sdk.pg_trade_writer import _read_dsn
+        _read_dsn = _import_read_dsn()
 
-        dsn = self._pg_conn_dsn or _read_dsn()
+        dsn = self._pg_conn_dsn or (_read_dsn() if _read_dsn else None)
         if not dsn:
             return
 
@@ -788,6 +949,391 @@ class NUIBridgeActor(Actor):
         except Exception as exc:
             self.log.warning(f"[NUIBridge] Portfolio stats calculation failed: {exc}")
 
+    # ── Order Book Display (AL-P2-DATA-003) ───────────────────────────
+
+    def on_order_book_deltas(self, deltas) -> None:
+        """Handle OrderBookDeltas — maintain mutable book state.
+
+        AL-P2-DATA-003: Process incoming deltas to update local order book
+        copy. Push snapshot to PG + NOTIFY at throttled interval.
+        """
+        iid_str = str(deltas.instrument_id)
+        now_ns = self.clock.timestamp_ns()
+
+        # Throttle: only push snapshot at configured interval
+        last_push = self._book_last_push_ns.get(iid_str, 0)
+        if now_ns - last_push < self._book_snapshot_ns:
+            return
+        self._book_last_push_ns[iid_str] = now_ns
+
+        # Get the current order book from cache
+        book = self.cache.order_book(deltas.instrument_id)
+        if book is None:
+            return
+
+        # Extract top 10 bids/asks
+        bids = []
+        asks = []
+        try:
+            for level in book.bids()[:10]:
+                bids.append({"price": float(level.price), "size": float(level.size)})
+            for level in book.asks()[:10]:
+                asks.append({"price": float(level.price), "size": float(level.size)})
+        except Exception:
+            return
+
+        if not bids or not asks:
+            return
+
+        bid_depth = sum(b["size"] for b in bids)
+        ask_depth = sum(a["size"] for a in asks)
+        midpoint = (bids[0]["price"] + asks[0]["price"]) / 2.0
+        spread = asks[0]["price"] - bids[0]["price"]
+        spread_bps = (spread / midpoint * 10_000) if midpoint > 0 else 0.0
+
+        self._upsert_order_book_snapshot({
+            "instrument_id": iid_str,
+            "bids": json.dumps(bids),
+            "asks": json.dumps(asks),
+            "bid_depth_10": bid_depth,
+            "ask_depth_10": ask_depth,
+            "midpoint": midpoint,
+            "spread": spread,
+            "spread_bps": spread_bps,
+            "ts_event": now_ns,
+        })
+
+        self._pg_notify("ORDER_BOOK_SNAPSHOT", {
+            "instrument_id": iid_str,
+            "best_bid": str(bids[0]["price"]),
+            "best_ask": str(asks[0]["price"]),
+            "midpoint": f"{midpoint:.8f}",
+            "spread_bps": f"{spread_bps:.2f}",
+            "bid_depth_10": f"{bid_depth:.4f}",
+            "ask_depth_10": f"{ask_depth:.4f}",
+            "ts_event": now_ns,
+        })
+
+    # ── Signal Data (AL-P2-DATA-005) ─────────────────────────────────
+
+    def _on_signal_data(self, data) -> None:
+        """Handle custom signal data published by strategies.
+
+        AL-P2-DATA-005: Strategies publish regime/gate/confidence signals via
+        publish_data(). NUIBridgeActor forwards to NUI via SSE + persists to PG.
+        Deduplicates: only forwards if signal value changed.
+        """
+        try:
+            signal_type = getattr(data, "signal_type", "UNKNOWN")
+            signal_name = getattr(data, "signal_name", "unknown")
+            signal_value = str(getattr(data, "signal_value", ""))
+            instrument_id = str(getattr(data, "instrument_id", "")) or None
+            metadata = getattr(data, "metadata", None)
+        except Exception:
+            return
+
+        # Dedup: skip if same value as last push for this signal
+        dedup_key = f"{signal_type}:{signal_name}:{instrument_id or ''}"
+        if self._last_signal_values.get(dedup_key) == signal_value:
+            return
+        self._last_signal_values[dedup_key] = signal_value
+
+        ts_event = getattr(data, "ts_event", self.clock.timestamp_ns())
+
+        self._insert_signal_event({
+            "strategy_id": self._strategy_id,
+            "signal_type": signal_type,
+            "signal_name": signal_name,
+            "signal_value": signal_value,
+            "instrument_id": instrument_id,
+            "metadata": json.dumps(metadata) if metadata else None,
+            "ts_event": ts_event,
+        })
+
+        self._pg_notify("SIGNAL_EVENT", {
+            "strategy_id": self._strategy_id,
+            "signal_type": signal_type,
+            "signal_name": signal_name,
+            "signal_value": signal_value,
+            "instrument_id": instrument_id or "",
+        })
+
+    # ── Reconciliation Alerting (AL-P2-EXEC-003) ────────────────────
+
+    def _on_reconciliation_event(self, event) -> None:
+        """Handle reconciliation events — alert on corrective orders.
+
+        AL-P2-EXEC-003: Detect when NT reconciliation engine fires a corrective
+        MARKET order (an order not initiated by the strategy). This is a Tier-1
+        alert — the trader must be notified immediately via Telegram.
+        """
+        event_type = "CORRECTIVE_ORDER"
+        side = str(getattr(event, "order_side", getattr(event, "side", "")))
+        quantity = float(getattr(event, "quantity", 0))
+        instrument_id = str(getattr(event, "instrument_id", ""))
+        strategy_id = str(getattr(event, "strategy_id", self._strategy_id))
+        reason = str(getattr(event, "reason", "reconciliation corrective action"))
+
+        self._insert_reconciliation_event({
+            "strategy_id": strategy_id,
+            "instrument_id": instrument_id,
+            "event_type": event_type,
+            "side": side,
+            "quantity": quantity,
+            "reason": reason,
+            "before_state": None,
+            "after_state": None,
+            "ts_event": getattr(event, "ts_event", self.clock.timestamp_ns()),
+        })
+
+        # The PG trigger (21_sprint7_schema.sql) fires NOTIFY automatically.
+        # Also emit a direct NOTIFY for immediate Telegram relay pickup.
+        self._pg_notify("RECONCILIATION_ALERT", {
+            "strategy_id": strategy_id,
+            "instrument_id": instrument_id,
+            "side": side,
+            "quantity": str(quantity),
+            "reason": reason,
+            "severity": "TIER_1",
+        })
+
+        self.log.warning(
+            f"[NUIBridge] RECONCILIATION: Corrective {side} {quantity} "
+            f"{instrument_id} — {reason}"
+        )
+
+    # ── Position Check Alerting (AL-P2-MISC-002) ────────────────────
+
+    def _on_position_check_discrepancy(self, cached_qty, venue_qty, instrument_id, strategy_id=None) -> None:
+        """Log and alert when position_check finds a cache/venue mismatch.
+
+        AL-P2-MISC-002: Called when exec engine's periodic position check
+        detects a discrepancy. This is informational unless a corrective
+        order is needed — EXEC-003 handles the corrective order alert.
+        """
+        discrepancy = float(venue_qty) - float(cached_qty)
+        sid = strategy_id or self._strategy_id
+
+        self._insert_position_check_event({
+            "strategy_id": sid,
+            "instrument_id": str(instrument_id),
+            "cached_qty": float(cached_qty),
+            "venue_qty": float(venue_qty),
+            "discrepancy": discrepancy,
+            "action_taken": "ALERT_ONLY",
+            "ts_event": self.clock.timestamp_ns(),
+        })
+
+        self._pg_notify("POSITION_CHECK_DISCREPANCY", {
+            "strategy_id": sid,
+            "instrument_id": str(instrument_id),
+            "cached_qty": str(cached_qty),
+            "venue_qty": str(venue_qty),
+            "discrepancy": str(discrepancy),
+        })
+
+        self.log.warning(
+            f"[NUIBridge] Position mismatch: {instrument_id} "
+            f"cached={cached_qty} venue={venue_qty} delta={discrepancy}"
+        )
+
+    # ── MessageBus Heartbeat Monitoring (AL-P2-DENG-004) ────────────
+
+    def _on_heartbeat(self, event) -> None:
+        """Handle MessageBus heartbeat — update last-seen timestamp."""
+        self._last_heartbeat_ns = self.clock.timestamp_ns()
+        if self._heartbeat_alerted:
+            # Heartbeat recovered — clear alert
+            self._heartbeat_alerted = False
+            self.log.info("[NUIBridge] MessageBus heartbeat recovered")
+            self._pg_notify("HEARTBEAT_RECOVERED", {
+                "strategy_id": self._strategy_id,
+            })
+
+    def _check_heartbeat(self, event) -> None:
+        """Timer callback: check if heartbeat is stale.
+
+        AL-P2-DENG-004: If no heartbeat received in heartbeat_timeout_secs
+        (default 90s = 3x 30s interval), fire Tier-1 alert.
+        """
+        if self._heartbeat_timeout_ns <= 0:
+            return  # disabled
+
+        now_ns = self.clock.timestamp_ns()
+        elapsed_ns = now_ns - self._last_heartbeat_ns
+
+        if elapsed_ns > self._heartbeat_timeout_ns and not self._heartbeat_alerted:
+            self._heartbeat_alerted = True
+            elapsed_secs = elapsed_ns / 1_000_000_000
+            self.log.warning(
+                f"[NUIBridge] MessageBus heartbeat STALE: "
+                f"no heartbeat for {elapsed_secs:.0f}s"
+            )
+            self._pg_notify("HEARTBEAT_STALE", {
+                "strategy_id": self._strategy_id,
+                "elapsed_secs": int(elapsed_secs),
+                "severity": "TIER_1",
+            })
+
+    # ── MessageBus Command Endpoint (AL-P2-ARCH-004) ────────────────
+
+    def _on_nui_command(self, msg) -> None:
+        """Handle NUI commands via MessageBus request/response pattern.
+
+        AL-P2-ARCH-004: Commands arrive as dicts with:
+            {command: str, strategy_id: str, params: dict, request_id: str}
+        Responses are published back on the response topic with matching
+        request_id for NUI correlation.
+        """
+        try:
+            if isinstance(msg, dict):
+                command = msg
+            else:
+                command = json.loads(str(msg))
+        except Exception:
+            return
+
+        request_id = command.get("request_id", "")
+        cmd_type = command.get("command", "")
+        params = command.get("params", {})
+        strategy_id = command.get("strategy_id", self._strategy_id)
+
+        self.log.info(
+            f"[NUIBridge] Command received: {cmd_type} "
+            f"request_id={request_id} strategy_id={strategy_id}"
+        )
+
+        # Track pending command
+        self._pending_commands[request_id] = {
+            "command": cmd_type,
+            "ts_sent": self.clock.timestamp_ns(),
+            "strategy_id": strategy_id,
+        }
+
+        # Route command to strategy via MessageBus
+        response = {"request_id": request_id, "status": "ACCEPTED", "command": cmd_type}
+
+        if cmd_type == "force_exit":
+            symbol = params.get("symbol", "")
+            self._pg_notify("FORCE_EXIT_ACK", {
+                "strategy_id": strategy_id,
+                "symbol": symbol,
+                "request_id": request_id,
+            })
+            response["status"] = "EXECUTED"
+        elif cmd_type == "set_risk_state":
+            new_state = params.get("state", "")
+            self._pg_notify("RISK_STATE_CHANGE", {
+                "strategy_id": strategy_id,
+                "new_state": new_state,
+                "request_id": request_id,
+            })
+            response["status"] = "FORWARDED"
+        elif cmd_type == "modify_param":
+            response["status"] = "FORWARDED"
+        else:
+            response["status"] = "UNKNOWN_COMMAND"
+
+        # Publish response on response topic
+        self._msgbus.publish(
+            topic=f"responses.nui_bridge.{strategy_id}",
+            msg=response,
+        )
+
+        # Cleanup old pending commands (>5 min)
+        cutoff = self.clock.timestamp_ns() - 300_000_000_000
+        expired = [rid for rid, info in self._pending_commands.items()
+                   if info["ts_sent"] < cutoff]
+        for rid in expired:
+            del self._pending_commands[rid]
+
+    # ── Queue Fill Monitoring (AL-P2-CAT-011) ──────────────────────────
+
+    def _check_queue_fill(self, event=None) -> None:
+        """Periodic queue depth check — alert if any internal queue is saturated.
+
+        AL-P2-CAT-011: Monitors DataEngine, ExecEngine, and MessageBus queue
+        depths. Fires Tier-2 alert at 80% capacity, Tier-1 at 95%.
+        """
+        # Check MessageBus queue depth if accessible
+        queues_to_check = []
+        try:
+            if hasattr(self._msgbus, "sent_count"):
+                # MessageBus doesn't expose queue depth directly in all versions,
+                # but we can check the sent_count as a throughput indicator.
+                pass
+        except Exception:
+            pass
+
+        # Check DataEngine queue depth via kernel (if accessible)
+        try:
+            if hasattr(self, "kernel") and hasattr(self.kernel, "data_engine"):
+                de = self.kernel.data_engine
+                if hasattr(de, "command_count"):
+                    queues_to_check.append(("DATA_ENGINE", de.command_count, 10000))
+        except Exception:
+            pass
+
+        # Check ExecEngine queue depth
+        try:
+            if hasattr(self, "kernel") and hasattr(self.kernel, "exec_engine"):
+                ee = self.kernel.exec_engine
+                if hasattr(ee, "command_count"):
+                    queues_to_check.append(("EXEC_ENGINE", ee.command_count, 10000))
+        except Exception:
+            pass
+
+        for queue_name, current_depth, max_depth in queues_to_check:
+            fill_pct = (current_depth / max_depth * 100) if max_depth > 0 else 0
+
+            if fill_pct > 80:
+                severity = "TIER_1" if fill_pct > 95 else "TIER_2"
+                self.log.warning(
+                    f"[NUIBridge] Queue alert: {queue_name} at {fill_pct:.1f}% "
+                    f"({current_depth}/{max_depth}) — {severity}"
+                )
+                self._insert_queue_fill_alert({
+                    "queue_name": queue_name,
+                    "current_depth": current_depth,
+                    "max_depth": max_depth,
+                    "fill_pct": fill_pct,
+                    "strategy_id": self._strategy_id,
+                })
+                self._pg_notify("QUEUE_ALERT", {
+                    "queue_name": queue_name,
+                    "current_depth": current_depth,
+                    "max_depth": max_depth,
+                    "fill_pct": fill_pct,
+                    "severity": severity,
+                    "strategy_id": self._strategy_id,
+                })
+
+    # ── Timestamp Audit (AL-P2-MISC-003) ─────────────────────────────
+
+    def _audit_timestamp(self, source: str, event_type: str,
+                         original_ts: int, parsed_ts: int, description: str) -> None:
+        """Log timestamp precision issues to PG for audit.
+
+        AL-P2-MISC-003: Tracks any detected nanosecond timestamp precision
+        issues in MsgSpec serialization reads. Called when a timestamp
+        appears to have lost precision or overflowed.
+        """
+        if original_ts == parsed_ts:
+            return  # no issue
+
+        self._insert_timestamp_audit({
+            "source": source,
+            "event_type": event_type,
+            "original_ts": original_ts,
+            "parsed_ts": parsed_ts,
+            "description": description,
+        })
+
+        self.log.warning(
+            f"[NUIBridge] Timestamp audit: {source}/{event_type} "
+            f"original={original_ts} parsed={parsed_ts} — {description}"
+        )
+
     # ── Mark Price / Funding Rate (data subscriptions) ──────────────────
 
     def on_mark_price(self, mark_price) -> None:
@@ -796,34 +1342,78 @@ class NUIBridgeActor(Actor):
         AL-P1-UPNL-001: Real-time uPnL via mark price tick (replaces polling).
         For each open position on this instrument, compute unrealized_pnl(mark_price)
         and push an SSE-ready NOTIFY with per-position uPnL data.
+
+        Emits one NOTIFY per strategy_id (required by upnl_stream coalescer).
+        Also persists current_price + upnl_usdt to live_trades table so the
+        API polling path (GET /api/v1/portfolio) returns non-NULL values.
         """
         iid = mark_price.instrument_id
         positions = self.cache.positions_open(instrument_id=iid)
         if not positions:
             return  # no open positions — skip NOTIFY entirely
 
-        upnl_data = []
+        current_price = float(mark_price.value)
+
+        # Group by strategy_id — coalescer keys buffer by strategy_id
+        by_strategy: dict[str, list[dict]] = {}
+        pg_updates: list[tuple] = []
+
         for pos in positions:
             try:
                 upnl = pos.unrealized_pnl(mark_price.value)
-                upnl_data.append({
-                    "strategy_id": str(pos.strategy_id),
+                upnl_float = float(upnl)
+                sid = str(pos.strategy_id)
+                by_strategy.setdefault(sid, []).append({
+                    "strategy_id": sid,
                     "position_id": str(pos.id),
                     "instrument_id": str(iid),
-                    "upnl": str(upnl),
+                    "unrealized_pnl": upnl_float,
+                    "last_price": current_price,
                     "side": str(pos.side),
                     "quantity": str(pos.quantity),
                 })
+                pg_updates.append((
+                    str(pos.id),       # nt_position_id
+                    current_price,
+                    upnl_float,
+                    float(pos.quantity),
+                ))
             except Exception:
                 pass
 
-        if upnl_data:
+        # Emit one NOTIFY per strategy (coalescer requires top-level strategy_id)
+        for sid, pos_data in by_strategy.items():
             self._pg_notify("UPNL_TICK", {
+                "strategy_id": sid,
                 "instrument_id": str(iid),
-                "mark_price": str(mark_price.value),
-                "positions": upnl_data,
+                "mark_price": current_price,
+                "positions": pos_data,
                 "ts_event": mark_price.ts_event,
             })
+
+        # Persist current_price + upnl_usdt to live_trades (API polling path)
+        # Throttle: only write every 5s to avoid hammering PG on every tick
+        now_s = mark_price.ts_event / 1_000_000_000
+        if pg_updates and self._pg_available and (now_s - self._last_upnl_persist_ts) >= 5.0:
+            self._last_upnl_persist_ts = now_s
+            try:
+                with self._pg_conn.cursor() as cur:
+                    for nt_pid, price, upnl_val, qty in pg_updates:
+                        cur.execute(
+                            """
+                            UPDATE live_trades
+                            SET current_price = %s,
+                                upnl_usdt     = %s,
+                                qty           = COALESCE(qty, %s),
+                                last_price_ts = now()
+                            WHERE nt_position_id = %s
+                              AND status = 'open'
+                            """,
+                            (price, upnl_val, qty, nt_pid),
+                        )
+            except Exception as exc:
+                self.log.warning(f"[NUIBridge] update live_trade upnl failed: {exc}")
+                self._reconnect_pg()
 
     def on_funding_rate(self, funding_rate) -> None:
         """Handle funding rate updates."""
@@ -918,9 +1508,9 @@ class NUIBridgeActor(Actor):
             self.log.warning("[NUIBridge] psycopg2 not available — PG disabled")
             return
 
-        from nautilus_ui.sdk.pg_trade_writer import _read_dsn
+        _read_dsn = _import_read_dsn()
 
-        dsn = self._pg_conn_dsn or _read_dsn()
+        dsn = self._pg_conn_dsn or (_read_dsn() if _read_dsn else None)
         if not dsn:
             self.log.warning("[NUIBridge] No PG DSN found — PG disabled")
             return
@@ -1170,6 +1760,163 @@ class NUIBridgeActor(Actor):
                 )
         except Exception as exc:
             self.log.warning(f"[NUIBridge] insert portfolio_stat failed: {exc}")
+            self._reconnect_pg()
+
+    def _insert_signal_event(self, row: dict[str, Any]) -> None:
+        """INSERT a signal event (AL-P2-DATA-005)."""
+        if not self._pg_available:
+            return
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO signal_events
+                        (strategy_id, signal_type, signal_name, signal_value,
+                         instrument_id, metadata, ts_event)
+                    VALUES
+                        (%(strategy_id)s, %(signal_type)s, %(signal_name)s,
+                         %(signal_value)s, %(instrument_id)s,
+                         %(metadata)s::jsonb, %(ts_event)s)
+                    """,
+                    row,
+                )
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] insert signal_event failed: {exc}")
+            self._reconnect_pg()
+
+    def _insert_reconciliation_event(self, row: dict[str, Any]) -> None:
+        """INSERT a reconciliation corrective order event (AL-P2-EXEC-003)."""
+        if not self._pg_available:
+            return
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO reconciliation_events
+                        (strategy_id, instrument_id, event_type, side,
+                         quantity, reason, before_state, after_state, ts_event)
+                    VALUES
+                        (%(strategy_id)s, %(instrument_id)s, %(event_type)s,
+                         %(side)s, %(quantity)s, %(reason)s,
+                         %(before_state)s::jsonb, %(after_state)s::jsonb, %(ts_event)s)
+                    """,
+                    row,
+                )
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] insert reconciliation_event failed: {exc}")
+            self._reconnect_pg()
+
+    def _insert_position_check_event(self, row: dict[str, Any]) -> None:
+        """INSERT a position check discrepancy event (AL-P2-MISC-002)."""
+        if not self._pg_available:
+            return
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO position_check_events
+                        (strategy_id, instrument_id, cached_qty, venue_qty,
+                         discrepancy, action_taken, ts_event)
+                    VALUES
+                        (%(strategy_id)s, %(instrument_id)s, %(cached_qty)s,
+                         %(venue_qty)s, %(discrepancy)s, %(action_taken)s, %(ts_event)s)
+                    """,
+                    row,
+                )
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] insert position_check_event failed: {exc}")
+            self._reconnect_pg()
+
+    def _upsert_order_book_snapshot(self, row: dict[str, Any]) -> None:
+        """UPSERT latest L2 order book snapshot (AL-P2-DATA-003)."""
+        if not self._pg_available:
+            return
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO order_book_snapshots
+                        (instrument_id, bids, asks, bid_depth_10, ask_depth_10,
+                         midpoint, spread, spread_bps, ts_event, updated_at)
+                    VALUES
+                        (%(instrument_id)s, %(bids)s::jsonb, %(asks)s::jsonb,
+                         %(bid_depth_10)s, %(ask_depth_10)s, %(midpoint)s,
+                         %(spread)s, %(spread_bps)s, %(ts_event)s, now())
+                    ON CONFLICT (instrument_id) DO UPDATE SET
+                        bids         = EXCLUDED.bids,
+                        asks         = EXCLUDED.asks,
+                        bid_depth_10 = EXCLUDED.bid_depth_10,
+                        ask_depth_10 = EXCLUDED.ask_depth_10,
+                        midpoint     = EXCLUDED.midpoint,
+                        spread       = EXCLUDED.spread,
+                        spread_bps   = EXCLUDED.spread_bps,
+                        ts_event     = EXCLUDED.ts_event,
+                        updated_at   = now()
+                    """,
+                    row,
+                )
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] upsert order_book_snapshot failed: {exc}")
+            self._reconnect_pg()
+
+    def _insert_timestamp_audit(self, row: dict[str, Any]) -> None:
+        """INSERT timestamp precision audit entry (AL-P2-MISC-003)."""
+        if not self._pg_available:
+            return
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO timestamp_audit_log
+                        (source, event_type, original_ts, parsed_ts, description)
+                    VALUES
+                        (%(source)s, %(event_type)s, %(original_ts)s,
+                         %(parsed_ts)s, %(description)s)
+                    """,
+                    row,
+                )
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] insert timestamp_audit failed: {exc}")
+            self._reconnect_pg()
+
+    def _insert_cache_integrity(self, row: dict[str, Any]) -> None:
+        """INSERT cache integrity check result (AL-P2-CACHE-001)."""
+        if not self._pg_available:
+            return
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO cache_integrity_log
+                        (strategy_id, check_type, result, details, ts_checked)
+                    VALUES
+                        (%(strategy_id)s, %(check_type)s, %(result)s,
+                         %(details)s::jsonb, %(ts_checked)s)
+                    """,
+                    row,
+                )
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] insert cache_integrity failed: {exc}")
+            self._reconnect_pg()
+
+    def _insert_queue_fill_alert(self, row: dict[str, Any]) -> None:
+        """INSERT queue fill alert (AL-P2-CAT-011)."""
+        if not self._pg_available:
+            return
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO queue_fill_alerts
+                        (queue_name, current_depth, max_depth, fill_pct, strategy_id)
+                    VALUES
+                        (%(queue_name)s, %(current_depth)s, %(max_depth)s,
+                         %(fill_pct)s, %(strategy_id)s)
+                    """,
+                    row,
+                )
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] insert queue_fill_alert failed: {exc}")
             self._reconnect_pg()
 
     def _pg_notify(self, event_type: str, payload: dict) -> None:

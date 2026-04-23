@@ -28,7 +28,7 @@ from typing import Any, Optional
 
 from nautilus_trader.common.actor import Actor
 from nautilus_trader.common.config import ActorConfig
-from nautilus_trader.common.enums import ComponentState
+from nautilus_trader.common.enums import ComponentState, component_state_to_str
 from nautilus_trader.model.events.order import (
     OrderAccepted,
     OrderCanceled,
@@ -706,7 +706,7 @@ class NUIBridgeActor(Actor):
         status indicators. DEGRADED and FAULTED trigger Telegram-relay-ready
         NOTIFY payloads.
         """
-        state_str = str(event.state).split(".")[-1]  # e.g. "RUNNING" from ComponentState.RUNNING
+        state_str = component_state_to_str(event.state)
         severity = _COMPONENT_STATE_SEVERITY.get(state_str, "grey")
 
         row = {

@@ -261,7 +261,7 @@ class NUIBridgeActor(Actor):
 
         # AL-P2-ARCH-002: subscribe to component state changes
         self._msgbus.subscribe(
-            topic="events.component.*",
+            topic="events.system.*",
             handler=self._on_component_state_changed,
         )
 
@@ -344,7 +344,7 @@ class NUIBridgeActor(Actor):
             handler=self._on_account_event,
         )
         self._msgbus.unsubscribe(
-            topic="events.component.*",
+            topic="events.system.*",
             handler=self._on_component_state_changed,
         )
         # AL-P2-DATA-005: unsubscribe signal data

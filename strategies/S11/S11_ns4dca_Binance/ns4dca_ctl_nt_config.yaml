@@ -27,6 +27,12 @@ nt:
     filter_position_reports: true
     # AL-P1-ADPT-004: periodic audit own vs public order books (detect missed fills)
     own_books_audit_interval_secs: 30
+    # RECON-LOOKBACK 2026-04-25: extend lookback so NT can recover fills for
+    # zombie positions (default 60min was too short — Binance demo had nothing
+    # to return inside that window). 0 / null on reconciliation_lookback_mins
+    # means "ask venue for max available history".
+    reconciliation_lookback_mins: 0
+    position_check_lookback_mins: 14400
   risk_engine:
     bypass: false
     max_order_submit_rate: "5/00:00:01"

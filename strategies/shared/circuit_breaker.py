@@ -132,6 +132,31 @@ def halt_trading(reason: str = "") -> bool:
         return False
 
 
+def reduce_trading(reason: str = "") -> bool:
+    """Set the RiskEngine to REDUCING state (close-only mode).
+
+    Restored 2026-04-26 from V2 — V3 cutover collapsed the two-stage breaker
+    (halted → reducing → resumed) into halted/resumed only, removing the
+    graceful close-only middle gear. ``set_risk_state("REDUCING")`` from the
+    NUI dashboard had no effect; risk de-escalation jumped straight to HALT.
+    """
+    engine = _get_engine()
+    if engine is None:
+        log.warning("[circuit_breaker] reduce_trading called but no RiskEngine bound")
+        return False
+    try:
+        from nautilus_trader.core.rust.model import TradingState
+        if engine.trading_state == TradingState.REDUCING:
+            return False
+        engine.set_trading_state(TradingState.REDUCING)
+        log.warning("[circuit_breaker] TRADING REDUCING — %s", reason or "no reason given")
+        publish_risk_state()
+        return True
+    except Exception as exc:
+        log.error("[circuit_breaker] failed to set REDUCING: %s", exc)
+        return False
+
+
 def resume_trading(reason: str = "") -> bool:
     """Set the RiskEngine back to ACTIVE state.
 
@@ -239,6 +264,65 @@ def publish_risk_state() -> None:
             conn.close()
     except Exception as exc:
         log.warning("[circuit_breaker] NUI risk state publish failed: %s", exc)
+
+
+# ── Telemetry getters (restored from V2 2026-04-26) ─────────────────────────
+# These were dropped during the V3 cutover, leaving the rate-limit and
+# margin-headroom NUI panels with no data source. NUIBridgeActor's
+# _publish_rate_stats and _publish_max_notionals call into these.
+
+def get_max_notionals() -> dict:
+    """Return current max_notional_per_order limits from the RiskEngine.
+
+    Returns dict mapping instrument_id strings to limit strings (Decimal repr),
+    or empty dict if engine is unbound or no limits configured.
+    """
+    engine = _get_engine()
+    if engine is None:
+        return {}
+    try:
+        notionals = engine.max_notionals_per_order()
+        return {str(iid): str(dec) for iid, dec in notionals.items()}
+    except Exception as exc:
+        log.debug("[circuit_breaker] get_max_notionals unavailable: %s", exc)
+        return {}
+
+
+def get_rate_stats() -> dict:
+    """Return RiskEngine order-rate throttler stats.
+
+    Returns dict with submit/modify rate config and current utilization,
+    or empty dict if engine is unbound or stats unavailable.
+    """
+    engine = _get_engine()
+    if engine is None:
+        return {}
+    try:
+        submit_limit, submit_interval = engine.max_order_submit_rate()
+        modify_limit, modify_interval = engine.max_order_modify_rate()
+        throttler_s = engine._order_submit_throttler
+        throttler_m = engine._order_modify_throttler
+        return {
+            "submit": {
+                "limit": int(submit_limit),
+                "interval_secs": float(submit_interval),
+                "recv_count": int(throttler_s.recv_count),
+                "sent_count": int(throttler_s.sent_count),
+                "qsize": int(throttler_s.qsize),
+                "is_limiting": bool(throttler_s.is_limiting),
+            },
+            "modify": {
+                "limit": int(modify_limit),
+                "interval_secs": float(modify_interval),
+                "recv_count": int(throttler_m.recv_count),
+                "sent_count": int(throttler_m.sent_count),
+                "qsize": int(throttler_m.qsize),
+                "is_limiting": bool(throttler_m.is_limiting),
+            },
+        }
+    except Exception as exc:
+        log.debug("[circuit_breaker] get_rate_stats unavailable: %s", exc)
+        return {}
 
 
 # ── Test support ─────────────────────────────────────────────────────────────

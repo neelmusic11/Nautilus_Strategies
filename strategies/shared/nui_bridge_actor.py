@@ -22,13 +22,14 @@ from __future__ import annotations
 
 import json
 import logging
-import time
+import uuid
 from datetime import timedelta
+from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
 from nautilus_trader.common.actor import Actor
 from nautilus_trader.common.config import ActorConfig
-from nautilus_trader.common.enums import ComponentState, component_state_to_str
+from nautilus_trader.common.enums import component_state_to_str
 from nautilus_trader.model.events.order import (
     OrderAccepted,
     OrderCanceled,
@@ -54,11 +55,9 @@ from nautilus_trader.model.events.position import (
     PositionOpened,
 )
 
-# RECON-ADOPT feature (2026-04-25): inject unmanaged exchange positions into
-# NT cache from PG live_trades data when NT's standard reconciliation cannot
-# recover positions (Binance demo testnet returns zero historical FillReports
-# for older trades, so the standard fill-replay path produces empty cache
-# even though venue positions exist).
+# RECON-ADOPT 2026-04-25: identifiers/types used to inject Position into NT
+# cache from PG live_trades when standard fill-replay fails (Binance demo
+# returns zero historical FillReports for older trades).
 from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.model.enums import (
     LiquiditySide,
@@ -76,6 +75,26 @@ from nautilus_trader.model.identifiers import (
 )
 from nautilus_trader.model.objects import Money, Price, Quantity
 from nautilus_trader.model.position import Position
+
+# circuit_breaker is a process-wide singleton bound by run.py after node.build().
+# Imported here so the set_risk_state command handler can call reduce/halt/resume directly.
+try:
+    from strategies.shared import circuit_breaker as _circuit_breaker
+except ImportError:
+    _circuit_breaker = None
+
+# AL-P3-DATA-006: index price from Binance futures mark-price stream.
+# BinanceFuturesMarkPriceUpdate carries both .mark and .index on the same WS tick.
+# Soft import — only available when the Binance adapter is installed (live / testnet);
+# gracefully absent in dry-run or on machines without nautilus_trader[binance].
+try:
+    from nautilus_trader.adapters.binance.futures.types import BinanceFuturesMarkPriceUpdate as _BinanceFuturesMarkPriceUpdate
+    from nautilus_trader.model.data import DataType as _DataType
+    _BINANCE_INDEX_PRICE_AVAILABLE = True
+except ImportError:
+    _BinanceFuturesMarkPriceUpdate = None
+    _DataType = None
+    _BINANCE_INDEX_PRICE_AVAILABLE = False
 
 log = logging.getLogger(__name__)
 
@@ -99,6 +118,99 @@ def _import_read_dsn():
         pass
     log.warning("[NUIBridge] pg_trade_writer not importable — DSN from config/env only")
     return None
+
+
+def _import_fetch_position_details():
+    """Import Binance positionRisk fetcher across manager/strategy layouts."""
+    try:
+        from nautilus_ui.sdk.venue_binance import fetch_position_details
+        return fetch_position_details
+    except ImportError:
+        pass
+    try:
+        from sdk.venue_binance import fetch_position_details
+        return fetch_position_details
+    except ImportError:
+        pass
+    log.warning("[NUIBridge] venue_binance.fetch_position_details not importable")
+    return None
+
+
+def _import_fetch_recent_order_activity():
+    """Import Binance recent trade/order replay fetcher across layouts."""
+    try:
+        from nautilus_ui.sdk.venue_binance import fetch_recent_order_activity
+        return fetch_recent_order_activity
+    except ImportError:
+        pass
+    try:
+        from sdk.venue_binance import fetch_recent_order_activity
+        return fetch_recent_order_activity
+    except ImportError:
+        pass
+    log.warning("[NUIBridge] venue_binance.fetch_recent_order_activity not importable")
+    return None
+
+
+def _import_position_reconciler():
+    """Import pure reconciliation engine across package layouts."""
+    try:
+        from strategies.shared.position_reconciler import reconcile
+        return reconcile
+    except ImportError:
+        pass
+    try:
+        from .position_reconciler import reconcile
+        return reconcile
+    except ImportError:
+        pass
+    log.warning("[NUIBridge] position_reconciler.reconcile not importable")
+    return None
+
+
+def _import_normalize_symbol():
+    """Import canonical symbol normalizer across package layouts."""
+    try:
+        from strategies.shared.symbol_normalization import normalize_logical_symbol
+        return normalize_logical_symbol
+    except ImportError:
+        pass
+    try:
+        from .symbol_normalization import normalize_logical_symbol
+        return normalize_logical_symbol
+    except ImportError:
+        pass
+    log.warning("[NUIBridge] symbol_normalization.normalize_logical_symbol not importable")
+    return None
+
+
+def _import_custom_statistics():
+    """Import custom portfolio statistics classes across package layouts."""
+    try:
+        from strategies.shared.custom_statistics import (
+            FundingAdjustedSharpe,
+            RegimeConditionalSharpe,
+        )
+        return FundingAdjustedSharpe, RegimeConditionalSharpe
+    except ImportError:
+        pass
+    try:
+        from .custom_statistics import (
+            FundingAdjustedSharpe,
+            RegimeConditionalSharpe,
+        )
+        return FundingAdjustedSharpe, RegimeConditionalSharpe
+    except ImportError:
+        pass
+    log.warning("[NUIBridge] custom_statistics module not importable")
+    return None
+
+
+def _decimal_str(value: Any, default: str = "0") -> str:
+    try:
+        return str(Decimal(str(value if value is not None else default)))
+    except (InvalidOperation, ValueError):
+        return default
 
 
 # AL-P2-ARCH-002: ComponentState → display color/severity mapping
@@ -140,6 +252,101 @@ _ORDER_EVENT_TYPE_MAP: dict[type, str] = {
 }
 
 
+def _is_rust_statistic(statistic: Any) -> bool:
+    return type(statistic).__module__.startswith("nautilus_trader.core.nautilus_pyo3")
+
+
+def _coerce_stat_value(value: Any) -> int | float | str | bool | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float, str, bool)):
+        return value
+    return str(value)
+
+
+def _returns_for_statistic(analyzer: Any, statistic: Any) -> Any:
+    returns = getattr(analyzer, "_returns", None)
+    if not _is_rust_statistic(statistic):
+        return returns
+    returns_dict = {}
+    if returns is not None and not returns.empty:
+        for timestamp, value in returns.items():
+            returns_dict[timestamp.value] = float(value)
+    return returns_dict
+
+
+def _realized_pnls_for_statistic(analyzer: Any, statistic: Any, currency: Any) -> Any:
+    realized_pnls = analyzer.realized_pnls(currency)
+    if _is_rust_statistic(statistic):
+        return realized_pnls.tolist() if realized_pnls is not None else []
+    return realized_pnls
+
+
+def _collect_portfolio_analyzer_stats(
+    analyzer: Any,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, list[str]]]:
+    """Collect PortfolioAnalyzer stats without assuming every statistic supports every input."""
+    statistics = getattr(analyzer, "_statistics", {})
+    positions = getattr(analyzer, "_positions", [])
+    stats: dict[str, Any] = {}
+    pnl_stats_by_currency: dict[str, dict[str, Any]] = {}
+    skipped: dict[str, list[str]] = {
+        "returns": [],
+        "positions": [],
+        "realized_pnls": [],
+    }
+
+    for name, statistic in statistics.items():
+        calculate = getattr(statistic, "calculate_from_returns", None)
+        if not callable(calculate):
+            skipped["returns"].append(name)
+            continue
+        try:
+            value = _coerce_stat_value(calculate(_returns_for_statistic(analyzer, statistic)))
+        except AttributeError:
+            skipped["returns"].append(name)
+            continue
+        if value is not None:
+            stats[name] = value
+
+    for name, statistic in statistics.items():
+        calculate = getattr(statistic, "calculate_from_positions", None)
+        if not callable(calculate):
+            skipped["positions"].append(name)
+            continue
+        try:
+            value = _coerce_stat_value(calculate(positions))
+        except AttributeError:
+            skipped["positions"].append(name)
+            continue
+        if value is not None:
+            stats[name] = value
+
+    for currency in analyzer.currencies:
+        currency_key = str(currency)
+        currency_stats: dict[str, Any] = {
+            "PnL (total)": analyzer.total_pnl(currency, None),
+            "PnL% (total)": analyzer.total_pnl_percentage(currency, None),
+        }
+        for name, statistic in statistics.items():
+            calculate = getattr(statistic, "calculate_from_realized_pnls", None)
+            if not callable(calculate):
+                skipped["realized_pnls"].append(name)
+                continue
+            try:
+                value = _coerce_stat_value(
+                    calculate(_realized_pnls_for_statistic(analyzer, statistic, currency)),
+                )
+            except AttributeError:
+                skipped["realized_pnls"].append(name)
+                continue
+            if value is not None:
+                currency_stats[name] = value
+        pnl_stats_by_currency[currency_key] = currency_stats
+
+    return stats, pnl_stats_by_currency, skipped
+
+
 class NUIBridgeConfig(ActorConfig, frozen=True):
     """Configuration for NUIBridgeActor.
 
@@ -159,19 +366,38 @@ class NUIBridgeConfig(ActorConfig, frozen=True):
     strategy_id: str = ""
     pg_dsn: str = ""
     notify_channel: str = "nautilus_events"
-    # Account type ('spot' or 'futures'), threaded from YAML's top-level
-    # `account` field by the runner. NUIBridgeActor.on_start writes this to
-    # the metadata key `config_account` so the SDK's _resolve_account_type can
-    # pick it up authoritatively rather than auto-probing both Binance
-    # endpoints (which mis-classifies spot strategies whose API key also has
-    # futures access).
-    account_type: str = ""
     order_event_batch_ms: int = 0
     quote_throttle_ms: int = 500         # AL-P2-DATA-001: max 1 quote NOTIFY per instrument per interval
     trade_throttle_ms: int = 1000        # AL-P2-DATA-002: max 1 LTP NOTIFY per instrument per interval
     stats_calc_interval_min: int = 15    # AL-P2-STAT-001: recalculate portfolio stats every N minutes
     book_snapshot_interval_ms: int = 1000  # AL-P2-DATA-003: order book snapshot push interval
     heartbeat_timeout_secs: int = 90       # AL-P2-DENG-004: alert if no heartbeat for this many seconds
+    heartbeat_startup_grace_secs: int = 300  # P3-7: suppress stale alert for first N secs after actor start so publisher can boot
+    recon_enabled: bool = True             # AL-P1-RECON-002: Binance/NT/PG reconciliation
+    recon_interval_secs: int = 60          # run outside hot path on timer
+    recon_qty_tolerance: str = "0.00000001"
+    recon_price_tolerance: str = "0.00000001"
+    binance_base_url: str = ""             # optional override; fetcher infers demo/live when empty
+    account_type: str = "futures"          # futures | spot | dual; prevents spot/futures drift
+    oms_type: str = "HEDGING"              # HEDGING | NETTING; published to adapter config stats
+    futures_margin_types: dict[str, Any] | None = None
+    futures_leverages: dict[str, Any] | None = None
+    recon_reconnect_cooldown_secs: int = 30
+    recon_history_lookback_minutes: int = 10
+    recon_replay_on_start: bool = True
+    enable_funding_subscriptions: bool = False
+    enable_instrument_status_subscriptions: bool = False
+    ws_reconnect_sustained_secs: int = 60
+    ws_reconnect_burst_count: int = 3
+    ws_reconnect_burst_window_secs: int = 300
+    recon_log_dedupe_window_secs: int = 180
+    recon_external_dedupe_window_secs: int = 3600
+    recon_other_owner_dedupe_window_secs: int = 900
+    # Shared-account/venue-claimed ownership flags (passed from runner nt.capabilities)
+    external_order_claims: bool = False
+    # Optional cache integrity overrides
+    skip_cache_integrity_check: bool = False
+    force_cache_integrity_check: bool = False
 
 
 class NUIBridgeActor(Actor):
@@ -186,18 +412,10 @@ class NUIBridgeActor(Actor):
     strategies can remove their direct PG writes.
     """
 
-    # RECON-ADOPT cache: most-recently-seen NT StrategyId from event flow.
-    # Populated by event handlers (_on_order_event / _on_position_event /
-    # _on_account_event), used as a fallback for recon_adopt when
-    # cache.strategy_ids() hasn't populated yet (e.g. brand-new restart on
-    # a strategy whose only positions are zombie/unmanaged on the venue).
-    _last_seen_nt_strategy_id: Optional[StrategyId] = None
-
     def __init__(self, config: NUIBridgeConfig) -> None:
         super().__init__(config)
         self._strategy_id = config.strategy_id
         self._notify_channel = config.notify_channel
-        self._account_type = str(getattr(config, "account_type", "") or "").lower()
         self._pg_conn = None
         self._pg_available = False
         # AL-P1-SAFE-002/003: separate PG connection for LISTEN (non-autocommit)
@@ -211,6 +429,9 @@ class NUIBridgeActor(Actor):
         self._quote_throttle_ns: int = config.quote_throttle_ms * 1_000_000
         # uPnL PG persist throttle (write current_price/upnl_usdt every 5s, not every tick)
         self._last_upnl_persist_ts: float = 0.0
+        # Fallback live-price persistence throttle by symbol root (e.g., BTC, AAVE).
+        # Keeps unmanaged/cache-missing rows fresh without hammering PG.
+        self._fallback_price_persist_ts: dict[str, float] = {}
         # AL-P2-DATA-002: trade tick (LTP) throttle tracking
         self._trade_last_notify_ns: dict = {}
         self._trade_throttle_ns: int = config.trade_throttle_ms * 1_000_000
@@ -226,10 +447,37 @@ class NUIBridgeActor(Actor):
         self._last_heartbeat_ns: int = 0
         self._heartbeat_timeout_ns: int = config.heartbeat_timeout_secs * 1_000_000_000
         self._heartbeat_alerted: bool = False
+        # P3-7: startup grace window so the publisher has time to boot before we
+        # false-alert. Set to actor start ts in _on_start; stale checks skipped
+        # until either (a) a real heartbeat has arrived, or (b) grace elapsed.
+        self._heartbeat_grace_ns: int = config.heartbeat_startup_grace_secs * 1_000_000_000
+        self._actor_start_ns: int = 0
+        self._received_any_heartbeat: bool = False
         # AL-P2-ARCH-004: MessageBus request/response command tracking
         self._pending_commands: dict = {}  # {request_id: {command, ts_sent, ...}}
         # AL-P2-STAT-001: PortfolioAnalyzer instance (created on start)
         self._analyzer = None
+        self._funding_adjusted_sharpe_stat = None
+        self._regime_conditional_sharpe_stat = None
+        # AL-P1-RECON-002: reconciliation cycle state
+        self._recon_running: bool = False
+        self._recon_initial_done: bool = False
+        self._last_recon_trigger_ns: int = 0
+        self._component_states: dict[str, str] = {}
+        self._ws_reconnect_started_ns: dict[str, int] = {}
+        self._ws_reconnect_events_ns: dict[str, list[int]] = {}
+        # AL-P2-RISK-003: dedup cache — max notional limits are static config
+        self._last_max_notionals: dict = {}
+        self._last_emulator_count: int = -1   # -1 = never written; skip write when unchanged
+        # AL-P3-DATA-006: throttle — emit INDEX_PRICE NOTIFY at most once per 5s per instrument
+        self._index_last_notify_ns: dict[str, int] = {}
+        # RECON-ADOPT 2026-04-25: cache the most recent NT-format StrategyId
+        # captured from any event, used as a fallback when cache.strategy_ids()
+        # is empty during early lifecycle.
+        self._last_seen_nt_strategy_id: Optional[StrategyId] = None
+        # SPOT-STALENESS 2026-04-25: per-symbol-root throttle for the
+        # _persist_mark_price_to_pg_by_symbol fallback (5s per instrument).
+        self._fallback_persist_ts: dict[str, float] = {}
 
     # ── Lifecycle ────────────────────────────────────────────────────────
 
@@ -238,10 +486,13 @@ class NUIBridgeActor(Actor):
         self._connect_pg()
 
         # CONFIG-ACCOUNT 2026-04-25: write authoritative account_type into the
-        # metadata table so the SDK's _resolve_account_type lookup wins over
-        # its endpoint auto-probe (which mis-classifies spot strategies whose
-        # API key also has futures access).
-        if self._pg_available and self._account_type in {"spot", "futures"}:
+        # PG metadata table so the SDK's _resolve_account_type lookup wins
+        # over its endpoint auto-probe (which mis-classifies spot strategies
+        # whose Binance API key also has futures access — the futures probe
+        # runs first and wrongly wins). The runner threads YAML's top-level
+        # `account` field into NUIBridgeConfig.account_type.
+        _cfg_account_type = str(getattr(self.config, "account_type", "") or "").lower()
+        if self._pg_available and _cfg_account_type in {"spot", "futures"}:
             try:
                 with self._pg_conn.cursor() as cur:
                     cur.execute(
@@ -251,39 +502,71 @@ class NUIBridgeActor(Actor):
                         ON CONFLICT (strategy_id, key) DO UPDATE
                           SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at
                         """,
-                        (self._strategy_id, self._account_type),
+                        (self._strategy_id, _cfg_account_type),
                     )
             except Exception as exc:
                 self.log.warning(f"[NUIBridge] config_account write failed: {exc}")
 
-        # AL-P2-CACHE-001: Cache integrity check on startup
-        try:
-            integrity_ok = self.cache.check_integrity()
-            residuals_ok = self.cache.check_residuals()
-            result = "PASS" if (integrity_ok and residuals_ok) else "FAIL"
+        # AL-P2-CACHE-001: Cache integrity check on startup.
+        # Shared-account futures boot can transiently carry external order IDs
+        # that are not represented in this strategy's local cache. Treat this
+        # as a soft-start condition and skip strict integrity checks.
+        account_type = str(getattr(self.config, "account_type", "") or "").lower()
+        external_claims = bool(getattr(self.config, "external_order_claims", False))
+        skip_integrity = bool(getattr(self.config, "skip_cache_integrity_check", False))
+        force_integrity = bool(getattr(self.config, "force_cache_integrity_check", False))
+        if not force_integrity and account_type == "futures":
+            skip_integrity = True
+        elif not skip_integrity and external_claims:
+            skip_integrity = True
+
+        if skip_integrity:
+            skip_reason = "shared_account_bootstrap_skip"
+            if account_type == "futures" and not force_integrity:
+                skip_reason = "futures_bootstrap_skip"
+            elif external_claims:
+                skip_reason = "external_order_claims_skip"
             details = {
-                "integrity": integrity_ok,
-                "residuals": residuals_ok,
+                "integrity": None,
+                "residuals": None,
+                "reason": skip_reason,
             }
-            self.log.info(
-                f"[NUIBridge] Cache integrity check: {result} — "
-                f"integrity={integrity_ok}, residuals={residuals_ok}"
-            )
+            self.log.info("[NUIBridge] Cache integrity check: SKIP — shared-account bootstrap")
             self._insert_cache_integrity({
                 "strategy_id": self._strategy_id,
                 "check_type": "INTEGRITY",
-                "result": result,
+                "result": "SKIP",
                 "details": json.dumps(details),
                 "ts_checked": self.clock.timestamp_ns(),
             })
-            if not integrity_ok or not residuals_ok:
-                self._pg_notify("CACHE_INTEGRITY_FAIL", {
-                    "strategy_id": self._strategy_id,
+        else:
+            try:
+                integrity_ok = self.cache.check_integrity()
+                residuals_ok = self.cache.check_residuals()
+                result = "PASS" if (integrity_ok and residuals_ok) else "FAIL"
+                details = {
                     "integrity": integrity_ok,
                     "residuals": residuals_ok,
+                }
+                self.log.info(
+                    f"[NUIBridge] Cache integrity check: {result} — "
+                    f"integrity={integrity_ok}, residuals={residuals_ok}"
+                )
+                self._insert_cache_integrity({
+                    "strategy_id": self._strategy_id,
+                    "check_type": "INTEGRITY",
+                    "result": result,
+                    "details": json.dumps(details),
+                    "ts_checked": self.clock.timestamp_ns(),
                 })
-        except Exception as exc:
-            self.log.warning(f"[NUIBridge] Cache integrity check failed: {exc}")
+                if not integrity_ok or not residuals_ok:
+                    self._pg_notify("CACHE_INTEGRITY_FAIL", {
+                        "strategy_id": self._strategy_id,
+                        "integrity": integrity_ok,
+                        "residuals": residuals_ok,
+                    })
+            except Exception as exc:
+                self.log.warning(f"[NUIBridge] Cache integrity check failed: {exc}")
 
         # Order events: events.order.{strategy_id} — wildcard all strategies
         self._msgbus.subscribe(
@@ -345,8 +628,21 @@ class NUIBridgeActor(Actor):
             handler=self._on_reconciliation_event,
         )
 
+        # AL-P1-RECON-002: venue-truth reconciliation runs outside hot paths.
+        if getattr(self.config, "recon_enabled", True):
+            recon_interval = max(30, int(getattr(self.config, "recon_interval_secs", 60) or 60))
+            self.clock.set_timer(
+                name="nui_bridge_reconciliation",
+                interval=timedelta(seconds=recon_interval),
+                callback=self._run_reconciliation_cycle,
+            )
+            if bool(getattr(self.config, "recon_replay_on_start", True)):
+                self._run_reconciliation_history_replay(reason="startup")
+            self._run_reconciliation_cycle()
+
         # AL-P2-DENG-004: monitor MessageBus heartbeat — check every 30s
         self._last_heartbeat_ns = self.clock.timestamp_ns()
+        self._actor_start_ns = self._last_heartbeat_ns  # P3-7: anchor grace window
         self.clock.set_timer(
             name="nui_bridge_heartbeat_check",
             interval=timedelta(seconds=30),
@@ -380,16 +676,19 @@ class NUIBridgeActor(Actor):
             callback=self._seed_mark_price_subscriptions,
         )
 
-        # RECON-ADOPT (2026-04-25): periodically poll nui_commands for
-        # operator-issued recon_adopt commands (from V3 NUI "Adopt
-        # unmanaged position" button or POST /api/v1/strategies/{sid}/recon/adopt).
+        # RECON-ADOPT 2026-04-25: poll nui_commands for operator-issued
+        # recon_adopt commands (V3 NUI "Adopt unmanaged position" button).
         # Each command injects a Position into NT cache so the strategy can
-        # manage the leg whose original fills are unrecoverable from Binance.
+        # manage the leg whose original fills are unrecoverable.
         self.clock.set_timer(
             name="nui_bridge_recon_adopt_poll",
             interval=timedelta(seconds=10),
             callback=self._poll_recon_adopt_commands,
         )
+
+        # AL-P3-ADPT-001: publish static adapter config once at startup
+        if self._pg_available:
+            self._publish_adapter_config()
 
         self.log.info(
             f"NUIBridgeActor started: strategy_id={self._strategy_id}, "
@@ -435,6 +734,10 @@ class NUIBridgeActor(Actor):
             topic=f"commands.nui_bridge.{self._strategy_id}",
             handler=self._on_nui_command,
         )
+        try:
+            self.clock.cancel_timer("nui_bridge_reconciliation")
+        except Exception:
+            pass
         # AL-P2-DATA-004: unsubscribe instrument status
         for iid in list(self._status_subscribed):
             try:
@@ -447,56 +750,96 @@ class NUIBridgeActor(Actor):
         self.log.info("NUIBridgeActor stopped.")
 
     def _seed_mark_price_subscriptions(self, event=None) -> None:
-        """Subscribe to mark prices for all currently-open positions AND for
-        any symbol that has an open live_trades row but no NT-cache position
-        (zombie positions whose original fills are unrecoverable from the venue).
-
-        Without the zombie path, bridge.on_mark_price never fires for those
-        instruments → live_trades.last_price_ts stays stale forever.
+        """Subscribe to mark prices for all currently-open positions.
 
         Called 30s after on_start to allow reconciliation to populate the cache.
+        Falls back to querying live_trades PG table if NT cache is empty
+        (covers positions that couldn't be reconciled from venue fills).
         Cancels its own timer after first successful run.
         """
         seen_iids: set = set()
         try:
+            # Primary: use NT cache positions
             for pos in self.cache.positions_open():
                 iid = pos.instrument_id
                 if iid not in seen_iids:
                     self._subscribe_instrument_data(iid)
                     seen_iids.add(iid)
         except Exception as exc:
-            self.log.warning(f"[NUIBridge] Failed to seed mark price subs (cache): {exc}")
+            self.log.warning(f"[NUIBridge] Cache positions_open() failed: {exc}")
 
-        zombie_count = 0
-        if self._pg_available:
+        # Fallback: if NT cache has no positions, query live_trades for instruments
+        # that still have open rows. This handles the common case where positions
+        # opened in previous sessions can't be reconciled (fills outside lookback).
+        if not seen_iids and self._pg_available:
             try:
+                normalizer = _import_normalize_symbol()
+
+                def _norm_symbol(value: str) -> str:
+                    if normalizer is not None:
+                        try:
+                            return normalizer(value)
+                        except Exception:
+                            pass
+                    raw = str(value or "").upper().strip()
+                    if "." in raw:
+                        raw = raw.split(".", 1)[0]
+                    if "-" in raw:
+                        raw = raw.split("-", 1)[0]
+                    if raw.endswith("USDT"):
+                        raw = raw[:-4]
+                    return raw
+
+                def _iid_score(iid_text: str) -> int:
+                    text = iid_text.upper()
+                    if "USDT-PERP" in text:
+                        return 400
+                    if text.endswith("USDT.BINANCE"):
+                        return 300
+                    if "USDT" in text:
+                        return 200
+                    if text.endswith("BTC.BINANCE"):
+                        return 100
+                    if text.endswith("BNB.BINANCE"):
+                        return 90
+                    return 10
+
                 with self._pg_conn.cursor() as cur:
                     cur.execute(
-                        """
-                        SELECT DISTINCT symbol FROM live_trades
-                        WHERE strategy_id = %s AND status = 'open'
-                          AND symbol IS NOT NULL
-                        """,
+                        "SELECT DISTINCT symbol FROM live_trades "
+                        "WHERE status = 'open' AND strategy_id = %s",
                         (self._strategy_id,),
                     )
-                    open_symbols = [row[0] for row in cur.fetchall() if row and row[0]]
-                for sym in open_symbols:
-                    instrument = self._resolve_instrument_for_symbol(sym)
-                    if instrument is None:
+                    pg_symbols = [row[0] for row in cur.fetchall()]
+                # Try to find best matching instruments in the cache.
+                # Prefer USDT/USDT-PERP over cross-quote spot pairs.
+                instruments = list(self.cache.instruments())
+                for sym in pg_symbols:
+                    sym_norm = _norm_symbol(str(sym))
+                    candidates: list[tuple] = []
+                    for instrument in instruments:
+                        iid_str = str(instrument.id)
+                        if _norm_symbol(iid_str) == sym_norm:
+                            candidates.append((instrument.id, iid_str))
+                    if not candidates:
                         continue
-                    if instrument.id in seen_iids:
-                        continue
-                    self._subscribe_instrument_data(instrument.id)
-                    seen_iids.add(instrument.id)
-                    zombie_count += 1
+                    candidates.sort(key=lambda item: _iid_score(item[1]), reverse=True)
+                    iid = candidates[0][0]
+                    if iid not in seen_iids:
+                        self._subscribe_instrument_data(iid)
+                        seen_iids.add(iid)
+                if pg_symbols and not seen_iids:
+                    self.log.warning(
+                        f"[NUIBridge] live_trades has {len(pg_symbols)} open symbols "
+                        f"but no matching instruments in cache"
+                    )
             except Exception as exc:
-                self.log.warning(f"[NUIBridge] Failed to seed mark price subs (zombies): {exc}")
-                self._reconnect_pg()
+                self.log.warning(f"[NUIBridge] PG fallback for seed subs failed: {exc}")
 
         if seen_iids:
             self.log.info(
-                f"[NUIBridge] Seeded mark price subs for {len(seen_iids)} instruments "
-                f"({len(seen_iids) - zombie_count} from cache, {zombie_count} from open live_trades)"
+                f"[NUIBridge] Seeded mark price subs for {len(seen_iids)} "
+                f"instruments with open positions"
             )
         # Cancel timer after first run (one-shot behavior)
         try:
@@ -581,7 +924,7 @@ class NUIBridgeActor(Actor):
 
         elif channel == "force_exit":
             symbol = data.get("symbol", "")
-            self.log.warning(f"FORCE EXIT via PG NOTIFY: symbol={symbol}")
+            self.log.warning(f"FORCE EXIT via PG NOTIFY: symbol={symbol} | strategy_id={self._strategy_id} error_code=FORCE_EXIT_PG_NOTIFY component=NUIBridgeActor severity=WARNING")
             self._pg_notify("FORCE_EXIT_ACK", {
                 "strategy_id": self._strategy_id,
                 "symbol": symbol,
@@ -608,8 +951,8 @@ class NUIBridgeActor(Actor):
         AL-P1-SAFE-007: Skip external orders (manual trades on shared account).
         AL-P1-OEVT-001: Enrich with cum_qty/avg_px from Order cache.
         """
-        # RECON-ADOPT: capture NT StrategyId from event flow as a fallback
-        # for cache.strategy_ids() which may be empty during early lifecycle.
+        # RECON-ADOPT 2026-04-25: capture NT StrategyId from event flow as a
+        # fallback for cache.strategy_ids() during early lifecycle.
         self._capture_nt_strategy_id(event)
         # AL-P1-SAFE-007: filter external orders from reconciliation
         if hasattr(event, "strategy_id") and event.strategy_id.is_external():
@@ -697,7 +1040,7 @@ class NUIBridgeActor(Actor):
         publishes it on the same events.position.{strategy_id} topic (verified
         in execution/engine.pyx:869), so our wildcard subscription catches it.
         """
-        # RECON-ADOPT: capture NT StrategyId from event flow.
+        # RECON-ADOPT 2026-04-25: capture NT StrategyId from event flow.
         self._capture_nt_strategy_id(event)
         # AL-P1-POSADJ-001: PositionAdjusted (funding/commission) — separate path
         if isinstance(event, PositionAdjusted):
@@ -727,7 +1070,18 @@ class NUIBridgeActor(Actor):
                 "position_id": str(event.position_id),
                 "side": str(event.entry),
             })
-            # AL-P1-DATA-001/002: subscribe to mark price + funding for this instrument
+            # AL-P3-SCHEMA-001: backfill opening_order_id on the live_trades row
+            # (row was inserted by PgTradeWriter at fill time; update by nt_position_id)
+            if self._pg_available:
+                try:
+                    with self._pg_conn.cursor() as cur:
+                        cur.execute(
+                            "UPDATE live_trades SET opening_order_id = %s WHERE nt_position_id = %s AND status = 'open' AND opening_order_id IS NULL",
+                            (str(event.opening_order_id), str(event.position_id)),
+                        )
+                except Exception as exc:
+                    self.log.debug(f"[NUIBridge] opening_order_id backfill failed: {exc}")
+            # AL-P1-DATA-001/002: subscribe to supported live data for this instrument
             self._subscribe_instrument_data(event.instrument_id)
 
         elif isinstance(event, PositionChanged):
@@ -795,7 +1149,7 @@ class NUIBridgeActor(Actor):
         """Handle kill switch and other signals (AL-P1-SAFE-002)."""
         signal_name = type(signal).__name__
         if "kill_switch" in signal_name.lower():
-            self.log.warning("KILL SWITCH activated — flattening all positions")
+            self.log.warning(f"KILL SWITCH activated — flattening all positions | strategy_id={self._strategy_id} error_code=KILL_SWITCH component=NUIBridgeActor severity=WARNING")
             self._pg_notify("KILL_SWITCH", {
                 "strategy_id": self._strategy_id,
                 "reason": str(getattr(signal, "reason", "manual")),
@@ -811,11 +1165,14 @@ class NUIBridgeActor(Actor):
         NOTIFY payloads.
         """
         state_str = component_state_to_str(event.state)
+        component_id = str(event.component_id)
+        previous_state = self._component_states.get(component_id)
+        self._component_states[component_id] = state_str
         severity = _COMPONENT_STATE_SEVERITY.get(state_str, "grey")
 
         row = {
             "trader_id": str(event.trader_id),
-            "component_id": str(event.component_id),
+            "component_id": component_id,
             "component_type": str(event.component_type),
             "state": state_str,
             "ts_event": event.ts_event,
@@ -833,6 +1190,106 @@ class NUIBridgeActor(Actor):
             "severity": severity,
         })
 
+        # AL-P1-ADPT-005: WebSocket/component reconnect monitoring.
+        self._handle_ws_component_health(
+            component_id=component_id,
+            component_type=str(event.component_type),
+            previous_state=previous_state,
+            state_str=state_str,
+        )
+
+        # AL-P1-RECON-002: force an out-of-band reconciliation cycle when a
+        # venue/data/execution component recovers to RUNNING after degraded/faulted.
+        if (
+            getattr(self.config, "recon_enabled", True)
+            and state_str == "RUNNING"
+            and previous_state in {"DEGRADED", "FAULTED", "DEGRADING", "FAULTING", "STOPPED"}
+        ):
+            component_fingerprint = f"{row['component_type']}::{component_id}".lower()
+            reconnect_like = any(
+                token in component_fingerprint
+                for token in ("binance", "venue", "exec", "data", "client")
+            )
+            if reconnect_like:
+                self._trigger_reconciliation(reason=f"component_recovered:{component_id}")
+
+    def _handle_ws_component_health(
+        self,
+        *,
+        component_id: str,
+        component_type: str,
+        previous_state: str | None,
+        state_str: str,
+    ) -> None:
+        """Emit WS_HEALTH diagnostics from component state transitions."""
+        fingerprint = f"{component_type}::{component_id}".lower()
+        reconnect_like = any(
+            token in fingerprint for token in ("binance", "ws", "websocket", "venue", "data", "exec", "client")
+        )
+        if not reconnect_like:
+            return
+
+        now_ns = self.clock.timestamp_ns()
+        degraded_states = {"DEGRADED", "FAULTED", "DEGRADING", "FAULTING", "STOPPED"}
+        recovered_from_degrade = state_str == "RUNNING" and previous_state in degraded_states
+
+        if state_str in degraded_states:
+            started_ns = self._ws_reconnect_started_ns.get(component_id)
+            if started_ns is None:
+                started_ns = now_ns
+                self._ws_reconnect_started_ns[component_id] = started_ns
+            self._pg_notify("WS_HEALTH", {
+                "strategy_id": self._strategy_id,
+                "component_id": component_id,
+                "component_type": component_type,
+                "status": "reconnecting",
+                "severity": "WARN",
+                "reconnecting_for_secs": max(0, int((now_ns - started_ns) / 1_000_000_000)),
+            })
+            return
+
+        if not recovered_from_degrade:
+            return
+
+        started_ns = self._ws_reconnect_started_ns.pop(component_id, now_ns)
+        reconnect_for_secs = max(0, int((now_ns - started_ns) / 1_000_000_000))
+
+        events = self._ws_reconnect_events_ns.setdefault(component_id, [])
+        events.append(now_ns)
+        window_ns = max(
+            1,
+            int(getattr(self.config, "ws_reconnect_burst_window_secs", 300) or 300),
+        ) * 1_000_000_000
+        cutoff_ns = now_ns - window_ns
+        events[:] = [event_ns for event_ns in events if event_ns >= cutoff_ns]
+
+        sustained_limit = max(
+            1,
+            int(getattr(self.config, "ws_reconnect_sustained_secs", 60) or 60),
+        )
+        burst_count = max(1, int(getattr(self.config, "ws_reconnect_burst_count", 3) or 3))
+        reconnect_count = len(events)
+
+        severity = "INFO"
+        status = "connected"
+        if reconnect_for_secs >= sustained_limit:
+            severity = "TIER_1"
+            status = "sustained_reconnect"
+        elif reconnect_count > burst_count:
+            severity = "TIER_2"
+            status = "reconnect_loop"
+
+        self._pg_notify("WS_HEALTH", {
+            "strategy_id": self._strategy_id,
+            "component_id": component_id,
+            "component_type": component_type,
+            "status": status,
+            "severity": severity,
+            "reconnecting_for_secs": reconnect_for_secs,
+            "reconnect_count_window": reconnect_count,
+            "window_secs": int(getattr(self.config, "ws_reconnect_burst_window_secs", 300) or 300),
+        })
+
     # ── Lifecycle Hooks (AL-P2-ARCH-006) ──────────────────────────────
 
     def on_degrade(self) -> None:
@@ -840,7 +1297,7 @@ class NUIBridgeActor(Actor):
 
         AL-P2-ARCH-006: Push SSE event + Telegram-ready NOTIFY.
         """
-        self.log.warning(f"[NUIBridge] Actor DEGRADED: {self._strategy_id}")
+        self.log.warning(f"[NUIBridge] Actor DEGRADED: {self._strategy_id} | strategy_id={self._strategy_id} error_code=ACTOR_DEGRADED component=NUIBridgeActor severity=WARNING")
         self._pg_notify("COMPONENT_ALERT", {
             "component_id": str(self.id),
             "component_type": "NUIBridgeActor",
@@ -907,6 +1364,8 @@ class NUIBridgeActor(Actor):
             "spread_bps": f"{spread_bps:.2f}",
             "ts_event": now_ns,
         })
+        # Keep live_trades price timestamps fresh even when no NT position is in cache.
+        self._persist_mark_price_to_pg(iid_str, mid, now_ns)
 
     # ── TradeTick / LTP (AL-P2-DATA-002) ────────────────────────────────
 
@@ -915,20 +1374,9 @@ class NUIBridgeActor(Actor):
 
         AL-P2-DATA-002: TradeTick display in NUI (price, size, aggressor side).
         Throttled to max 1 NOTIFY per instrument per trade_throttle_ms.
-
-        SPOT-STALENESS 2026-04-25: also refresh live_trades.last_price_ts via
-        the symbol-match persist helper. Spot strategies (e.g. ns4dca) have
-        no mark_price stream on Binance, so on_mark_price never fires —
-        without this path their dashboards stay stale forever.
         """
         iid_str = str(tick.instrument_id)
         now_ns = tick.ts_event
-
-        # Refresh live_trades.last_price_ts (5s throttled, symbol-match)
-        try:
-            self._persist_mark_price_to_pg_by_symbol(iid_str, float(tick.price), now_ns)
-        except Exception:
-            pass
 
         # Throttle: skip if within throttle window
         last_ns = self._trade_last_notify_ns.get(iid_str, 0)
@@ -943,6 +1391,9 @@ class NUIBridgeActor(Actor):
             "aggressor_side": str(tick.aggressor_side).split(".")[-1],
             "ts_event": now_ns,
         })
+        # Keep live-trades current_price/last_price_ts fresh even when mark
+        # streams are unavailable or no NT cache position exists.
+        self._persist_mark_price_to_pg(iid_str, float(tick.price), now_ns)
 
     # ── Instrument Status (AL-P2-DATA-004) ────────────────────────────
 
@@ -971,7 +1422,7 @@ class NUIBridgeActor(Actor):
     # ── Portfolio Statistics (AL-P2-STAT-001/002) ─────────────────────
 
     def _setup_portfolio_analyzer(self) -> None:
-        """Create PortfolioAnalyzer and register all 20 built-in Rust statistics."""
+        """Create PortfolioAnalyzer and register built-in + custom statistics."""
         try:
             from nautilus_trader.analysis.analyzer import PortfolioAnalyzer
             from nautilus_trader.analysis import (
@@ -995,7 +1446,18 @@ class NUIBridgeActor(Actor):
         ]
         for stat in stats:
             self._analyzer.register_statistic(stat)
-        self.log.info(f"[NUIBridge] PortfolioAnalyzer: {len(stats)} statistics registered")
+        registered = len(stats)
+
+        imported = _import_custom_statistics()
+        if imported is not None:
+            FundingAdjustedSharpe, RegimeConditionalSharpe = imported
+            self._funding_adjusted_sharpe_stat = FundingAdjustedSharpe()
+            self._regime_conditional_sharpe_stat = RegimeConditionalSharpe()
+            self._analyzer.register_statistic(self._funding_adjusted_sharpe_stat)
+            self._analyzer.register_statistic(self._regime_conditional_sharpe_stat)
+            registered += 2
+
+        self.log.info(f"[NUIBridge] PortfolioAnalyzer: {registered} statistics registered")
 
     def _calc_portfolio_stats(self, event=None) -> None:
         """Timer callback: recalculate portfolio statistics and persist to PG.
@@ -1003,6 +1465,13 @@ class NUIBridgeActor(Actor):
         AL-P2-STAT-001: Uses PortfolioAnalyzer.calculate_statistics() with
         positions from cache + account from cache.
         """
+        # Rate stats and notional limits are independent of positions/accounts — must
+        # fire before any early return so a new strategy with no positions still reports
+        # throttler config and notional limits (AL-P2-ACCT-003, AL-P2-RISK-003).
+        self._publish_rate_stats()
+        self._publish_max_notionals()
+        self._publish_emulator_stats()
+
         if self._analyzer is None:
             return
 
@@ -1017,15 +1486,23 @@ class NUIBridgeActor(Actor):
             return
 
         try:
+            if self._funding_adjusted_sharpe_stat is not None:
+                total_funding = self._load_total_funding_pnl(days=90)
+                self._funding_adjusted_sharpe_stat.set_total_funding_pnl(total_funding)
+            if self._regime_conditional_sharpe_stat is not None:
+                regime_pnls = self._load_regime_pnl_buckets(days=90)
+                self._regime_conditional_sharpe_stat.set_regime_pnls(regime_pnls)
+
             self._analyzer.calculate_statistics(account, positions)
 
-            # Collect all stats
-            stats_returns = self._analyzer.get_performance_stats_returns()
-            stats_general = self._analyzer.get_performance_stats_general()
-
-            all_stats = {}
-            all_stats.update(stats_returns)
-            all_stats.update(stats_general)
+            all_stats, pnl_stats_by_currency, skipped = _collect_portfolio_analyzer_stats(
+                self._analyzer,
+            )
+            skipped_count = sum(len(names) for names in skipped.values())
+            if skipped_count:
+                self.log.debug(
+                    f"[NUIBridge] Portfolio stats skipped unsupported methods: {skipped}"
+                )
 
             # Persist to PG
             ts_now = self.clock.timestamp_ns()
@@ -1040,20 +1517,40 @@ class NUIBridgeActor(Actor):
                     })
 
             # PnL stats per currency
-            for currency in self._analyzer.currencies:
-                pnl_stats = self._analyzer.get_performance_stats_pnls(
-                    currency=currency,
-                    unrealized_pnl=None,
-                )
+            for currency, pnl_stats in pnl_stats_by_currency.items():
                 for name, value in pnl_stats.items():
                     if isinstance(value, (int, float)):
                         self._insert_portfolio_stat({
                             "strategy_id": self._strategy_id,
                             "stat_name": name,
                             "stat_value": float(value),
-                            "currency": str(currency),
+                            "currency": currency,
                             "ts_calculated": ts_now,
                         })
+
+            # AL-P2-STAT-003: persist canonical custom statistic aliases.
+            for name, value in all_stats.items():
+                if not isinstance(value, (int, float)):
+                    continue
+                slug = str(name).strip().lower().replace(" ", "_")
+                if slug in {"funding_adjusted_sharpe", "regime_conditional_sharpe"}:
+                    self._insert_portfolio_stat({
+                        "strategy_id": self._strategy_id,
+                        "stat_name": slug,
+                        "stat_value": float(value),
+                        "currency": None,
+                        "ts_calculated": ts_now,
+                    })
+
+            if self._regime_conditional_sharpe_stat is not None:
+                for regime, value in self._regime_conditional_sharpe_stat.regime_sharpes().items():
+                    self._insert_portfolio_stat({
+                        "strategy_id": self._strategy_id,
+                        "stat_name": f"regime_conditional_sharpe_{regime}",
+                        "stat_value": float(value),
+                        "currency": None,
+                        "ts_calculated": ts_now,
+                    })
 
             self._pg_notify("STATS_CALCULATED", {
                 "strategy_id": self._strategy_id,
@@ -1063,6 +1560,139 @@ class NUIBridgeActor(Actor):
 
         except Exception as exc:
             self.log.warning(f"[NUIBridge] Portfolio stats calculation failed: {exc}")
+
+    def _persist_stat_rows(self, stat_dict: dict) -> None:
+        """Batch-write {stat_name: value} pairs to portfolio_stats in one round-trip."""
+        ts_now = self.clock.timestamp_ns()
+        rows = [
+            {
+                "strategy_id": self._strategy_id,
+                "stat_name": name,
+                "stat_value": float(value),
+                "currency": None,
+                "ts_calculated": ts_now,
+            }
+            for name, value in stat_dict.items()
+        ]
+        self._insert_portfolio_stats_batch(rows)
+
+    def _publish_rate_stats(self) -> None:
+        if _circuit_breaker is None:
+            return
+        try:
+            stats = _circuit_breaker.get_rate_stats()
+            if not stats:
+                return
+            self._persist_stat_rows({
+                "submit_rate_limit":         stats["submit"]["limit"],
+                "submit_rate_interval_secs": stats["submit"]["interval_secs"],
+                "submit_rate_recv_count":    stats["submit"]["recv_count"],
+                "submit_rate_sent_count":    stats["submit"]["sent_count"],
+                "submit_rate_qsize":         stats["submit"]["qsize"],
+                "submit_rate_is_limiting":   1.0 if stats["submit"]["is_limiting"] else 0.0,
+                "modify_rate_limit":         stats["modify"]["limit"],
+                "modify_rate_interval_secs": stats["modify"]["interval_secs"],
+                "modify_rate_recv_count":    stats["modify"]["recv_count"],
+                "modify_rate_sent_count":    stats["modify"]["sent_count"],
+                "modify_rate_qsize":         stats["modify"]["qsize"],
+                "modify_rate_is_limiting":   1.0 if stats["modify"]["is_limiting"] else 0.0,
+            })
+        except Exception as exc:
+            self.log.debug(f"[NUIBridge] rate stats publish failed: {exc}")
+
+    def _publish_max_notionals(self) -> None:
+        if _circuit_breaker is None:
+            return
+        try:
+            notionals = _circuit_breaker.get_max_notionals()
+            # max notional limits are static config — skip write when unchanged
+            if not notionals or notionals == self._last_max_notionals:
+                return
+            self._last_max_notionals = notionals
+            self._persist_stat_rows({f"max_notional_{iid}": float(v) for iid, v in notionals.items()})
+        except Exception as exc:
+            self.log.debug(f"[NUIBridge] max_notionals publish failed: {exc}")
+
+    def _publish_emulator_stats(self) -> None:
+        """AL-P3-EMUL-001: Publish active emulated order count to portfolio_stats."""
+        try:
+            emulated = self.cache.orders_emulated()
+            count = len(emulated) if emulated else 0
+            if count == self._last_emulator_count:
+                return
+            self._last_emulator_count = count
+            self._persist_stat_rows({"emulator_active_count": float(count)})
+        except Exception as exc:
+            self.log.debug(f"[NUIBridge] emulator stats publish failed: {exc}")
+
+    def get_msgbus_snapshot(self) -> dict:
+        """AL-P3-MSGBUS-001: Collect MessageBus subscription state for diagnostics.
+
+        Uses the actual NT MessageBus API (subscriptions/topics/counters).
+        Called on demand; result published via pg_notify for debug endpoints.
+        """
+        try:
+            topics = list(self._msgbus.topics()) if hasattr(self._msgbus, "topics") else []
+            subs = self._msgbus.subscriptions() if hasattr(self._msgbus, "subscriptions") else []
+            pub_count = int(self._msgbus.pub_count) if hasattr(self._msgbus, "pub_count") else 0
+            sent_count = int(self._msgbus.sent_count) if hasattr(self._msgbus, "sent_count") else 0
+            req_count = int(self._msgbus.req_count) if hasattr(self._msgbus, "req_count") else 0
+            res_count = int(self._msgbus.res_count) if hasattr(self._msgbus, "res_count") else 0
+            sub_details = []
+            for sub in subs:
+                try:
+                    sub_details.append({
+                        "topic": str(getattr(sub, "topic", sub)),
+                        "handler": str(getattr(sub, "handler", "?")),
+                    })
+                except Exception:
+                    sub_details.append({"topic": str(sub), "handler": "?"})
+            snapshot = {
+                "strategy_id": self._strategy_id,
+                "topic_count": len(topics),
+                "topics": topics[:100],
+                "subscription_count": len(sub_details),
+                "subscriptions": sub_details[:100],
+                "pub_count": pub_count,
+                "sent_count": sent_count,
+                "req_count": req_count,
+                "res_count": res_count,
+                "ts_ms": self.clock.timestamp_ms(),
+            }
+            self._pg_notify("MSGBUS_DIAGNOSTIC", snapshot)
+            return snapshot
+        except Exception as exc:
+            self.log.debug(f"[NUIBridge] msgbus snapshot failed: {exc}")
+            return {}
+
+    def _publish_adapter_config(self) -> None:
+        """AL-P3-ADPT-001: Publish static adapter configuration to portfolio_stats.
+
+        Writes on startup only. Encoded as floats: account_type → code (1=futures,
+        2=spot, 3=dual), oms_type → code (1=HEDGING, 0=NETTING), rate_per_sec.
+        Manager decodes to human-readable strings for the Settings tab.
+        """
+        try:
+            account_type = str(self.config.account_type or "futures").lower()
+            acct_code = {"futures": 1.0, "spot": 2.0, "dual": 3.0}.get(account_type, 1.0)
+            oms_type = str(self.config.oms_type or "HEDGING").upper()
+            oms_code = 1.0 if oms_type == "HEDGING" else 0.0
+            rate_str = str(getattr(self.config, "max_order_submit_rate", "") or "")
+            try:
+                rate_per_sec = float(rate_str.split("/")[0]) if "/" in rate_str else 5.0
+            except (ValueError, IndexError):
+                rate_per_sec = 5.0
+            self._persist_stat_rows({
+                "adapter_account_type_code": acct_code,
+                "adapter_oms_type_code": oms_code,
+                "adapter_rate_per_sec": rate_per_sec,
+            })
+            self.log.info(
+                f"[NUIBridge] adapter config published: account_type={account_type}, "
+                f"oms={oms_type}, rate={rate_per_sec}/s"
+            )
+        except Exception as exc:
+            self.log.debug(f"[NUIBridge] adapter config publish failed: {exc}")
 
     # ── Order Book Display (AL-P2-DATA-003) ───────────────────────────
 
@@ -1217,6 +1847,722 @@ class NUIBridgeActor(Actor):
             f"{instrument_id} — {reason}"
         )
 
+    def _snapshot_nt_positions(self) -> list[dict[str, Any]]:
+        """Return open NT cache positions in the pure reconciler input shape."""
+        out: list[dict[str, Any]] = []
+        try:
+            positions = self.cache.positions_open()
+        except Exception as exc:
+            self.log.exception("[NUIBridge] cache.positions_open failed during reconciliation", exc)
+            return out
+        for pos in positions:
+            try:
+                side = str(getattr(pos, "side", "")).lower()
+                direction = "short" if "short" in side or "sell" in side else "long"
+                out.append({
+                    "instrument_id": str(pos.instrument_id),
+                    "symbol": str(pos.instrument_id),
+                    "direction": direction,
+                    "quantity": _decimal_str(getattr(pos, "quantity", "0")),
+                    "entry_price": _decimal_str(getattr(pos, "avg_px_open", "0")),
+                    "position_id": str(getattr(pos, "id", "")),
+                    "strategy_id": str(getattr(pos, "strategy_id", self._strategy_id)),
+                })
+            except (AttributeError, TypeError, ValueError):
+                continue
+        return out
+
+    def _fetch_pg_open_trades(self, strategy_id: str) -> list[dict[str, Any]]:
+        if not self._pg_available:
+            return []
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, strategy_id, symbol, side, pos_dir, entry_price,
+                           qty, status, nt_position_id, recon_status
+                    FROM live_trades
+                    WHERE strategy_id = %s AND status = 'open'
+                    """,
+                    (strategy_id,),
+                )
+                cols = [desc[0] for desc in cur.description]
+                return [dict(zip(cols, row)) for row in cur.fetchall()]
+        except Exception as exc:
+            self.log.exception("[NUIBridge] fetch PG open trades failed", exc)
+            self._reconnect_pg()
+            return []
+
+    def _prepare_reconciliation_open_rows(self, strategy_id: str) -> None:
+        """Normalize + deduplicate open live_trades rows before reconciliation.
+
+        Keeps exactly one canonical open row per (symbol, pos_dir) to prevent
+        duplicate projections from stale reconciliation inserts.
+        """
+        if not self._pg_available:
+            return
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE live_trades
+                       SET direction = CASE
+                               WHEN COALESCE(pos_dir, 1) >= 1 THEN 'long'
+                               ELSE 'short'
+                           END,
+                           side = CASE
+                               WHEN COALESCE(pos_dir, 1) >= 1 THEN 'buy'
+                               ELSE 'sell'
+                           END
+                     WHERE strategy_id = %s
+                       AND status = 'open'
+                       AND (COALESCE(direction, '') = '' OR COALESCE(side, '') = '')
+                    """,
+                    (strategy_id,),
+                )
+
+                cur.execute(
+                    """
+                    WITH ranked AS (
+                        SELECT id,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY symbol, COALESCE(pos_dir, 1)
+                                   ORDER BY
+                                     CASE WHEN COALESCE(entry_price, 0) > 0 THEN 1 ELSE 0 END DESC,
+                                     CASE WHEN upnl_usdt IS NOT NULL THEN 1 ELSE 0 END DESC,
+                                     COALESCE(last_price_ts, recon_ts, entry_ts, created_ts) DESC,
+                                     id DESC
+                               ) AS rn
+                        FROM live_trades
+                        WHERE strategy_id = %s
+                          AND status = 'open'
+                    )
+                    UPDATE live_trades lt
+                       SET status = 'reconciled_closed',
+                           recon_status = 'reconciled_duplicate',
+                           recon_ts = now(),
+                           exit_ts = COALESCE(exit_ts, now()),
+                           reason = COALESCE(reason, 'reconciled_duplicate')
+                      FROM ranked r
+                     WHERE lt.id = r.id
+                       AND r.rn > 1
+                       AND lt.status = 'open'
+                    """,
+                    (strategy_id,),
+                )
+        except Exception as exc:
+            self.log.exception("[NUIBridge] prepare reconciliation rows failed", exc)
+
+    def _fetch_other_strategy_symbols(self, strategy_id: str) -> set[tuple[str, str]]:
+        if not self._pg_available:
+            return set()
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT DISTINCT symbol, pos_dir
+                    FROM live_trades
+                    WHERE strategy_id <> %s AND status = 'open'
+                    """,
+                    (strategy_id,),
+                )
+                out: set[tuple[str, str]] = set()
+                for symbol, pos_dir in cur.fetchall():
+                    out.add((str(symbol).upper(), "long" if int(pos_dir or 1) >= 1 else "short"))
+                return out
+        except Exception as exc:
+            self.log.exception("[NUIBridge] fetch other strategy symbols failed", exc)
+            self._reconnect_pg()
+            return set()
+
+    def _trigger_reconciliation(self, reason: str) -> None:
+        """Run reconciliation on demand with cooldown to avoid thrash."""
+        now_ns = self.clock.timestamp_ns()
+        cooldown_secs = max(0, int(getattr(self.config, "recon_reconnect_cooldown_secs", 30) or 0))
+        cooldown_ns = cooldown_secs * 1_000_000_000
+        if self._last_recon_trigger_ns and (now_ns - self._last_recon_trigger_ns) < cooldown_ns:
+            return
+        self._last_recon_trigger_ns = now_ns
+        self.log.info(f"[NUIBridge] trigger reconciliation: {reason}")
+        self._run_reconciliation_history_replay(reason=reason)
+        self._run_reconciliation_cycle()
+
+    def _run_reconciliation_history_replay(self, reason: str = "startup") -> None:
+        """Replay recent venue trades/orders and log recovery findings."""
+        if not self._pg_available:
+            return
+        fetch_recent_order_activity = _import_fetch_recent_order_activity()
+        if fetch_recent_order_activity is None:
+            return
+        cycle_id = str(uuid.uuid4())
+        lookback = max(1, int(getattr(self.config, "recon_history_lookback_minutes", 10) or 10))
+        activity = fetch_recent_order_activity(
+            base_url=getattr(self.config, "binance_base_url", "") or None,
+            account_type=getattr(self.config, "account_type", "futures"),
+            lookback_minutes=lookback,
+        )
+        if activity is None:
+            self._pg_notify("RECONCILIATION_STATUS", {
+                "strategy_id": self._strategy_id,
+                "cycle_id": cycle_id,
+                "status": "history_unavailable",
+                "resolved": False,
+            })
+            return
+        try:
+            replayed = self._replay_recent_fills(activity.get("trades", []))
+            duplicate_alerts = self._detect_duplicate_order_ids(activity.get("open_orders", []))
+            self._pg_notify("RECONCILIATION_STATUS", {
+                "strategy_id": self._strategy_id,
+                "cycle_id": cycle_id,
+                "status": "history_replayed",
+                "resolved": True,
+                "reason": reason,
+                "replayed_fills": replayed,
+                "duplicate_order_alerts": duplicate_alerts,
+            })
+        except Exception as exc:
+            self.log.exception("[NUIBridge] reconciliation history replay failed", exc)
+
+    def _run_reconciliation_cycle(self, event=None) -> None:
+        """Run AL-P1-RECON-002 Binance/NT/PG reconciliation and apply PG fixes."""
+        if self._recon_running or not getattr(self.config, "recon_enabled", True):
+            return
+        if not self._pg_available:
+            return
+
+        fetch_position_details = _import_fetch_position_details()
+        reconcile = _import_position_reconciler()
+        if fetch_position_details is None or reconcile is None:
+            return
+
+        self._recon_running = True
+        cycle_id = str(uuid.uuid4())
+        try:
+            binance_positions = fetch_position_details(
+                getattr(self.config, "binance_base_url", "") or None,
+                account_type=getattr(self.config, "account_type", "futures"),
+            )
+            # Orphan venue positions surfacing:
+            # Publish a venue-truth snapshot for the manager/UI to compare against
+            # NT/PG canonical open positions. Manager has no Binance secrets; this
+            # snapshot is the only safe "venue truth" signal it can receive.
+            ts_ms = int(self.clock.timestamp_ns() // 1_000_000)
+            if binance_positions is None:
+                self._pg_notify("VENUE_POSITIONS_SNAPSHOT", {
+                    "strategy_id": self._strategy_id,
+                    "venue": getattr(self.config, "venue", "binance"),
+                    "account_type": getattr(self.config, "account_type", "futures"),
+                    "ts_ms": ts_ms,
+                    "available": False,
+                })
+                self._pg_notify("RECONCILIATION_STATUS", {
+                    "strategy_id": self._strategy_id,
+                    "cycle_id": cycle_id,
+                    "status": "venue_unavailable",
+                    "resolved": False,
+                })
+                return
+            # Keep payload small (PG NOTIFY limit ~8KB). Positions are already
+            # filtered to non-zero. Truncate defensively.
+            max_positions = 50
+            pos_rows = []
+            for row in (binance_positions[:max_positions] if isinstance(binance_positions, list) else []):
+                if not isinstance(row, dict):
+                    continue
+                pos_rows.append({
+                    "venue_symbol": row.get("venue_symbol"),
+                    "logical_symbol": row.get("logical_symbol"),
+                    "direction": row.get("direction"),
+                    "position_side": row.get("position_side"),
+                    "quantity": str(row.get("quantity", "")),
+                    "entry_price": str(row.get("entry_price", "")),
+                    "mark_price": str(row.get("mark_price", "")),
+                    "unrealized_pnl": str(row.get("unrealized_pnl", "")),
+                    "account_type": row.get("account_type"),
+                })
+            self._pg_notify("VENUE_POSITIONS_SNAPSHOT", {
+                "strategy_id": self._strategy_id,
+                "venue": getattr(self.config, "venue", "binance"),
+                "account_type": getattr(self.config, "account_type", "futures"),
+                "ts_ms": ts_ms,
+                "available": True,
+                "positions_total": len(binance_positions) if isinstance(binance_positions, list) else 0,
+                "positions_truncated": bool(isinstance(binance_positions, list) and len(binance_positions) > max_positions),
+                "positions": pos_rows,
+            })
+
+            self._prepare_reconciliation_open_rows(self._strategy_id)
+            pg_open_trades = self._fetch_pg_open_trades(self._strategy_id)
+            other_strategy_symbols = self._fetch_other_strategy_symbols(self._strategy_id)
+            nt_positions = self._snapshot_nt_positions()
+            managed_symbols = {
+                row.get("symbol", "") for row in pg_open_trades
+            } | {
+                row.get("symbol", "") for row in nt_positions
+            }
+            actions = reconcile(
+                binance_positions=binance_positions,
+                pg_open_trades=pg_open_trades,
+                strategy_id=self._strategy_id,
+                other_strategy_symbols=other_strategy_symbols,
+                nt_positions=nt_positions,
+                managed_symbols=managed_symbols,
+                expected_margin_modes=getattr(self.config, "futures_margin_types", None),
+                expected_leverages=getattr(self.config, "futures_leverages", None),
+                strategy_running=True,
+                qty_tolerance=Decimal(str(getattr(self.config, "recon_qty_tolerance", "0.00000001"))),
+                price_tolerance=Decimal(str(getattr(self.config, "recon_price_tolerance", "0.00000001"))),
+            )
+            summary = self._apply_reconciliation_actions(cycle_id, actions)
+            self._recon_initial_done = True
+            self._pg_notify("RECONCILIATION_STATUS", {
+                "strategy_id": self._strategy_id,
+                "cycle_id": cycle_id,
+                **summary,
+            })
+        except Exception as exc:
+            self.log.exception("[NUIBridge] reconciliation cycle failed", exc)
+            self._pg_notify("RECONCILIATION_STATUS", {
+                "strategy_id": self._strategy_id,
+                "cycle_id": cycle_id,
+                "status": "failed",
+                "resolved": False,
+            })
+        finally:
+            self._recon_running = False
+
+    def _apply_reconciliation_actions(self, cycle_id: str, actions: list[Any]) -> dict[str, Any]:
+        """Apply state-changing reconciliation actions to PG inside one transaction."""
+        if not self._pg_available:
+            return {"status": "pg_unavailable", "resolved": False, "actions": 0}
+
+        state_changes = 0
+        alerts: list[Any] = []
+        def _action_nt_position_id(action: Any) -> str | None:
+            try:
+                nt_state = action.nt_state if isinstance(action.nt_state, dict) else {}
+            except Exception:
+                nt_state = {}
+            pid = str((nt_state or {}).get("position_id") or "").strip()
+            if pid:
+                return pid
+            try:
+                pg_state = action.pg_state if isinstance(action.pg_state, dict) else {}
+            except Exception:
+                pg_state = {}
+            pid = str((pg_state or {}).get("nt_position_id") or "").strip()
+            return pid or None
+
+        old_autocommit = getattr(self._pg_conn, "autocommit", True)
+        try:
+            if old_autocommit:
+                try:
+                    self._pg_conn.rollback()
+                except Exception:
+                    pass
+                self._pg_conn.autocommit = False
+            with self._pg_conn.cursor() as cur:
+                for action in actions:
+                    nt_position_id = _action_nt_position_id(action)
+                    if action.action_type == "VERIFIED":
+                        # Suppress per-cycle VERIFIED churn. Persist only when
+                        # a live open-trade row actually transitions state.
+                        # Spot venue truth does not publish entry basis; do not
+                        # label such rows as fully confirmed.
+                        pg_id = action.pg_state.get("id")
+                        pg_status = str(action.pg_state.get("status", "") or "").lower()
+                        current_recon_status = str(
+                            action.pg_state.get("recon_status", "") or "",
+                        ).lower()
+                        try:
+                            binance_entry = Decimal(str(action.binance_state.get("entry_price") or "0"))
+                        except Exception:
+                            binance_entry = Decimal("0")
+                        try:
+                            pg_entry = Decimal(str(action.pg_state.get("entry_price") or "0"))
+                        except Exception:
+                            pg_entry = Decimal("0")
+                        target_recon_status = (
+                            "incomplete_basis"
+                            if (binance_entry <= 0 and pg_entry <= 0)
+                            else "confirmed"
+                        )
+                        if pg_id and pg_status == "open" and current_recon_status != target_recon_status:
+                            cur.execute(
+                                """
+                                UPDATE live_trades
+                                SET recon_status = %s,
+                                    recon_ts = now(),
+                                    nt_position_id = COALESCE(nt_position_id, %s)
+                                WHERE id = %s
+                                  AND status = 'open'
+                                  AND COALESCE(recon_status, '') <> %s
+                                """,
+                                (target_recon_status, nt_position_id, pg_id, target_recon_status),
+                            )
+                            if cur.rowcount > 0:
+                                state_changes += cur.rowcount
+                        continue
+
+                    if self._should_suppress_reconciliation_log(cur, action):
+                        continue
+
+                    self._insert_reconciliation_log(cur, cycle_id, action)
+                    if action.action_type == "GHOST_CLOSED" and action.pg_state.get("id"):
+                        cur.execute(
+                            """
+                            UPDATE live_trades
+                            SET status = 'reconciled_closed',
+                                recon_status = 'reconciled_closed',
+                                recon_ts = now(),
+                                exit_ts = COALESCE(exit_ts, now()),
+                                reason = COALESCE(reason, 'reconciled_closed')
+                            WHERE id = %s AND status = 'open'
+                            """,
+                            (action.pg_state["id"],),
+                        )
+                        state_changes += cur.rowcount
+                        alerts.append(action)
+                    elif action.action_type == "QTY_CORRECTED" and action.pg_state.get("id"):
+                        qty = action.expected_update.get("qty")
+                        cur.execute(
+                            """
+                            UPDATE live_trades
+                            SET qty = %s,
+                                qty_num = %s,
+                                recon_status = 'quantity_corrected',
+                                recon_ts = now(),
+                                nt_position_id = COALESCE(nt_position_id, %s)
+                            WHERE id = %s AND status = 'open'
+                            """,
+                            (qty, qty, nt_position_id, action.pg_state["id"]),
+                        )
+                        state_changes += cur.rowcount
+                        alerts.append(action)
+                    elif action.action_type == "PRICE_CORRECTED" and action.pg_state.get("id"):
+                        entry_price = action.expected_update.get("entry_price")
+                        cur.execute(
+                            """
+                            UPDATE live_trades
+                            SET entry_price = %s,
+                                entry_price_num = %s,
+                                recon_status = 'price_corrected',
+                                recon_ts = now(),
+                                nt_position_id = COALESCE(nt_position_id, %s)
+                            WHERE id = %s AND status = 'open'
+                            """,
+                            (entry_price, entry_price, nt_position_id, action.pg_state["id"]),
+                        )
+                        state_changes += cur.rowcount
+                        alerts.append(action)
+                    elif action.action_type == "MISSED_INSERTED":
+                        qty = _decimal_str(action.binance_state.get("quantity"))
+                        entry_price = _decimal_str(action.binance_state.get("entry_price"))
+                        try:
+                            recon_status = (
+                                "incomplete_basis"
+                                if Decimal(str(entry_price or "0")) <= 0
+                                else "reconciliation_inserted"
+                            )
+                        except Exception:
+                            recon_status = "reconciliation_inserted"
+                        pos_dir = 1 if action.direction == "long" else -1
+                        side = "buy" if action.direction == "long" else "sell"
+                        cur.execute(
+                            """
+                            INSERT INTO live_trades
+                                (strategy_id, symbol, venue, side, pos_dir,
+                                 entry_price, qty, status, recon_status, recon_ts,
+                                 entry_ts, reason, nt_position_id, direction)
+                            SELECT %s, %s, 'BINANCE', %s, %s,
+                                   %s, %s, 'open', %s, now(),
+                                   now(), 'reconciliation_inserted', %s, %s
+                            WHERE NOT EXISTS (
+                                SELECT 1 FROM live_trades
+                                WHERE strategy_id = %s
+                                  AND symbol = %s
+                                  AND pos_dir = %s
+                                  AND status = 'open'
+                            )
+                            """,
+                            (
+                                self._strategy_id, action.symbol, side, pos_dir,
+                                entry_price, qty,
+                                recon_status,
+                                nt_position_id, action.direction,
+                                self._strategy_id, action.symbol, pos_dir,
+                            ),
+                        )
+                        if cur.rowcount == 0 and nt_position_id:
+                            cur.execute(
+                                """
+                                UPDATE live_trades
+                                SET nt_position_id = COALESCE(nt_position_id, %s),
+                                    recon_status = COALESCE(recon_status, 'reconciliation_inserted'),
+                                    recon_ts = now()
+                                WHERE id = (
+                                    SELECT id
+                                    FROM live_trades
+                                    WHERE strategy_id = %s
+                                      AND symbol = %s
+                                      AND pos_dir = %s
+                                      AND status = 'open'
+                                    ORDER BY COALESCE(last_price_ts, entry_ts, created_ts) DESC, id DESC
+                                    LIMIT 1
+                                )
+                                """,
+                                (nt_position_id, self._strategy_id, action.symbol, pos_dir),
+                            )
+                        state_changes += cur.rowcount
+                        alerts.append(action)
+                    elif action.severity == "P0":
+                        alerts.append(action)
+            self._pg_conn.commit()
+        except Exception as exc:
+            try:
+                self._pg_conn.rollback()
+            except Exception as rollback_exc:
+                self.log.exception("[NUIBridge] reconciliation rollback failed", rollback_exc)
+            self.log.exception("[NUIBridge] apply reconciliation actions failed", exc)
+            self._reconnect_pg()
+            return {"status": "failed", "resolved": False, "actions": len(actions)}
+        finally:
+            try:
+                if old_autocommit:
+                    try:
+                        self._pg_conn.rollback()
+                    except Exception:
+                        pass
+                self._pg_conn.autocommit = old_autocommit
+            except Exception as autocommit_exc:
+                self.log.exception("[NUIBridge] restoring PG autocommit failed", autocommit_exc)
+
+        for action in alerts:
+            self._pg_notify("RECONCILIATION_ALERT", {
+                "strategy_id": self._strategy_id,
+                "cycle_id": cycle_id,
+                "symbol": action.symbol,
+                "direction": action.direction,
+                "action_type": action.action_type,
+                "severity": "TIER_1" if action.severity == "P0" else action.severity,
+                "reason": action.reason,
+            })
+        return {
+            "status": "ok",
+            "resolved": True,
+            "actions": len(actions),
+            "state_changes": state_changes,
+            "alerts": len(alerts),
+        }
+
+    def _replay_recent_fills(self, trades: list[dict[str, Any]]) -> int:
+        """Insert missing recent venue fills into order_events as reconciliation rows."""
+        if not self._pg_available or not trades:
+            return 0
+        inserted = 0
+        trader_id = str(getattr(self, "trader_id", "TRADER-UNKNOWN"))
+        old_autocommit = getattr(self._pg_conn, "autocommit", True)
+        try:
+            if old_autocommit:
+                try:
+                    self._pg_conn.rollback()
+                except Exception:
+                    pass
+                self._pg_conn.autocommit = False
+            with self._pg_conn.cursor() as cur:
+                for trade in trades:
+                    symbol = str(trade.get("symbol") or "").upper()
+                    if not symbol:
+                        continue
+                    client_order_id = str(
+                        trade.get("clientOrderId")
+                        or trade.get("client_oid")
+                        or trade.get("orderId")
+                        or "",
+                    )
+                    if not client_order_id:
+                        continue
+                    venue_order_id = str(trade.get("orderId") or "")
+                    trade_id = str(trade.get("id") or "")
+                    qty = _decimal_str(trade.get("qty") or trade.get("executedQty") or "0")
+                    px = _decimal_str(trade.get("price") or "0")
+                    ts_ms = int(trade.get("time") or trade.get("timestamp") or 0)
+                    ts_ns = ts_ms * 1_000_000 if ts_ms > 0 else self.clock.timestamp_ns()
+                    side = str(trade.get("side") or "BUY").upper()
+
+                    cur.execute(
+                        """
+                        SELECT 1
+                        FROM order_events
+                        WHERE strategy_id = %s
+                          AND event_type = 'FILLED'
+                          AND client_order_id = %s
+                          AND COALESCE(venue_order_id, '') = COALESCE(%s, '')
+                          AND COALESCE(last_qty::text, '') = COALESCE(%s, '')
+                          AND COALESCE(last_px::text, '') = COALESCE(%s, '')
+                          AND ts_event = %s
+                        LIMIT 1
+                        """,
+                        (self._strategy_id, client_order_id, venue_order_id, qty, px, ts_ns),
+                    )
+                    if cur.fetchone():
+                        continue
+
+                    cur.execute(
+                        """
+                        INSERT INTO order_events
+                            (event_type, trader_id, strategy_id, instrument_id,
+                             client_order_id, venue_order_id, side, order_type,
+                             quantity, price, last_qty, last_px, reconciliation,
+                             ts_event, ts_init, reason)
+                        VALUES
+                            ('FILLED', %s, %s, %s, %s, %s, %s, 'MARKET',
+                             %s, %s, %s, %s, TRUE, %s, %s, %s)
+                        """,
+                        (
+                            trader_id,
+                            self._strategy_id,
+                            symbol,
+                            client_order_id,
+                            venue_order_id or None,
+                            side,
+                            qty,
+                            px,
+                            qty,
+                            px,
+                            ts_ns,
+                            self.clock.timestamp_ns(),
+                            f"reconciliation_replay:{trade_id or 'unknown_trade'}",
+                        ),
+                    )
+                    inserted += 1
+            self._pg_conn.commit()
+        except Exception as exc:
+            try:
+                self._pg_conn.rollback()
+            except Exception:
+                pass
+            self.log.exception("[NUIBridge] replay recent fills failed", exc)
+            self._reconnect_pg()
+            return inserted
+        finally:
+            try:
+                if old_autocommit:
+                    try:
+                        self._pg_conn.rollback()
+                    except Exception:
+                        pass
+                self._pg_conn.autocommit = old_autocommit
+            except Exception:
+                pass
+        return inserted
+
+    def _detect_duplicate_order_ids(self, open_orders: list[dict[str, Any]]) -> int:
+        """Detect duplicate client/order IDs and emit P0 halt alerts."""
+        if not open_orders:
+            return 0
+        by_client: dict[str, list[dict[str, Any]]] = {}
+        for order in open_orders:
+            client_order_id = str(order.get("clientOrderId") or "").strip()
+            if not client_order_id:
+                continue
+            by_client.setdefault(client_order_id, []).append(order)
+
+        alerts = 0
+        for client_order_id, rows in by_client.items():
+            if len(rows) < 2:
+                continue
+            symbols = sorted({str(row.get("symbol") or "").upper() for row in rows if row.get("symbol")})
+            payload = {
+                "strategy_id": self._strategy_id,
+                "symbol": symbols[0] if symbols else "UNKNOWN",
+                "direction": "long",
+                "action_type": "DUPLICATE_ORDER_ID",
+                "severity": "TIER_1",
+                "reason": f"Duplicate clientOrderId detected during reconciliation: {client_order_id}",
+                "client_order_id": client_order_id,
+                "symbols": symbols,
+            }
+            self._pg_notify("RECONCILIATION_ALERT", payload)
+            self._pg_notify("RISK_STATE_CHANGE", {
+                "strategy_id": self._strategy_id,
+                "new_state": "HALTED",
+                "reason": payload["reason"],
+            })
+            alerts += 1
+        return alerts
+
+    def _should_suppress_reconciliation_log(self, cur, action: Any) -> bool:
+        """Suppress high-frequency informational churn in reconciliation_log."""
+        if action.action_type not in {"OTHER_STRATEGY_OWNED", "EXTERNAL_FLAGGED"}:
+            return False
+
+        dedupe_window_secs = int(getattr(self.config, "recon_log_dedupe_window_secs", 180))
+        if action.action_type == "EXTERNAL_FLAGGED":
+            dedupe_window_secs = int(
+                getattr(
+                    self.config,
+                    "recon_external_dedupe_window_secs",
+                    max(dedupe_window_secs, 3600),
+                ),
+            )
+        elif action.action_type == "OTHER_STRATEGY_OWNED":
+            dedupe_window_secs = int(
+                getattr(
+                    self.config,
+                    "recon_other_owner_dedupe_window_secs",
+                    max(dedupe_window_secs, 900),
+                ),
+            )
+        if dedupe_window_secs <= 0:
+            return False
+
+        cur.execute(
+            """
+            SELECT 1
+            FROM reconciliation_log
+            WHERE strategy_id = %s
+              AND symbol = %s
+              AND direction = %s
+              AND action_type = %s
+              AND COALESCE(reason, '') = %s
+              AND created_at > now() - (%s * interval '1 second')
+            LIMIT 1
+            """,
+            (
+                self._strategy_id,
+                action.symbol,
+                action.direction,
+                action.action_type,
+                action.reason or "",
+                dedupe_window_secs,
+            ),
+        )
+        return cur.fetchone() is not None
+
+    def _insert_reconciliation_log(self, cur, cycle_id: str, action: Any) -> None:
+        row = action.to_log_row(cycle_id)
+        cur.execute(
+            """
+            INSERT INTO reconciliation_log
+                (strategy_id, cycle_id, symbol, direction, action_type, severity,
+                 binance_state, pg_state, nt_state, expected_update, resolved, reason)
+            VALUES
+                (%(strategy_id)s, %(cycle_id)s, %(symbol)s, %(direction)s,
+                 %(action_type)s, %(severity)s, %(binance_state)s::jsonb,
+                 %(pg_state)s::jsonb, %(nt_state)s::jsonb,
+                 %(expected_update)s::jsonb, %(resolved)s, %(reason)s)
+            """,
+            {
+                **row,
+                "binance_state": json.dumps(row["binance_state"], default=str),
+                "pg_state": json.dumps(row["pg_state"], default=str),
+                "nt_state": json.dumps(row["nt_state"], default=str),
+                "expected_update": json.dumps(row["expected_update"], default=str),
+            },
+        )
+
     # ── Position Check Alerting (AL-P2-MISC-002) ────────────────────
 
     def _on_position_check_discrepancy(self, cached_qty, venue_qty, instrument_id, strategy_id=None) -> None:
@@ -1257,6 +2603,7 @@ class NUIBridgeActor(Actor):
     def _on_heartbeat(self, event) -> None:
         """Handle MessageBus heartbeat — update last-seen timestamp."""
         self._last_heartbeat_ns = self.clock.timestamp_ns()
+        self._received_any_heartbeat = True  # P3-7: grace no longer applies
         if self._heartbeat_alerted:
             # Heartbeat recovered — clear alert
             self._heartbeat_alerted = False
@@ -1277,17 +2624,26 @@ class NUIBridgeActor(Actor):
         now_ns = self.clock.timestamp_ns()
         elapsed_ns = now_ns - self._last_heartbeat_ns
 
+        # P3-7: during the startup grace window, suppress stale alerts UNLESS
+        # grace has fully elapsed without a single heartbeat ever arriving —
+        # that indicates a real config / publisher problem that should page.
+        if not self._received_any_heartbeat:
+            since_start_ns = now_ns - self._actor_start_ns
+            if since_start_ns < self._heartbeat_grace_ns:
+                return
+
         if elapsed_ns > self._heartbeat_timeout_ns and not self._heartbeat_alerted:
             self._heartbeat_alerted = True
             elapsed_secs = elapsed_ns / 1_000_000_000
-            self.log.warning(
-                f"[NUIBridge] MessageBus heartbeat STALE: "
-                f"no heartbeat for {elapsed_secs:.0f}s"
-            )
+            never = not self._received_any_heartbeat
+            msg = ("no heartbeat ever received since actor start" if never
+                   else f"no heartbeat for {elapsed_secs:.0f}s")
+            self.log.warning(f"[NUIBridge] MessageBus heartbeat STALE: {msg}")
             self._pg_notify("HEARTBEAT_STALE", {
                 "strategy_id": self._strategy_id,
                 "elapsed_secs": int(elapsed_secs),
                 "severity": "TIER_1",
+                "never_received": never,
             })
 
     # ── MessageBus Command Endpoint (AL-P2-ARCH-004) ────────────────
@@ -1331,7 +2687,7 @@ class NUIBridgeActor(Actor):
         if cmd_type == "force_exit":
             symbol = params.get("symbol", "")
             # Bridge actor cannot submit orders (no order_factory access).
-            # Emit the ACK NOTIFY for SSE listeners but mark FORWARDED, not
+            # Emit ACK NOTIFY for SSE listeners but mark FORWARDED, not
             # EXECUTED — actual exit submission lives in the strategy's
             # _handle_force_exit_command callback (registered via
             # NautilusUIClient.set_command_callback). Prior 'EXECUTED' status
@@ -1344,12 +2700,26 @@ class NUIBridgeActor(Actor):
             response["status"] = "FORWARDED"
         elif cmd_type == "set_risk_state":
             new_state = params.get("state", "")
+            if _circuit_breaker is not None:
+                if new_state == "REDUCING":
+                    _circuit_breaker.reduce_trading(f"set_risk_state from UI request_id={request_id}")
+                elif new_state == "HALTED":
+                    _circuit_breaker.halt_trading(f"set_risk_state from UI request_id={request_id}")
+                elif new_state == "ACTIVE":
+                    _circuit_breaker.resume_trading(f"set_risk_state from UI request_id={request_id}")
+                response["status"] = "EXECUTED"
+            else:
+                self.log.warning(
+                    f"[NUIBridge] set_risk_state: circuit_breaker unavailable | "
+                    f"strategy_id={self._strategy_id} error_code=CIRCUIT_BREAKER_UNAVAILABLE "
+                    f"component=NUIBridgeActor severity=WARNING"
+                )
+                response["status"] = "FORWARDED"
             self._pg_notify("RISK_STATE_CHANGE", {
                 "strategy_id": strategy_id,
                 "new_state": new_state,
                 "request_id": request_id,
             })
-            response["status"] = "FORWARDED"
         elif cmd_type == "modify_param":
             response["status"] = "FORWARDED"
         else:
@@ -1467,22 +2837,16 @@ class NUIBridgeActor(Actor):
         Emits one NOTIFY per strategy_id (required by upnl_stream coalescer).
         Also persists current_price + upnl_usdt to live_trades table so the
         API polling path (GET /api/v1/portfolio) returns non-NULL values.
-
-        FALLBACK (2026-04-25): when NT cache has no positions for this
-        instrument (zombie/unmanaged positions whose original fills are
-        unrecoverable from the venue), the hot path can't compute uPnL.
-        Fall through to a symbol-match update against PG so live_trades
-        last_price_ts/current_price still advance for operator visibility.
-        Without this, a strategy whose positions exist on the venue but
-        not in NT cache would show 14h+ stale data on the dashboard with
-        no path to recovery short of an explicit recon_adopt.
         """
         iid = mark_price.instrument_id
         positions = self.cache.positions_open(instrument_id=iid)
         current_price = float(mark_price.value)
+
         if not positions:
-            self._persist_mark_price_to_pg_by_symbol(str(iid), current_price, mark_price.ts_event)
-            return  # no NT-cache positions — fallback handled symbol-level update
+            # Fallback for rows not currently recoverable into NT cache:
+            # still persist current_price/last_price_ts by symbol match for NUI.
+            self._persist_mark_price_to_pg(str(iid), current_price, mark_price.ts_event)
+            return
 
         # Group by strategy_id — coalescer keys buffer by strategy_id
         by_strategy: dict[str, list[dict]] = {}
@@ -1526,19 +2890,7 @@ class NUIBridgeActor(Actor):
         now_s = mark_price.ts_event / 1_000_000_000
         if pg_updates and self._pg_available and (now_s - self._last_upnl_persist_ts) >= 5.0:
             self._last_upnl_persist_ts = now_s
-            # Symbol fallback target: live_trades rows whose nt_position_id
-            # was filled with an app-level placeholder (e.g. 'ATV11-BNB-1-LONG')
-            # rather than NT's canonical PositionId. Without this fallback the
-            # nt_position_id WHERE matches 0 rows and the dashboard stays stale
-            # even though events are flowing.
-            iid_str = str(iid)
-            head = iid_str.split("-")[0] if "-" in iid_str else iid_str.split(".")[0]
-            sym_upper = head.upper()
-            sym_root = sym_upper
-            if sym_root.endswith("USDT"):
-                sym_root = sym_root[:-4]
-            if sym_root.startswith("1000"):
-                sym_root = sym_root[4:]
+            unmatched_iid_for_fallback = False
             try:
                 with self._pg_conn.cursor() as cur:
                     for nt_pid, price, upnl_val, qty in pg_updates:
@@ -1555,79 +2907,56 @@ class NUIBridgeActor(Actor):
                             (price, upnl_val, qty, nt_pid),
                         )
                         if cur.rowcount == 0:
-                            cur.execute(
-                                """
-                                UPDATE live_trades
-                                SET current_price = %s,
-                                    upnl_usdt     = %s,
-                                    qty           = COALESCE(qty, %s),
-                                    last_price_ts = now()
-                                WHERE strategy_id = %s
-                                  AND status = 'open'
-                                  AND (
-                                    UPPER(symbol) = %s
-                                    OR UPPER(symbol) = %s
-                                    OR UPPER(REGEXP_REPLACE(COALESCE(symbol, ''), '[^A-Za-z0-9]', '', 'g')) = %s
-                                  )
-                                """,
-                                (price, upnl_val, qty,
-                                 self._strategy_id, sym_root, sym_upper, sym_root),
-                            )
+                            # CACHE-HIT-FALLBACK 2026-04-25: legacy 'open' rows
+                            # hold an app-level placeholder in nt_position_id
+                            # (e.g. 'ATV11-BNB-1-LONG') rather than NT's
+                            # canonical PositionId — the per-position UPDATE
+                            # silently no-ops. Fall through to the symbol-match
+                            # path so the dashboard doesn't stay stale even
+                            # though events are flowing.
+                            unmatched_iid_for_fallback = True
             except Exception as exc:
                 self.log.warning(f"[NUIBridge] update live_trade upnl failed: {exc}")
                 self._reconnect_pg()
+            if unmatched_iid_for_fallback:
+                try:
+                    self._persist_mark_price_to_pg(str(iid), current_price, mark_price.ts_event)
+                except Exception:
+                    pass
 
-    def on_funding_rate(self, funding_rate) -> None:
-        """Handle funding rate updates."""
-        self._pg_notify("FUNDING_RATE", {
-            "instrument_id": str(funding_rate.instrument_id),
-            "rate": str(funding_rate.rate),
-            "ts_event": funding_rate.ts_event,
-        })
+    def _persist_mark_price_to_pg(self, iid_str: str, current_price: float, ts_event: int) -> None:
+        """Update current_price for open live_trades matching this instrument.
 
-    # Per-symbol fallback persist throttle: instrument_id → last write epoch
-    _fallback_persist_ts: dict = {}  # type: ignore[type-arg]
+        Fallback path for positions not in the NT cache (e.g., after restart
+        when reconciliation couldn't find fills). Also computes a basic uPnL
+        from entry_price for display purposes.
 
-    def _persist_mark_price_to_pg_by_symbol(self, iid_str: str, current_price: float, ts_event: int) -> None:
-        """FALLBACK: update live_trades.last_price_ts/current_price/upnl_usdt
-        for any open row whose ``symbol`` matches the instrument_id, even when
-        NT cache has no Position object for this instrument.
-
-        Why: zombie positions (open on venue, missing from NT cache because
-        Binance returned 0 historical FillReports during reconciliation) would
-        otherwise see no live_trades update at all. The dashboard would show
-        stale uPnL/price/timestamp until either the strategy's natural recon
-        cycle re-discovers them or an explicit recon_adopt is issued.
-
-        Throttled to 5s per instrument to avoid hammering PG on every tick
-        (Binance demo emits @markPrice@1s).
-
-        Symbol-match logic mirrors the strategy_actor/shared/nui_bridge_actor.py
-        V3 NT-AUDIT enhancement: try base symbol (BTC), full symbol root
-        (BTCUSDT), and quote-stripped form, with a leading-1000 strip for
-        leverage-prefixed perps (1000PEPE → PEPE).
+        Uses symbol LIKE match since live_trades.symbol may be short (e.g. 'BTC')
+        while iid_str is full NT format (e.g. 'BTCUSDT-PERP.BINANCE').
         """
+        now_s = ts_event / 1_000_000_000
         if not self._pg_available:
             return
-        now_s = ts_event / 1_000_000_000
-        last_s = self._fallback_persist_ts.get(iid_str, 0.0)
+
+        # Extract the base symbol from NT instrument_id
+        # e.g., BTCUSDT-PERP.BINANCE → BTC, 1000PEPEUSDT-PERP.BINANCE → PEPE
+        sym_part = iid_str.split("-")[0] if "-" in iid_str else iid_str.split(".")[0]
+        normalizer = _import_normalize_symbol()
+        if normalizer is not None:
+            sym_root = normalizer(sym_part)
+        else:
+            sym_root = sym_part.replace("USDT", "").replace("1000", "")
+
+        # Keep fallback updates reasonably fresh for unmanaged/cache-missing rows.
+        # (Hot path mark streams still flow per-tick via on_mark_price.)
+        last_s = float(self._fallback_price_persist_ts.get(sym_root, 0.0) or 0.0)
         if (now_s - last_s) < 5.0:
             return
-        self._fallback_persist_ts[iid_str] = now_s
-
-        # Extract base symbol from instrument_id, e.g.
-        #   BTCUSDT-PERP.BINANCE   → BTC
-        #   1000PEPEUSDT-PERP.BINANCE → PEPE
-        head = iid_str.split("-")[0] if "-" in iid_str else iid_str.split(".")[0]
-        sym_upper = head.upper()
-        sym_root = sym_upper
-        if sym_root.endswith("USDT"):
-            sym_root = sym_root[:-4]
-        if sym_root.startswith("1000"):
-            sym_root = sym_root[4:]
+        self._fallback_price_persist_ts[sym_root] = now_s
 
         try:
             with self._pg_conn.cursor() as cur:
+                # Update current_price and compute basic uPnL for matching open trades
                 cur.execute(
                     """
                     UPDATE live_trades
@@ -1650,22 +2979,344 @@ class NUIBridgeActor(Actor):
                     WHERE strategy_id = %s
                       AND status = 'open'
                       AND (
-                        UPPER(symbol) = %s
-                        OR UPPER(symbol) = %s
+                        symbol = %s
                         OR UPPER(REGEXP_REPLACE(COALESCE(symbol, ''), '[^A-Za-z0-9]', '', 'g')) = %s
+                        OR UPPER(REGEXP_REPLACE(REGEXP_REPLACE(COALESCE(symbol, ''), '[^A-Za-z0-9]', '', 'g'), '(USDT|1000)', '', 'g')) = %s
                       )
                     """,
                     (current_price, current_price, current_price,
-                     self._strategy_id, sym_root, sym_upper, sym_root),
+                     self._strategy_id, sym_root, sym_part.upper(), sym_root),
+                )
+                if cur.rowcount > 0:
+                    # Also emit NOTIFY for SSE path
+                    self._pg_notify("UPNL_TICK", {
+                        "strategy_id": self._strategy_id,
+                        "instrument_id": iid_str,
+                        "mark_price": current_price,
+                        "positions": [],  # no cache positions, SSE will show price only
+                        "ts_event": ts_event,
+                    })
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] PG mark_price fallback failed: {exc}")
+            self._reconnect_pg()
+
+    # ── RECON-ADOPT (2026-04-25): inject unmanaged exchange positions ───
+    # Operator-issued recon_adopt commands trigger this block when standard
+    # NT reconciliation cannot recover positions (e.g. Binance demo testnet
+    # returns zero historical FillReports for trades older than its retention
+    # window, so the standard fill-replay path produces an empty cache even
+    # though venue positions exist). We construct a synthetic OrderFilled
+    # event from PG live_trades data and add the resulting Position to NT
+    # cache so the strategy can manage it as if NT had recovered it natively.
+
+    def _capture_nt_strategy_id(self, event: Any) -> None:
+        """Cache the NT StrategyId from any event that carries one.
+
+        Used as a fallback in _execute_recon_adopt when cache.strategy_ids()
+        is empty during early lifecycle.
+        """
+        sid = getattr(event, "strategy_id", None)
+        if sid is None:
+            return
+        try:
+            if "-" in str(sid):
+                self._last_seen_nt_strategy_id = sid
+        except Exception:
+            pass
+
+    def _poll_recon_adopt_commands(self, _event=None) -> None:
+        """Poll nui_commands for pending recon_adopt commands for this strategy."""
+        if not self._pg_available:
+            return
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, payload
+                    FROM nui_commands
+                    WHERE strategy_id = %s
+                      AND command = 'recon_adopt'
+                      AND status = 'pending'
+                    ORDER BY issued_at
+                    """,
+                    (self._strategy_id,),
+                )
+                rows = cur.fetchall()
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] recon_adopt poll failed: {exc}")
+            self._reconnect_pg()
+            return
+
+        for row in rows:
+            command_id = int(row[0])
+            payload_raw = row[1]
+            try:
+                payload = json.loads(payload_raw) if isinstance(payload_raw, str) else (payload_raw or {})
+            except Exception:
+                payload = {}
+            self._execute_recon_adopt(command_id, payload)
+
+    def _execute_recon_adopt(self, command_id: int, payload: dict) -> None:
+        """Inject a Position into NT cache from recon_adopt payload."""
+        try:
+            symbol = str(payload.get("symbol", "")).strip().upper()
+            direction = str(payload.get("direction", "")).strip().lower()
+            try:
+                qty_val = float(payload.get("qty", 0))
+                entry_price_val = float(payload.get("entry_price", 0))
+            except (TypeError, ValueError):
+                self._mark_command_done(command_id, success=False,
+                    error="qty / entry_price must be numeric")
+                return
+
+            if not symbol or direction not in ("long", "short") or qty_val <= 0 or entry_price_val <= 0:
+                self._mark_command_done(command_id, success=False,
+                    error=f"invalid payload (symbol={symbol}, direction={direction}, qty={qty_val}, entry_price={entry_price_val})")
+                return
+
+            instrument = self._resolve_instrument_for_symbol(symbol)
+            if instrument is None:
+                self._mark_command_done(command_id, success=False,
+                    error=f"no instrument matching short symbol {symbol!r} in cache")
+                return
+
+            synthetic_pos_id = PositionId(f"ADOPT-{instrument.id.value}-{direction.upper()}")
+            if self.cache.position(synthetic_pos_id) is not None:
+                self._mark_command_done(command_id, success=True,
+                    result=f"already in cache as {synthetic_pos_id.value}")
+                return
+
+            account_id: Optional[AccountId] = None
+            for acct in self.cache.accounts():
+                acc_venue = str(acct.id).split("-", 1)[0] if "-" in str(acct.id) else str(acct.id)
+                inst_venue = instrument.id.venue.value
+                if acc_venue == inst_venue:
+                    account_id = acct.id
+                    break
+            if account_id is None:
+                accts = self.cache.accounts()
+                if accts:
+                    account_id = accts[0].id
+            if account_id is None:
+                self._mark_command_done(command_id, success=False,
+                    error="no account registered in cache; reconcile account first")
+                return
+
+            nt_strategy_id: Optional[StrategyId] = None
+            cache_ids = list(self.cache.strategy_ids())
+            if cache_ids:
+                nt_strategy_id = cache_ids[0]
+            elif self._last_seen_nt_strategy_id is not None:
+                nt_strategy_id = self._last_seen_nt_strategy_id
+            else:
+                try:
+                    with self._pg_conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            SELECT DISTINCT strategy_id
+                            FROM order_events
+                            WHERE trader_id = %s AND strategy_id LIKE %s
+                            ORDER BY strategy_id
+                            LIMIT 1
+                            """,
+                            (str(self.trader_id), "%-%"),
+                        )
+                        row = cur.fetchone()
+                        if row and row[0]:
+                            nt_strategy_id = StrategyId(row[0])
+                except Exception as exc:
+                    self.log.warning(f"[NUIBridge] PG strategy_id lookup failed: {exc}")
+
+            if nt_strategy_id is None:
+                self.log.info(
+                    f"[NUIBridge] recon_adopt deferred (command_id={command_id}): "
+                    f"no NT StrategyId in cache, no event seen yet, no order_events for trader_id={self.trader_id}"
+                )
+                return
+
+            oms_type = OmsType.NETTING
+            try:
+                strat_obj = self.cache.strategy(nt_strategy_id)
+                resolved_oms = getattr(strat_obj, "oms_type", None) or getattr(strat_obj, "_oms_type", None)
+                if resolved_oms is not None:
+                    oms_type = resolved_oms
+            except Exception:
+                pass
+
+            ts_now_ns = self.clock.timestamp_ns()
+            short_uid = UUID4().value.replace("-", "")[:8]
+            client_oid = ClientOrderId(f"ADOPT-{short_uid}-{direction[:1].upper()}-{int(ts_now_ns) % 10**10}")
+            venue_oid = VenueOrderId(f"V-{short_uid}")
+            trade_oid = TradeId(f"T-ADOPT-{short_uid}")  # ≤ 36 chars
+
+            order_side = OrderSide.BUY if direction == "long" else OrderSide.SELL
+
+            try:
+                fill_qty = Quantity(qty_val, instrument.size_precision)
+                fill_px = Price(entry_price_val, instrument.price_precision)
+            except Exception as exc:
+                self._mark_command_done(command_id, success=False,
+                    error=f"failed to build Quantity/Price for {instrument.id}: {exc}")
+                return
+
+            quote_currency = instrument.quote_currency
+
+            try:
+                fill = OrderFilled(
+                    trader_id=self.trader_id,
+                    strategy_id=nt_strategy_id,
+                    instrument_id=instrument.id,
+                    client_order_id=client_oid,
+                    venue_order_id=venue_oid,
+                    account_id=account_id,
+                    trade_id=trade_oid,
+                    position_id=synthetic_pos_id,
+                    order_side=order_side,
+                    order_type=OrderType.MARKET,
+                    last_qty=fill_qty,
+                    last_px=fill_px,
+                    currency=quote_currency,
+                    commission=Money(0, quote_currency),
+                    liquidity_side=LiquiditySide.NO_LIQUIDITY_SIDE,
+                    event_id=UUID4(),
+                    ts_event=ts_now_ns,
+                    ts_init=ts_now_ns,
+                    reconciliation=True,
+                    info={"adopted_from_pg": True, "source": "recon_adopt", "command_id": command_id},
+                )
+            except Exception as exc:
+                self._mark_command_done(command_id, success=False,
+                    error=f"failed to build OrderFilled: {exc}")
+                return
+
+            try:
+                position = Position(instrument=instrument, fill=fill)
+            except Exception as exc:
+                self._mark_command_done(command_id, success=False,
+                    error=f"failed to build Position: {exc}")
+                return
+
+            try:
+                self.cache.add_position(position, oms_type)
+            except Exception as exc:
+                self._mark_command_done(command_id, success=False,
+                    error=f"cache.add_position failed (oms_type={oms_type}): {exc}")
+                return
+
+            try:
+                self.subscribe_mark_prices(instrument.id)
+            except Exception:
+                pass
+
+            self.log.info(
+                f"[NUIBridge] RECON-ADOPT inserted Position into cache: "
+                f"{instrument.id.value} side={direction} qty={qty_val} "
+                f"entry={entry_price_val} pos_id={synthetic_pos_id.value} "
+                f"command_id={command_id}"
+            )
+            self._mark_command_done(command_id, success=True,
+                result=f"adopted into cache as {synthetic_pos_id.value}")
+
+        except Exception as exc:
+            self.log.exception(f"[NUIBridge] recon_adopt unhandled exception (command_id={command_id})", exc)
+            try:
+                self._mark_command_done(command_id, success=False,
+                    error=f"unhandled exception: {exc}")
+            except Exception:
+                pass
+
+    def _resolve_instrument_for_symbol(self, short_symbol: str):
+        """Find the NT Instrument whose id matches a short symbol."""
+        if not short_symbol:
+            return None
+        target = short_symbol.upper()
+        try:
+            all_instruments = list(self.cache.instruments())
+        except Exception:
+            all_instruments = []
+        if not all_instruments:
+            return None
+
+        def _normalize(raw: str) -> str:
+            s = raw.upper()
+            if "." in s:
+                s = s.split(".")[0]
+            if "-" in s:
+                s = s.split("-")[0]
+            if s.startswith("1000"):
+                s = s[4:]
+            for suffix in ("USDT", "BUSD", "USDC", "USD"):
+                if s.endswith(suffix):
+                    return s[: -len(suffix)]
+            return s
+
+        candidates = [inst for inst in all_instruments if _normalize(inst.id.symbol.value) == target]
+        if len(candidates) == 1:
+            return candidates[0]
+        if len(candidates) > 1:
+            candidates.sort(key=lambda i: i.id.value)
+            return candidates[0]
+        return None
+
+    def _mark_command_done(self, command_id: int, success: bool,
+                           result: Optional[str] = None,
+                           error: Optional[str] = None) -> None:
+        """Mark a nui_commands row as done/failed."""
+        if not self._pg_available:
+            return
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE nui_commands
+                       SET status = %s,
+                           completed_at = EXTRACT(EPOCH FROM now()),
+                           acked_at = COALESCE(acked_at, EXTRACT(EPOCH FROM now())),
+                           error_detail = %s
+                     WHERE id = %s
+                    """,
+                    ("done" if success else "failed", error or result, command_id),
                 )
         except Exception as exc:
-            self.log.warning(f"[NUIBridge] mark_price fallback persist failed for {iid_str}: {exc}")
+            self.log.warning(f"[NUIBridge] mark_command_done failed (command_id={command_id}): {exc}")
             self._reconnect_pg()
+
+    def on_funding_rate(self, funding_rate) -> None:
+        """Handle funding rate updates."""
+        self._pg_notify("FUNDING_RATE", {
+            "instrument_id": str(funding_rate.instrument_id),
+            "rate": str(funding_rate.rate),
+            "ts_event": funding_rate.ts_event,
+        })
+
+    def on_data(self, data) -> None:
+        """AL-P3-DATA-006: Publish index price + basis for basis-trading signal visibility."""
+        if not _BINANCE_INDEX_PRICE_AVAILABLE or not isinstance(data, _BinanceFuturesMarkPriceUpdate):
+            return
+        try:
+            iid_str = str(data.instrument_id)
+            now_ns = data.ts_event
+            if now_ns - self._index_last_notify_ns.get(iid_str, 0) < 5_000_000_000:
+                return
+            self._index_last_notify_ns[iid_str] = now_ns
+            index = float(data.index)
+            if index == 0:
+                return
+            mark = float(data.mark)
+            self._pg_notify("INDEX_PRICE", {
+                "instrument_id": iid_str,
+                "mark_price": mark,
+                "index_price": index,
+                "basis_pct": round((mark - index) / index * 100.0, 4),
+                "ts_event": now_ns,
+            })
+        except Exception as exc:
+            self.log.debug(f"[NUIBridge] index price extract failed: {exc}")
 
     # ── Dynamic Data Subscriptions (AL-P1-DATA-001/002) ────────────────
 
     def _subscribe_instrument_data(self, instrument_id) -> None:
-        """Subscribe to mark price + funding rate + quote ticks + instrument status."""
+        """Subscribe to supported mark price, quote/trade, funding, and status streams."""
         iid = instrument_id
         if iid not in self._mark_subscribed:
             try:
@@ -1673,7 +3324,17 @@ class NUIBridgeActor(Actor):
                 self._mark_subscribed.add(iid)
             except Exception as exc:
                 self.log.debug(f"[NUIBridge] mark price subscribe skipped for {iid}: {exc}")
-        if iid not in self._funding_subscribed:
+            # AL-P3-DATA-006: also subscribe to raw BinanceFuturesMarkPriceUpdate which
+            # carries .index alongside .mark — on_data() extracts it for basis display.
+            if _BINANCE_INDEX_PRICE_AVAILABLE:
+                try:
+                    self.subscribe_data(
+                        _DataType(_BinanceFuturesMarkPriceUpdate, metadata={"instrument_id": iid}),
+                        instrument_id=iid,
+                    )
+                except Exception as exc:
+                    self.log.debug(f"[NUIBridge] index price subscribe skipped for {iid}: {exc}")
+        if self.config.enable_funding_subscriptions and iid not in self._funding_subscribed:
             try:
                 self.subscribe_funding_rates(iid)
                 self._funding_subscribed.add(iid)
@@ -1690,7 +3351,7 @@ class NUIBridgeActor(Actor):
         except Exception as exc:
             self.log.debug(f"[NUIBridge] trade tick subscribe skipped for {iid}: {exc}")
         # AL-P2-DATA-004: subscribe to instrument status for HALT/SUSPEND alerts
-        if iid not in self._status_subscribed:
+        if self.config.enable_instrument_status_subscriptions and iid not in self._status_subscribed:
             try:
                 self.subscribe_instrument_status(iid)
                 self._status_subscribed.add(iid)
@@ -1729,6 +3390,16 @@ class NUIBridgeActor(Actor):
         except Exception:
             pass
         self._trade_last_notify_ns.pop(str(iid), None)
+        # AL-P3-DATA-006: unsubscribe index price custom data
+        if _BINANCE_INDEX_PRICE_AVAILABLE:
+            try:
+                self.unsubscribe_data(
+                    _DataType(_BinanceFuturesMarkPriceUpdate, metadata={"instrument_id": iid}),
+                    instrument_id=iid,
+                )
+            except Exception:
+                pass
+        self._index_last_notify_ns.pop(str(iid), None)
         # AL-P2-DATA-004: unsubscribe instrument status
         if iid in self._status_subscribed:
             try:
@@ -1744,7 +3415,7 @@ class NUIBridgeActor(Actor):
         try:
             import psycopg2
         except ImportError:
-            self.log.warning("[NUIBridge] psycopg2 not available — PG disabled")
+            self.log.warning(f"[NUIBridge] psycopg2 not available — PG disabled | error_code=PSYCOPG2_UNAVAILABLE component=NUIBridgeActor severity=WARNING")
             return
 
         _read_dsn = _import_read_dsn()
@@ -1807,7 +3478,7 @@ class NUIBridgeActor(Actor):
                     row,
                 )
         except Exception as exc:
-            self.log.warning(f"[NUIBridge] insert order_event failed: {exc}")
+            self.log.warning(f"[NUIBridge] insert order_event failed: {exc} | error_code=PG_INSERT_FAIL table=order_events error_description={str(exc)} component=NUIBridgeActor severity=WARNING")
             self._reconnect_pg()
 
     def _insert_funding_adjustment(self, row: dict[str, Any]) -> None:
@@ -1840,13 +3511,33 @@ class NUIBridgeActor(Actor):
         """
         if not self._pg_available:
             return
+        side_raw = str(getattr(event, "side", "")).lower()
+        if "short" in side_raw or "sell" in side_raw:
+            direction = "short"
+            side = "sell"
+            pos_dir = -1
+        else:
+            direction = "long"
+            side = "buy"
+            pos_dir = 1
+        upnl = None
+        try:
+            upnl_obj = getattr(event, "unrealized_pnl", None)
+            if upnl_obj is not None:
+                upnl = float(upnl_obj.as_double()) if hasattr(upnl_obj, "as_double") else float(upnl_obj)
+        except Exception:
+            upnl = None
         try:
             with self._pg_conn.cursor() as cur:
                 cur.execute(
                     """
                     UPDATE live_trades
                     SET qty = %(qty)s,
-                        entry_price = %(avg_px_open)s
+                        entry_price = %(avg_px_open)s,
+                        direction = %(direction)s,
+                        side = %(side)s,
+                        pos_dir = %(pos_dir)s,
+                        upnl_usdt = COALESCE(%(upnl)s, upnl_usdt)
                     WHERE nt_position_id = %(nt_position_id)s
                       AND status = 'open'
                     """,
@@ -1854,6 +3545,10 @@ class NUIBridgeActor(Actor):
                         "nt_position_id": str(event.position_id),
                         "qty": float(event.quantity),
                         "avg_px_open": event.avg_px_open,
+                        "direction": direction,
+                        "side": side,
+                        "pos_dir": pos_dir,
+                        "upnl": upnl,
                     },
                 )
         except Exception as exc:
@@ -1884,15 +3579,17 @@ class NUIBridgeActor(Actor):
 
         try:
             with self._pg_conn.cursor() as cur:
+                closing_oid = str(event.closing_order_id) if event.closing_order_id else None
                 cur.execute(
                     """
                     UPDATE live_trades
-                    SET peak_qty        = %(peak_qty)s,
-                        duration_ns     = %(duration_ns)s,
-                        avg_px_close    = %(avg_px_close)s,
-                        realized_return = %(realized_return)s,
-                        commissions     = %(commissions)s::jsonb,
-                        pnl_currency    = %(pnl_currency)s
+                    SET peak_qty         = %(peak_qty)s,
+                        duration_ns      = %(duration_ns)s,
+                        avg_px_close     = %(avg_px_close)s,
+                        realized_return  = %(realized_return)s,
+                        commissions      = %(commissions)s::jsonb,
+                        pnl_currency     = %(pnl_currency)s,
+                        closing_order_id = %(closing_order_id)s
                     WHERE nt_position_id = %(nt_position_id)s
                       AND status = 'open'
                     """,
@@ -1904,6 +3601,7 @@ class NUIBridgeActor(Actor):
                         "realized_return": event.realized_return,
                         "commissions": commissions_json,
                         "pnl_currency": str(event.currency) if event.currency else "USDT",
+                        "closing_order_id": closing_oid,
                     },
                 )
         except Exception as exc:
@@ -2000,6 +3698,93 @@ class NUIBridgeActor(Actor):
         except Exception as exc:
             self.log.warning(f"[NUIBridge] insert portfolio_stat failed: {exc}")
             self._reconnect_pg()
+
+    def _insert_portfolio_stats_batch(self, rows: list[dict[str, Any]]) -> None:
+        """INSERT multiple portfolio stat rows in a single round-trip."""
+        if not self._pg_available or not rows:
+            return
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO portfolio_stats
+                        (strategy_id, stat_name, stat_value, currency, ts_calculated)
+                    VALUES
+                        (%(strategy_id)s, %(stat_name)s, %(stat_value)s,
+                         %(currency)s, %(ts_calculated)s)
+                    """,
+                    rows,
+                )
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] batch insert portfolio_stats failed: {exc}")
+            self._reconnect_pg()
+
+    @staticmethod
+    def _normalize_regime_bucket(raw_state: str | None) -> str:
+        state = str(raw_state or "").strip().upper()
+        if not state:
+            return "unknown"
+        if state.startswith(("A", "B")) or "BULL" in state:
+            return "bull"
+        if state.startswith(("C", "D")) or "BEAR" in state:
+            return "bear"
+        if "RANGE" in state or "SIDEWAYS" in state:
+            return "range"
+        return "unknown"
+
+    def _load_total_funding_pnl(self, days: int = 90) -> float:
+        """Load aggregated funding adjustments for this strategy."""
+        if not self._pg_available:
+            return 0.0
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT COALESCE(SUM(pnl_change), 0)
+                    FROM funding_adjustments
+                    WHERE strategy_id = %s
+                      AND ts_event >= %s
+                    """,
+                    (
+                        self._strategy_id,
+                        self.clock.timestamp_ns() - int(days * 86_400 * 1_000_000_000),
+                    ),
+                )
+                row = cur.fetchone()
+            return float(row[0] or 0.0) if row else 0.0
+        except Exception as exc:
+            self.log.debug(f"[NUIBridge] funding aggregate query failed: {exc}")
+            return 0.0
+
+    def _load_regime_pnl_buckets(self, days: int = 90) -> dict[str, list[float]]:
+        """Load closed-trade PnL bucketed by regime."""
+        buckets: dict[str, list[float]] = {}
+        if not self._pg_available:
+            return buckets
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT regime_state, pnl_usdt
+                    FROM live_trades
+                    WHERE strategy_id = %s
+                      AND status = 'closed'
+                      AND pnl_usdt IS NOT NULL
+                      AND COALESCE(exit_ts, created_ts) >= (NOW() - (%s || ' days')::interval)
+                    """,
+                    (self._strategy_id, int(days)),
+                )
+                rows = cur.fetchall() or []
+            for regime_state, pnl_usdt in rows:
+                try:
+                    pnl = float(pnl_usdt)
+                except (TypeError, ValueError):
+                    continue
+                bucket = self._normalize_regime_bucket(regime_state)
+                buckets.setdefault(bucket, []).append(pnl)
+        except Exception as exc:
+            self.log.debug(f"[NUIBridge] regime pnl query failed: {exc}")
+        return buckets
 
     def _insert_signal_event(self, row: dict[str, Any]) -> None:
         """INSERT a signal event (AL-P2-DATA-005)."""
@@ -2183,357 +3968,3 @@ class NUIBridgeActor(Actor):
             self._connect_pg()
         except Exception:
             pass
-
-    # ─────────────────────────────────────────────────────────────────────────
-    # RECON-ADOPT (2026-04-25) — operator-driven recovery of unmanaged positions
-    # ─────────────────────────────────────────────────────────────────────────
-    # Use case: V3 strategies start with empty NT cache. NT's standard
-    # reconciliation queries the venue for historical fills and reconstructs
-    # Position objects. On Binance demo testnet (and any venue with limited
-    # fill retention) historical fills disappear after ~hours/days, so
-    # `Received 0 FillReports` and NT gives up after 3 attempts. The position
-    # exists on the exchange (visible via positionRisk) but NT cache is empty
-    # → on_mark_price hot path returns early → live_trades stays stale →
-    # strategy can't manage the position (no exits, no stop adjustments,
-    # no PnL tracking).
-    #
-    # The "Adopt unmanaged position" UI button (or POST
-    # /api/v1/strategies/{sid}/recon/adopt) writes a row to nui_commands
-    # with command='recon_adopt' and payload={symbol, direction, qty, entry_price}.
-    # This poller picks those up and constructs a synthetic OrderFilled →
-    # Position → cache.add_position. From that point, the position is treated
-    # as a normal NT position: on_mark_price will mark-to-market it, exits
-    # will work, etc.
-    #
-    # Idempotency: re-adopting the same (symbol, direction) is a no-op
-    # if the position is already in cache (we tag adopted positions with
-    # a deterministic PositionId prefix and check before inserting).
-
-    def _capture_nt_strategy_id(self, event: Any) -> None:
-        """Cache the NT StrategyId from any event that carries one.
-
-        Used as a fallback in _execute_recon_adopt when cache.strategy_ids()
-        is empty. Event-driven population covers the case where the strategy
-        is alive but cache hasn't been populated with the strategy reference
-        for whatever NT-internal reason.
-        """
-        sid = getattr(event, "strategy_id", None)
-        if sid is None:
-            return
-        try:
-            # Accept only NT-format ids (containing a hyphen), not free-text.
-            if "-" in str(sid):
-                self._last_seen_nt_strategy_id = sid
-        except Exception:
-            pass
-
-    def _poll_recon_adopt_commands(self, _event=None) -> None:
-        """Poll nui_commands for pending recon_adopt commands for this strategy."""
-        if not self._pg_available:
-            return
-        try:
-            with self._pg_conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT id, payload
-                    FROM nui_commands
-                    WHERE strategy_id = %s
-                      AND command = 'recon_adopt'
-                      AND status = 'pending'
-                    ORDER BY issued_at
-                    """,
-                    (self._strategy_id,),
-                )
-                rows = cur.fetchall()
-        except Exception as exc:
-            self.log.warning(f"[NUIBridge] recon_adopt poll failed: {exc}")
-            self._reconnect_pg()
-            return
-
-        for row in rows:
-            command_id = int(row[0])
-            payload_raw = row[1]
-            try:
-                payload = json.loads(payload_raw) if isinstance(payload_raw, str) else (payload_raw or {})
-            except Exception:
-                payload = {}
-            self._execute_recon_adopt(command_id, payload)
-
-    def _execute_recon_adopt(self, command_id: int, payload: dict) -> None:
-        """Inject a Position into NT cache from recon_adopt payload.
-
-        Workflow:
-          1. Validate payload (symbol, direction, qty, entry_price required + sane).
-          2. Resolve the NT instrument from the short symbol via cache lookup.
-          3. Idempotency: if a Position with our deterministic ADOPT-* PositionId
-             already exists, mark command done and return.
-          4. Construct a synthetic OrderFilled event with reconciliation=True
-             and info={"adopted_from_pg": True}.
-          5. Build a Position from the (instrument, fill) pair.
-          6. cache.add_position(position, OmsType.NETTING).
-          7. Subscribe to mark price for the instrument so on_mark_price fires.
-          8. Mark command done in PG with the synthetic PositionId in result_msg.
-        """
-        try:
-            symbol = str(payload.get("symbol", "")).strip().upper()
-            direction = str(payload.get("direction", "")).strip().lower()
-            try:
-                qty_val = float(payload.get("qty", 0))
-                entry_price_val = float(payload.get("entry_price", 0))
-            except (TypeError, ValueError):
-                self._mark_command_done(command_id, success=False,
-                    error="qty / entry_price must be numeric")
-                return
-
-            if not symbol or direction not in ("long", "short") or qty_val <= 0 or entry_price_val <= 0:
-                self._mark_command_done(command_id, success=False,
-                    error=f"invalid payload (symbol={symbol}, direction={direction}, qty={qty_val}, entry_price={entry_price_val})")
-                return
-
-            instrument = self._resolve_instrument_for_symbol(symbol)
-            if instrument is None:
-                self._mark_command_done(command_id, success=False,
-                    error=f"no instrument matching short symbol {symbol!r} in cache")
-                return
-
-            # Deterministic synthetic PositionId for adopted positions.
-            # Re-adopting the same (symbol, direction) is then a no-op.
-            synthetic_pos_id = PositionId(f"ADOPT-{instrument.id.value}-{direction.upper()}")
-            if self.cache.position(synthetic_pos_id) is not None:
-                self._mark_command_done(command_id, success=True,
-                    result=f"already in cache as {synthetic_pos_id.value}")
-                return
-
-            # Account: use the first registered account on the instrument's venue.
-            account_id: Optional[AccountId] = None
-            for acct in self.cache.accounts():
-                acc_venue = str(acct.id).split("-", 1)[0] if "-" in str(acct.id) else str(acct.id)
-                inst_venue = instrument.id.venue.value
-                if acc_venue == inst_venue:
-                    account_id = acct.id
-                    break
-            if account_id is None:
-                accts = self.cache.accounts()
-                if accts:
-                    account_id = accts[0].id
-            if account_id is None:
-                self._mark_command_done(command_id, success=False,
-                    error="no account registered in cache; reconcile account first")
-                return
-
-            # Resolve NT StrategyId — must be NT format `<ClassName>-<NNN>`,
-            # not the V3 string id `at_v11_ho_binance_nt` which lacks the
-            # required hyphen. Three discovery paths in priority order:
-            #   1. cache.strategy_ids() — NT's authoritative store
-            #   2. _last_seen_nt_strategy_id — captured from prior event flow
-            #   3. PG order_events — most recent reconciliation=False entry
-            nt_strategy_id: Optional[StrategyId] = None
-            cache_ids = list(self.cache.strategy_ids())
-            if cache_ids:
-                nt_strategy_id = cache_ids[0]
-            elif self._last_seen_nt_strategy_id is not None:
-                nt_strategy_id = self._last_seen_nt_strategy_id
-            else:
-                # PG fallback — query order_events for the most recent
-                # NT-format strategy_id. Filter by trader_id to scope to this
-                # process (other strategy actors write to the same table).
-                try:
-                    with self._pg_conn.cursor() as cur:
-                        cur.execute(
-                            """
-                            SELECT DISTINCT strategy_id
-                            FROM order_events
-                            WHERE trader_id = %s AND strategy_id LIKE %s
-                            ORDER BY strategy_id
-                            LIMIT 1
-                            """,
-                            (str(self.trader_id), "%-%"),
-                        )
-                        row = cur.fetchone()
-                        if row and row[0]:
-                            nt_strategy_id = StrategyId(row[0])
-                except Exception as exc:
-                    self.log.warning(f"[NUIBridge] PG strategy_id lookup failed: {exc}")
-
-            if nt_strategy_id is None:
-                self.log.info(
-                    f"[NUIBridge] recon_adopt deferred (command_id={command_id}): "
-                    f"no NT StrategyId in cache, no event seen yet, no order_events for trader_id={self.trader_id}"
-                )
-                return
-
-            # Resolve the strategy's OMS type so add_position uses the right mode.
-            # NT registers strategies as either NETTING (one position per instrument)
-            # or HEDGING (long + short concurrent). add_position with the wrong
-            # OmsType raises if a virtual position id collision occurs.
-            oms_type = OmsType.NETTING
-            try:
-                strat_obj = self.cache.strategy(nt_strategy_id)
-                # Different NT versions expose this differently — try both.
-                resolved_oms = getattr(strat_obj, "oms_type", None) or getattr(strat_obj, "_oms_type", None)
-                if resolved_oms is not None:
-                    oms_type = resolved_oms
-            except Exception:
-                # Best-effort lookup — if it fails, fall back to NETTING.
-                pass
-
-            ts_now_ns = self.clock.timestamp_ns()
-            # TradeId is limited to 36 chars in NT — use a short UUID4 stem.
-            # Synthetic IDs are clearly identifiable via the ADOPT prefix.
-            short_uid = UUID4().value.replace("-", "")[:8]
-            client_oid = ClientOrderId(f"ADOPT-{short_uid}-{direction[:1].upper()}-{int(ts_now_ns) % 10**10}")
-            venue_oid = VenueOrderId(f"V-{short_uid}")
-            trade_oid = TradeId(f"T-ADOPT-{short_uid}")  # ≤ 36 chars
-
-            order_side = OrderSide.BUY if direction == "long" else OrderSide.SELL
-
-            # Construct quantities/prices honouring instrument precision.
-            try:
-                fill_qty = Quantity(qty_val, instrument.size_precision)
-                fill_px = Price(entry_price_val, instrument.price_precision)
-            except Exception as exc:
-                self._mark_command_done(command_id, success=False,
-                    error=f"failed to build Quantity/Price for {instrument.id}: {exc}")
-                return
-
-            quote_currency = instrument.quote_currency
-
-            try:
-                fill = OrderFilled(
-                    trader_id=self.trader_id,
-                    strategy_id=nt_strategy_id,
-                    instrument_id=instrument.id,
-                    client_order_id=client_oid,
-                    venue_order_id=venue_oid,
-                    account_id=account_id,
-                    trade_id=trade_oid,
-                    position_id=synthetic_pos_id,
-                    order_side=order_side,
-                    order_type=OrderType.MARKET,
-                    last_qty=fill_qty,
-                    last_px=fill_px,
-                    currency=quote_currency,
-                    commission=Money(0, quote_currency),
-                    liquidity_side=LiquiditySide.NO_LIQUIDITY_SIDE,
-                    event_id=UUID4(),
-                    ts_event=ts_now_ns,
-                    ts_init=ts_now_ns,
-                    reconciliation=True,
-                    info={"adopted_from_pg": True, "source": "recon_adopt", "command_id": command_id},
-                )
-            except Exception as exc:
-                self._mark_command_done(command_id, success=False,
-                    error=f"failed to build OrderFilled: {exc}")
-                return
-
-            try:
-                position = Position(instrument=instrument, fill=fill)
-            except Exception as exc:
-                self._mark_command_done(command_id, success=False,
-                    error=f"failed to build Position: {exc}")
-                return
-
-            try:
-                self.cache.add_position(position, oms_type)
-            except Exception as exc:
-                self._mark_command_done(command_id, success=False,
-                    error=f"cache.add_position failed (oms_type={oms_type}): {exc}")
-                return
-
-            # Ensure mark_price subscription is active so on_mark_price fires.
-            # Existing strategies subscribe en masse in _seed_mark_price_subscriptions
-            # but a freshly-adopted instrument may not be covered yet.
-            try:
-                self.subscribe_mark_prices(instrument.id)
-            except Exception:
-                # Already subscribed or subscription not supported — non-fatal.
-                pass
-
-            self.log.info(
-                f"[NUIBridge] RECON-ADOPT inserted Position into cache: "
-                f"{instrument.id.value} side={direction} qty={qty_val} "
-                f"entry={entry_price_val} pos_id={synthetic_pos_id.value} "
-                f"command_id={command_id}"
-            )
-            self._mark_command_done(command_id, success=True,
-                result=f"adopted into cache as {synthetic_pos_id.value}")
-
-        except Exception as exc:
-            # Catch-all so the poller never crashes the actor.
-            self.log.exception(f"[NUIBridge] recon_adopt unhandled exception (command_id={command_id})", exc)
-            try:
-                self._mark_command_done(command_id, success=False,
-                    error=f"unhandled exception: {exc}")
-            except Exception:
-                pass
-
-    def _resolve_instrument_for_symbol(self, short_symbol: str):
-        """Find the NT Instrument whose id matches a short symbol.
-
-        Short symbol examples: 'APT', 'BTC', 'PEPE', 'AAVE'.
-        Tries (in order):
-          1. Exact match on instrument.id.value (rare for short symbols).
-          2. Match on the head of instrument.id.symbol.value (e.g. 'APTUSDT-PERP').
-          3. Match after stripping common suffixes (USDT, BUSD) and prefixes (1000).
-
-        Returns the Instrument or None if no unique match.
-        """
-        if not short_symbol:
-            return None
-        target = short_symbol.upper()
-        try:
-            all_instruments = list(self.cache.instruments())
-        except Exception:
-            all_instruments = []
-        if not all_instruments:
-            return None
-
-        def _normalize(raw: str) -> str:
-            s = raw.upper()
-            # Strip exchange-routing suffix (everything after first '.')
-            if "." in s:
-                s = s.split(".")[0]
-            # Strip subtype suffix (e.g. '-PERP')
-            if "-" in s:
-                s = s.split("-")[0]
-            # Strip leverage prefix used for low-priced perps
-            if s.startswith("1000"):
-                s = s[4:]
-            # Strip common quote currency suffixes
-            for suffix in ("USDT", "BUSD", "USDC", "USD"):
-                if s.endswith(suffix):
-                    return s[: -len(suffix)]
-            return s
-
-        candidates = [inst for inst in all_instruments if _normalize(inst.id.symbol.value) == target]
-        if len(candidates) == 1:
-            return candidates[0]
-        if len(candidates) > 1:
-            # Prefer perpetual / futures over spot if the strategy is futures-only;
-            # otherwise return the first deterministic candidate (sorted by id).
-            candidates.sort(key=lambda i: i.id.value)
-            return candidates[0]
-        return None
-
-    def _mark_command_done(self, command_id: int, success: bool,
-                           result: Optional[str] = None,
-                           error: Optional[str] = None) -> None:
-        """Mark a nui_commands row as done/failed with the result detail."""
-        if not self._pg_available:
-            return
-        try:
-            with self._pg_conn.cursor() as cur:
-                cur.execute(
-                    """
-                    UPDATE nui_commands
-                       SET status = %s,
-                           completed_at = EXTRACT(EPOCH FROM now()),
-                           acked_at = COALESCE(acked_at, EXTRACT(EPOCH FROM now())),
-                           error_detail = %s
-                     WHERE id = %s
-                    """,
-                    ("done" if success else "failed", error or result, command_id),
-                )
-        except Exception as exc:
-            self.log.warning(f"[NUIBridge] mark_command_done failed (command_id={command_id}): {exc}")
-            self._reconnect_pg()

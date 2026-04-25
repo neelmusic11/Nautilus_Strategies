@@ -2174,6 +2174,11 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
                     # handler also restored below).
                     self._nui_client.set_command_callback("force_exit", self._handle_force_exit_command)
                     self._nui_client.set_metadata("cap_force_exit_all", "true")
+                    # CAP-FLAG-RESTORE 2026-04-26: cap_pause_entries was set
+                    # in V2; cutover dropped it → NUI Pause-Entries button
+                    # greyed out. The pause command is handled natively by
+                    # the SDK (no strategy callback needed).
+                    self._nui_client.set_metadata("cap_pause_entries", "true")
                     return
         except Exception as e:
             log.warning(f"[V1.2] NUI init failed: {e}")

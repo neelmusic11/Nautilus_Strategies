@@ -3148,19 +3148,39 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
         if should_exit:
             self._submit_exit(sym, float(bar["close"]), bar_ts, exit_reason)
 
-    def _submit_exit(self, sym: str, exit_price: float, bar_ts: pd.Timestamp, reason: str) -> None:
+    def _submit_exit(
+        self,
+        sym: str,
+        exit_price: float,
+        bar_ts: pd.Timestamp,
+        reason: str,
+        qty_override: float | None = None,
+    ) -> bool:
         """Submit a market order exit via NautilusTrader.
 
         RR-W1-001: dry-run uses OpenPosition dict. Live uses metadata + NT Position.
+
+        Returns True when an exit order is submitted, False otherwise.
+
+        QTY-OVERRIDE 2026-04-26 (restored from V2): operator partial-close path
+        passes a target qty < full position; without this argument the V3
+        signature silently full-closed the leg regardless of operator input.
+        Resolution order for the live-mode quantity:
+          1. qty_override (if positive) — operator-issued
+          2. NT cache position quantity — venue truth
+          3. meta.entry_qty / meta.weight × equity / exit_price — strategy intent
+          4. PG live_trades qty hint — caps if smaller (avoids over-reducing)
+        Plus a make_qty rounding loop so float→Quantity precision can never
+        round UP past raw_qty (which would over-reduce).
         """
         iid = self._instrument_ids.get(sym)
         if iid is None:
-            return
+            return False
 
         if self._cfg.dry_run:
             pos = self._open_positions.get(sym)
             if pos is None:
-                return
+                return False
             # Simulate fill for dry-run
             pnl = self._calc_pnl(pos, exit_price)
             self._equity += pnl
@@ -3201,12 +3221,14 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
                     pnl_pct=pnl / (self._equity - pnl) if (self._equity - pnl) > 0 else 0.0,
                     **_pg_close_kwargs,
                 )
+            return True
         else:
             # RR-W1-001: Live mode — use NT Position + metadata
             nt_pos, meta = self._get_sym_position_and_metadata(sym)
             if meta is None:
-                return
+                return False
             side = OrderSide.SELL if meta.direction == "long" else OrderSide.BUY
+            pg_qty_hint = self._lookup_pg_open_qty(sym)
 
             # ── Exit gate (G2 / K-08 NT-core integration) ───────────────
             open_exits = [
@@ -3220,13 +3242,54 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
                     f"[NT] EXIT SKIPPED: {sym} reason={reason} — "
                     f"exit already open ({len(open_exits)} order(s))"
                 )
-                return
+                return False
 
             instrument = self.cache.instrument(iid)
             if instrument is None:
-                return
-            raw_qty = meta.entry_qty if meta.entry_qty > 0 else meta.weight * self._equity / exit_price
+                return False
+
+            if qty_override is not None and qty_override > 0.0:
+                raw_qty = float(qty_override)
+            else:
+                raw_qty = 0.0
+                if nt_pos is not None:
+                    nt_qty_obj = getattr(nt_pos, "quantity", None)
+                    nt_qty = (
+                        float(nt_qty_obj.as_double())
+                        if hasattr(nt_qty_obj, "as_double")
+                        else float(nt_qty_obj or 0.0)
+                    )
+                    raw_qty = abs(nt_qty)
+                if raw_qty <= 0.0:
+                    raw_qty = meta.entry_qty if meta.entry_qty > 0 else meta.weight * self._equity / exit_price
+                if pg_qty_hint is not None and pg_qty_hint > 0.0 and pg_qty_hint < raw_qty:
+                    raw_qty = pg_qty_hint
+            raw_qty = float(raw_qty or 0.0)
+            if raw_qty <= 0.0:
+                return False
+
             qty = instrument.make_qty(raw_qty)
+            qty_value = float(qty.as_double()) if hasattr(qty, "as_double") else float(qty or 0.0)
+            if qty_value > raw_qty:
+                # Precision rounding edge case: make_qty rounded UP past
+                # raw_qty (would over-reduce). Walk the rounding down by
+                # widening epsilons until we land at or below raw_qty.
+                eps = max(raw_qty * 1e-9, 1e-12)
+                for _ in range(8):
+                    candidate_target = max(raw_qty - eps, 0.0)
+                    candidate = instrument.make_qty(candidate_target)
+                    candidate_value = (
+                        float(candidate.as_double())
+                        if hasattr(candidate, "as_double")
+                        else float(candidate or 0.0)
+                    )
+                    if candidate_value <= raw_qty:
+                        qty = candidate
+                        qty_value = candidate_value
+                        break
+                    eps *= 10.0
+            if qty_value <= 0.0:
+                return False
 
             order = self.order_factory.market(
                 instrument_id=iid,
@@ -3253,12 +3316,13 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
                     f"reason={reason} — close manually on exchange"
                 )
                 del self._pending_exits[coid]
-                return
+                return False
 
             log.info(
-                f"[NT] EXIT SUBMITTED: {sym} {pos.direction} "
-                f"reason={reason} coid={coid} pid={exit_pid}"
+                f"[NT] EXIT SUBMITTED: {sym} {meta.direction} "
+                f"reason={reason} coid={coid} pid={exit_pid} qty={qty_value:.8g}"
             )
+            return True
 
     # ═══════════════════════════════════════════════════════════════════════
     # PRIVATE — Data loading
@@ -3902,6 +3966,66 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
 
     # ── Operator force_exit (restored from V2 — was dropped during NUI V3 cutover) ──
 
+    # ── PG truth-side helpers (restored from V2 2026-04-26) ───────────────
+    # _fetch_pg_open_trade_rows + _lookup_pg_open_qty form the cross-check
+    # path used by _submit_exit's qty resolution. Without them the exit
+    # quantity falls back to NT cache + meta.entry_qty only, which silently
+    # over-reduces when PG has been corrected for partial fills the cache
+    # didn't see.
+
+    def _fetch_pg_open_trade_rows(self) -> list[tuple[str, str, float, float]]:
+        """Best-effort open rows from PG for overlay fallback.
+
+        Returns tuples: (symbol, direction, entry_price, qty).
+        """
+        if self._pg is None or not self._pg.connected:
+            return []
+        conn = getattr(self._pg, "_conn", None)
+        if conn is None:
+            return []
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT symbol,
+                           COALESCE(direction, 'long') AS direction,
+                           COALESCE(entry_price, 0)::double precision AS entry_price,
+                           COALESCE(qty, 0)::double precision AS qty
+                    FROM live_trades
+                    WHERE strategy_id = %s
+                      AND status = 'open'
+                      AND COALESCE(qty, 0) > 0
+                    ORDER BY id DESC
+                    LIMIT 500
+                    """,
+                    (self._cfg.nui_strategy_id,),
+                )
+                rows = cur.fetchall() or []
+        except Exception:
+            return []
+        out: list[tuple[str, str, float, float]] = []
+        for row in rows:
+            try:
+                symbol = str(row[0] or "").upper().strip()
+                direction = str(row[1] or "").lower().strip()
+                entry_price = float(row[2] or 0.0)
+                qty = float(row[3] or 0.0)
+                if not symbol:
+                    continue
+                out.append((symbol, direction, entry_price, qty))
+            except Exception:
+                continue
+        return out
+
+    def _lookup_pg_open_qty(self, sym: str) -> float | None:
+        target = str(sym or "").upper().strip()
+        if not target:
+            return None
+        for row_sym, _direction, _entry_price, qty in self._fetch_pg_open_trade_rows():
+            if row_sym == target and qty > 0.0:
+                return qty
+        return None
+
     def _resolve_operator_exit_price(self, sym: str) -> float | None:
         """Resolve a safe operator exit price from live buffers/cache."""
         try:
@@ -3942,12 +4066,22 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
         Force-exit / Emergency-close buttons silently ack as success and never
         submit an order — see force_exit cutover regression report.
 
-        V3 _submit_exit signature does not accept qty_override (only full
-        position close). Operator-level partial exits remain a follow-up.
+        Supports operator partial-close via the ``amount`` payload field
+        (positive numeric). The qty is threaded through to ``_submit_exit``
+        which applies precision rounding + PG truth-side caps.
         """
         raw_trade_id = payload.get("tradeid", "all")
         trade_id = str(raw_trade_id).strip().lower()
         symbol = str(payload.get("symbol", "") or "").upper().strip()
+        qty_override = None
+        try:
+            qty_raw = payload.get("amount")
+            if qty_raw is not None:
+                qty_override = float(qty_raw)
+                if not np.isfinite(qty_override) or qty_override <= 0.0:
+                    qty_override = None
+        except Exception:
+            qty_override = None
 
         targets: list[str] = []
         if trade_id == "all":
@@ -3980,8 +4114,10 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
                 log.warning(f"[CMD] force_exit {sym}: no exit price resolved")
                 continue
             try:
-                self._submit_exit(sym, px, ts, reason)
-                submitted += 1
+                if self._submit_exit(sym, px, ts, reason, qty_override=qty_override):
+                    submitted += 1
+                else:
+                    log.warning(f"[CMD] force_exit {sym}: no managed NT position / no submit")
             except Exception as exc:
                 log.error(f"[CMD] force_exit {sym} failed: {exc}")
         if trade_id != "all" and submitted == 0:

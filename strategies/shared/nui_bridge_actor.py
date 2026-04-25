@@ -1493,7 +1493,20 @@ class NUIBridgeActor(Actor):
                 regime_pnls = self._load_regime_pnl_buckets(days=90)
                 self._regime_conditional_sharpe_stat.set_regime_pnls(regime_pnls)
 
-            self._analyzer.calculate_statistics(account, positions)
+            # NT-VERSION-DRIFT 2026-04-26: PortfolioAnalyzer.calculate_statistics
+            # internally calls calculate_from_positions on EVERY registered
+            # statistic. In current NT versions some Rust-backed stats (e.g.
+            # CalmarRatio) only expose calculate_from_returns, so this raises
+            # AttributeError. _collect_portfolio_analyzer_stats below already
+            # iterates with proper attribute checks, so we can swallow the
+            # error here — the per-statistic collection runs regardless.
+            try:
+                self._analyzer.calculate_statistics(account, positions)
+            except AttributeError as exc:
+                self.log.debug(
+                    f"[NUIBridge] PortfolioAnalyzer.calculate_statistics partial: {exc} — "
+                    "per-statistic collection will fill the gap"
+                )
 
             all_stats, pnl_stats_by_currency, skipped = _collect_portfolio_analyzer_stats(
                 self._analyzer,

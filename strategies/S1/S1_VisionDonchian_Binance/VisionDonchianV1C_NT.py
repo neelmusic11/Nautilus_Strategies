@@ -2364,6 +2364,12 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
                         initial_equity=float(self._cfg.initial_equity),
                     )
                     self._nui_client.register()
+                    # FORCE-EXIT-RESTORE 2026-04-26: V1C is the only strategy
+                    # that lost both force_exit handler AND its cap flags
+                    # during cutover. Restore both.
+                    self._nui_client.set_command_callback("force_exit", self._handle_force_exit_command)
+                    self._nui_client.set_metadata("cap_force_exit_all", "true")
+                    self._nui_client.set_metadata("cap_pause_entries", "true")
                     log.info(f"[S1] NautilusUI registered: {self._cfg.nui_strategy_id}")
                     return
         except Exception as e:
@@ -2480,6 +2486,66 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
             except Exception:
                 return 0  # live: conservative fallback
         return len(self._open_positions)  # dry-run: dict is canonical
+
+    # ── Operator force_exit (restored from V2 2026-04-26) ────────────────
+
+    def _resolve_operator_exit_price(self, sym: str) -> float | None:
+        """Best-effort operator-exit price resolver."""
+        try:
+            close_buf = self._close_buffers.get(sym)
+            if close_buf:
+                px = float(close_buf[-1])
+                if np.isfinite(px) and px > 0.0:
+                    return px
+        except Exception:
+            pass
+        try:
+            pos = self._open_positions.get(sym)
+            if pos is not None:
+                px = float(getattr(pos, "entry_price", 0.0) or 0.0)
+                if np.isfinite(px) and px > 0.0:
+                    return px
+        except Exception:
+            pass
+        return None
+
+    def _handle_force_exit_command(self, payload: dict) -> None:
+        """NautilusUI callback for force-exit one/all symbols (V1C)."""
+        raw_trade_id = payload.get("tradeid", "all")
+        trade_id = str(raw_trade_id).strip().lower()
+        symbol = str(payload.get("symbol", "") or "").upper().strip()
+
+        if trade_id == "all":
+            targets = sorted(self._open_positions.keys())
+        elif symbol:
+            targets = [symbol]
+        else:
+            self._nui_log("WARN", f"[CMD] force_exit ignored: missing symbol payload={payload}")
+            return
+
+        deduped_targets = sorted({s for s in targets if s})
+        if not deduped_targets:
+            self._nui_log("INFO", f"[CMD] force_exit: no open targets payload={payload}")
+            return
+
+        reason = "force_exit_all" if trade_id == "all" else "force_exit_operator"
+        submitted = 0
+        for sym in deduped_targets:
+            px = self._resolve_operator_exit_price(sym)
+            if px is None:
+                self._nui_log("WARN", f"[CMD] force_exit {sym}: no exit price resolved")
+                continue
+            try:
+                self._exit_position(sym, reason=reason, exit_price=px)
+                submitted += 1
+            except Exception as exc:
+                self._nui_log("ERROR", f"[CMD] force_exit {sym} failed: {exc}")
+        if trade_id != "all" and submitted == 0:
+            raise RuntimeError(
+                f"force_exit could not submit close for {symbol or deduped_targets[0]} "
+                "(no managed NT position)",
+            )
+        self._nui_log("INFO", f"[CMD] force_exit processed targets={len(deduped_targets)} submitted={submitted}")
 
     def _nui_heartbeat(self) -> None:
         if self._nui_client:

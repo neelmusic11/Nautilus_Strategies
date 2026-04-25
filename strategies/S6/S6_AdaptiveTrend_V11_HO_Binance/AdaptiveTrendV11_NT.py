@@ -3890,6 +3890,13 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
                 trades_db_path = self._cfg.trades_db_path,
                 venue          = "BINANCE",
                 poll_interval_s = getattr(self._cfg, 'nui_heartbeat_interval_m', 3) * 60,
+                # CAPITAL-TRUTH 2026-04-26: thread initial_equity from YAML
+                # so the SDK persists it to strategies.initial_equity. Without
+                # this PG showed initial_equity=None for at_v11_ho even though
+                # the YAML had 1500.0 — broke per-strategy capital aggregation
+                # in the NUI Total-Equity tile. S11/S1V1C/S1V12 already pass it;
+                # S6 was the lone holdout.
+                initial_equity = float(self._cfg.initial_equity),
             )
 
             self._nui_client.register()

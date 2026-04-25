@@ -1606,6 +1606,12 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
                 initial_equity=float(self._cfg.initial_equity),
             )
             self._nui_client.register()
+            # FORCE-EXIT-RESTORE 2026-04-26: register operator force_exit
+            # callback so NUI dashboard's Force-exit / Emergency-close buttons
+            # actually submit exits (was dropped during V3 cutover — handler
+            # also restored below).
+            self._nui_client.set_command_callback("force_exit", self._handle_force_exit_command)
+            self._nui_client.set_metadata("cap_force_exit_all", "true")
             log.info(f"[NUI] Registered: {self._cfg.nui_strategy_id}")
         except Exception as e:
             log.warning(f"[NUI] Not available: {e}")
@@ -1633,10 +1639,189 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
             log.warning(f"[S11][PG] Init failed: {exc} — trade writer disabled")
             self._pg = None
 
+    def _latest_nt_atr(self, sym: str) -> float | None:
+        """Return latest NT ATR value for a symbol, if initialized."""
+        try:
+            indicator_set = self._nt_indicators_5m.get(sym, {})
+            atr_ind = indicator_set.get("atr_wilder_14")
+            if atr_ind is None:
+                return None
+            if hasattr(atr_ind, "initialized") and not atr_ind.initialized:
+                return None
+            atr_val = getattr(atr_ind, "value", None)
+            if hasattr(atr_val, "as_double"):
+                atr_val = atr_val.as_double()
+            atr_val = float(atr_val)
+            if np.isfinite(atr_val) and atr_val > 0.0:
+                return atr_val
+        except Exception:
+            return None
+        return None
+
+    def _publish_nui_leg_overlays(self) -> None:
+        """Publish normalized per-leg SL/ATR metadata for ns4dca positions."""
+        if not self._nui_client or self._cfg.dry_run:
+            return
+        try:
+            overlay_count = 0
+            for pos in self.cache.positions_open(strategy_id=self.id):
+                sym = self._sym_from_instrument_id(pos.instrument_id)
+                if not sym:
+                    continue
+                entry_price = float(getattr(pos, "avg_px_open", 0.0) or 0.0)
+                if entry_price <= 0.0:
+                    continue
+                direction = "long"
+                floor_sl = entry_price * (1.0 + float(STOPLOSS_FLOOR))
+                atr_val = self._latest_nt_atr(sym)
+                self._nui_client.set_metadata(
+                    f"{sym}_{direction}_sl",
+                    f"{floor_sl:.10f}",
+                )
+                if atr_val is not None:
+                    self._nui_client.set_metadata(
+                        f"{sym}_{direction}_atr",
+                        f"{atr_val:.10f}",
+                    )
+                overlay_count += 1
+            self._nui_client.set_metadata("leg_overlay_count", str(overlay_count))
+        except Exception:
+            pass
+
+    def _harden_pg_open_row_completeness(self) -> None:
+        """Backfill missing open-row fields (entry_price/direction/upnl_usdt)."""
+        if self._cfg.dry_run or self._pg is None or not self._pg.connected:
+            return
+        rows: list[tuple[str, str, str, float, float, float | None]] = []
+        updates: list[tuple[str, float, float, float, str, str]] = []
+        try:
+            for pos in self.cache.positions_open(strategy_id=self.id):
+                pid = str(getattr(pos, "id", "") or "")
+                if not pid:
+                    continue
+                sym = self._sym_from_instrument_id(pos.instrument_id)
+                if not sym:
+                    continue
+                direction = "long"
+                entry_price = float(getattr(pos, "avg_px_open", 0.0) or 0.0)
+                qty_obj = getattr(pos, "quantity", None)
+                qty = float(qty_obj.as_double()) if hasattr(qty_obj, "as_double") else float(qty_obj or 0.0)
+                qty = abs(qty)
+                upnl_val = None
+                mark = self._latest_mark.get(pos.instrument_id)
+                mark_px = None
+                if mark is not None:
+                    try:
+                        mark_px = float(mark.as_double()) if hasattr(mark, "as_double") else float(mark)
+                        upnl_val = float(pos.unrealized_pnl(mark).as_double())
+                    except Exception:
+                        mark_px = None
+                        upnl_val = None
+                rows.append((pid, sym, direction, entry_price, qty, upnl_val))
+                if mark_px is not None and np.isfinite(mark_px) and mark_px > 0.0 and upnl_val is not None:
+                    updates.append((pid, mark_px, upnl_val, qty, sym, direction))
+        except Exception:
+            return
+
+        if rows:
+            try:
+                self._pg.ensure_open_row_completeness(rows)
+            except Exception:
+                pass
+        if updates:
+            try:
+                self._pg.update_open_upnl(updates)
+            except Exception:
+                pass
+
+    # ── Operator force_exit (restored from V2 — was dropped during NUI V3 cutover) ──
+
+    def _resolve_operator_exit_price(self, sym: str) -> float | None:
+        """Best-effort operator-exit price resolver."""
+        try:
+            close_buf = self._close_buffers.get(sym)
+            if close_buf:
+                px = float(close_buf[-1])
+                if np.isfinite(px) and px > 0.0:
+                    return px
+        except Exception:
+            pass
+        try:
+            nt_pos, _meta = self._get_sym_position_and_metadata(sym)
+            if nt_pos is not None:
+                px = float(getattr(nt_pos, "avg_px_open", 0.0) or 0.0)
+                if np.isfinite(px) and px > 0.0:
+                    return px
+        except Exception:
+            pass
+        try:
+            pos = self._open_positions.get(sym)
+            if pos is not None:
+                px = float(getattr(pos, "entry_price", 0.0) or 0.0)
+                if np.isfinite(px) and px > 0.0:
+                    return px
+        except Exception:
+            pass
+        return None
+
+    def _handle_force_exit_command(self, payload: dict) -> None:
+        """Operator force-exit handler wired to NautilusUI command bus.
+
+        Restored from V2 2026-04-26. Without this handler the NUI dashboard's
+        Force-exit / Emergency-close buttons silently ack as success and never
+        submit an order. V3 _close_position signature does not accept
+        qty_override / position_id_hint / allow_unmanaged — operator exits
+        always close the full leg (partial exits remain a follow-up).
+        """
+        raw_trade_id = payload.get("tradeid", "all")
+        trade_id = str(raw_trade_id).strip().lower()
+        symbol = str(payload.get("symbol", "") or "").upper().strip()
+
+        targets: list[str] = []
+        if trade_id == "all":
+            if self._cfg.dry_run:
+                targets = sorted(self._open_positions.keys())
+            else:
+                for pos in self.cache.positions_open(strategy_id=self.id):
+                    sym = self._sym_from_instrument_id(pos.instrument_id)
+                    if sym:
+                        targets.append(sym)
+        elif symbol:
+            targets = [symbol]
+        else:
+            self._nui_log("WARN", f"[CMD] force_exit ignored: missing symbol payload={payload}")
+            return
+
+        deduped_targets = sorted({s for s in targets if s})
+        if not deduped_targets:
+            self._nui_log("INFO", f"[CMD] force_exit: no open targets payload={payload}")
+            return
+
+        reason = "force_exit_all" if trade_id == "all" else "force_exit_operator"
+        submitted = 0
+        for sym in deduped_targets:
+            px = self._resolve_operator_exit_price(sym)
+            if px is None:
+                self._nui_log("WARN", f"[CMD] force_exit {sym}: no exit price resolved")
+                continue
+            try:
+                self._close_position(sym, px, reason)
+                submitted += 1
+            except Exception as exc:
+                self._nui_log("ERROR", f"[CMD] force_exit {sym} failed: {exc}")
+        if trade_id != "all" and submitted == 0:
+            raise RuntimeError(
+                f"force_exit could not submit close for {symbol or deduped_targets[0]} "
+                "(no managed NT position)",
+            )
+        self._nui_log("INFO", f"[CMD] force_exit processed targets={len(deduped_targets)} submitted={submitted}")
+
     def _nui_heartbeat(self) -> None:
         """Send heartbeat + equity + poll log to NautilusUI via SDK poll()."""
         if self._nui_client:
             try:
+                self._publish_nui_leg_overlays()
+                self._harden_pg_open_row_completeness()
                 n_open = self._get_open_count()
                 # RR-W1-003: use fresh equity (already refreshed by caller)
                 self._nui_client.poll(

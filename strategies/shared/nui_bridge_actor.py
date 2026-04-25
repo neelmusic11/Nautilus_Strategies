@@ -1330,12 +1330,18 @@ class NUIBridgeActor(Actor):
 
         if cmd_type == "force_exit":
             symbol = params.get("symbol", "")
+            # Bridge actor cannot submit orders (no order_factory access).
+            # Emit the ACK NOTIFY for SSE listeners but mark FORWARDED, not
+            # EXECUTED — actual exit submission lives in the strategy's
+            # _handle_force_exit_command callback (registered via
+            # NautilusUIClient.set_command_callback). Prior 'EXECUTED' status
+            # was a lie that masked the missing handler.
             self._pg_notify("FORCE_EXIT_ACK", {
                 "strategy_id": strategy_id,
                 "symbol": symbol,
                 "request_id": request_id,
             })
-            response["status"] = "EXECUTED"
+            response["status"] = "FORWARDED"
         elif cmd_type == "set_risk_state":
             new_state = params.get("state", "")
             self._pg_notify("RISK_STATE_CHANGE", {

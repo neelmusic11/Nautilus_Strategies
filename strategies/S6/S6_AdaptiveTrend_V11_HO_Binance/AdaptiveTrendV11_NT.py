@@ -2424,6 +2424,52 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
                 continue
         return total
 
+    def _latest_atr_for_symbol(self, sym: str) -> float | None:
+        """Best-effort ATR(14) snapshot for UI overlay rendering."""
+        bars = self._bar_buffers.get(sym)
+        if not bars or len(bars) < (ATR_WINDOW + 2):
+            return None
+        try:
+            df = pd.DataFrame(list(bars)[-max(ATR_WINDOW * 3, ATR_WINDOW + 8):])
+            atr_series = compute_atr(df[["high", "low", "close"]], ATR_WINDOW)
+            atr_val = float(atr_series.iloc[-1])
+            if np.isfinite(atr_val) and atr_val > 0.0:
+                return atr_val
+        except Exception:
+            return None
+        return None
+
+    def _publish_nui_leg_overlays(self) -> None:
+        """Publish normalized per-leg SL/ATR metadata for the dashboard."""
+        if self._nui_client is None:
+            return
+        try:
+            overlay_count = 0
+            for nt_pos, meta in self.iter_open_positions():
+                if meta is None:
+                    continue
+                sym = (str(getattr(meta, "symbol", "") or "").upper().strip()
+                       or str(self._sym_from_position(nt_pos) or "").upper().strip())
+                direction = str(getattr(meta, "direction", "") or "").lower().strip()
+                if not sym or direction not in ("long", "short"):
+                    continue
+                stop_level = float(getattr(meta, "stop_level", 0.0) or 0.0)
+                if stop_level > 0.0:
+                    self._nui_client.set_metadata(
+                        f"{sym}_{direction}_sl",
+                        f"{stop_level:.10f}",
+                    )
+                atr_val = self._latest_atr_for_symbol(sym)
+                if atr_val is not None:
+                    self._nui_client.set_metadata(
+                        f"{sym}_{direction}_atr",
+                        f"{atr_val:.10f}",
+                    )
+                overlay_count += 1
+            self._nui_client.set_metadata("leg_overlay_count", str(overlay_count))
+        except Exception:
+            pass
+
     def _current_equity(self) -> float:
         """Return strategy equity — NT cache in live mode, self._equity in dry_run.
 
@@ -3673,7 +3719,7 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
                 if recovered_pid:
                     log.info(f"[NT] Resolved position_id from cache for {sym}: {recovered_pid}")
 
-            if self._dry_run:
+            if self._cfg.dry_run:
                 pos = OpenPosition(
                     symbol=sym,
                     direction=direction,
@@ -3715,7 +3761,7 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
             recovered += 1
 
             if self._nui_client:
-                _report_obj = pos if self._dry_run else meta
+                _report_obj = pos if self._cfg.dry_run else meta
                 self._nui_report_open(sym, _report_obj)
 
             log.info(
@@ -3783,6 +3829,10 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
             )
 
             self._nui_client.register()
+            # FORCE-EXIT-RESTORE 2026-04-26: register the operator force_exit
+            # callback so the NUI dashboard's Force-exit / Emergency-close
+            # buttons actually submit orders. Was dropped during V3 cutover.
+            self._nui_client.set_command_callback("force_exit", self._handle_force_exit_command)
             self._nui_client.set_config({
                 "initial_equity":  self._cfg.initial_equity,
                 "venue":           self._cfg.venue.upper(),
@@ -3794,6 +3844,7 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
             # Capability flags: enable only controls that this strategy enforces.
             self._nui_client.set_metadata("cap_pause_entries", "true")
             self._nui_client.set_metadata("cap_pair_locks", "true")
+            self._nui_client.set_metadata("cap_force_exit_all", "true")
             log.info(f"[NT] NautilusUI registered: {self._cfg.nui_strategy_id}")
         except Exception as exc:
             log.warning(f"[NT] NautilusUI init failed: {exc}")
@@ -3837,6 +3888,7 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
             open_pnl = self._compute_open_upnl()
         except Exception:
             open_pnl = 0.0
+        self._publish_nui_leg_overlays()
         try:
             self._nui_client.poll(
                 equity=equity,
@@ -3847,6 +3899,97 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
             )
         except Exception:
             pass
+
+    # ── Operator force_exit (restored from V2 — was dropped during NUI V3 cutover) ──
+
+    def _resolve_operator_exit_price(self, sym: str) -> float | None:
+        """Resolve a safe operator exit price from live buffers/cache."""
+        try:
+            bars = self._bar_buffers.get(sym)
+            if bars:
+                px = float(bars[-1]["close"])
+                if np.isfinite(px) and px > 0.0:
+                    return px
+        except Exception:
+            pass
+        try:
+            nt_pos, meta = self._get_sym_position_and_metadata(sym)
+            if nt_pos is not None:
+                px = float(getattr(nt_pos, "avg_px_open", 0.0) or 0.0)
+                if np.isfinite(px) and px > 0.0:
+                    return px
+            if meta is not None:
+                px = float(getattr(meta, "entry_price", 0.0) or 0.0)
+                if np.isfinite(px) and px > 0.0:
+                    return px
+        except Exception:
+            pass
+        if self._cfg.dry_run:
+            pos = self._open_positions.get(sym)
+            if pos is not None:
+                try:
+                    px = float(getattr(pos, "entry_price", 0.0) or 0.0)
+                    if np.isfinite(px) and px > 0.0:
+                        return px
+                except Exception:
+                    pass
+        return None
+
+    def _handle_force_exit_command(self, payload: dict) -> None:
+        """NautilusUI command callback: force-exit one symbol or all open positions.
+
+        Restored from V2 2026-04-26. Without this handler the NUI dashboard's
+        Force-exit / Emergency-close buttons silently ack as success and never
+        submit an order — see force_exit cutover regression report.
+
+        V3 _submit_exit signature does not accept qty_override (only full
+        position close). Operator-level partial exits remain a follow-up.
+        """
+        raw_trade_id = payload.get("tradeid", "all")
+        trade_id = str(raw_trade_id).strip().lower()
+        symbol = str(payload.get("symbol", "") or "").upper().strip()
+
+        targets: list[str] = []
+        if trade_id == "all":
+            if self._cfg.dry_run:
+                targets = sorted(self._open_positions.keys())
+            else:
+                for nt_pos, meta in self.iter_open_positions():
+                    sym = str(getattr(meta, "symbol", "") or "").upper().strip()
+                    if not sym:
+                        sym = str(self._sym_from_position(nt_pos) or "").upper().strip()
+                    if sym:
+                        targets.append(sym)
+        elif symbol:
+            targets = [symbol]
+        else:
+            log.warning(f"[CMD] force_exit ignored: missing symbol payload={payload}")
+            return
+
+        deduped_targets = sorted({s for s in targets if s})
+        if not deduped_targets:
+            log.info(f"[CMD] force_exit: no open targets payload={payload}")
+            return
+
+        reason = "force_exit_all" if trade_id == "all" else "force_exit_operator"
+        ts = pd.Timestamp.now(tz="UTC")
+        submitted = 0
+        for sym in deduped_targets:
+            px = self._resolve_operator_exit_price(sym)
+            if px is None:
+                log.warning(f"[CMD] force_exit {sym}: no exit price resolved")
+                continue
+            try:
+                self._submit_exit(sym, px, ts, reason)
+                submitted += 1
+            except Exception as exc:
+                log.error(f"[CMD] force_exit {sym} failed: {exc}")
+        if trade_id != "all" and submitted == 0:
+            raise RuntimeError(
+                f"force_exit could not submit close for {symbol or deduped_targets[0]} "
+                "(no managed NT position)",
+            )
+        log.info(f"[CMD] force_exit processed targets={len(deduped_targets)} submitted={submitted}")
 
     def _nui_report_open(self, sym: str, pos) -> None:
         if self._nui_client is None:

@@ -888,9 +888,20 @@ class NUIBridgeActor(Actor):
 
         AL-P2-DATA-002: TradeTick display in NUI (price, size, aggressor side).
         Throttled to max 1 NOTIFY per instrument per trade_throttle_ms.
+
+        SPOT-STALENESS 2026-04-25: also refresh live_trades.last_price_ts via
+        the symbol-match persist helper. Spot strategies (e.g. ns4dca) have
+        no mark_price stream on Binance, so on_mark_price never fires —
+        without this path their dashboards stay stale forever.
         """
         iid_str = str(tick.instrument_id)
         now_ns = tick.ts_event
+
+        # Refresh live_trades.last_price_ts (5s throttled, symbol-match)
+        try:
+            self._persist_mark_price_to_pg_by_symbol(iid_str, float(tick.price), now_ns)
+        except Exception:
+            pass
 
         # Throttle: skip if within throttle window
         last_ns = self._trade_last_notify_ns.get(iid_str, 0)

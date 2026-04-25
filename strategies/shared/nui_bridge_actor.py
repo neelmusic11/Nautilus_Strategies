@@ -159,6 +159,13 @@ class NUIBridgeConfig(ActorConfig, frozen=True):
     strategy_id: str = ""
     pg_dsn: str = ""
     notify_channel: str = "nautilus_events"
+    # Account type ('spot' or 'futures'), threaded from YAML's top-level
+    # `account` field by the runner. NUIBridgeActor.on_start writes this to
+    # the metadata key `config_account` so the SDK's _resolve_account_type can
+    # pick it up authoritatively rather than auto-probing both Binance
+    # endpoints (which mis-classifies spot strategies whose API key also has
+    # futures access).
+    account_type: str = ""
     order_event_batch_ms: int = 0
     quote_throttle_ms: int = 500         # AL-P2-DATA-001: max 1 quote NOTIFY per instrument per interval
     trade_throttle_ms: int = 1000        # AL-P2-DATA-002: max 1 LTP NOTIFY per instrument per interval
@@ -190,6 +197,7 @@ class NUIBridgeActor(Actor):
         super().__init__(config)
         self._strategy_id = config.strategy_id
         self._notify_channel = config.notify_channel
+        self._account_type = str(getattr(config, "account_type", "") or "").lower()
         self._pg_conn = None
         self._pg_available = False
         # AL-P1-SAFE-002/003: separate PG connection for LISTEN (non-autocommit)
@@ -228,6 +236,25 @@ class NUIBridgeActor(Actor):
     def on_start(self) -> None:
         """Subscribe to all event topics on the MessageBus."""
         self._connect_pg()
+
+        # CONFIG-ACCOUNT 2026-04-25: write authoritative account_type into the
+        # metadata table so the SDK's _resolve_account_type lookup wins over
+        # its endpoint auto-probe (which mis-classifies spot strategies whose
+        # API key also has futures access).
+        if self._pg_available and self._account_type in {"spot", "futures"}:
+            try:
+                with self._pg_conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO metadata (strategy_id, key, value, updated_at)
+                        VALUES (%s, 'config_account', %s, EXTRACT(EPOCH FROM now()))
+                        ON CONFLICT (strategy_id, key) DO UPDATE
+                          SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at
+                        """,
+                        (self._strategy_id, self._account_type),
+                    )
+            except Exception as exc:
+                self.log.warning(f"[NUIBridge] config_account write failed: {exc}")
 
         # AL-P2-CACHE-001: Cache integrity check on startup
         try:

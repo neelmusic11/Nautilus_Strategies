@@ -1133,11 +1133,20 @@ def build_trading_node(
     # Only enabled when nui.strategy_id is configured (all production strategies).
     nui_bridge_strategy_id = str((cfg.get("nui", {}) or {}).get("strategy_id", "") or "")
     if nui_bridge_strategy_id:
+        # Thread the YAML's top-level account ('spot' or 'futures') into the
+        # bridge so it can write config_account metadata at startup. Without
+        # this, the SDK's _resolve_account_type auto-probes both Binance
+        # endpoints and mis-classifies spot strategies whose API key also has
+        # futures access (futures probe runs first and wins).
+        nui_bridge_account_type = str(cfg.get("account", "") or "").lower()
         node_config_kwargs["actors"] = [
             ImportableActorConfig(
                 actor_path="strategies.shared.nui_bridge_actor:NUIBridgeActor",
                 config_path="strategies.shared.nui_bridge_actor:NUIBridgeConfig",
-                config={"strategy_id": nui_bridge_strategy_id},
+                config={
+                    "strategy_id": nui_bridge_strategy_id,
+                    "account_type": nui_bridge_account_type,
+                },
             )
         ]
 

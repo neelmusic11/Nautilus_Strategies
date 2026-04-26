@@ -3027,15 +3027,42 @@ class NUIBridgeActor(Actor):
 
         Used as a fallback in _execute_recon_adopt when cache.strategy_ids()
         is empty during early lifecycle.
+
+        Also persists the manager_sid <-> NT actor mapping into the metadata
+        table so the manager can translate NT actor names (which appear in
+        order_events.strategy_id and propagate to the Failed Entries report)
+        back to the manager sid that the operator command endpoints expect.
+        Item 29 in CUTOVER_PORT_LOG.md.
         """
         sid = getattr(event, "strategy_id", None)
         if sid is None:
             return
         try:
-            if "-" in str(sid):
-                self._last_seen_nt_strategy_id = sid
-        except Exception:
-            pass
+            if "-" not in str(sid):
+                return
+            new_sid = sid
+            already_seen = (
+                self._last_seen_nt_strategy_id is not None
+                and str(self._last_seen_nt_strategy_id) == str(new_sid)
+            )
+            self._last_seen_nt_strategy_id = new_sid
+            if already_seen or not self._pg_available:
+                return
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO metadata (strategy_id, key, value, updated_at)
+                    VALUES (%s, 'nt_strategy_id', %s, EXTRACT(EPOCH FROM now()))
+                    ON CONFLICT (strategy_id, key) DO UPDATE
+                      SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at
+                    """,
+                    (self._strategy_id, str(new_sid)),
+                )
+        except Exception as exc:
+            try:
+                self.log.debug(f"[NUIBridge] nt_strategy_id metadata write skipped: {exc}")
+            except Exception:
+                pass
 
     def _poll_recon_adopt_commands(self, _event=None) -> None:
         """Poll nui_commands for pending recon_adopt commands for this strategy."""

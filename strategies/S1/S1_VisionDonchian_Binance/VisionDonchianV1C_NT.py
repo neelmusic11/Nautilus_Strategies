@@ -2370,6 +2370,8 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
                     self._nui_client.set_command_callback("force_exit", self._handle_force_exit_command)
                     self._nui_client.set_metadata("cap_force_exit_all", "true")
                     self._nui_client.set_metadata("cap_pause_entries", "true")
+                    # NT-V3 item 51-C/a: KILL SWITCH cap.
+                    self._nui_client.set_metadata("cap_reset_halt", "true")
                     log.info(f"[S1] NautilusUI registered: {self._cfg.nui_strategy_id}")
                     return
         except Exception as e:

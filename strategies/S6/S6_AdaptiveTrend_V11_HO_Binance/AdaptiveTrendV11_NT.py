@@ -3916,6 +3916,10 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
             self._nui_client.set_metadata("cap_pause_entries", "true")
             self._nui_client.set_metadata("cap_pair_locks", "true")
             self._nui_client.set_metadata("cap_force_exit_all", "true")
+            # NT-V3 item 51-C/a: KILL SWITCH /risk/set-state was 409'ing because
+            # cap_reset_halt was unset. Bridge actor routes the state change
+            # into circuit_breaker; only the capability flag was missing.
+            self._nui_client.set_metadata("cap_reset_halt", "true")
             log.info(f"[NT] NautilusUI registered: {self._cfg.nui_strategy_id}")
         except Exception as exc:
             log.warning(f"[NT] NautilusUI init failed: {exc}")

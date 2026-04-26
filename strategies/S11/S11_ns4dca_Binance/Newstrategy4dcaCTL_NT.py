@@ -1775,6 +1775,12 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
             # CAP-FLAG-RESTORE 2026-04-26: V2 advertised cap_pause_entries; V3
             # cutover dropped it → NUI Pause-Entries button greyed out.
             self._nui_client.set_metadata("cap_pause_entries", "true")
+            # NT-V3 item 51-C/a (2026-04-26): unblock KILL SWITCH /risk/set-state
+            # which previously rejected with 409 because no strategy advertised
+            # cap_reset_halt. Bridge actor's _execute_set_risk_state already
+            # routes ACTIVE/REDUCING/HALTED into circuit_breaker.{halt,reduce,resume}_trading
+            # — capability flag was the only missing piece.
+            self._nui_client.set_metadata("cap_reset_halt", "true")
             log.info(f"[NUI] Registered: {self._cfg.nui_strategy_id}")
         except Exception as e:
             log.warning(f"[NUI] Not available: {e}")

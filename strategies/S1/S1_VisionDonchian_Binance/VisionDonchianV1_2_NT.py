@@ -2179,6 +2179,10 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
                     # greyed out. The pause command is handled natively by
                     # the SDK (no strategy callback needed).
                     self._nui_client.set_metadata("cap_pause_entries", "true")
+                    # NT-V3 item 51-C/a: KILL SWITCH /risk/set-state was 409'ing
+                    # because cap_reset_halt was unset. Bridge actor routes the
+                    # state change into circuit_breaker.
+                    self._nui_client.set_metadata("cap_reset_halt", "true")
                     return
         except Exception as e:
             log.warning(f"[V1.2] NUI init failed: {e}")

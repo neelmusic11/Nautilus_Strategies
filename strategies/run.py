@@ -1640,6 +1640,29 @@ def main() -> None:
 
     try:
         node.build()
+        # Item 51-A: bind shared circuit-breaker helpers to the live NT
+        # RiskEngine and seed risk_trading_state metadata so the Health
+        # page's risk envelopes table populates immediately. Restored from
+        # V2 run.py (was dropped during V3 cutover; circuit_breaker module
+        # was kept but never wired up).
+        try:
+            from strategies.shared.circuit_breaker import (
+                bind_nui_metadata,
+                bind_risk_engine,
+                publish_risk_state,
+            )
+            bind_risk_engine(node.kernel.risk_engine)
+            sid = ""
+            if isinstance(nui_cfg, dict):
+                sid = str(nui_cfg.get("strategy_id", "") or "").strip()
+            if sid:
+                # db_path is unused on PG-backed deploys (publish_risk_state
+                # uses POSTGRES_DSN(_FILE) directly) but kept for the
+                # legacy SQLite fallback so older deploys still work.
+                bind_nui_metadata(db_path=str(nui_cfg.get("db_path", "") or "").strip(), strategy_id=sid)
+            publish_risk_state()
+        except Exception as exc:
+            log.warning(f"Circuit breaker runtime binding skipped: {exc}")
         try:
             if publish_nui_runtime_metadata(cfg, dry_run, demo, testnet):
                 log.info("Published runtime config metadata to NautilusUI DB.")

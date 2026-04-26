@@ -38,6 +38,7 @@ NT core refs:
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
 import time
 from typing import Any
@@ -232,23 +233,91 @@ def bind_nui_metadata(db_path: str, strategy_id: str) -> None:
     log.info("[circuit_breaker] NUI metadata bound — risk state will publish to dashboard")
 
 
+_NT_TRADING_STATE_NAMES = {1: "ACTIVE", 2: "HALTED", 3: "REDUCING"}
+
+
 def get_trading_state_str() -> str:
-    """Return the current RiskEngine trading state as a string."""
+    """Return the current RiskEngine trading state as a string.
+
+    NT's TradingState enum may stringify as the int value when accessed
+    from a Cython-compiled engine (str(engine.trading_state) -> '1') OR
+    as 'TradingState.ACTIVE' on the pure-Python shim. Handle both.
+    """
     engine = _get_engine()
     if engine is None:
         return "UNBOUND"
     try:
-        return str(engine.trading_state).split(".")[-1]  # e.g. "ACTIVE"
+        ts = engine.trading_state
+        # Direct .name attribute is the cleanest path when available.
+        name = getattr(ts, "name", None)
+        if isinstance(name, str) and name:
+            return name
+        # int → friendly name
+        as_int = int(ts) if not isinstance(ts, str) else None
+        if as_int is not None and as_int in _NT_TRADING_STATE_NAMES:
+            return _NT_TRADING_STATE_NAMES[as_int]
+        # Fallback: split off "TradingState." prefix
+        s = str(ts)
+        return s.split(".")[-1] if "." in s else s
     except Exception:
         return "UNKNOWN"
 
 
+def _resolve_pg_dsn() -> str:
+    """Item 51-A: V3 cutover migrated metadata storage SQLite → PostgreSQL.
+
+    The runner exports POSTGRES_DSN_FILE (a Docker secret path); fall back
+    to POSTGRES_DSN env if that's not set. Returns empty string when
+    neither is available so callers can skip silently.
+    """
+    dsn = (os.environ.get("POSTGRES_DSN") or "").strip()
+    if dsn:
+        return dsn
+    secret = (os.environ.get("POSTGRES_DSN_FILE") or "").strip()
+    if secret:
+        try:
+            with open(secret) as fh:
+                return fh.read().strip()
+        except OSError:
+            pass
+    return ""
+
+
 def publish_risk_state() -> None:
-    """Publish current risk state to NUI metadata (called after state changes)."""
-    if not _nui_db_path or not _nui_strategy_id:
+    """Publish current risk state to NUI metadata (called after state changes).
+
+    Item 51-A: V2 wrote to SQLite (metadata table); V3 cutover moved that
+    table to PostgreSQL but this function was restored verbatim from V2,
+    so every state transition silently failed (sqlite3.connect on a path
+    that no longer exists). The risk envelopes table on the Health page
+    stayed empty as a result.
+    """
+    if not _nui_strategy_id:
+        return
+    state = get_trading_state_str()
+    dsn = _resolve_pg_dsn()
+    if dsn:
+        try:
+            import psycopg2  # local import keeps the SQLite fallback path light
+            with psycopg2.connect(dsn, connect_timeout=5) as pg_conn:
+                with pg_conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO metadata (strategy_id, key, value, updated_at)
+                        VALUES (%s, 'risk_trading_state', %s, EXTRACT(EPOCH FROM now()))
+                        ON CONFLICT (strategy_id, key) DO UPDATE
+                          SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at
+                        """,
+                        (_nui_strategy_id, state),
+                    )
+                pg_conn.commit()
+            return
+        except Exception as exc:
+            log.warning("[circuit_breaker] PG risk state publish failed: %s", exc)
+    # SQLite fallback: only relevant in pre-cutover deploys (kept for safety).
+    if not _nui_db_path:
         return
     try:
-        state = get_trading_state_str()
         conn = sqlite3.connect(_nui_db_path, timeout=30)
         try:
             conn.execute("PRAGMA journal_mode=WAL")

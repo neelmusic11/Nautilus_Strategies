@@ -336,6 +336,7 @@ class _NullNUIClient:
     def report_closed_trade(self, *args, **kwargs) -> None: return None
     def set_config(self, *args, **kwargs) -> None: return None
     def set_metadata(self, *args, **kwargs) -> None: return None
+    def set_command_callback(self, *args, **kwargs) -> None: return None
 
 
 BLACKLIST = frozenset(["LUNA", "LUNC", "USTC", "BNB"])
@@ -566,6 +567,10 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             if instrument is None:
                 skipped_syms.append(sym)
                 continue
+            if instrument.is_spread():
+                raise RuntimeError(
+                    f"[V1.2] Spread instrument is not supported for this strategy: {iid}",
+                )
 
             bar_type = BarType(iid, bar_spec)
             self._bar_types[sym] = bar_type
@@ -1602,11 +1607,11 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
                 nt_position_id=_pg_nt_pid,
             )
 
-    def _exit_position(self, sym: str, reason: str, exit_price: float | None = None) -> None:
+    def _exit_position(self, sym: str, reason: str, exit_price: float | None = None) -> bool:
         """Submit a market order to close a position (long or short)."""
         pos = self._open_positions.get(sym)
         if pos is None or pos.exit_pending:
-            return
+            return False
 
         iid = self._instrument_ids.get(sym)
         last_close = self._close_buffers[sym][-1] if self._close_buffers[sym] else pos.entry_price
@@ -1624,11 +1629,12 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             nt_positions = self.cache.positions_open(strategy_id=self.id, instrument_id=iid)
             if not nt_positions:
                 self._open_positions.pop(sym, None)
-                return
+                return False
             nt_position = nt_positions[0]
             self._pending_exit_reasons[sym] = reason
             pos.exit_pending = True
             self.close_position(nt_position)
+            return True
         else:
             self._open_positions.pop(sym, None)
             self._equity += pnl_usdt
@@ -1656,6 +1662,7 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
                 exit_reason=reason, pnl_pct=pnl_pct / 100.0,
                 **_pg_close_kwargs,
             )
+        return True
 
     # ═══════════════════════════════════════════════════════════════════
     # Universe Discovery
@@ -2321,8 +2328,10 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
                 self._nui_log("WARN", f"[CMD] force_exit {sym}: no exit price resolved")
                 continue
             try:
-                self._exit_position(sym, reason=reason, exit_price=px)
-                submitted += 1
+                if self._exit_position(sym, reason=reason, exit_price=px):
+                    submitted += 1
+                else:
+                    self._nui_log("WARN", f"[CMD] force_exit {sym}: no managed NT position / no submit")
             except Exception as exc:
                 self._nui_log("ERROR", f"[CMD] force_exit {sym} failed: {exc}")
         if trade_id != "all" and submitted == 0:

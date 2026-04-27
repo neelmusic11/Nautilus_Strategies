@@ -378,6 +378,9 @@ class _NullNUIClient:
     def set_metadata(self, *args, **kwargs) -> None:
         return None
 
+    def set_command_callback(self, *args, **kwargs) -> None:
+        return None
+
 # Permanently excluded — degenerate price collapses (same as VBT universe.py)
 BLACKLIST = frozenset(["LUNA", "LUNC", "USTC"])
 
@@ -686,6 +689,10 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
             if instrument is None:
                 skipped_syms.append(sym)
                 continue
+            if instrument.is_spread():
+                raise RuntimeError(
+                    f"[S1] Spread instrument is not supported for this strategy: {iid}",
+                )
 
             bar_type = BarType(iid, bar_spec)
             self._bar_types[sym] = bar_type
@@ -1228,7 +1235,7 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
         try:
             df = _pg_fr(dsn)
         except Exception as e:
-            log.error(f"[S1][G2] Failed to load funding rates from PG: {e}")
+            log.error(f"[S1][G2] Failed to load funding rates from PG: {e} | strategy_id={self._cfg.nui_strategy_id} error_code=PG_FUNDING_LOAD_FAIL component=G2_FundingGate error_description={str(e)} severity=ERROR")
             return
 
         if df.empty:
@@ -1437,12 +1444,12 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
         # completes. Prevents a restart mid-fill from duplicating a
         # position before NT cache has reconciled open positions.
         if not self._recovery_complete:
-            log.warning(f"[S1] Entry {sym} skipped — recovery not complete")
+            log.warning(f"[S1] Entry {sym} skipped — recovery not complete | strategy_id={self._cfg.nui_strategy_id} instrument_id={sym} error_code=ENTRY_BLOCKED_RECOVERY component=EntryGate severity=WARNING")
             return
 
         iid = self._instrument_ids.get(sym)
         if iid is None:
-            log.warning(f"[S1] No instrument ID for {sym} — cannot enter")
+            log.warning(f"[S1] No instrument ID for {sym} — cannot enter | strategy_id={self._cfg.nui_strategy_id} instrument_id={sym} error_code=NO_INSTRUMENT_ID component=EntryGate severity=WARNING")
             return
 
         # Position size: compounding equal-weight with regime leverage and buffer.
@@ -1566,7 +1573,7 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
                 nt_position_id=_pg_nt_pid,
             )
 
-    def _exit_position(self, sym: str, reason: str, exit_price: float | None = None) -> None:
+    def _exit_position(self, sym: str, reason: str, exit_price: float | None = None) -> bool:
         """Submit a market sell order to close a long position.
 
         exit_price: if provided (e.g. stop_price for a stop hit), use this as the
@@ -1580,9 +1587,9 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
         if self._cfg.dry_run:
             pos = self._open_positions.get(sym)
             if pos is None:
-                return
+                return False
             if pos.exit_pending:
-                return
+                return False
             _entry_price = pos.entry_price
             _leverage = pos.leverage
             _size_usdt = pos.size_usdt
@@ -1590,9 +1597,9 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
         else:
             nt_pos, meta = self._get_sym_position_and_metadata(sym)
             if meta is None:
-                return
+                return False
             if meta.exit_pending:
-                return
+                return False
             _entry_price = float(nt_pos.avg_px_open)
             _leverage = meta.leverage
             _size_usdt = meta.size_usdt
@@ -1616,7 +1623,7 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
                 # RR-W1-001: detach stale metadata instead of popping from dict
                 if nt_pos is not None:
                     self.detach_metadata(nt_pos.id.value)
-                return
+                return False
             nt_position = nt_positions[0]
             # IMPORTANT: set exit reason BEFORE close_position.
             # BacktestEngine fires on_position_closed synchronously inside close_position.
@@ -1630,6 +1637,7 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
             # Option A: NT-native close. Internally sets reduce_only=True and
             # links position_id so HEDGING OMS closes the LONG, not opens a SHORT.
             self.close_position(nt_position)
+            return True
         else:
             self._open_positions.pop(sym, None)
             self._equity += pnl_usdt
@@ -1662,6 +1670,7 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
                 pnl_pct=pnl_pct / 100.0,
                 **_pg_close_kwargs,
             )
+        return True
 
     # ═══════════════════════════════════════════════════════════════════
     # Dynamic Universe Discovery
@@ -1694,7 +1703,7 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
             all_syms_set, _ = _pg_s1(dsn, self._cfg.db_path, max_bars=0)
             all_syms = sorted(all_syms_set)
         except Exception as e:
-            log.warning(f"[S1] PG universe discovery failed: {e}")
+            log.warning(f"[S1] PG universe discovery failed: {e} | strategy_id={self._cfg.nui_strategy_id} error_code=PG_UNIVERSE_FAIL component=UniverseDiscovery error_description={str(e)} severity=WARNING")
             return []
 
         # Filter blacklist
@@ -1845,7 +1854,7 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
         oid = event.client_order_id.value
         sym, kind = self._resolve_order_sym_and_kind(event)
         reason = getattr(event, "reason", "unknown")
-        log.warning(f"[S1] Order {oid} rejected: {sym} kind={kind} — {reason}")
+        log.warning(f"[S1] Order {oid} rejected: {sym} kind={kind} — {reason} | strategy_id={self._cfg.nui_strategy_id} order_id={oid} instrument_id={sym} error_code=ORDER_REJECTED error_description={reason} severity=WARNING")
         self._cleanup_pending_for_kind(sym, kind)
         from strategies._binance_error_classifier import notify_rejection
         notify_rejection(event, strategy_id=self._cfg.nui_strategy_id)
@@ -1854,7 +1863,7 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
         oid = event.client_order_id.value
         sym, kind = self._resolve_order_sym_and_kind(event)
         reason = getattr(event, "reason", "unknown")
-        log.warning(f"[S1] Order {oid} denied: {sym} kind={kind} — {reason}")
+        log.warning(f"[S1] Order {oid} denied: {sym} kind={kind} — {reason} | strategy_id={self._cfg.nui_strategy_id} order_id={oid} instrument_id={sym} error_code=ORDER_DENIED error_description={reason} severity=WARNING")
         self._cleanup_pending_for_kind(sym, kind)
         from strategies._binance_error_classifier import notify_rejection
         notify_rejection(event, strategy_id=self._cfg.nui_strategy_id)
@@ -2375,7 +2384,7 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
                     log.info(f"[S1] NautilusUI registered: {self._cfg.nui_strategy_id}")
                     return
         except Exception as e:
-            log.warning(f"[S1] NautilusUI init failed: {e}")
+            log.warning(f"[S1] NautilusUI init failed: {e} | strategy_id={self._cfg.nui_strategy_id} error_code=SDK_INIT_FAIL component=NautilusUISDK error_description={str(e)} severity=WARNING")
             self._nui_client = null_client
             return
 
@@ -2538,8 +2547,10 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
                 self._nui_log("WARN", f"[CMD] force_exit {sym}: no exit price resolved")
                 continue
             try:
-                self._exit_position(sym, reason=reason, exit_price=px)
-                submitted += 1
+                if self._exit_position(sym, reason=reason, exit_price=px):
+                    submitted += 1
+                else:
+                    self._nui_log("WARN", f"[CMD] force_exit {sym}: no managed NT position / no submit")
             except Exception as exc:
                 self._nui_log("ERROR", f"[CMD] force_exit {sym} failed: {exc}")
         if trade_id != "all" and submitted == 0:
@@ -2644,7 +2655,7 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
 
         reason = self._pending_exit_reasons.pop(sym, None) or "nt_position_closed"
         if meta is None:
-            log.warning(f"[S1] on_position_closed: no metadata for {sym} pid={pid_str}")
+            log.warning(f"[S1] on_position_closed: no metadata for {sym} pid={pid_str} | strategy_id={self._cfg.nui_strategy_id} instrument_id={sym} error_code=MISSING_METADATA component=PositionMetadata severity=WARNING")
             return
 
         # NT event is authoritative for PnL and prices

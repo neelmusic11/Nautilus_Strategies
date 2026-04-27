@@ -1765,11 +1765,12 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
                 # ops/docs/system/CAPITAL_TRUTH_SOURCE.md.
                 initial_equity=float(self._cfg.initial_equity),
             )
-            self._nui_client.register()
-            # FORCE-EXIT-RESTORE 2026-04-26: register operator force_exit
-            # callback so NUI dashboard's Force-exit / Emergency-close buttons
-            # actually submit exits (was dropped during V3 cutover — handler
-            # also restored below).
+            # actor=self auto-wires SDK default handlers for force_exit,
+            # reduce_position, and resubmit_order via NT primitives so the
+            # dashboard row actions land without per-strategy plumbing.
+            # Custom callbacks below overwrite defaults where richer logic
+            # is required (limit-priced exits, PG correlation hints).
+            self._nui_client.register(actor=self)
             self._nui_client.set_command_callback("force_exit", self._handle_force_exit_command)
             self._nui_client.set_metadata("cap_force_exit_all", "true")
             # CAP-FLAG-RESTORE 2026-04-26: V2 advertised cap_pause_entries; V3

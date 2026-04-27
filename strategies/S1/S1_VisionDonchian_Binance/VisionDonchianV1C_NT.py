@@ -2372,10 +2372,11 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
                         # ops/docs/system/CAPITAL_TRUTH_SOURCE.md.
                         initial_equity=float(self._cfg.initial_equity),
                     )
-                    self._nui_client.register()
-                    # FORCE-EXIT-RESTORE 2026-04-26: V1C is the only strategy
-                    # that lost both force_exit handler AND its cap flags
-                    # during cutover. Restore both.
+                    # actor=self auto-wires SDK default handlers for
+                    # force_exit, reduce_position, resubmit_order via NT
+                    # primitives. Custom callback below overwrites the
+                    # force_exit default.
+                    self._nui_client.register(actor=self)
                     self._nui_client.set_command_callback("force_exit", self._handle_force_exit_command)
                     self._nui_client.set_metadata("cap_force_exit_all", "true")
                     self._nui_client.set_metadata("cap_pause_entries", "true")

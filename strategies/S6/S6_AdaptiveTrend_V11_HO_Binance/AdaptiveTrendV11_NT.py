@@ -3899,10 +3899,10 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
                 initial_equity = float(self._cfg.initial_equity),
             )
 
-            self._nui_client.register()
-            # FORCE-EXIT-RESTORE 2026-04-26: register the operator force_exit
-            # callback so the NUI dashboard's Force-exit / Emergency-close
-            # buttons actually submit orders. Was dropped during V3 cutover.
+            # actor=self auto-wires SDK default handlers for force_exit,
+            # reduce_position, resubmit_order via NT primitives. Custom
+            # callback below overwrites the force_exit default.
+            self._nui_client.register(actor=self)
             self._nui_client.set_command_callback("force_exit", self._handle_force_exit_command)
             self._nui_client.set_config({
                 "initial_equity":  self._cfg.initial_equity,

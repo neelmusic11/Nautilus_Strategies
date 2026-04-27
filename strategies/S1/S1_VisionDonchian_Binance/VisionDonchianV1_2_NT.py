@@ -2175,10 +2175,11 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
                         # ops/docs/system/CAPITAL_TRUTH_SOURCE.md.
                         initial_equity=float(self._cfg.initial_equity),
                     )
-                    self._nui_client.register()
-                    # FORCE-EXIT-RESTORE 2026-04-26: register operator
-                    # force_exit callback (was dropped during V3 cutover —
-                    # handler also restored below).
+                    # actor=self auto-wires SDK default handlers for
+                    # force_exit, reduce_position, resubmit_order via NT
+                    # primitives. Custom callback below overwrites the
+                    # force_exit default.
+                    self._nui_client.register(actor=self)
                     self._nui_client.set_command_callback("force_exit", self._handle_force_exit_command)
                     self._nui_client.set_metadata("cap_force_exit_all", "true")
                     # CAP-FLAG-RESTORE 2026-04-26: cap_pause_entries was set

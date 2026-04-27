@@ -2298,49 +2298,55 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
         return None
 
     def _handle_force_exit_command(self, payload: dict) -> None:
-        """NautilusUI callback for force-exit one/all symbols.
+        """NautilusUI callback for force-exit — delegates to the central
+        ``NautilusUIClient.close_position`` / ``close_all_positions`` API.
 
-        Restored from V2 2026-04-26. Without this handler the dashboard's
-        Force-exit / Emergency-close buttons silently ack as success and never
-        submit an order.
+        Direction is resolved from PG ``live_trades.pos_dir`` inside the
+        SDK helper. The strategy's own ``_exit_position`` remains for
+        strategy-driven exits and is not consulted for operator force-exits,
+        which eliminates the chance of the spot wrong-direction bug
+        infecting operator actions on this bidirectional Donchian variant.
         """
-        raw_trade_id = payload.get("tradeid", "all")
-        trade_id = str(raw_trade_id).strip().lower()
-        symbol = str(payload.get("symbol", "") or "").upper().strip()
-
-        if trade_id == "all":
-            targets = sorted(self._open_positions.keys())
-        elif symbol:
-            targets = [symbol]
-        else:
-            self._nui_log("WARN", f"[CMD] force_exit ignored: missing symbol payload={payload}")
-            return
-
-        deduped_targets = sorted({s for s in targets if s})
-        if not deduped_targets:
-            self._nui_log("INFO", f"[CMD] force_exit: no open targets payload={payload}")
-            return
-
-        reason = "force_exit_all" if trade_id == "all" else "force_exit_operator"
-        submitted = 0
-        for sym in deduped_targets:
-            px = self._resolve_operator_exit_price(sym)
-            if px is None:
-                self._nui_log("WARN", f"[CMD] force_exit {sym}: no exit price resolved")
-                continue
-            try:
-                if self._exit_position(sym, reason=reason, exit_price=px):
-                    submitted += 1
-                else:
-                    self._nui_log("WARN", f"[CMD] force_exit {sym}: no managed NT position / no submit")
-            except Exception as exc:
-                self._nui_log("ERROR", f"[CMD] force_exit {sym} failed: {exc}")
-        if trade_id != "all" and submitted == 0:
-            raise RuntimeError(
-                f"force_exit could not submit close for {symbol or deduped_targets[0]} "
-                "(no managed NT position)",
+        raw_tid = str(payload.get("tradeid", "all")).strip()
+        order_type = str(payload.get("ordertype") or payload.get("order_type") or "market")
+        try:
+            limit_price: float | None = (
+                float(payload["price"]) if payload.get("price") is not None
+                else float(payload["limit_price"]) if payload.get("limit_price") is not None
+                else None
             )
-        self._nui_log("INFO", f"[CMD] force_exit processed targets={len(deduped_targets)} submitted={submitted}")
+        except (TypeError, ValueError):
+            limit_price = None
+
+        if raw_tid.lower() == "all":
+            try:
+                n = self._nui_client.close_all_positions(
+                    order_type=order_type,
+                    symbol=payload.get("symbol"),
+                )
+            except Exception as exc:
+                self._nui_log("ERROR", f"[CMD] force_exit ALL failed: {exc}")
+                raise
+            self._nui_log("INFO", f"[CMD] force_exit ALL submitted={n}")
+            return
+
+        try:
+            ok = self._nui_client.close_position(
+                raw_tid,
+                order_type=order_type,
+                limit_price=limit_price,
+                reduce_only=False,
+            )
+        except Exception as exc:
+            self._nui_log("ERROR", f"[CMD] force_exit {raw_tid} failed: {exc}")
+            raise
+
+        if not ok:
+            raise RuntimeError(
+                f"force_exit could not submit close for tradeid={raw_tid} "
+                "(no matching open live_trades row)"
+            )
+        self._nui_log("INFO", f"[CMD] force_exit submitted=1 tradeid={raw_tid}")
 
     def _nui_heartbeat(self) -> None:
         if self._nui_client:

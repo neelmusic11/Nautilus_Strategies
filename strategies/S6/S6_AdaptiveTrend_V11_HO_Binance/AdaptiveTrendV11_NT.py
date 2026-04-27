@@ -4071,72 +4071,55 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
         return None
 
     def _handle_force_exit_command(self, payload: dict) -> None:
-        """NautilusUI command callback: force-exit one symbol or all open positions.
+        """NautilusUI callback for force-exit — delegates to the central
+        ``NautilusUIClient.close_position`` / ``close_all_positions`` API.
 
-        Restored from V2 2026-04-26. Without this handler the NUI dashboard's
-        Force-exit / Emergency-close buttons silently ack as success and never
-        submit an order — see force_exit cutover regression report.
-
-        Supports operator partial-close via the ``amount`` payload field
-        (positive numeric). The qty is threaded through to ``_submit_exit``
-        which applies precision rounding + PG truth-side caps.
+        Direction is resolved from PG ``live_trades.pos_dir`` inside the
+        SDK helper. The strategy's own ``_submit_exit`` remains for
+        strategy-driven exits (regime stops, trailing exits) and is not
+        consulted here, so operator force-exits land via the same
+        PG-routed path used by every other strategy.
         """
-        raw_trade_id = payload.get("tradeid", "all")
-        trade_id = str(raw_trade_id).strip().lower()
-        symbol = str(payload.get("symbol", "") or "").upper().strip()
-        qty_override = None
+        raw_tid = str(payload.get("tradeid", "all")).strip()
+        order_type = str(payload.get("ordertype") or payload.get("order_type") or "market")
         try:
-            qty_raw = payload.get("amount")
-            if qty_raw is not None:
-                qty_override = float(qty_raw)
-                if not np.isfinite(qty_override) or qty_override <= 0.0:
-                    qty_override = None
-        except Exception:
-            qty_override = None
-
-        targets: list[str] = []
-        if trade_id == "all":
-            if self._cfg.dry_run:
-                targets = sorted(self._open_positions.keys())
-            else:
-                for nt_pos, meta in self.iter_open_positions():
-                    sym = str(getattr(meta, "symbol", "") or "").upper().strip()
-                    if not sym:
-                        sym = str(self._sym_from_position(nt_pos) or "").upper().strip()
-                    if sym:
-                        targets.append(sym)
-        elif symbol:
-            targets = [symbol]
-        else:
-            log.warning(f"[CMD] force_exit ignored: missing symbol payload={payload}")
-            return
-
-        deduped_targets = sorted({s for s in targets if s})
-        if not deduped_targets:
-            log.info(f"[CMD] force_exit: no open targets payload={payload}")
-            return
-
-        reason = "force_exit_all" if trade_id == "all" else "force_exit_operator"
-        ts = pd.Timestamp.now(tz="UTC")
-        submitted = 0
-        for sym in deduped_targets:
-            px = self._resolve_operator_exit_price(sym)
-            if px is None:
-                log.warning(f"[CMD] force_exit {sym}: no exit price resolved")
-                continue
-            try:
-                if self._submit_exit(sym, px, ts, reason, qty_override=qty_override):
-                    submitted += 1
-                else:
-                    log.warning(f"[CMD] force_exit {sym}: no managed NT position / no submit")
-            except Exception as exc:
-                log.error(f"[CMD] force_exit {sym} failed: {exc}")
-        if trade_id != "all" and submitted == 0:
-            raise RuntimeError(
-                f"force_exit could not submit close for {symbol or deduped_targets[0]} "
-                "(no managed NT position)",
+            limit_price: float | None = (
+                float(payload["price"]) if payload.get("price") is not None
+                else float(payload["limit_price"]) if payload.get("limit_price") is not None
+                else None
             )
-        log.info(f"[CMD] force_exit processed targets={len(deduped_targets)} submitted={submitted}")
+        except (TypeError, ValueError):
+            limit_price = None
+
+        if raw_tid.lower() == "all":
+            try:
+                n = self._nui_client.close_all_positions(
+                    order_type=order_type,
+                    symbol=payload.get("symbol"),
+                )
+            except Exception as exc:
+                log.error(f"[CMD] force_exit ALL failed: {exc}")
+                raise
+            log.info(f"[CMD] force_exit ALL submitted={n}")
+            return
+
+        try:
+            ok = self._nui_client.close_position(
+                raw_tid,
+                order_type=order_type,
+                limit_price=limit_price,
+                reduce_only=False,
+            )
+        except Exception as exc:
+            log.error(f"[CMD] force_exit {raw_tid} failed: {exc}")
+            raise
+
+        if not ok:
+            raise RuntimeError(
+                f"force_exit could not submit close for tradeid={raw_tid} "
+                "(no matching open live_trades row)"
+            )
+        log.info(f"[CMD] force_exit submitted=1 tradeid={raw_tid}")
 
     def _nui_report_open(self, sym: str, pos) -> None:
         if self._nui_client is None:

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 import uuid
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
@@ -2351,7 +2352,68 @@ class NUIBridgeActor(Actor):
             except Exception as autocommit_exc:
                 self.log.exception("[NUIBridge] restoring PG autocommit failed", autocommit_exc)
 
+        # Content-based dedupe: only emit a Telegram RECONCILIATION_ALERT
+        # when the alert payload has changed vs. the last alert for the
+        # same (strategy, symbol, action_type). If the underlying drift
+        # is unchanged from the previous cycle, don't re-spam — the
+        # reconciliation_log row still gets written (full audit trail)
+        # and the live_trades correction still runs. Operator gets ONE
+        # alert per state transition, not one per cycle.
+        # Confirmed Apr 27 2026: ns4dca QTY_CORRECTED for AUDIO + API3
+        # firing 2 alerts every 3 min for hours despite same drift values.
+        # ``reason`` carries the quantitative diff (e.g. "PG quantity
+        # differs from Binance by 33636.66") so it's the right signal —
+        # if the diff size doesn't move, the situation hasn't changed.
+        # A safety-net cap forces re-alert after several hours even if
+        # data is identical, so a persistent unresolved drift can't go
+        # silent forever.
+        max_silence_secs = int(
+            getattr(self.config, "recon_alert_max_silence_secs", 21600),  # 6h
+        )
+        emitted = 0
         for action in alerts:
+            cur_payload_key = (str(action.action_type), str(action.reason or ""))
+            try:
+                with self._pg_conn.cursor() as cur:
+                    # payload is a TEXT column holding a JSON-encoded dict;
+                    # cast to jsonb in-query to use the ->> operator.
+                    cur.execute(
+                        """
+                        SELECT payload, created_at FROM notification_events
+                        WHERE strategy_id = %s
+                          AND event_type = 'RECONCILIATION_ALERT'
+                          AND (payload::jsonb)->>'symbol' = %s
+                          AND (payload::jsonb)->>'action_type' = %s
+                        ORDER BY created_at DESC
+                        LIMIT 1
+                        """,
+                        (
+                            self._strategy_id,
+                            str(action.symbol),
+                            str(action.action_type),
+                        ),
+                    )
+                    last = cur.fetchone()
+                    if last is not None:
+                        last_payload = last[0] or {}
+                        if isinstance(last_payload, str):
+                            try:
+                                last_payload = json.loads(last_payload)
+                            except Exception:
+                                last_payload = {}
+                        last_key = (
+                            str(last_payload.get("action_type", "")),
+                            str(last_payload.get("reason", "") or ""),
+                        )
+                        last_ts = float(last[1] or 0.0)
+                        age_secs = max(0.0, time.time() - last_ts)
+                        if last_key == cur_payload_key and age_secs < max_silence_secs:
+                            continue  # same drift, not stale — suppress
+            except Exception as exc:
+                self.log.debug(f"[NUIBridge] alert dedupe check failed: {exc}")
+                # On dedupe-check failure, fall through and emit — better
+                # to over-alert than silently drop a real signal.
+
             self._pg_notify("RECONCILIATION_ALERT", {
                 "strategy_id": self._strategy_id,
                 "cycle_id": cycle_id,
@@ -2361,6 +2423,12 @@ class NUIBridgeActor(Actor):
                 "severity": "TIER_1" if action.severity == "P0" else action.severity,
                 "reason": action.reason,
             })
+            emitted += 1
+        if alerts and emitted < len(alerts):
+            self.log.info(
+                f"[NUIBridge] Suppressed {len(alerts) - emitted}/{len(alerts)} "
+                f"RECONCILIATION_ALERT emit(s) — content unchanged vs prior alert"
+            )
         return {
             "status": "ok",
             "resolved": True,

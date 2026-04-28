@@ -126,6 +126,20 @@ def _key(row: Mapping[str, Any]) -> tuple[str, str]:
     )
 
 
+def _is_futures_position(*rows: Mapping[str, Any] | None) -> bool:
+    for row in rows:
+        if not row:
+            continue
+        account_type = str(row.get("account_type") or "").lower()
+        if account_type == "futures":
+            return True
+        for key in ("venue_symbol", "instrument_id", "symbol"):
+            value = str(row.get(key) or "").upper()
+            if "-PERP" in value:
+                return True
+    return False
+
+
 def _normalise_keys(values: Iterable[Any] | None) -> set[tuple[str, str]]:
     out: set[tuple[str, str]] = set()
     for value in values or ():
@@ -175,6 +189,7 @@ def reconcile(
         symbol, direction = key
         binance_row = binance_by_key.get(key)
         nt_row = nt_by_key.get(key, {})
+        cache_missing = False
         if key in other_keys:
             actions.append(ReconciliationAction(
                 action_type="STRATEGY_CONFLICT",
@@ -215,6 +230,22 @@ def reconcile(
                 expected_update={"status": "reconciled_closed", "recon_status": "reconciled_closed"},
             ))
             continue
+
+        if not nt_row and _is_futures_position(binance_row, pg_row):
+            cache_missing = True
+            actions.append(ReconciliationAction(
+                action_type="CACHE_MISSING",
+                severity="WARN",
+                strategy_id=strategy_id,
+                symbol=symbol,
+                direction=direction,
+                binance_state=binance_row,
+                pg_state=pg_row,
+                nt_state=nt_row,
+                resolved=False,
+                reason="Managed futures position exists in Binance/PG but is missing from NT cache",
+                expected_update={"cache_action": "adopt"},
+            ))
 
         expected_margin_mode = str(margin_modes.get(symbol) or "").lower()
         actual_margin_mode = str(binance_row.get("margin_mode") or "").lower()
@@ -286,7 +317,11 @@ def reconcile(
                     "recon_status": "price_corrected",
                 },
             ))
-        if qty_delta <= qty_tolerance and (not price_comparable or price_delta <= price_tolerance):
+        if (
+            not cache_missing
+            and qty_delta <= qty_tolerance
+            and (not price_comparable or price_delta <= price_tolerance)
+        ):
             actions.append(ReconciliationAction(
                 action_type="VERIFIED",
                 severity="INFO",
@@ -355,5 +390,24 @@ def reconcile(
                 expected_update={"recon_status": "external_position"},
                 resolved=False,
             ))
+
+    for key, nt_row in sorted(nt_by_key.items()):
+        if key in pg_by_key or key in binance_by_key:
+            continue
+        symbol, direction = key
+        nt_strategy_id = str(nt_row.get("strategy_id") or "").strip()
+        if nt_strategy_id and nt_strategy_id != strategy_id and symbol not in managed:
+            continue
+        actions.append(ReconciliationAction(
+            action_type="NT_ONLY_PHANTOM",
+            severity="WARN",
+            strategy_id=strategy_id,
+            symbol=symbol,
+            direction=direction,
+            nt_state=nt_row,
+            resolved=False,
+            reason="NT cache contains an open position absent from both Binance venue truth and PG live_trades",
+            expected_update={"cache_action": "purge"},
+        ))
 
     return actions

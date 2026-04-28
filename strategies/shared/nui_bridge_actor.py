@@ -2129,6 +2129,7 @@ class NUIBridgeActor(Actor):
                 price_tolerance=Decimal(str(getattr(self.config, "recon_price_tolerance", "0.00000001"))),
             )
             summary = self._apply_reconciliation_actions(cycle_id, actions)
+            summary.update(self._heal_nt_cache_from_reconciliation(actions))
             self._recon_initial_done = True
             self._pg_notify("RECONCILIATION_STATUS", {
                 "strategy_id": self._strategy_id,
@@ -3167,163 +3168,18 @@ class NUIBridgeActor(Actor):
     def _execute_recon_adopt(self, command_id: int, payload: dict) -> None:
         """Inject a Position into NT cache from recon_adopt payload."""
         try:
-            symbol = str(payload.get("symbol", "")).strip().upper()
-            direction = str(payload.get("direction", "")).strip().lower()
-            try:
-                qty_val = float(payload.get("qty", 0))
-                entry_price_val = float(payload.get("entry_price", 0))
-            except (TypeError, ValueError):
-                self._mark_command_done(command_id, success=False,
-                    error="qty / entry_price must be numeric")
-                return
-
-            if not symbol or direction not in ("long", "short") or qty_val <= 0 or entry_price_val <= 0:
-                self._mark_command_done(command_id, success=False,
-                    error=f"invalid payload (symbol={symbol}, direction={direction}, qty={qty_val}, entry_price={entry_price_val})")
-                return
-
-            instrument = self._resolve_instrument_for_symbol(symbol)
-            if instrument is None:
-                self._mark_command_done(command_id, success=False,
-                    error=f"no instrument matching short symbol {symbol!r} in cache")
-                return
-
-            synthetic_pos_id = PositionId(f"ADOPT-{instrument.id.value}-{direction.upper()}")
-            if self.cache.position(synthetic_pos_id) is not None:
-                self._mark_command_done(command_id, success=True,
-                    result=f"already in cache as {synthetic_pos_id.value}")
-                return
-
-            account_id: Optional[AccountId] = None
-            for acct in self.cache.accounts():
-                acc_venue = str(acct.id).split("-", 1)[0] if "-" in str(acct.id) else str(acct.id)
-                inst_venue = instrument.id.venue.value
-                if acc_venue == inst_venue:
-                    account_id = acct.id
-                    break
-            if account_id is None:
-                accts = self.cache.accounts()
-                if accts:
-                    account_id = accts[0].id
-            if account_id is None:
-                self._mark_command_done(command_id, success=False,
-                    error="no account registered in cache; reconcile account first")
-                return
-
-            nt_strategy_id: Optional[StrategyId] = None
-            cache_ids = list(self.cache.strategy_ids())
-            if cache_ids:
-                nt_strategy_id = cache_ids[0]
-            elif self._last_seen_nt_strategy_id is not None:
-                nt_strategy_id = self._last_seen_nt_strategy_id
-            else:
-                try:
-                    with self._pg_conn.cursor() as cur:
-                        cur.execute(
-                            """
-                            SELECT DISTINCT strategy_id
-                            FROM order_events
-                            WHERE trader_id = %s AND strategy_id LIKE %s
-                            ORDER BY strategy_id
-                            LIMIT 1
-                            """,
-                            (str(self.trader_id), "%-%"),
-                        )
-                        row = cur.fetchone()
-                        if row and row[0]:
-                            nt_strategy_id = StrategyId(row[0])
-                except Exception as exc:
-                    self.log.warning(f"[NUIBridge] PG strategy_id lookup failed: {exc}")
-
-            if nt_strategy_id is None:
-                self.log.info(
-                    f"[NUIBridge] recon_adopt deferred (command_id={command_id}): "
-                    f"no NT StrategyId in cache, no event seen yet, no order_events for trader_id={self.trader_id}"
+            if self._adopt_reconciled_position(
+                {**payload, "command_id": command_id},
+                source="recon_adopt",
+            ):
+                position_id = str(payload.get("position_id") or "").strip()
+                self._mark_command_done(
+                    command_id,
+                    success=True,
+                    result=f"adopted into cache as {position_id or 'managed position'}",
                 )
                 return
-
-            oms_type = OmsType.NETTING
-            try:
-                strat_obj = self.cache.strategy(nt_strategy_id)
-                resolved_oms = getattr(strat_obj, "oms_type", None) or getattr(strat_obj, "_oms_type", None)
-                if resolved_oms is not None:
-                    oms_type = resolved_oms
-            except Exception:
-                pass
-
-            ts_now_ns = self.clock.timestamp_ns()
-            short_uid = UUID4().value.replace("-", "")[:8]
-            client_oid = ClientOrderId(f"ADOPT-{short_uid}-{direction[:1].upper()}-{int(ts_now_ns) % 10**10}")
-            venue_oid = VenueOrderId(f"V-{short_uid}")
-            trade_oid = TradeId(f"T-ADOPT-{short_uid}")  # ≤ 36 chars
-
-            order_side = OrderSide.BUY if direction == "long" else OrderSide.SELL
-
-            try:
-                fill_qty = Quantity(qty_val, instrument.size_precision)
-                fill_px = Price(entry_price_val, instrument.price_precision)
-            except Exception as exc:
-                self._mark_command_done(command_id, success=False,
-                    error=f"failed to build Quantity/Price for {instrument.id}: {exc}")
-                return
-
-            quote_currency = instrument.quote_currency
-
-            try:
-                fill = OrderFilled(
-                    trader_id=self.trader_id,
-                    strategy_id=nt_strategy_id,
-                    instrument_id=instrument.id,
-                    client_order_id=client_oid,
-                    venue_order_id=venue_oid,
-                    account_id=account_id,
-                    trade_id=trade_oid,
-                    position_id=synthetic_pos_id,
-                    order_side=order_side,
-                    order_type=OrderType.MARKET,
-                    last_qty=fill_qty,
-                    last_px=fill_px,
-                    currency=quote_currency,
-                    commission=Money(0, quote_currency),
-                    liquidity_side=LiquiditySide.NO_LIQUIDITY_SIDE,
-                    event_id=UUID4(),
-                    ts_event=ts_now_ns,
-                    ts_init=ts_now_ns,
-                    reconciliation=True,
-                    info={"adopted_from_pg": True, "source": "recon_adopt", "command_id": command_id},
-                )
-            except Exception as exc:
-                self._mark_command_done(command_id, success=False,
-                    error=f"failed to build OrderFilled: {exc}")
-                return
-
-            try:
-                position = Position(instrument=instrument, fill=fill)
-            except Exception as exc:
-                self._mark_command_done(command_id, success=False,
-                    error=f"failed to build Position: {exc}")
-                return
-
-            try:
-                self.cache.add_position(position, oms_type)
-            except Exception as exc:
-                self._mark_command_done(command_id, success=False,
-                    error=f"cache.add_position failed (oms_type={oms_type}): {exc}")
-                return
-
-            try:
-                self.subscribe_mark_prices(instrument.id)
-            except Exception:
-                pass
-
-            self.log.info(
-                f"[NUIBridge] RECON-ADOPT inserted Position into cache: "
-                f"{instrument.id.value} side={direction} qty={qty_val} "
-                f"entry={entry_price_val} pos_id={synthetic_pos_id.value} "
-                f"command_id={command_id}"
-            )
-            self._mark_command_done(command_id, success=True,
-                result=f"adopted into cache as {synthetic_pos_id.value}")
+            self._mark_command_done(command_id, success=False, error="recon_adopt failed")
 
         except Exception as exc:
             self.log.exception(f"[NUIBridge] recon_adopt unhandled exception (command_id={command_id})", exc)
@@ -3332,6 +3188,205 @@ class NUIBridgeActor(Actor):
                     error=f"unhandled exception: {exc}")
             except Exception:
                 pass
+
+    def _adopt_reconciled_position(self, payload: dict, source: str = "reconciliation") -> bool:
+        """Inject a managed Position into NT cache from reconciliation truth."""
+        symbol = str(payload.get("symbol", "")).strip().upper()
+        direction = str(payload.get("direction", "")).strip().lower()
+        try:
+            qty_val = float(payload.get("qty", 0))
+            entry_price_val = float(payload.get("entry_price", 0))
+        except (TypeError, ValueError):
+            self.log.warning(
+                f"[NUIBridge] cache adopt skipped: non-numeric qty/entry_price payload={payload}",
+            )
+            return False
+        if not symbol or direction not in ("long", "short") or qty_val <= 0 or entry_price_val <= 0:
+            self.log.warning(
+                f"[NUIBridge] cache adopt skipped: invalid payload symbol={symbol} "
+                f"direction={direction} qty={qty_val} entry_price={entry_price_val}",
+            )
+            return False
+
+        instrument = self._resolve_instrument_for_symbol(symbol)
+        if instrument is None:
+            self.log.warning(
+                f"[NUIBridge] cache adopt skipped: no cached instrument for symbol={symbol}",
+            )
+            return False
+
+        position_id_raw = str(payload.get("position_id") or "").strip()
+        position_id = (
+            PositionId(position_id_raw)
+            if position_id_raw
+            else PositionId(f"ADOPT-{instrument.id.value}-{direction.upper()}")
+        )
+        if self.cache.position(position_id) is not None:
+            return True
+
+        account_id: Optional[AccountId] = None
+        for acct in self.cache.accounts():
+            acc_venue = str(acct.id).split("-", 1)[0] if "-" in str(acct.id) else str(acct.id)
+            inst_venue = instrument.id.venue.value
+            if acc_venue == inst_venue:
+                account_id = acct.id
+                break
+        if account_id is None:
+            accts = self.cache.accounts()
+            if accts:
+                account_id = accts[0].id
+        if account_id is None:
+            self.log.warning("[NUIBridge] cache adopt skipped: no account registered in cache")
+            return False
+
+        nt_strategy_id: Optional[StrategyId] = None
+        cache_ids = list(self.cache.strategy_ids())
+        if cache_ids:
+            nt_strategy_id = cache_ids[0]
+        elif self._last_seen_nt_strategy_id is not None:
+            nt_strategy_id = self._last_seen_nt_strategy_id
+        else:
+            try:
+                with self._pg_conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT DISTINCT strategy_id
+                        FROM order_events
+                        WHERE trader_id = %s AND strategy_id LIKE %s
+                        ORDER BY strategy_id
+                        LIMIT 1
+                        """,
+                        (str(self.trader_id), "%-%"),
+                    )
+                    row = cur.fetchone()
+                    if row and row[0]:
+                        nt_strategy_id = StrategyId(row[0])
+            except Exception as exc:
+                self.log.warning(f"[NUIBridge] PG strategy_id lookup failed: {exc}")
+        if nt_strategy_id is None:
+            self.log.info(
+                "[NUIBridge] cache adopt deferred: no NT StrategyId in cache or order history yet",
+            )
+            return False
+
+        oms_type = OmsType.NETTING
+        try:
+            strat_obj = self.cache.strategy(nt_strategy_id)
+            resolved_oms = getattr(strat_obj, "oms_type", None) or getattr(strat_obj, "_oms_type", None)
+            if resolved_oms is not None:
+                oms_type = resolved_oms
+        except Exception:
+            pass
+
+        ts_now_ns = self.clock.timestamp_ns()
+        short_uid = UUID4().value.replace("-", "")[:8]
+        client_oid = ClientOrderId(
+            f"ADOPT-{short_uid}-{direction[:1].upper()}-{int(ts_now_ns) % 10**10}",
+        )
+        venue_oid = VenueOrderId(f"V-{short_uid}")
+        trade_oid = TradeId(f"T-ADOPT-{short_uid}")
+        order_side = OrderSide.BUY if direction == "long" else OrderSide.SELL
+
+        try:
+            fill_qty = Quantity(qty_val, instrument.size_precision)
+            fill_px = Price(entry_price_val, instrument.price_precision)
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] cache adopt qty/price build failed: {exc}")
+            return False
+
+        quote_currency = instrument.quote_currency
+        info = {"adopted_from_pg": True, "source": source}
+        if payload.get("command_id") is not None:
+            info["command_id"] = payload.get("command_id")
+        try:
+            fill = OrderFilled(
+                trader_id=self.trader_id,
+                strategy_id=nt_strategy_id,
+                instrument_id=instrument.id,
+                client_order_id=client_oid,
+                venue_order_id=venue_oid,
+                account_id=account_id,
+                trade_id=trade_oid,
+                position_id=position_id,
+                order_side=order_side,
+                order_type=OrderType.MARKET,
+                last_qty=fill_qty,
+                last_px=fill_px,
+                currency=quote_currency,
+                commission=Money(0, quote_currency),
+                liquidity_side=LiquiditySide.NO_LIQUIDITY_SIDE,
+                event_id=UUID4(),
+                ts_event=ts_now_ns,
+                ts_init=ts_now_ns,
+                reconciliation=True,
+                info=info,
+            )
+            position = Position(instrument=instrument, fill=fill)
+            self.cache.add_position(position, oms_type)
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] cache adopt failed: {exc}")
+            return False
+
+        try:
+            self.subscribe_mark_prices(instrument.id)
+        except Exception:
+            pass
+        self.log.info(
+            f"[NUIBridge] cache adopt inserted {instrument.id.value} side={direction} "
+            f"qty={qty_val} entry={entry_price_val} pos_id={position_id.value} source={source}",
+        )
+        return True
+
+    def _purge_nt_phantom_position(self, action: Any) -> bool:
+        """Remove an NT-only phantom position from cache without touching venue/PG."""
+        position_id_raw = str((action.nt_state or {}).get("position_id") or "").strip()
+        if not position_id_raw:
+            self.log.warning(
+                f"[NUIBridge] cache purge skipped: missing position_id for {action.symbol}/{action.direction}",
+            )
+            return False
+        try:
+            self.cache.purge_position(PositionId(position_id_raw), purge_from_database=False)
+            self.log.info(f"[NUIBridge] purged NT-only phantom position {position_id_raw}")
+            return True
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] cache purge failed for {position_id_raw}: {exc}")
+            return False
+
+    def _heal_nt_cache_from_reconciliation(self, actions: list[Any]) -> dict[str, int]:
+        """Repair NT cache after reconciliation detects stale or phantom state."""
+        adopted = 0
+        purged = 0
+        failed = 0
+        for action in actions:
+            action_type = str(getattr(action, "action_type", "") or "")
+            if action_type == "CACHE_MISSING":
+                pg_state = getattr(action, "pg_state", {}) or {}
+                binance_state = getattr(action, "binance_state", {}) or {}
+                payload = {
+                    "symbol": action.symbol,
+                    "direction": action.direction,
+                    "qty": binance_state.get("quantity") or pg_state.get("qty"),
+                    "entry_price": (
+                        binance_state.get("entry_price")
+                        or pg_state.get("entry_price")
+                    ),
+                    "position_id": pg_state.get("nt_position_id"),
+                }
+                if self._adopt_reconciled_position(payload, source="reconciliation"):
+                    adopted += 1
+                else:
+                    failed += 1
+            elif action_type == "NT_ONLY_PHANTOM":
+                if self._purge_nt_phantom_position(action):
+                    purged += 1
+                else:
+                    failed += 1
+        return {
+            "cache_adopted": adopted,
+            "cache_purged": purged,
+            "cache_failed": failed,
+        }
 
     def _resolve_instrument_for_symbol(self, short_symbol: str):
         """Find the NT Instrument whose id matches a short symbol."""
@@ -3523,7 +3578,10 @@ class NUIBridgeActor(Actor):
         try:
             import psycopg2
         except ImportError:
-            self.log.warning(f"[NUIBridge] psycopg2 not available — PG disabled | error_code=PSYCOPG2_UNAVAILABLE component=NUIBridgeActor severity=WARNING")
+            self.log.warning(
+                "[NUIBridge] psycopg2 not available — PG disabled | "
+                "error_code=PSYCOPG2_UNAVAILABLE component=NUIBridgeActor severity=WARNING",
+            )
             return
 
         _read_dsn = _import_read_dsn()
@@ -3620,6 +3678,14 @@ class NUIBridgeActor(Actor):
         if not self._pg_available:
             return
         side_raw = str(getattr(event, "side", "")).lower()
+        instrument_id = str(getattr(event, "instrument_id", "") or "").upper()
+        is_spot = "-PERP" not in instrument_id
+        if is_spot and ("short" in side_raw or "sell" in side_raw):
+            self.log.warning(
+                f"[NUIBridge] ignoring spot SHORT PositionChanged for {instrument_id} "
+                f"position_id={getattr(event, 'position_id', '')}",
+            )
+            return
         if "short" in side_raw or "sell" in side_raw:
             direction = "short"
             side = "sell"

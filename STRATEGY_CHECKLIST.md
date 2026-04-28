@@ -24,6 +24,7 @@ Run through this before first live (or demo) deployment of a new strategy, and a
 - [ ] If the strategy mints structured ClientOrderIds (`{PREFIX}-{sym}-{seq}`), set `seq_recovery_enabled: true` in YAML so `_order_seq` is rehydrated from the NT cache on restart (G1 / K-07). Strategies using NT-auto CIDs leave it off.
 - [ ] `nt.capabilities` in YAML includes `external_order_claims` when the strategy needs per-strategy attribution on venue-reconciled positions.
 - [ ] Spot strategies that submit their own exits/reductions bind the managed NT `position_id` on those SELLs. Never special-case away `position_id` on spot while keeping it on futures; that creates phantom cache-side SHORTs which NT core can later flatten with `MARKET_EXIT`.
+- [ ] Shared reconciliation is enabled for live/demo strategies that depend on operator retry/reduce/exit. The bridge must be allowed to auto-adopt `CACHE_MISSING` managed futures positions and purge `NT_ONLY_PHANTOM` cache positions; do not replace this with strategy-local cache patching.
 
 ## Restart semantics
 

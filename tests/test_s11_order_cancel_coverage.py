@@ -159,6 +159,32 @@ def _s11_strategy(module, *, cache=None) -> SimpleNamespace:
     strategy._instrument_ids = {}
     strategy.cache = cache or _FakeCache()
     strategy._redis_pub = SimpleNamespace(publish=lambda *a, **kw: None)
+    strategy.clear_pending_order = lambda coid: None
+    strategy.pop_pending_entry_context = lambda coid: None
+    strategy.pop_pending_exit_context = lambda coid: None
+    strategy.register_pending_exit = lambda coid, sym: None
+    strategy._lookup_pg_open_qty = lambda sym: None
+    strategy._lookup_spot_free_qty = lambda sym: None
+    strategy._lookup_pg_position_id = lambda sym, trade_row_id=None: None
+
+    def _get_sym_position_and_metadata(sym: str):
+        pos = strategy._open_positions.get(sym)
+        iid = strategy._instrument_ids.get(sym)
+        if pos is None or iid is None:
+            return None, None
+        entry_price = float(getattr(pos, "entry_price", 0.0) or 0.0)
+        size_usdt = float(getattr(pos, "size_usdt", 0.0) or 0.0)
+        qty = (size_usdt / entry_price) if entry_price > 0.0 else 0.0
+        nt_pos = SimpleNamespace(
+            id=SimpleNamespace(value=f"{sym}USDT.BINANCE-S11-TEST-LONG"),
+            instrument_id=iid,
+            side="LONG",
+            avg_px_open=entry_price,
+            quantity=qty,
+        )
+        return nt_pos, None
+
+    strategy._get_sym_position_and_metadata = _get_sym_position_and_metadata
 
     cls = module.Newstrategy4dcaCTL_NTStrategy
     strategy._sym_from_instrument_id = lambda iid: cls._sym_from_instrument_id(strategy, iid)
@@ -259,7 +285,7 @@ def test_close_position_skipped_when_sell_already_open():
     strategy._peak_equity = 5000.0
     strategy.order_factory = _FakeOrderFactory("O-DUP-BLOCKED")
     submitted: list = []
-    strategy.submit_order = lambda order: submitted.append(order)
+    strategy.submit_order = lambda order, **kwargs: submitted.append((order, kwargs))
 
     module.Newstrategy4dcaCTL_NTStrategy._close_position(
         strategy, "BTC", 95.0, "retest_exit",
@@ -292,14 +318,15 @@ def test_close_position_proceeds_when_no_sell_open():
     strategy._peak_equity = 5000.0
     strategy.order_factory = _FakeOrderFactory("O-FIRST-EXIT")
     submitted: list = []
-    strategy.submit_order = lambda order: submitted.append(order)
+    strategy.submit_order = lambda order, **kwargs: submitted.append((order, kwargs))
 
     module.Newstrategy4dcaCTL_NTStrategy._close_position(
         strategy, "ETH", 2950.0, "profit_taker",
     )
 
     assert len(submitted) == 1
-    assert submitted[0].side == OrderSide.SELL
+    assert submitted[0][0].side == OrderSide.SELL
+    assert "position_id" in submitted[0][1]
     assert "O-FIRST-EXIT" in strategy._pending_exits
 
 
@@ -325,13 +352,14 @@ def test_close_position_gate_ignores_non_sell_orders_on_instrument():
     strategy._peak_equity = 5000.0
     strategy.order_factory = _FakeOrderFactory("O-EXIT-OK")
     submitted: list = []
-    strategy.submit_order = lambda order: submitted.append(order)
+    strategy.submit_order = lambda order, **kwargs: submitted.append((order, kwargs))
 
     module.Newstrategy4dcaCTL_NTStrategy._close_position(
         strategy, "BTC", 95.0, "exit_while_entry_open",
     )
 
     assert len(submitted) == 1
+    assert "position_id" in submitted[0][1]
 
 
 # ── 6. source-level invariants ───────────────────────────────────────────────

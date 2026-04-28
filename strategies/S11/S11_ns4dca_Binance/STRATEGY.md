@@ -110,6 +110,15 @@ nui:
   version: "1.0.0"
 ```
 
+### Spot ownership note
+
+All managed spot exits in S11 must preserve the same NT `PositionId`
+that was recorded in PG `live_trades.nt_position_id`. This applies to
+operator reductions, operator force-exits, and the strategy's own exit
+logic. Submitting a spot SELL without that `position_id` can reduce the
+Binance balance correctly but still create a phantom SHORT in NT cache,
+which the core `MARKET_EXIT_CHECK` timer will later BUY back.
+
 ### Universe & Data
 
 - **Universe source**: `core/config.py UNIVERSE` list (~152 pairs)

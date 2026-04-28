@@ -23,6 +23,7 @@ Run through this before first live (or demo) deployment of a new strategy, and a
   Backstopped by `tests/test_no_legacy_log_trade_open.py` (greps every active strategy module) and `tests/test_shared_trade_logging.py` (locks the wrapper contract). `PgDualWriter.log_trade_open()` raises `ValueError` on None/≤0 since 2026-04-16.
 - [ ] If the strategy mints structured ClientOrderIds (`{PREFIX}-{sym}-{seq}`), set `seq_recovery_enabled: true` in YAML so `_order_seq` is rehydrated from the NT cache on restart (G1 / K-07). Strategies using NT-auto CIDs leave it off.
 - [ ] `nt.capabilities` in YAML includes `external_order_claims` when the strategy needs per-strategy attribution on venue-reconciled positions.
+- [ ] Spot strategies that submit their own exits/reductions bind the managed NT `position_id` on those SELLs. Never special-case away `position_id` on spot while keeping it on futures; that creates phantom cache-side SHORTs which NT core can later flatten with `MARKET_EXIT`.
 
 ## Restart semantics
 

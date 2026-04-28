@@ -92,7 +92,7 @@ from nautilus_trader.model.events import (
     OrderFilled,
     OrderRejected,
 )
-from nautilus_trader.model.identifiers import InstrumentId
+from nautilus_trader.model.identifiers import InstrumentId, PositionId
 from nautilus_trader.model.objects import Price
 from nautilus_trader.trading.strategy import Strategy
 
@@ -1046,6 +1046,17 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
                     nt_pos = self.cache.position(PositionId(str(position_id_hint)))
                 except Exception:
                     nt_pos = None
+            managed_position_id = ""
+            if nt_pos is not None:
+                managed_position_id = (
+                    getattr(getattr(nt_pos, "id", None), "value", None)
+                    or str(getattr(nt_pos, "id", "") or "")
+                )
+                managed_position_id = str(managed_position_id).strip()
+            if not managed_position_id and position_id_hint:
+                managed_position_id = str(position_id_hint).strip()
+            if not managed_position_id:
+                managed_position_id = str(self._lookup_pg_position_id(sym) or "").strip()
             iid = self._instrument_ids.get(sym)
             if iid is None:
                 return False
@@ -1073,7 +1084,7 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
                 )
                 nt_qty = abs(nt_qty)
             else:
-                if not allow_unmanaged:
+                if not managed_position_id and not allow_unmanaged:
                     log.warning(
                         f"[EXIT] {sym} skipped reason={reason} — "
                         "unmanaged close requires allow_unmanaged=true",
@@ -1193,25 +1204,17 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
             coid = order.client_order_id.value
             self._pending_exits[coid] = sym  # backward compat
             self.register_pending_exit(coid, sym)
-            pid_value = ""
-            if nt_pos is not None:
-                pid_value = (
-                    getattr(getattr(nt_pos, "id", None), "value", None)
-                    or str(getattr(nt_pos, "id", "") or "")
-                )
-                pid_value = str(pid_value).strip()
-            if not pid_value and position_id_hint:
-                pid_value = str(position_id_hint).strip()
-            bind_position_id = bool(pid_value) and not is_spot_instrument
+            bind_position_id = bool(managed_position_id)
             if bind_position_id:
-                self.submit_order(order, position_id=PositionId(pid_value))
+                self.submit_order(order, position_id=PositionId(managed_position_id))
             else:
                 self.submit_order(order)
             if nt_pos is None:
                 log.info(
                     f"[EXIT] {sym} @ ~{price:.6g} reason={reason} "
                     f"(order submitted side={str(exit_side).split('.')[-1]}, "
-                    f"unmanaged fallback qty={qty_value:.8f})"
+                    f"{'managed PG fallback' if bind_position_id else 'unmanaged fallback'} "
+                    f"qty={qty_value:.8f} bind_pid={'yes' if bind_position_id else 'no'})"
                 )
             else:
                 log.info(

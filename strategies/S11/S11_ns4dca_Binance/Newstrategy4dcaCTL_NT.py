@@ -1918,7 +1918,7 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
         if self._cfg.dry_run or self._pg is None or not self._pg.connected:
             return
         rows: list[tuple[str, str, str, float, float, float | None]] = []
-        updates: list[tuple[str, float, float, float, str, str]] = []
+        updates: list[tuple[str, float, float, str, str]] = []
         try:
             for pos in self.cache.positions_open(strategy_id=self.id):
                 pid = str(getattr(pos, "id", "") or "")
@@ -1944,7 +1944,7 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
                         upnl_val = None
                 rows.append((pid, sym, direction, entry_price, qty, upnl_val))
                 if mark_px is not None and np.isfinite(mark_px) and mark_px > 0.0 and upnl_val is not None:
-                    updates.append((pid, mark_px, upnl_val, qty, sym, direction))
+                    updates.append((pid, mark_px, upnl_val, sym, direction))
         except Exception:
             return
 

@@ -146,6 +146,15 @@ def _resolve_mode_str(dry_run: bool, demo: bool, testnet: bool) -> str:
     )
 
 
+def _nt_core_build_mode() -> str:
+    raw = str(os.environ.get("NTV3_NT_CORE_BUILD_MODE", "vendor") or "vendor").strip().lower()
+    return raw or "vendor"
+
+
+def _trusted_nt_core_build_available() -> bool:
+    return _nt_core_build_mode() in {"local", "release-wheel"}
+
+
 def _is_public_metadata_key(key: str) -> bool:
     lowered = key.lower()
     return not any(token in lowered for token in _SECRET_METADATA_TOKENS)
@@ -327,8 +336,21 @@ def build_exec_engine_config_values(
         return None
 
     contract = build_nt_platform_contract(cfg, dry_run=dry_run, demo=demo, testnet=testnet)
-    values = {"reconciliation": True}
+    trusted_core_build = _trusted_nt_core_build_available()
+    values = {"reconciliation": trusted_core_build}
     values.update(contract["exec_engine"])
+
+    if not trusted_core_build:
+        if values.get("reconciliation", True):
+            log.warning(
+                "[runner] NTV3_NT_CORE_BUILD_MODE=%s -> disabling execution reconciliation. "
+                "Only local/release-wheel NT builds are supported for managed reduce/reconciliation.",
+                _nt_core_build_mode(),
+            )
+        values["reconciliation"] = False
+        values.pop("position_check_interval_secs", None)
+        values.pop("reconciliation_lookback_mins", None)
+        return values
 
     # RR-W0-003: Default reconciliation intervals for non-dry-run mode.
     # NT defaults are None (no interval checks). Without these, orphan
@@ -576,10 +598,15 @@ def build_nui_runtime_metadata(
     metadata["strategy_path"] = cfg.get("strategy_path", "")
     metadata["config_path"] = cfg.get("config_path", "")
     metadata["runtime_mode"] = _resolve_mode_str(dry_run, demo, testnet)
+    metadata["nt_core_build_mode"] = _nt_core_build_mode()
     metadata["config_source"] = "deployment_yaml"
     metadata["oms_type"] = nt_contract["oms_type"]
     metadata["nt_capabilities"] = list(nt_contract["capabilities"])
-    metadata["exec_reconciliation"] = nt_contract["exec_engine"].get("reconciliation", True)
+    metadata["exec_reconciliation"] = (
+        _trusted_nt_core_build_available()
+        and nt_contract["exec_engine"].get("reconciliation", True)
+    )
+    metadata["operator_reduce_enabled"] = _trusted_nt_core_build_available()
     metadata["risk_bypass"] = nt_contract["risk_engine"].get("bypass", False)
     if "open_check_interval_secs" in nt_contract["exec_engine"]:
         metadata["exec_open_check_interval_secs"] = nt_contract["exec_engine"]["open_check_interval_secs"]
@@ -983,7 +1010,6 @@ def build_trading_node(
         ImportableStrategyConfig,
         ImportableActorConfig,
         LoggingConfig,
-        LiveDataEngineConfig,
         LiveExecEngineConfig,
         LiveRiskEngineConfig,
     )
@@ -1274,8 +1300,8 @@ def _pg_table_exists(conn, table_name: str) -> bool:
         return cur.fetchone()[0] is not None
 
 
-def _pg_max_ts(conn, query: str, params: tuple) -> "datetime | None":
-    from datetime import datetime, timezone  # noqa: PLC0415
+def _pg_max_ts(conn, query: str, params: tuple) -> Any:
+    from datetime import timezone  # noqa: PLC0415
 
     with conn.cursor() as cur:
         cur.execute(query, params)

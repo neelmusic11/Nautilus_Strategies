@@ -2708,6 +2708,15 @@ class NUIBridgeActor(Actor):
                 logical, direction, payload = _pos_key(pos)
                 if not logical:
                     continue
+                # WS-2 Stage 3 (2026-05-01 fix): NT Cache contains one Position
+                # per non-zero spot asset balance, including stablecoin cash
+                # (USDC, USDT, USDTUSD, etc.). The Stage 3a guard at
+                # `_capture_native_position_report` only filters the bridge's
+                # local `_native_position_reports` dict — NT Cache populates
+                # independently. Filter again here so stablecoins never
+                # become live_trades rows. See _STABLECOIN_LOGICAL_SYMBOLS.
+                if logical.upper() in _STABLECOIN_LOGICAL_SYMBOLS:
+                    continue
                 cache_index[(logical, direction)] = payload
             except Exception as exc:
                 self.log.warning(f"[NUIBridge] cache position key build failed: {exc}")

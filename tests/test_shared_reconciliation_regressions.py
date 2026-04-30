@@ -1227,6 +1227,72 @@ def test_project_cache_to_pg_closes_pg_row_when_cache_says_flat():
     assert 100 in (params or ()), f"close UPDATE should target id=100: {params}"
 
 
+def test_project_cache_to_pg_drops_stablecoin_cache_positions():
+    """REGRESSION (2026-05-01 prod): NT-core's Cache contains a Position for
+    every non-zero spot asset balance, including USDC/USDT/USDTUSD. The
+    Stage 3a guard at `_capture_native_position_report` only filters the
+    bridge's local `_native_position_reports` dict, NOT NT Cache. So
+    `_project_cache_to_pg` must independently filter stablecoin
+    `logical_symbol` values to prevent USDC=5000 / USDTUSD=3338 from being
+    inserted into live_trades."""
+    bridge = _load_bridge()
+    aave_pos = SimpleNamespace(
+        id="AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        instrument_id=SimpleNamespace(
+            value="AAVEUSDT.BINANCE",
+            symbol=SimpleNamespace(value="AAVEUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("2.956"),
+        avg_px_open=Decimal("93.4"),
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-000",
+    )
+    usdc_pos = SimpleNamespace(
+        id="USDCUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        instrument_id=SimpleNamespace(
+            value="USDCUSDT.BINANCE",
+            symbol=SimpleNamespace(value="USDCUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("5000"),
+        avg_px_open=Decimal("1.0"),
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-000",
+    )
+    usdtusd_pos = SimpleNamespace(
+        id="USDTUSD.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        instrument_id=SimpleNamespace(
+            value="USDTUSD.BINANCE",
+            symbol=SimpleNamespace(value="USDTUSD"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("3338"),
+        avg_px_open=Decimal("1.0"),
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-000",
+    )
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[aave_pos, usdc_pos, usdtusd_pos],
+        pg_open_rows=[],
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    inserts = [c for c in cursor.calls if "insert into live_trades" in c[0].lower()]
+    inserted_symbols = []
+    for sql, params in inserts:
+        # Symbol is the 2nd parameter in the INSERT
+        if params and len(params) >= 2:
+            inserted_symbols.append(str(params[1]).upper())
+
+    assert "AAVE" in inserted_symbols, f"AAVE must be projected: {inserted_symbols}"
+    assert "USDC" not in inserted_symbols, (
+        f"USDC stablecoin must NOT be projected from cache: {inserted_symbols}"
+    )
+    assert "USDTUSD" not in inserted_symbols, (
+        f"USDTUSD stablecoin must NOT be projected from cache: {inserted_symbols}"
+    )
+
+
 def test_project_cache_to_pg_idempotent_when_cache_pg_agree():
     """Cache and PG agree on one open AAVE position with matching qty/entry.
     Bridge must NOT issue any INSERT or status-change UPDATE."""

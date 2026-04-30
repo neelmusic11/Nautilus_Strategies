@@ -970,3 +970,464 @@ def test_bridge_runtime_allows_reconciliation_for_release_wheel(monkeypatch):
     )
 
     assert bridge.NUIBridgeActor._reconciliation_runtime_enabled(stub) is True
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# WS-2 Stage 3a — Stablecoin guard
+#
+# The Binance spot adapter emits one PositionStatusReport per non-zero asset
+# balance. Stablecoins (USDC/USDT/etc.) are quote-currency cash, NOT positions.
+# They must never enter `_native_position_reports` — that's where the original
+# 2026-04-30 bug seeded fake live_trades rows for USDC=5000 and USDTUSD=3338.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _stablecoin_guard_stub(bridge, row_dict):
+    """Build a stub for _capture_native_position_report that records what
+    ends up in `_native_position_reports`."""
+    captured = {}
+    captured_ts = []
+    stub = SimpleNamespace(
+        _native_position_reports=captured,
+        _native_position_reports_ts_ns=0,
+        _position_status_report_to_row=lambda r: row_dict,
+        clock=SimpleNamespace(timestamp_ns=lambda: 12345),
+    )
+    return stub, captured
+
+
+def test_capture_native_position_report_drops_USDC_stablecoin():
+    bridge = _load_bridge()
+    stub, captured = _stablecoin_guard_stub(
+        bridge,
+        {
+            "instrument_id": "USDCUSDT.BINANCE",
+            "logical_symbol": "USDC",
+            "venue_symbol": "USDCUSDT",
+            "quantity": "5000",
+            "direction": "long",
+            "entry_price": "0",
+            "account_type": "spot",
+        },
+    )
+
+    bridge.NUIBridgeActor._capture_native_position_report(stub, SimpleNamespace())
+
+    assert captured == {}, "USDC stablecoin balance must not be captured as a position"
+
+
+def test_capture_native_position_report_drops_USDT_stablecoin():
+    bridge = _load_bridge()
+    stub, captured = _stablecoin_guard_stub(
+        bridge,
+        {
+            "instrument_id": "USDTUSDC.BINANCE",
+            "logical_symbol": "USDT",
+            "venue_symbol": "USDTUSDC",
+            "quantity": "1000",
+            "direction": "long",
+            "entry_price": "0",
+            "account_type": "spot",
+        },
+    )
+
+    bridge.NUIBridgeActor._capture_native_position_report(stub, SimpleNamespace())
+
+    assert captured == {}, "USDT stablecoin balance must not be captured as a position"
+
+
+def test_capture_native_position_report_drops_USDTUSD_artificial_pair():
+    bridge = _load_bridge()
+    stub, captured = _stablecoin_guard_stub(
+        bridge,
+        {
+            "instrument_id": "USDTUSD.BINANCE",
+            "logical_symbol": "USDTUSD",
+            "venue_symbol": "USDTUSD",
+            "quantity": "3338.003505",
+            "direction": "long",
+            "entry_price": "0",
+            "account_type": "spot",
+        },
+    )
+
+    bridge.NUIBridgeActor._capture_native_position_report(stub, SimpleNamespace())
+
+    assert captured == {}, "USDTUSD artificial pair must not be captured as a position"
+
+
+def test_capture_native_position_report_keeps_normal_asset():
+    """Sanity: non-stablecoin assets must still be captured. AAVE has a real
+    position lifecycle and must reach `_native_position_reports`."""
+    bridge = _load_bridge()
+    stub, captured = _stablecoin_guard_stub(
+        bridge,
+        {
+            "instrument_id": "AAVEUSDT.BINANCE",
+            "logical_symbol": "AAVE",
+            "venue_symbol": "AAVEUSDT",
+            "quantity": "2.956",
+            "direction": "long",
+            "entry_price": "93.4",
+            "account_type": "spot",
+        },
+    )
+
+    bridge.NUIBridgeActor._capture_native_position_report(stub, SimpleNamespace())
+
+    assert "AAVEUSDT.BINANCE" in captured, "AAVE must be captured as a real position"
+    assert captured["AAVEUSDT.BINANCE"]["logical_symbol"] == "AAVE"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# WS-2 Stage 3b — Cache→PG projection
+#
+# NT Cache is the single source of truth for strategy-side state. The bridge's
+# only job is to mirror Cache state into PG live_trades as a write-through
+# projection. Critically: the projection must NEVER re-adopt positions based
+# on "recent_reconciled_closures" hints — that's the 2026-04-30 re-latch bug
+# where ZRO cycled adopt → close → re-adopt 7 times.
+#
+# The new `_project_cache_to_pg` method:
+#   1. INSERT for each cache.positions_open(self.id) not in PG-open
+#   2. UPDATE qty for each cache position with drift vs PG row
+#   3. CLOSE each PG-open row not in cache (cache is the truth)
+#   4. NEVER consult `_fetch_recent_reconciled_closures` or any hint source
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class _ProjectionCursor:
+    """Records every execute() call. INSERT marks rowcount=1, UPDATE rowcount=1
+    so the bridge sees both as taking effect."""
+    def __init__(self, fetch_pg_open=()):
+        self.calls = []
+        self.rowcount = 0
+        self._fetch_pg_open = list(fetch_pg_open)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def execute(self, sql, params=None):
+        self.calls.append((sql.strip(), params))
+        sql_l = sql.lower()
+        if "insert into live_trades" in sql_l:
+            self.rowcount = 1
+        elif "update live_trades" in sql_l:
+            self.rowcount = 1
+        else:
+            self.rowcount = 0
+
+    def fetchall(self):
+        rows = self._fetch_pg_open
+        self._fetch_pg_open = []
+        return rows
+
+
+def _make_projection_stub(bridge, cache_positions, pg_open_rows):
+    """Stub a NUIBridgeActor for `_project_cache_to_pg`-style tests.
+
+    `cache_positions`: list of SimpleNamespace simulating NT Position objects.
+    `pg_open_rows`: list of dicts simulating live_trades open rows.
+    """
+    cursor = _ProjectionCursor(fetch_pg_open=[])
+    stub = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=SimpleNamespace(cursor=lambda: cursor),
+        _reconnect_pg=lambda: None,
+        cache=SimpleNamespace(
+            positions_open=lambda strategy_id=None: list(cache_positions),
+        ),
+        _strategy_id="ns4dca_ctl_binance_nt",
+        _last_seen_nt_strategy_id="Newstrategy4dcaCTL_NTStrategy-000",
+        _fetch_pg_open_trades=lambda strategy_id: list(pg_open_rows),
+        config=SimpleNamespace(account_type="spot"),
+        clock=SimpleNamespace(timestamp_ns=lambda: 1234567890),
+        log=SimpleNamespace(
+            info=lambda *args, **kwargs: None,
+            warning=lambda *args, **kwargs: None,
+            exception=lambda *args, **kwargs: None,
+        ),
+    )
+    return stub, cursor
+
+
+def test_project_cache_to_pg_inserts_when_cache_has_position_pg_empty():
+    """Cache has 1 open position; PG has zero open rows for that strategy.
+    Result: 1 INSERT into live_trades."""
+    bridge = _load_bridge()
+    aave = SimpleNamespace(
+        id="AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        instrument_id=SimpleNamespace(
+            value="AAVEUSDT.BINANCE",
+            symbol=SimpleNamespace(value="AAVEUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("2.956"),
+        avg_px_open=Decimal("93.4"),
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-000",
+    )
+    stub, cursor = _make_projection_stub(bridge, [aave], pg_open_rows=[])
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    inserts = [c for c in cursor.calls if "insert into live_trades" in c[0].lower()]
+    assert len(inserts) == 1, f"expected 1 INSERT, got {len(inserts)}: {cursor.calls}"
+    sql, params = inserts[0]
+    assert "AAVE" in repr(params), f"INSERT params should contain symbol AAVE: {params}"
+
+
+def test_project_cache_to_pg_does_not_re_insert_when_cache_flat_pg_closed():
+    """Regression for 2026-04-30 re-latch bug: cache says flat (empty), and PG
+    has a `reconciled_closed` row from a prior cycle. Bridge must NOT re-INSERT
+    a new open row — even if a 'recent_reconciled_closures' hint exists."""
+    bridge = _load_bridge()
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[],   # cache says strategy is flat for everything
+        pg_open_rows=[],      # PG also has nothing open (the closed row is in PG, not in this fetch)
+    )
+    # Even if the bug had a hint to re-adopt, the new method has no hint gate.
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    inserts = [c for c in cursor.calls if "insert into live_trades" in c[0].lower()]
+    assert inserts == [], f"must not re-INSERT when cache is flat: {cursor.calls}"
+
+
+def test_project_cache_to_pg_closes_pg_row_when_cache_says_flat():
+    """PG has 1 open row; cache says strategy is flat. Bridge must UPDATE
+    status='closed' on the PG row (cache is the truth)."""
+    bridge = _load_bridge()
+    pg_aave = {
+        "id": 100,
+        "strategy_id": "ns4dca_ctl_binance_nt",
+        "symbol": "AAVE",
+        "pos_dir": 1,
+        "qty": "2.956",
+        "entry_price": "93.4",
+        "status": "open",
+        "nt_position_id": "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+    }
+    stub, cursor = _make_projection_stub(bridge, [], [pg_aave])
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    closes = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower() and "status" in c[0].lower()
+    ]
+    assert len(closes) >= 1, (
+        f"expected at least one UPDATE status=closed, got {cursor.calls}"
+    )
+    # First close should reference the orphan PG row id 100
+    sql, params = closes[0]
+    assert 100 in (params or ()), f"close UPDATE should target id=100: {params}"
+
+
+def test_project_cache_to_pg_idempotent_when_cache_pg_agree():
+    """Cache and PG agree on one open AAVE position with matching qty/entry.
+    Bridge must NOT issue any INSERT or status-change UPDATE."""
+    bridge = _load_bridge()
+    aave_pos = SimpleNamespace(
+        id="AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        instrument_id=SimpleNamespace(
+            value="AAVEUSDT.BINANCE",
+            symbol=SimpleNamespace(value="AAVEUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("2.956"),
+        avg_px_open=Decimal("93.4"),
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-000",
+    )
+    pg_aave = {
+        "id": 100,
+        "strategy_id": "ns4dca_ctl_binance_nt",
+        "symbol": "AAVE",
+        "pos_dir": 1,
+        "qty": "2.956",
+        "entry_price": "93.4",
+        "status": "open",
+        "nt_position_id": "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+    }
+    stub, cursor = _make_projection_stub(bridge, [aave_pos], [pg_aave])
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    inserts = [c for c in cursor.calls if "insert into live_trades" in c[0].lower()]
+    closes = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower()
+        and "status" in c[0].lower()
+        and "closed" in repr(c[1] or "").lower()
+    ]
+    assert inserts == [], f"idempotent: must not INSERT when in sync: {inserts}"
+    assert closes == [], f"idempotent: must not close when in sync: {closes}"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# WS-2 Stage 3d — Bridge startup sweep
+#
+# Bridge.on_start() must run a one-shot Cache→PG projection (Stage 3b) AT
+# STARTUP so a container restart with positions in NT cache but not yet in
+# PG aligns immediately, without waiting for the 60s reconciliation timer.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_bridge_startup_sweep_calls_project_cache_to_pg():
+    """The new helper `_run_startup_cache_projection` must be the single
+    on_start sweep for cache→PG alignment. It calls `_project_cache_to_pg`
+    when PG is available; it must NOT call the old hint-gated
+    `_project_recovered_managed_positions_to_pg` (deprecated)."""
+    bridge = _load_bridge()
+    calls = []
+    stub = SimpleNamespace(
+        _pg_available=True,
+        _project_cache_to_pg=lambda: calls.append("project_cache_to_pg") or {"inserted": 0, "qty_synced": 0, "closed": 0},
+        _project_recovered_managed_positions_to_pg=lambda: calls.append("DEPRECATED_should_not_run"),
+        log=SimpleNamespace(
+            info=lambda *args, **kwargs: None,
+            warning=lambda *args, **kwargs: None,
+        ),
+    )
+
+    bridge.NUIBridgeActor._run_startup_cache_projection(stub)
+
+    assert calls == ["project_cache_to_pg"], (
+        f"startup must call project_cache_to_pg exactly once and never the "
+        f"deprecated hint-gated path: {calls}"
+    )
+
+
+def test_bridge_startup_sweep_skips_when_pg_unavailable():
+    """If PG isn't connected at startup, the sweep is a safe no-op."""
+    bridge = _load_bridge()
+    calls = []
+    stub = SimpleNamespace(
+        _pg_available=False,
+        _project_cache_to_pg=lambda: calls.append("project") or {},
+        log=SimpleNamespace(
+            info=lambda *args, **kwargs: None,
+            warning=lambda *args, **kwargs: None,
+        ),
+    )
+
+    bridge.NUIBridgeActor._run_startup_cache_projection(stub)
+
+    assert calls == [], f"must not project when PG unavailable: {calls}"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# WS-2 Stage 3e — Timer reconciliation cycle calls Cache→PG projection
+#
+# The 60s reconciliation timer must call `_project_cache_to_pg` instead of the
+# old OR-chain `reconcile()` + `_apply_reconciliation_actions` path. The
+# OR-chain is gone; with it goes:
+#   • the freshness gate (`_native_snapshot_is_fresh` check) — Cache is always
+#     fresh from NT-core's perspective, no need to gate
+#   • `_fetch_recent_reconciled_closures` (RE-LATCH SOURCE)
+#   • `managed_symbols` / `managed_keys` / `managed_hints` plumbing
+#   • `_should_defer_empty_native_snapshot`
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _timer_cycle_stub(bridge):
+    """Build a stub for testing the new `_run_reconciliation_cycle` body."""
+    calls = []
+    notifies = []
+    stub = SimpleNamespace(
+        _recon_running=False,
+        _reconciliation_runtime_enabled=lambda: True,
+        _pg_available=True,
+        _request_native_execution_reconciliation=lambda *, force, reason: (
+            calls.append(("request_native_recon", reason)) or True
+        ),
+        _snapshot_native_venue_positions=lambda: (
+            calls.append(("snapshot_venue",)) or [{"logical_symbol": "AAVE"}]
+        ),
+        _publish_venue_positions_snapshot=lambda v: calls.append(("publish_snapshot", bool(v))),
+        _project_cache_to_pg=lambda: (
+            calls.append(("project_cache_to_pg",))
+            or {"inserted": 0, "qty_synced": 0, "closed": 0}
+        ),
+        # DEPRECATED methods that the new cycle MUST NOT call:
+        _native_snapshot_is_fresh=lambda v: calls.append(("DEPRECATED_freshness_gate",)) or True,
+        _apply_reconciliation_actions=lambda *a, **kw: calls.append(("DEPRECATED_apply_actions",)) or {},
+        _fetch_recent_reconciled_closures=lambda sid: calls.append(("DEPRECATED_recent_closures",)) or {},
+        _heal_nt_cache_from_reconciliation=lambda actions: calls.append(("DEPRECATED_heal_cache",)) or {},
+        _should_defer_empty_native_snapshot=lambda *a, **kw: calls.append(("DEPRECATED_defer_empty",)) or False,
+        _strategy_id="ns4dca_ctl_binance_nt",
+        _native_recon_waiting=False,
+        _recon_initial_done=False,
+        _pg_notify=lambda topic, payload: notifies.append((topic, payload)),
+        log=SimpleNamespace(
+            info=lambda *args, **kwargs: None,
+            warning=lambda *args, **kwargs: None,
+            exception=lambda *args, **kwargs: None,
+        ),
+    )
+    return stub, calls, notifies
+
+
+def test_timer_cycle_calls_project_cache_to_pg_not_or_chain():
+    """The reconciliation timer MUST call `_project_cache_to_pg` and MUST NOT
+    invoke any of the deprecated OR-chain methods (apply_actions, recent_
+    closures, heal_cache, defer_empty)."""
+    bridge = _load_bridge()
+    stub, calls, notifies = _timer_cycle_stub(bridge)
+
+    bridge.NUIBridgeActor._run_reconciliation_cycle(stub)
+
+    method_names = [c[0] for c in calls]
+    assert "project_cache_to_pg" in method_names, (
+        f"timer must call _project_cache_to_pg: got {method_names}"
+    )
+    deprecated = [n for n in method_names if n.startswith("DEPRECATED_")]
+    assert deprecated == [], (
+        f"timer must not call any deprecated OR-chain methods, got: {deprecated}"
+    )
+
+
+def test_timer_cycle_triggers_native_recon_and_publishes_snapshot():
+    """The timer must still trigger NT-native ExecutionEngine reconciliation
+    (so NT's own Cache↔venue logic runs) AND publish a venue snapshot to PG
+    NOTIFY for the UI feed. Both are NT-core-friendly side effects that don't
+    duplicate OR-chain logic."""
+    bridge = _load_bridge()
+    stub, calls, notifies = _timer_cycle_stub(bridge)
+
+    bridge.NUIBridgeActor._run_reconciliation_cycle(stub)
+
+    method_names = [c[0] for c in calls]
+    assert "request_native_recon" in method_names, "must trigger NT recon"
+    assert "publish_snapshot" in method_names, "must publish venue snapshot for UI"
+
+
+def test_timer_cycle_releases_running_flag_on_failure():
+    """If `_project_cache_to_pg` raises, the cycle must still release the
+    `_recon_running` flag so subsequent timer ticks aren't blocked."""
+    bridge = _load_bridge()
+    stub, calls, notifies = _timer_cycle_stub(bridge)
+    def boom():
+        raise RuntimeError("simulated PG outage")
+    stub._project_cache_to_pg = boom
+
+    bridge.NUIBridgeActor._run_reconciliation_cycle(stub)
+
+    assert stub._recon_running is False, "must release lock on failure"
+    failure_notifies = [n for n in notifies if n[1].get("status") == "failed"]
+    assert len(failure_notifies) >= 1, "must emit RECONCILIATION_STATUS failed"
+
+
+def test_timer_cycle_skips_when_already_running():
+    """Re-entrancy guard: if a cycle is already in flight, the timer is a
+    no-op."""
+    bridge = _load_bridge()
+    stub, calls, notifies = _timer_cycle_stub(bridge)
+    stub._recon_running = True
+
+    bridge.NUIBridgeActor._run_reconciliation_cycle(stub)
+
+    assert calls == [], f"must short-circuit when already running: {calls}"

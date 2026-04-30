@@ -27,7 +27,7 @@ import time
 import uuid
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from nautilus_trader.common.actor import Actor
 from nautilus_trader.common.config import ActorConfig
@@ -219,6 +219,17 @@ def _decimal_str(value: Any, default: str = "0") -> str:
         return default
 
 
+def _positive_decimal_str(*values: Any, default: str = "0") -> str:
+    for value in values:
+        try:
+            decimal_value = Decimal(str(value if value is not None else default))
+        except (InvalidOperation, ValueError):
+            continue
+        if decimal_value > 0:
+            return str(decimal_value)
+    return default
+
+
 # AL-P2-ARCH-002: ComponentState → display color/severity mapping
 _COMPONENT_STATE_SEVERITY: dict[str, str] = {
     "PRE_INITIALIZED": "grey",
@@ -393,6 +404,8 @@ class NUIBridgeConfig(ActorConfig, frozen=True):
     recon_replay_on_start: bool = True
     recon_native_snapshot_max_age_secs: int = 120
     recon_native_trigger_cooldown_ms: int = 3000
+    recon_empty_snapshot_confirmations: int = 2
+    recon_recent_reclaim_lookback_minutes: int = 1440
     enable_funding_subscriptions: bool = False
     enable_instrument_status_subscriptions: bool = False
     ws_reconnect_sustained_secs: int = 60
@@ -476,6 +489,7 @@ class NUIBridgeActor(Actor):
         self._native_position_reports: dict[str, dict[str, Any]] = {}
         self._native_position_reports_ts_ns: int = 0
         self._native_mass_status_ts_ns: int = 0
+        self._recon_empty_snapshot_count: int = 0
         self._component_states: dict[str, str] = {}
         self._ws_reconnect_started_ns: dict[str, int] = {}
         self._ws_reconnect_events_ns: dict[str, list[int]] = {}
@@ -726,6 +740,13 @@ class NUIBridgeActor(Actor):
         # AL-P3-ADPT-001: publish static adapter config once at startup
         if self._pg_available:
             self._publish_adapter_config()
+            if self._native_position_reports:
+                self._replay_cached_native_positions_to_pg()
+        if self._reconciliation_runtime_enabled() and not self._native_position_reports:
+            self._native_recon_waiting = self._request_native_execution_reconciliation(
+                force=True,
+                reason="startup-post-init",
+            )
 
         self.log.info(
             f"NUIBridgeActor started: strategy_id={self._strategy_id}, "
@@ -872,6 +893,14 @@ class NUIBridgeActor(Actor):
                     )
             except Exception as exc:
                 self.log.warning(f"[NUIBridge] PG fallback for seed subs failed: {exc}")
+
+        # Startup repair: when NT successfully recovers managed positions into
+        # cache via native reconciliation / external_order_claims, PG may still
+        # be missing the corresponding open rows. Project those recovered
+        # managed positions back into PG once per startup pass.
+        self._project_recovered_managed_positions_to_pg()
+        self._prune_unmanaged_external_pg_rows()
+        self._prune_unproven_managed_pg_rows()
 
         if seen_iids:
             self.log.info(
@@ -2026,6 +2055,106 @@ class NUIBridgeActor(Actor):
             self._reconnect_pg()
             return set()
 
+    def _fetch_recent_reconciled_closures(self, strategy_id: str) -> dict[tuple[str, str], dict[str, Any]]:
+        if not self._pg_available:
+            return {}
+        lookback = max(1, int(getattr(self.config, "recon_recent_reclaim_lookback_minutes", 1440) or 1440))
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT DISTINCT ON (symbol, COALESCE(pos_dir, 1))
+                           id, strategy_id, symbol, side, pos_dir, entry_price,
+                           qty, status, nt_position_id, recon_status, reason,
+                           recon_ts, exit_ts
+                    FROM live_trades
+                    WHERE strategy_id = %s
+                      AND status = 'reconciled_closed'
+                      AND recon_status = 'reconciled_closed'
+                      AND EXISTS (
+                        SELECT 1
+                        FROM live_trades AS proven
+                        WHERE proven.strategy_id = live_trades.strategy_id
+                          AND proven.symbol = live_trades.symbol
+                          AND COALESCE(proven.pos_dir, 1) = COALESCE(live_trades.pos_dir, 1)
+                          AND COALESCE(proven.nt_position_id, '') NOT LIKE '%%-EXTERNAL'
+                          AND (
+                            COALESCE(proven.reason, '') = 'fill'
+                            OR COALESCE(proven.entry_tag, '') <> ''
+                            OR COALESCE(proven.opening_order_id, '') <> ''
+                            OR COALESCE(proven.trade_id, '') <> ''
+                            OR COALESCE(proven.venue_order_id, '') <> ''
+                          )
+                      )
+                      AND COALESCE(exit_ts, recon_ts, created_ts)
+                          >= now() - make_interval(mins => %s)
+                    ORDER BY symbol, COALESCE(pos_dir, 1),
+                             COALESCE(exit_ts, recon_ts, created_ts) DESC, id DESC
+                    """,
+                    (strategy_id, lookback),
+                )
+                cols = [desc[0] for desc in cur.description]
+                out: dict[tuple[str, str], dict[str, Any]] = {}
+                for row in cur.fetchall():
+                    payload = dict(zip(cols, row))
+                    symbol = str(payload.get("symbol") or "").upper()
+                    direction = "long" if int(payload.get("pos_dir") or 1) >= 1 else "short"
+                    if symbol:
+                        out[(symbol, direction)] = payload
+                return out
+        except Exception as exc:
+            self.log.exception("[NUIBridge] fetch recent reconciled closures failed", exc)
+            self._reconnect_pg()
+            return {}
+
+    def _fetch_proven_managed_keys(self, strategy_id: str) -> set[tuple[str, str]]:
+        if not self._pg_available:
+            return set()
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT DISTINCT symbol, COALESCE(pos_dir, 1)
+                    FROM live_trades
+                    WHERE strategy_id = %s
+                      AND COALESCE(nt_position_id, '') NOT LIKE '%%-EXTERNAL'
+                      AND (
+                        COALESCE(reason, '') = 'fill'
+                        OR COALESCE(entry_tag, '') <> ''
+                        OR COALESCE(opening_order_id, '') <> ''
+                        OR COALESCE(trade_id, '') <> ''
+                        OR COALESCE(venue_order_id, '') <> ''
+                      )
+                    """,
+                    (strategy_id,),
+                )
+                out: set[tuple[str, str]] = set()
+                for symbol, pos_dir in cur.fetchall():
+                    if not symbol:
+                        continue
+                    out.add((str(symbol).upper(), "long" if int(pos_dir or 1) >= 1 else "short"))
+                return out
+        except Exception as exc:
+            self.log.exception("[NUIBridge] fetch proven managed keys failed", exc)
+            self._reconnect_pg()
+            return set()
+
+    def _should_defer_empty_native_snapshot(
+        self,
+        venue_positions: list[dict[str, Any]] | None,
+        pg_open_trades: list[dict[str, Any]],
+        nt_positions: list[dict[str, Any]],
+    ) -> bool:
+        if venue_positions:
+            self._recon_empty_snapshot_count = 0
+            return False
+        if not pg_open_trades and not nt_positions:
+            self._recon_empty_snapshot_count = 0
+            return False
+        self._recon_empty_snapshot_count += 1
+        needed = max(1, int(getattr(self.config, "recon_empty_snapshot_confirmations", 2) or 2))
+        return self._recon_empty_snapshot_count < needed
+
     def _trigger_reconciliation(self, reason: str) -> None:
         """Run reconciliation on demand with cooldown to avoid thrash."""
         now_ns = self.clock.timestamp_ns()
@@ -2105,14 +2234,40 @@ class NUIBridgeActor(Actor):
             self._publish_venue_positions_snapshot(binance_positions)
 
             self._prepare_reconciliation_open_rows(self._strategy_id)
+            self._prune_unproven_managed_pg_rows()
             pg_open_trades = self._fetch_pg_open_trades(self._strategy_id)
             other_strategy_symbols = self._fetch_other_strategy_symbols(self._strategy_id)
+            recent_reconciled_closures = self._fetch_recent_reconciled_closures(self._strategy_id)
             nt_positions = self._snapshot_nt_positions()
+            if self._should_defer_empty_native_snapshot(binance_positions, pg_open_trades, nt_positions):
+                self._pg_notify("RECONCILIATION_STATUS", {
+                    "strategy_id": self._strategy_id,
+                    "cycle_id": cycle_id,
+                    "status": "empty_snapshot_deferred",
+                    "resolved": False,
+                    "pending_pg_open": len(pg_open_trades),
+                    "pending_nt_open": len(nt_positions),
+                    "confirmations_seen": self._recon_empty_snapshot_count,
+                    "confirmations_required": max(
+                        1,
+                        int(getattr(self.config, "recon_empty_snapshot_confirmations", 2) or 2),
+                    ),
+                })
+                return
             managed_symbols = {
                 row.get("symbol", "") for row in pg_open_trades
             } | {
                 row.get("symbol", "") for row in nt_positions
+            } | {
+                row.get("symbol", "") for row in recent_reconciled_closures.values()
             }
+            managed_keys = {
+                (row.get("symbol", ""), "long" if int(row.get("pos_dir") or 1) >= 1 else "short")
+                for row in pg_open_trades
+            } | {
+                (row.get("symbol", ""), str(row.get("direction") or "long").lower())
+                for row in nt_positions
+            } | set(recent_reconciled_closures.keys())
             actions = reconcile(
                 binance_positions=binance_positions,
                 pg_open_trades=pg_open_trades,
@@ -2120,6 +2275,8 @@ class NUIBridgeActor(Actor):
                 other_strategy_symbols=other_strategy_symbols,
                 nt_positions=nt_positions,
                 managed_symbols=managed_symbols,
+                managed_keys=managed_keys,
+                managed_hints=recent_reconciled_closures,
                 expected_margin_modes=getattr(self.config, "futures_margin_types", None),
                 expected_leverages=getattr(self.config, "futures_leverages", None),
                 strategy_running=True,
@@ -2335,17 +2492,30 @@ class NUIBridgeActor(Actor):
         return candidates[0] if len(candidates) == 1 else None
 
     def _update_live_trade_from_position_report(self, report: PositionStatusReport) -> None:
+        row = self._position_status_report_to_row(report)
+        nt_position = self._resolve_nt_position_for_report(report)
+        nt_position_id = str(getattr(nt_position, "id", "") or "")
+        NUIBridgeActor._update_live_trade_from_native_row(
+            self,
+            row,
+            nt_position_id=nt_position_id,
+        )
+
+    def _update_live_trade_from_native_row(
+        self,
+        row: Mapping[str, Any],
+        *,
+        nt_position_id: str = "",
+    ) -> None:
         if not self._pg_available:
             return
 
-        row = self._position_status_report_to_row(report)
         direction = str(row["direction"])
         if direction == "flat":
             return
         pos_dir = -1 if direction == "short" else 1
         side = "sell" if pos_dir < 0 else "buy"
-        nt_position = self._resolve_nt_position_for_report(report)
-        nt_position_id = str(getattr(nt_position, "id", "") or "")
+        logical_symbol = str(row["logical_symbol"] or "").upper()
         params = {
             "qty": float(Decimal(str(row["quantity"]))),
             "entry_price": Decimal(str(row["entry_price"])),
@@ -2353,7 +2523,7 @@ class NUIBridgeActor(Actor):
             "side": side,
             "pos_dir": pos_dir,
             "strategy_id": self._strategy_id,
-            "symbol": row["logical_symbol"],
+            "symbol": logical_symbol,
         }
 
         try:
@@ -2363,7 +2533,9 @@ class NUIBridgeActor(Actor):
                         """
                         UPDATE live_trades
                         SET qty = %(qty)s,
+                            qty_num = %(qty)s,
                             entry_price = %(entry_price)s,
+                            entry_price_num = %(entry_price)s,
                             direction = %(direction)s,
                             side = %(side)s,
                             pos_dir = %(pos_dir)s,
@@ -2391,7 +2563,9 @@ class NUIBridgeActor(Actor):
                     )
                     UPDATE live_trades
                     SET qty = %(qty)s,
+                        qty_num = %(qty)s,
                         entry_price = %(entry_price)s,
+                        entry_price_num = %(entry_price)s,
                         direction = %(direction)s,
                         side = %(side)s,
                         pos_dir = %(pos_dir)s,
@@ -2401,8 +2575,233 @@ class NUIBridgeActor(Actor):
                     """,
                     params,
                 )
+                if cur.rowcount:
+                    return
+
+                hint_row = self._fetch_recent_reconciled_closures(self._strategy_id).get(
+                    (logical_symbol, direction),
+                    {},
+                )
+                if not hint_row:
+                    return
+
+                entry_price = params["entry_price"]
+                if entry_price <= 0:
+                    try:
+                        entry_price = Decimal(str(hint_row.get("entry_price") or "0"))
+                    except Exception:
+                        entry_price = Decimal("0")
+                reclaimed_nt_position_id = nt_position_id or str(hint_row.get("nt_position_id") or "")
+                recon_status = "reconciliation_inserted" if entry_price > 0 else "incomplete_basis"
+                cur.execute(
+                    """
+                    INSERT INTO live_trades
+                        (strategy_id, symbol, venue, side, pos_dir,
+                         entry_price, entry_price_num, qty, qty_num, status, recon_status, recon_ts,
+                         entry_ts, reason, nt_position_id, direction)
+                    SELECT %s, %s, 'BINANCE', %s, %s,
+                           %s, %s, %s, %s, 'open', %s, now(),
+                           now(), 'reconciliation_inserted', %s, %s
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM live_trades
+                        WHERE strategy_id = %s
+                          AND symbol = %s
+                          AND pos_dir = %s
+                          AND status = 'open'
+                    )
+                    """,
+                    (
+                        self._strategy_id,
+                        logical_symbol,
+                        side,
+                        pos_dir,
+                        entry_price,
+                        entry_price,
+                        params["qty"],
+                        params["qty"],
+                        recon_status,
+                        reclaimed_nt_position_id,
+                        direction,
+                        self._strategy_id,
+                        logical_symbol,
+                        pos_dir,
+                    ),
+                )
+                if cur.rowcount:
+                    self.log.info(
+                        f"[NUIBridge] reclaimed managed {logical_symbol} position from native report",
+                    )
         except Exception as exc:
             self.log.warning(f"[NUIBridge] native position report PG update failed: {exc}")
+            self._reconnect_pg()
+
+    def _replay_cached_native_positions_to_pg(self) -> None:
+        if not self._pg_available:
+            return
+        for row in list(self._native_position_reports.values()):
+            try:
+                NUIBridgeActor._update_live_trade_from_native_row(self, row)
+            except Exception as exc:
+                self.log.warning(f"[NUIBridge] cached native position replay failed: {exc}")
+
+    def _project_recovered_managed_positions_to_pg(self) -> None:
+        if not self._pg_available:
+            return
+
+        hint_rows = self._fetch_recent_reconciled_closures(self._strategy_id)
+        if not hint_rows:
+            return
+
+        normalizer = _import_normalize_symbol()
+
+        def _norm_symbol(value: Any) -> str:
+            raw = str(value or "").upper().strip()
+            if normalizer is not None:
+                try:
+                    raw = str(normalizer(raw) or raw).upper().strip()
+                except Exception:
+                    pass
+            if raw.endswith("USDT"):
+                raw = raw[:-4]
+            return raw
+
+        try:
+            positions = list(self.cache.positions_open())
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] cache positions_open() failed during PG recovery: {exc}")
+            return
+
+        recovered = 0
+        for pos in positions:
+            try:
+                iid = getattr(pos, "instrument_id", None)
+                iid_str = str(iid or "")
+                logical_symbol = _norm_symbol(
+                    getattr(getattr(iid, "symbol", None), "value", None) or getattr(iid, "symbol", None) or iid_str,
+                )
+                side_raw = str(getattr(pos, "side", "") or "").lower()
+                direction = "short" if "short" in side_raw or "sell" in side_raw else "long"
+                hint_row = hint_rows.get((logical_symbol, direction))
+                if not hint_row:
+                    continue
+
+                native_row = self._native_position_reports.get(iid_str)
+                if native_row is None:
+                    qty = abs(Decimal(str(getattr(pos, "quantity", "0") or "0")))
+                    entry_price = Decimal(str(getattr(pos, "avg_px_open", "0") or "0"))
+                    native_row = {
+                        "instrument_id": iid_str,
+                        "venue_symbol": str(getattr(iid, "symbol", "") or iid_str.split(".", 1)[0]),
+                        "logical_symbol": logical_symbol,
+                        "direction": direction,
+                        "position_side": side_raw,
+                        "quantity": str(qty),
+                        "signed_quantity": str(qty if direction == "long" else -qty),
+                        "entry_price": str(entry_price),
+                        "mark_price": None,
+                        "unrealized_pnl": None,
+                        "account_type": getattr(self.config, "account_type", "futures"),
+                        "ts_event_ns": self.clock.timestamp_ns(),
+                    }
+
+                before_count = recovered
+                NUIBridgeActor._update_live_trade_from_native_row(
+                    self,
+                    native_row,
+                    nt_position_id=str(getattr(pos, "id", "") or ""),
+                )
+                recovered = before_count + 1
+            except Exception as exc:
+                self.log.warning(f"[NUIBridge] recovered position PG projection failed: {exc}")
+
+        if recovered:
+            self.log.info(f"[NUIBridge] projected {recovered} recovered managed positions into PG")
+
+    def _prune_unmanaged_external_pg_rows(self) -> None:
+        if not self._pg_available:
+            return
+
+        hint_symbols = {symbol for (symbol, _direction) in self._fetch_recent_reconciled_closures(self._strategy_id)}
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, symbol
+                    FROM live_trades
+                    WHERE strategy_id = %s
+                      AND status = 'open'
+                      AND nt_position_id LIKE %s
+                    """,
+                    (self._strategy_id, "%-EXTERNAL"),
+                )
+                rows = cur.fetchall() or []
+                pruned = 0
+                for row_id, symbol in rows:
+                    if str(symbol or "").upper() in hint_symbols:
+                        continue
+                    cur.execute(
+                        """
+                        UPDATE live_trades
+                        SET status = 'reconciled_closed',
+                            recon_status = 'external_pruned',
+                            recon_ts = now(),
+                            exit_ts = COALESCE(exit_ts, now()),
+                            reason = COALESCE(reason, 'external_pruned')
+                        WHERE id = %s
+                          AND status = 'open'
+                        """,
+                        (row_id,),
+                    )
+                    pruned += cur.rowcount
+                if pruned:
+                    self.log.info(f"[NUIBridge] pruned {pruned} unmanaged external PG rows")
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] unmanaged external PG prune failed: {exc}")
+            self._reconnect_pg()
+
+    def _prune_unproven_managed_pg_rows(self) -> None:
+        if not self._pg_available:
+            return
+
+        proven_keys = self._fetch_proven_managed_keys(self._strategy_id)
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, symbol, COALESCE(pos_dir, 1), reason
+                    FROM live_trades
+                    WHERE strategy_id = %s
+                      AND status = 'open'
+                      AND COALESCE(nt_position_id, '') NOT LIKE %s
+                    """,
+                    (self._strategy_id, "%-EXTERNAL"),
+                )
+                rows = cur.fetchall() or []
+                pruned = 0
+                for row_id, symbol, pos_dir, reason in rows:
+                    key = (str(symbol or "").upper(), "long" if int(pos_dir or 1) >= 1 else "short")
+                    if key in proven_keys:
+                        continue
+                    if str(reason or "") != "reconciliation_inserted":
+                        continue
+                    cur.execute(
+                        """
+                        UPDATE live_trades
+                        SET status = 'reconciled_closed',
+                            recon_status = 'ownership_pruned',
+                            recon_ts = now(),
+                            exit_ts = COALESCE(exit_ts, now()),
+                            reason = 'ownership_pruned'
+                        WHERE id = %s
+                          AND status = 'open'
+                        """,
+                        (row_id,),
+                    )
+                    pruned += cur.rowcount
+                if pruned:
+                    self.log.info(f"[NUIBridge] pruned {pruned} unproven managed PG rows")
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] unproven managed PG prune failed: {exc}")
             self._reconnect_pg()
 
     def _on_execution_report(self, report) -> None:
@@ -2552,7 +2951,10 @@ class NUIBridgeActor(Actor):
                         alerts.append(action)
                     elif action.action_type == "MISSED_INSERTED":
                         qty = _decimal_str(action.binance_state.get("quantity"))
-                        entry_price = _decimal_str(action.binance_state.get("entry_price"))
+                        entry_price = _positive_decimal_str(
+                            action.binance_state.get("entry_price"),
+                            action.pg_state.get("entry_price"),
+                        )
                         try:
                             recon_status = (
                                 "incomplete_basis"
@@ -2567,10 +2969,10 @@ class NUIBridgeActor(Actor):
                             """
                             INSERT INTO live_trades
                                 (strategy_id, symbol, venue, side, pos_dir,
-                                 entry_price, qty, status, recon_status, recon_ts,
+                                 entry_price, entry_price_num, qty, qty_num, status, recon_status, recon_ts,
                                  entry_ts, reason, nt_position_id, direction)
                             SELECT %s, %s, 'BINANCE', %s, %s,
-                                   %s, %s, 'open', %s, now(),
+                                   %s, %s, %s, %s, 'open', %s, now(),
                                    now(), 'reconciliation_inserted', %s, %s
                             WHERE NOT EXISTS (
                                 SELECT 1 FROM live_trades
@@ -2582,7 +2984,7 @@ class NUIBridgeActor(Actor):
                             """,
                             (
                                 self._strategy_id, action.symbol, side, pos_dir,
-                                entry_price, qty,
+                                entry_price, entry_price, qty, qty,
                                 recon_status,
                                 nt_position_id, action.direction,
                                 self._strategy_id, action.symbol, pos_dir,
@@ -3630,6 +4032,28 @@ class NUIBridgeActor(Actor):
             self.log.warning(f"[NUIBridge] cache purge failed for {position_id_raw}: {exc}")
             return False
 
+    def _reconciliation_adopt_payload(self, action: Any) -> dict[str, Any] | None:
+        pg_state = getattr(action, "pg_state", {}) or {}
+        binance_state = getattr(action, "binance_state", {}) or {}
+        qty = _positive_decimal_str(
+            binance_state.get("quantity"),
+            pg_state.get("qty"),
+        )
+        entry_price = _positive_decimal_str(
+            binance_state.get("entry_price"),
+            pg_state.get("entry_price"),
+        )
+        position_id = str(pg_state.get("nt_position_id") or "").strip()
+        if Decimal(qty) <= 0 or Decimal(entry_price) <= 0:
+            return None
+        return {
+            "symbol": getattr(action, "symbol", ""),
+            "direction": getattr(action, "direction", "long"),
+            "qty": qty,
+            "entry_price": entry_price,
+            "position_id": position_id or None,
+        }
+
     def _heal_nt_cache_from_reconciliation(self, actions: list[Any]) -> dict[str, int]:
         """Repair NT cache after reconciliation detects stale or phantom state."""
         adopted = 0
@@ -3637,19 +4061,10 @@ class NUIBridgeActor(Actor):
         failed = 0
         for action in actions:
             action_type = str(getattr(action, "action_type", "") or "")
-            if action_type == "CACHE_MISSING":
-                pg_state = getattr(action, "pg_state", {}) or {}
-                binance_state = getattr(action, "binance_state", {}) or {}
-                payload = {
-                    "symbol": action.symbol,
-                    "direction": action.direction,
-                    "qty": binance_state.get("quantity") or pg_state.get("qty"),
-                    "entry_price": (
-                        binance_state.get("entry_price")
-                        or pg_state.get("entry_price")
-                    ),
-                    "position_id": pg_state.get("nt_position_id"),
-                }
+            if action_type in {"CACHE_MISSING", "MISSED_INSERTED"}:
+                payload = self._reconciliation_adopt_payload(action)
+                if payload is None:
+                    continue
                 if self._adopt_reconciled_position(payload, source="reconciliation"):
                     adopted += 1
                 else:

@@ -387,10 +387,15 @@ def _build_external_order_claims(cfg: dict) -> list[str]:
     Two sources are merged:
 
     1. ``strategy.universe`` + ``symbol_map`` (YAML-declared seed universe).
-    2. ``live_trades WHERE status='open' AND qty > 0 AND strategy_id=<nui.strategy_id>``
-       (the PG ownership ledger — authoritative across restarts, covers
-       dynamic-universe strategies whose runtime subscriptions are not in
-       the YAML seed).
+    2. ``live_trades`` ownership hints from Postgres:
+       - currently open rows with positive quantity
+       - recently ``reconciled_closed`` rows
+
+       The second bucket matters when a restart lands after PG was
+       conservatively closed by reconciliation while the venue position
+       still exists. Seeding ``external_order_claims`` from that recent
+       ownership hint lets NT re-tag the venue position to the strategy
+       instead of leaving it ``EXTERNAL`` forever.
 
     Strategy_id attribution for venue-reconciled positions requires NT to
     know which strategy owns which instruments at boot time (see
@@ -425,20 +430,22 @@ def _build_external_order_claims(cfg: dict) -> list[str]:
     # Source 2: PG live_trades (authoritative per-strategy ownership ledger)
     nui_strategy_id = str((cfg.get("nui", {}) or {}).get("strategy_id", "") or "")
     if nui_strategy_id:
-        for sym in _pg_open_symbols_for_strategy(nui_strategy_id):
+        for sym in _pg_claim_symbols_for_strategy(nui_strategy_id):
             base = str(symbol_map.get(sym, sym))
             claims.add(f"{base}{suffix}.{venue}")
 
     return sorted(claims)
 
 
-def _pg_open_symbols_for_strategy(strategy_id: str) -> list[str]:
-    """Return symbols with an open live_trades row for the given strategy_id.
+def _pg_claim_symbols_for_strategy(strategy_id: str) -> list[str]:
+    """Return symbols that should be boot-time-claimed for ``strategy_id``.
+
+    Sources:
+    - open ``live_trades`` rows with positive quantity
+    - recent ``reconciled_closed`` rows (24h lookback)
 
     Best-effort: returns [] on any failure (missing DSN, table absent,
-    connection error). Callers must be resilient to an empty result —
-    the fallback path is NT's EXTERNAL tagging, which is still corrected
-    by the in-strategy PG recovery helper at runtime.
+    connection error). Callers must be resilient to an empty result.
     """
     dsn, _src = _read_dsn_from_file_env("POSTGRES_DSN_FILE", "pg_strategy_dsn")
     if not dsn:
@@ -450,9 +457,35 @@ def _pg_open_symbols_for_strategy(strategy_id: str) -> list[str]:
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT DISTINCT symbol FROM live_trades "
-                "WHERE strategy_id = %s AND status = 'open' "
-                "AND qty IS NOT NULL AND qty > 0",
+                """
+                SELECT DISTINCT symbol
+                FROM live_trades
+                WHERE strategy_id = %s
+                  AND COALESCE(nt_position_id, '') NOT LIKE '%%-EXTERNAL'
+                  AND EXISTS (
+                    SELECT 1
+                    FROM live_trades AS proven
+                    WHERE proven.strategy_id = live_trades.strategy_id
+                      AND proven.symbol = live_trades.symbol
+                      AND COALESCE(proven.pos_dir, 1) = COALESCE(live_trades.pos_dir, 1)
+                      AND COALESCE(proven.nt_position_id, '') NOT LIKE '%%-EXTERNAL'
+                      AND (
+                        COALESCE(proven.reason, '') = 'fill'
+                        OR COALESCE(proven.entry_tag, '') <> ''
+                        OR COALESCE(proven.opening_order_id, '') <> ''
+                        OR COALESCE(proven.trade_id, '') <> ''
+                        OR COALESCE(proven.venue_order_id, '') <> ''
+                      )
+                  )
+                  AND (
+                    (status = 'open' AND qty IS NOT NULL AND qty > 0)
+                    OR (
+                        status = 'reconciled_closed'
+                        AND recon_status = 'reconciled_closed'
+                        AND COALESCE(exit_ts, recon_ts, created_ts) >= now() - interval '24 hours'
+                    )
+                  )
+                """,
                 (strategy_id,),
             )
             rows = cur.fetchall()

@@ -126,20 +126,6 @@ def _key(row: Mapping[str, Any]) -> tuple[str, str]:
     )
 
 
-def _is_futures_position(*rows: Mapping[str, Any] | None) -> bool:
-    for row in rows:
-        if not row:
-            continue
-        account_type = str(row.get("account_type") or "").lower()
-        if account_type == "futures":
-            return True
-        for key in ("venue_symbol", "instrument_id", "symbol"):
-            value = str(row.get(key) or "").upper()
-            if "-PERP" in value:
-                return True
-    return False
-
-
 def _normalise_keys(values: Iterable[Any] | None) -> set[tuple[str, str]]:
     out: set[tuple[str, str]] = set()
     for value in values or ():
@@ -161,6 +147,23 @@ def _normalise_mapping(values: Mapping[str, Any] | None) -> dict[str, Any]:
     return {_symbol(key): value for key, value in values.items() if _symbol(key)}
 
 
+def _normalise_hint_mapping(values: Mapping[Any, Any] | None) -> dict[tuple[str, str], dict[str, Any]]:
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    if not values:
+        return out
+    for raw_key, raw_value in values.items():
+        row = dict(raw_value or {}) if isinstance(raw_value, Mapping) else {}
+        if isinstance(raw_key, tuple) and len(raw_key) >= 2:
+            key = (_symbol(raw_key[0]), str(raw_key[1]).lower())
+        elif row:
+            key = _key(row)
+        else:
+            continue
+        if key[0]:
+            out[key] = row
+    return out
+
+
 def reconcile(
     *,
     binance_positions: list[dict],
@@ -169,6 +172,8 @@ def reconcile(
     other_strategy_symbols: Iterable[Any] | None = None,
     nt_positions: list[dict] | None = None,
     managed_symbols: Iterable[str] | None = None,
+    managed_keys: Iterable[Any] | None = None,
+    managed_hints: Mapping[Any, Any] | None = None,
     expected_margin_modes: Mapping[str, Any] | None = None,
     expected_leverages: Mapping[str, Any] | None = None,
     strategy_running: bool = True,
@@ -182,6 +187,8 @@ def reconcile(
     nt_by_key = {_key(row): row for row in nt_positions or []}
     other_keys = _normalise_keys(other_strategy_symbols)
     managed = {_symbol(sym) for sym in managed_symbols or () if _symbol(sym)}
+    managed_keyset = _normalise_keys(managed_keys)
+    managed_hint_map = _normalise_hint_mapping(managed_hints)
     margin_modes = _normalise_mapping(expected_margin_modes)
     leverages = _normalise_mapping(expected_leverages)
 
@@ -231,7 +238,7 @@ def reconcile(
             ))
             continue
 
-        if not nt_row and _is_futures_position(binance_row, pg_row):
+        if not nt_row:
             cache_missing = True
             actions.append(ReconciliationAction(
                 action_type="CACHE_MISSING",
@@ -243,7 +250,7 @@ def reconcile(
                 pg_state=pg_row,
                 nt_state=nt_row,
                 resolved=False,
-                reason="Managed futures position exists in Binance/PG but is missing from NT cache",
+                reason="Managed Binance/PG position is missing from NT cache",
                 expected_update={"cache_action": "adopt"},
             ))
 
@@ -340,6 +347,9 @@ def reconcile(
             continue
         symbol, direction = key
         nt_row = nt_by_key.get(key, {})
+        hint_row = managed_hint_map.get(key, {})
+        nt_strategy_id = str(nt_row.get("strategy_id") or "").strip()
+        nt_owned_by_strategy = bool(nt_strategy_id) and nt_strategy_id == strategy_id
         if key in other_keys:
             actions.append(ReconciliationAction(
                 action_type="OTHER_STRATEGY_OWNED",
@@ -352,7 +362,7 @@ def reconcile(
                 reason="Binance position is claimed by another strategy",
                 expected_update={"recon_status": "other_strategy_owned"},
             ))
-        elif key in nt_by_key or symbol in managed:
+        elif nt_owned_by_strategy or key in managed_keyset or symbol in managed or bool(hint_row):
             actions.append(ReconciliationAction(
                 action_type="MISSED_INSERTED",
                 severity="WARN",
@@ -360,8 +370,13 @@ def reconcile(
                 symbol=symbol,
                 direction=direction,
                 binance_state=binance_row,
+                pg_state=hint_row,
                 nt_state=nt_row,
-                reason="Binance/NT open position missing from PG live_trades",
+                reason=(
+                    "Recently strategy-owned Binance position missing from PG live_trades"
+                    if hint_row else
+                    "Binance/NT open position missing from PG live_trades"
+                ),
                 expected_update={"status": "open", "recon_status": "reconciliation_inserted"},
             ))
         elif not strategy_running:

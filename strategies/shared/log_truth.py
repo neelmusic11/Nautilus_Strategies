@@ -1,0 +1,178 @@
+"""Log-truth helpers for strategy cache reads (WS-2.1, 2026-05-01).
+
+PG ``live_trades`` is the canonical record of what THIS strategy owns. NT
+cache may contain cross-strategy phantoms when multiple strategies share a
+venue account (the 2026-05-01 AT_V11 -> S1_VD DOGE-PERP incident). These
+helpers let strategy cache-read sites filter out foreign positions before
+sourcing trade-routing data (PositionId, qty, etc).
+
+See also:
+- docs/RECONCILIATION_ARCHITECTURE.md section 13 (log-truth principle, 4-layer arch)
+- docs/LOG_TRUTH_MIGRATION_PLAN.md (Stage 3b)
+- strategies/shared/nui_bridge_actor.py ``_project_cache_to_pg`` (L3, same rules)
+
+Two admission rules, mirroring the bridge L3 filter exactly:
+  (a) ``nt_position_id`` carries a known ownership marker substring
+  (b) (logical_symbol, direction) is in the strategy's PG-open log
+"""
+from __future__ import annotations
+
+from typing import Any, Iterable, Optional
+
+
+# Strategy ownership markers. KEEP IN SYNC with
+# nui_bridge_actor.NUIBridgeActor._STRATEGY_PREFIX_TOKENS. Case-insensitive
+# substring match. NETTING-default phantom ids of the form
+# ``<INSTRUMENT_ID>-LONG`` / ``-SHORT`` cannot contain any of these tokens
+# by construction, so the substring match is sound (zero false-positives).
+STRATEGY_PREFIX_TOKENS: frozenset[str] = frozenset({
+    "ATV11-",
+    "S1-",
+    "S1V12-",
+    "NS4DCA-",
+    "NEWSTRATEGY",   # ns4dca NT-internal id (Newstrategy4dcaCTL_NTStrategy-...)
+    "VISION",        # S1 V1 / V1.2 NT-internal id (VisionDonchianV1...)
+    "ADAPTIVE",      # AT-V11 NT-internal id (AdaptiveTrendV11...)
+    "-EXTERNAL",     # user-imported wallet holdings (position_recovery.py)
+})
+
+
+def is_strategy_owned_position(
+    position: Any,
+    prefix_tokens: Iterable[str] = STRATEGY_PREFIX_TOKENS,
+) -> bool:
+    """True iff the cache position carries a known ownership marker substring.
+
+    Cross-strategy phantom positions (NETTING-default ids) cannot contain
+    any of these tokens, so a True return is sound proof of ownership at
+    the marker-id layer (rule a). False return is NOT proof of foreignness
+    -- own positions just rediscovered from venue may briefly carry
+    NETTING-default ids; use ``fetch_log_truth_keys`` (rule b) for that.
+    """
+    pid_obj = getattr(position, "id", None)
+    if pid_obj is None:
+        return False
+    pid_str = getattr(pid_obj, "value", None) or str(pid_obj)
+    if not pid_str:
+        return False
+    upper = str(pid_str).upper()
+    return any(token in upper for token in prefix_tokens)
+
+
+def position_sym_dir(
+    position: Any,
+    normalize_symbol: Optional[Any] = None,
+) -> tuple[str, str]:
+    """Extract (logical_symbol_upper, direction) from an NT Position.
+
+    Mirrors the bridge ``_norm`` semantics (uppercase + strip USDT
+    suffix). Optional ``normalize_symbol`` callable lets the caller pass
+    the strategy's existing symbol normalizer for additional venue-
+    specific normalisation (e.g. removing ``-PERP``).
+    """
+    iid = getattr(position, "instrument_id", None)
+    sym_obj = getattr(iid, "symbol", None)
+    sym_value = getattr(sym_obj, "value", None) or sym_obj or str(iid or "")
+    raw = str(sym_value or "").upper().strip()
+    if normalize_symbol is not None:
+        try:
+            raw = str(normalize_symbol(raw) or raw).upper().strip()
+        except Exception:
+            pass
+    if raw.endswith("USDT"):
+        raw = raw[:-4]
+    side_raw = str(getattr(position, "side", "") or "").lower()
+    direction = "short" if "short" in side_raw or "sell" in side_raw else "long"
+    return raw, direction
+
+
+def fetch_log_truth_keys(
+    pg_helper: Any,
+    strategy_id: str,
+) -> set[tuple[str, str]]:
+    """Fetch (logical_symbol_upper, direction) keys from PG ``live_trades``.
+
+    ``pg_helper`` is the strategy's ``self._pg`` PgTradeWriter-like object
+    with ``.connected`` (bool) and ``._conn`` (psycopg2 connection)
+    attributes. Returns an empty set on PG unavailability or query error.
+
+    The set is the rule-(b) input for ``admit_cache_position``. Refresh
+    each call (it is small and per-strategy) so the strategy never acts on
+    a stale log snapshot.
+
+    PG-FAIL-CLOSED SEMANTICS (intentional, audit H3):
+        On any PG error -- connection lost, query timeout, transient
+        network hiccup -- this returns an empty set. Combined with
+        admit_cache_position, that means rule (b) admits NOTHING during
+        a PG outage. Cache positions whose nt_position_id lacks a
+        strategy-prefix marker (rule a) are then rejected.
+
+        Concretely: post-restart venue rediscovery assigns NETTING-default
+        ids; without rule (b) those positions are skipped, and the
+        strategy cannot exit them via cache-derived position_ids until PG
+        recovers. This is the deliberate trade-off:
+
+          • PG up + log empty for (sym, dir) -> reject (cross-strategy phantom)
+          • PG up + log has match -> admit (own position recovered)
+          • PG down (returns set()) -> admit only rule (a) (own-prefix ids)
+
+        This means PG outage degrades exit responsiveness for NETTING-
+        default own positions. This is preferable to fail-open, which
+        would re-introduce the cross-strategy phantom risk during the
+        PG outage window. Operators must monitor PG availability as a
+        first-class signal; sustained PG outage requires manual
+        intervention to flatten via the venue UI.
+    """
+    if pg_helper is None or not strategy_id:
+        return set()
+    try:
+        if not getattr(pg_helper, "connected", False):
+            return set()
+    except Exception:
+        return set()
+    conn = getattr(pg_helper, "_conn", None)
+    if conn is None:
+        return set()
+    keys: set[tuple[str, str]] = set()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT symbol, pos_dir FROM live_trades "
+                "WHERE strategy_id = %s AND status = 'open'",
+                (str(strategy_id),),
+            )
+            for row in cur.fetchall():
+                symbol = str(row[0] or "").upper().strip()
+                pos_dir_raw = row[1]
+                try:
+                    pos_dir = int(pos_dir_raw) if pos_dir_raw is not None else 1
+                except (TypeError, ValueError):
+                    pos_dir = 1
+                direction = "long" if pos_dir >= 1 else "short"
+                if symbol:
+                    keys.add((symbol, direction))
+    except Exception:
+        return set()
+    return keys
+
+
+def admit_cache_position(
+    position: Any,
+    log_truth_keys: set[tuple[str, str]],
+    prefix_tokens: Iterable[str] = STRATEGY_PREFIX_TOKENS,
+    normalize_symbol: Optional[Any] = None,
+) -> bool:
+    """True iff the cache position passes the WS-2.1 log-truth filter.
+
+    Same admission rules as ``nui_bridge_actor._project_cache_to_pg``:
+      (a) position id contains a known ownership marker (rule a), OR
+      (b) (logical, direction) key is in the strategy's open log (rule b)
+
+    Strategy-side call sites should ``continue`` past positions where this
+    returns False, with a warning-level log so phantom-encounters surface
+    in production.
+    """
+    if is_strategy_owned_position(position, prefix_tokens):
+        return True
+    sym, direction = position_sym_dir(position, normalize_symbol=normalize_symbol)
+    return (sym, direction) in log_truth_keys

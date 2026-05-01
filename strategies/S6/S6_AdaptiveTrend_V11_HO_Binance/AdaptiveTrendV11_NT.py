@@ -184,6 +184,11 @@ from strategies.shared.hard_floor_stop import (
     submit_hard_floor_stop,
     cancel_hard_floor_stop,
 )
+from strategies.shared.log_truth import (
+    admit_cache_position as _admit_cache_position,
+    fetch_log_truth_keys as _fetch_log_truth_keys,
+    is_strategy_owned_position as _is_strategy_owned_position,
+)
 from strategies.shared.position_id import build_hedging_position_id
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.risk_state import (
@@ -3595,11 +3600,23 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
         queries the cache for open positions matching the instrument and
         direction, returning the first valid PositionId string.
 
-        Returns empty string if no matching position is found.
+        WS-2.1 Stage 3b (2026-05-01): apply the log-truth filter before
+        returning a PositionId. Cross-strategy phantoms have NETTING-default
+        ids (no strategy prefix) AND are absent from this strategy's
+        live_trades log; without this filter they could be returned and
+        used by submit_order(position_id=...) to submit a SELL against
+        another strategy's real position. See
+        docs/RECONCILIATION_ARCHITECTURE.md section 13.
+
+        Returns empty string if no matching ADMITTED position is found.
         """
         if instrument_id is None:
             return ""
         suffix = "LONG" if direction == "long" else "SHORT"
+        log_keys = _fetch_log_truth_keys(
+            getattr(self, "_pg", None),
+            getattr(self._cfg, "nui_strategy_id", "") or "",
+        )
         try:
             cache_positions = list(
                 self.cache.positions_open(instrument_id=instrument_id)
@@ -3609,8 +3626,17 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
                 if pid_obj is None:
                     continue
                 pid_str = getattr(pid_obj, "value", "") or str(pid_obj)
-                if pid_str and pid_str.endswith(suffix):
-                    return pid_str
+                if not (pid_str and pid_str.endswith(suffix)):
+                    continue
+                if not _admit_cache_position(cp, log_keys):
+                    log.warning(
+                        f"[AT-V11] log-truth skip cache position for exit: "
+                        f"pid={pid_str} dir={direction} -- no strategy prefix "
+                        f"and not in live_trades log; refusing to use as "
+                        f"submit_order(position_id=...)"
+                    )
+                    continue
+                return pid_str
         except Exception as exc:
             log.warning(f"[NT] _resolve_position_id_from_cache failed: {exc}")
         return ""
@@ -3699,6 +3725,33 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
             log.warning(f"[NT] Restart recovery skipped: cache query failed ({exc})")
             return
 
+        if not cache_positions:
+            return
+
+        # WS-2.1 audit C1 (2026-05-01): apply log-truth filter to STARTUP
+        # recovery loop. Without this, a cross-strategy phantom in cache
+        # at boot time becomes _open_positions[sym] AND seeds nt_position_id
+        # at line 3800 -- subsequent submit_order(position_id=...) would
+        # then route a SELL against another strategy's real venue position.
+        # This is the same gate the bridge L3 and the per-exit
+        # _resolve_position_id_from_cache fallback already use; without it
+        # here, the primary recovery path is the unprotected vector.
+        log_keys = _fetch_log_truth_keys(
+            getattr(self, "_pg", None),
+            getattr(self._cfg, "nui_strategy_id", "") or "",
+        )
+        admitted_positions = []
+        for cp in cache_positions:
+            if _admit_cache_position(cp, log_keys):
+                admitted_positions.append(cp)
+            else:
+                pid_str = getattr(getattr(cp, "id", None), "value", "") or str(getattr(cp, "id", ""))
+                log.warning(
+                    f"[NT] log-truth skip cache position during startup recovery: "
+                    f"pid={pid_str} -- no strategy prefix and not in live_trades log; "
+                    f"refusing to seed _open_positions"
+                )
+        cache_positions = admitted_positions
         if not cache_positions:
             return
 

@@ -257,6 +257,10 @@ from nautilus_trader.model.identifiers import ClientOrderId, InstrumentId, Posit
 from nautilus_trader.model.objects import Price
 from nautilus_trader.trading.strategy import Strategy
 
+from strategies.shared.log_truth import (
+    admit_cache_position as _admit_cache_position,
+    fetch_log_truth_keys as _fetch_log_truth_keys,
+)
 from strategies.shared.futures_risk import (
     FuturesRiskError,
     configure as _fr_configure,
@@ -1633,7 +1637,33 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             nt_position = nt_positions[0]
             self._pending_exit_reasons[sym] = reason
             pos.exit_pending = True
-            self.close_position(nt_position)
+            # WS-2.1 Stage 3a (2026-05-01): route close through central
+            # SDK API (L4 of the log-truth architecture). See
+            # docs/RECONCILIATION_ARCHITECTURE.md section 13 and
+            # VisionDonchianV1C_NT.py:1637 for the canonical comment.
+            close_ok = False
+            if self._nui_client is not None:
+                try:
+                    close_ok = self._nui_client.close_position(
+                        str(nt_position.id),
+                        order_type="market",
+                        reduce_only=True,
+                    )
+                except Exception as exc:
+                    log.error(
+                        f"[V1.2] close via SDK raised for {sym} "
+                        f"pos_id={nt_position.id}: {exc}"
+                    )
+                    close_ok = False
+            if not close_ok:
+                log.error(
+                    f"[V1.2] close REJECTED by log-truth gate: {sym} "
+                    f"pos_id={nt_position.id} -- not in live_trades for "
+                    f"this strategy. NO order submitted; clearing exit_pending."
+                )
+                pos.exit_pending = False
+                self._pending_exit_reasons.pop(sym, None)
+                return False
             return True
         else:
             self._open_positions.pop(sym, None)
@@ -2027,8 +2057,24 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
 
     def _reconcile_loaded_auxiliary_state(self) -> None:
         nt_open_positions: dict[str, object] = {}
+        # WS-2.1 Stage 3b (2026-05-01): log-truth filter at the cache-read
+        # population site. See docs/RECONCILIATION_ARCHITECTURE.md section 13
+        # and VisionDonchianV1C_NT.py:_reconcile_loaded_auxiliary_state for
+        # the canonical comment.
+        log_keys = _fetch_log_truth_keys(
+            getattr(self, "_pg", None),
+            getattr(self._cfg, "nui_strategy_id", "") or "",
+        )
         try:
             for position in self.cache.positions_open(strategy_id=getattr(self, "id", None)):
+                if not _admit_cache_position(position, log_keys):
+                    pid_str = getattr(getattr(position, "id", None), "value", "") or str(getattr(position, "id", ""))
+                    log.warning(
+                        f"[V1.2] log-truth skip cache position during recon: "
+                        f"pid={pid_str} -- no strategy prefix and not in "
+                        f"live_trades log; refusing to seed strategy state"
+                    )
+                    continue
                 sym = self._sym_from_instrument_id(position.instrument_id)
                 if sym is not None:
                     nt_open_positions[sym] = position
@@ -2255,10 +2301,20 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
         return equity
 
     def _current_open_position_symbols(self) -> set[str]:
+        # WS-2.1 audit H2 (2026-05-01): apply log-truth filter so foreign
+        # cross-strategy phantoms do not pollute entry gating. See
+        # docs/RECONCILIATION_ARCHITECTURE.md section 13 and
+        # VisionDonchianV1C_NT.py for the canonical comment.
         if getattr(self, "is_running", False) and not self._cfg.dry_run:
             try:
+                log_keys = _fetch_log_truth_keys(
+                    getattr(self, "_pg", None),
+                    getattr(self._cfg, "nui_strategy_id", "") or "",
+                )
                 result: set[str] = set()
                 for pos in self.cache.positions_open(strategy_id=getattr(self, "id", None)):
+                    if not _admit_cache_position(pos, log_keys):
+                        continue
                     sym = self._sym_from_instrument_id(pos.instrument_id)
                     if sym is not None:
                         result.add(sym)
@@ -2268,11 +2324,12 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
         return set(self._open_positions)
 
     def _current_open_position_count(self) -> int:
+        # WS-2.1 audit H2 (2026-05-01): align count with the log-truth
+        # admitted set used by _current_open_position_symbols. Used by
+        # max_open_trades gating; phantom-inflated counts would falsely
+        # trigger the cap.
         if getattr(self, "is_running", False) and not self._cfg.dry_run:
-            try:
-                return int(self.cache.positions_open_count(strategy_id=getattr(self, "id", None)))
-            except Exception:
-                return len(self._open_positions)
+            return len(self._current_open_position_symbols())
         return len(self._open_positions)
 
     # ── Operator force_exit (restored from V2 — was dropped during NUI V3 cutover) ──

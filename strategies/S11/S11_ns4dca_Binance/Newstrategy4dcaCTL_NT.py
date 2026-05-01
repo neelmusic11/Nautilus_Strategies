@@ -100,6 +100,10 @@ from strategies.shared.hard_floor_stop import (
     submit_hard_floor_stop,
     cancel_hard_floor_stop,
 )
+from strategies.shared.log_truth import (
+    admit_cache_position as _admit_cache_position,
+    fetch_log_truth_keys as _fetch_log_truth_keys,
+)
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.risk_state import load_peak, save_peak
 from strategies.shared.trade_logging import record_open
@@ -366,7 +370,14 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
     def _get_sym_position_and_metadata(self, sym: str):
         """Get (NT Position, metadata) for a symbol. Live only.
 
-        Returns (None, None) if not found.
+        WS-2.1 Stage 3b (2026-05-01): apply the log-truth filter so a
+        cross-strategy phantom in cache cannot become the source of
+        ``managed_position_id`` at the call site (Newstrategy4dcaCTL_NT.py
+        line ~1209: ``submit_order(order, position_id=PositionId(managed_position_id))``).
+        See docs/RECONCILIATION_ARCHITECTURE.md section 13.
+
+        Returns (None, None) if not found OR if the only matches are
+        foreign cache positions rejected by the log-truth gate.
         """
         iid = self._instrument_ids.get(sym)
         if iid is None:
@@ -376,9 +387,22 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
         )
         if not positions:
             return None, None
-        pos = positions[0]
-        meta = self.get_metadata(pos.id.value)
-        return pos, meta
+        log_keys = _fetch_log_truth_keys(
+            getattr(self, "_pg", None),
+            getattr(self._cfg, "nui_strategy_id", "") or "",
+        )
+        for pos in positions:
+            if not _admit_cache_position(pos, log_keys):
+                pid_str = getattr(getattr(pos, "id", None), "value", "") or str(getattr(pos, "id", ""))
+                log.warning(
+                    f"[ns4dca] log-truth skip cache position for {sym}: "
+                    f"pid={pid_str} -- no strategy prefix and not in "
+                    f"live_trades log; refusing to source managed_position_id"
+                )
+                continue
+            meta = self.get_metadata(pos.id.value)
+            return pos, meta
+        return None, None
 
     def __init__(self, config: Newstrategy4dcaCTL_NTConfig) -> None:
         super().__init__(config)

@@ -268,6 +268,10 @@ from strategies.shared.hard_floor_stop import (
     submit_hard_floor_stop,
     cancel_hard_floor_stop,
 )
+from strategies.shared.log_truth import (
+    admit_cache_position as _admit_cache_position,
+    fetch_log_truth_keys as _fetch_log_truth_keys,
+)
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.futures_risk import (
     FuturesRiskError,
@@ -1634,9 +1638,36 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
                 f"[S1] Submitting close: {sym} pos_id={nt_position.id} "
                 f"qty={nt_position.quantity} reason={reason}"
             )
-            # Option A: NT-native close. Internally sets reduce_only=True and
-            # links position_id so HEDGING OMS closes the LONG, not opens a SHORT.
-            self.close_position(nt_position)
+            # WS-2.1 Stage 3a (2026-05-01): route close through central
+            # SDK API (L4 of the log-truth architecture). The SDK looks up
+            # nt_position.id in PG live_trades for THIS strategy and
+            # rejects (returns False) if no matching open row exists --
+            # blocking any cache-derived phantom from becoming a venue
+            # order. See docs/RECONCILIATION_ARCHITECTURE.md section 13.
+            close_ok = False
+            if self._nui_client is not None:
+                try:
+                    close_ok = self._nui_client.close_position(
+                        str(nt_position.id),
+                        order_type="market",
+                        reduce_only=True,
+                    )
+                except Exception as exc:
+                    log.error(
+                        f"[S1] close via SDK raised for {sym} "
+                        f"pos_id={nt_position.id}: {exc}"
+                    )
+                    close_ok = False
+            if not close_ok:
+                log.error(
+                    f"[S1] close REJECTED by log-truth gate: {sym} "
+                    f"pos_id={nt_position.id} -- not in live_trades for "
+                    f"this strategy (likely cross-strategy phantom). "
+                    f"NO order submitted; clearing exit_pending."
+                )
+                meta.exit_pending = False
+                self._pending_exit_reasons.pop(sym, None)
+                return False
             return True
         else:
             self._open_positions.pop(sym, None)
@@ -2126,8 +2157,24 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
         upgrade path by converting legacy _open_positions to metadata.
         """
         nt_open_positions: dict[str, object] = {}
+        # WS-2.1 Stage 3b (2026-05-01): apply log-truth filter at the
+        # population site so foreign cache positions never seed the
+        # strategy's _open_positions / metadata. See
+        # docs/RECONCILIATION_ARCHITECTURE.md section 13.
+        log_keys = _fetch_log_truth_keys(
+            getattr(self, "_pg", None),
+            getattr(self._cfg, "nui_strategy_id", "") or "",
+        )
         try:
             for position in self.cache.positions_open(strategy_id=getattr(self, "id", None)):
+                if not _admit_cache_position(position, log_keys):
+                    pid_str = getattr(getattr(position, "id", None), "value", "") or str(getattr(position, "id", ""))
+                    log.warning(
+                        f"[S1] log-truth skip cache position during recon: "
+                        f"pid={pid_str} -- no strategy prefix and not in "
+                        f"live_trades log; refusing to seed strategy state"
+                    )
+                    continue
                 sym = self._sym_from_instrument_id(position.instrument_id)
                 if sym is not None:
                     nt_open_positions[sym] = position
@@ -2471,12 +2518,25 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
 
         RR-W1-001: Live mode reads NT cache (canonical). Dry-run reads _open_positions dict.
         Exception fallback returns empty set in live mode (conservative — blocks all trading).
+
+        WS-2.1 audit H2 (2026-05-01): apply log-truth filter so foreign
+        cross-strategy phantoms in cache do not contribute symbols to the
+        entry-gating set. Without this, a phantom DOGE in S1's cache
+        would cause `if sym in open_symbols: skip_entry` to falsely block
+        a legitimate DOGE entry. Conservative outcome (missed trade, not
+        wrong trade), but it muddies entry-decision telemetry.
         """
         if getattr(self, "is_running", False) and not self._cfg.dry_run:
             try:
                 strategy_id = getattr(self, "id", None)
+                log_keys = _fetch_log_truth_keys(
+                    getattr(self, "_pg", None),
+                    getattr(self._cfg, "nui_strategy_id", "") or "",
+                )
                 result: set[str] = set()
                 for pos in self.cache.positions_open(strategy_id=strategy_id):
+                    if not _admit_cache_position(pos, log_keys):
+                        continue
                     sym = self._sym_from_instrument_id(pos.instrument_id)
                     if sym is not None:
                         result.add(sym)
@@ -2489,14 +2549,14 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
         """Return count of open positions from NT cache (live mode) or local dict (dry-run).
 
         RR-W1-001: Live mode reads NT cache. Dry-run reads _open_positions dict.
+
+        WS-2.1 audit H2 (2026-05-01): aligned with _current_open_position_symbols
+        — count only log-truth-admitted positions. Used by max_open_trades
+        gating (line ~1428); a phantom-inflated count would falsely
+        trigger the cap and block legitimate entries.
         """
         if getattr(self, "is_running", False) and not self._cfg.dry_run:
-            try:
-                return int(
-                    self.cache.positions_open_count(strategy_id=getattr(self, "id", None)),
-                )
-            except Exception:
-                return 0  # live: conservative fallback
+            return len(self._current_open_position_symbols())
         return len(self._open_positions)  # dry-run: dict is canonical
 
     # ── Operator force_exit (restored from V2 2026-04-26) ────────────────

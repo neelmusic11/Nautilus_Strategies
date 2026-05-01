@@ -502,6 +502,13 @@ class NUIBridgeActor(Actor):
         self._native_position_reports_ts_ns: int = 0
         self._native_mass_status_ts_ns: int = 0
         self._recon_empty_snapshot_count: int = 0
+        # WS-2.1 audit (2026-05-01): one-shot flag set the first time
+        # _project_cache_to_pg observes a populated cache. Used by the
+        # orphan-cleanup pass cache-empty guard to distinguish a cold-start
+        # race (cache never populated yet) from a genuine flat state
+        # (cache observed populated previously, now empty). Cold-start
+        # skips orphan close; genuine flat proceeds normally.
+        self._has_observed_populated_cache: bool = False
         self._component_states: dict[str, str] = {}
         self._ws_reconnect_started_ns: dict[str, int] = {}
         self._ws_reconnect_events_ns: dict[str, list[int]] = {}
@@ -911,8 +918,17 @@ class NUIBridgeActor(Actor):
         # the 60s reconciliation timer. Replaces the old hint-gated
         # `_project_recovered_managed_positions_to_pg` (the 2026-04-30 re-latch
         # source) with the unconditional `_project_cache_to_pg` from §3b.
+        #
+        # WS-2.1 audit (2026-05-01): `_prune_unmanaged_external_pg_rows` was
+        # removed here. Its check (recent_reconciled_closures hint) had no
+        # relationship to actual venue/cache state, so it pruned every
+        # `-EXTERNAL` PG row on every restart, then the next bridge cycle
+        # re-INSERTed them with new ids -- broke stable-id contract and
+        # violated the WS-2.1 single-writer rule. The bridge cycle's own
+        # orphan-cleanup pass (with the new cache-empty guard) handles
+        # genuinely-stale EXTERNAL rows correctly. See
+        # docs/RECONCILIATION_ARCHITECTURE.md section 13 audit findings.
         self._run_startup_cache_projection()
-        self._prune_unmanaged_external_pg_rows()
         self._prune_unproven_managed_pg_rows()
 
         if seen_iids:
@@ -2706,6 +2722,52 @@ class NUIBridgeActor(Actor):
                 "venue_symbol": str(sym_value or ""),
             }
 
+        # WS-2.1 (2026-05-01) — Strategy-prefix tokens used by the bridge's
+        # log-truth filter (cache rule (a)) and the orphan-cleanup pass below.
+        # Match is case-insensitive substring so it covers all three forms
+        # of legitimate ownership marker observed in production:
+        #   • Strategy-prefix:  `ATV11-DOGE-1-LONG`
+        #   • Embedded NT id:   `AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000`
+        #   • External import:  `AXLUSDT.BINANCE-EXTERNAL` (user wallet
+        #                       holdings adopted via position_recovery.py)
+        # NETTING-default phantom ids (`<INSTRUMENT>-LONG`/`-SHORT`) never
+        # contain any of these tokens, so the substring match is sound.
+        # See docs/RECONCILIATION_ARCHITECTURE.md §13.
+        _STRATEGY_PREFIX_TOKENS = (
+            "ATV11-",
+            "S1-",
+            "S1V12-",
+            "NS4DCA-",
+            "NEWSTRATEGY",   # ns4dca NT-internal id (Newstrategy4dcaCTL_NTStrategy-…)
+            "VISION",        # S1 V1 / V1.2 NT-internal id (VisionDonchianV1…)
+            "ADAPTIVE",      # AT-V11 NT-internal id (AdaptiveTrendV11…)
+            "-EXTERNAL",     # user-imported wallet holdings (position_recovery.py)
+        )
+
+        def _has_strategy_prefix(pos_id: str) -> bool:
+            if not pos_id:
+                return False
+            upper = pos_id.upper()
+            return any(token in upper for token in _STRATEGY_PREFIX_TOKENS)
+
+        # Build PG-side key set EARLY so the cache filter (rule b) can consult
+        # log truth. Key shape `(symbol_upper, direction)` matches the
+        # `(logical, direction)` shape used by cache_index (both upper, USDT-
+        # stripped via _norm and via PG's already-logical `symbol` column).
+        pg_index: dict[tuple[str, str], dict[str, Any]] = {}
+        pg_open_keys: set[tuple[str, str]] = set()
+        for row in pg_open:
+            try:
+                symbol = str(row.get("symbol") or "").upper().strip()
+                pos_dir = int(row.get("pos_dir") or 1)
+                direction = "long" if pos_dir >= 1 else "short"
+                if not symbol:
+                    continue
+                pg_index[(symbol, direction)] = row
+                pg_open_keys.add((symbol, direction))
+            except Exception as exc:
+                self.log.warning(f"[NUIBridge] pg row key build failed: {exc}")
+
         cache_index: dict[tuple[str, str], dict[str, Any]] = {}
         for pos in cache_positions:
             try:
@@ -2721,48 +2783,42 @@ class NUIBridgeActor(Actor):
                 # become live_trades rows. See _STABLECOIN_LOGICAL_SYMBOLS.
                 if logical.upper() in _STABLECOIN_LOGICAL_SYMBOLS:
                     continue
-                # 2026-05-01: cross-strategy pollution guard (defense-in-depth
-                # for nautilus_core/PATCHES.md patch 02). When multiple
-                # strategy containers share one venue account, NT-core's
-                # `_check_positions_consistency` could (pre-patch) adopt a
-                # foreign strategy's PositionStatusReport into our cache with
-                # a NETTING-default PositionId of the form
-                # `<INSTRUMENT_ID>-<SIDE>` (e.g. `DOGEUSDT-PERP.BINANCE-LONG`).
-                # Strategy-owned positions carry a prefix
-                # (`ATV11-DOGE-1-LONG`, `Newstrategy4dcaCTL_NTStrategy-000-…`)
-                # or an `-EXTERNAL` suffix (user-imported holdings the
-                # strategy manages). Skip cache positions whose nt_position_id
-                # is exactly the NETTING default — they are foreign noise
-                # that must not be projected to PG. The NT-core patch is the
-                # primary fix; this guard catches anything that slips through.
+                # WS-2.1 (2026-05-01) — log-truth filter. Replaces the
+                # NETTING-default-only skip from commit 9b03c6d. See
+                # docs/RECONCILIATION_ARCHITECTURE.md §13 and the migration
+                # plan in docs/LOG_TRUTH_MIGRATION_PLAN.md (Stage 2).
+                #
+                # Project this cache position to PG IFF:
+                #   (a) nt_position_id carries a known strategy prefix —
+                #       i.e. THIS strategy opened the position, so the cache
+                #       entry is authoritative even if the log hasn't caught
+                #       up yet (just-opened race window).
+                #     OR
+                #   (b) (logical, direction) is already in PG live_trades for
+                #       this strategy — i.e. the log says this is ours, so a
+                #       NETTING-default cache id is a legitimate post-restart
+                #       venue rediscovery (AT-V11 fresh-boot scenario).
+                #
+                # Otherwise SKIP: NETTING-default id with no log entry is the
+                # signature of cross-strategy phantom adoption (the 2026-05-01
+                # AT_V11→S1_VD DOGE-PERP leak). This is the bridge-layer
+                # enforcement of the log-truth principle.
                 nt_pos_id = str(payload.get("nt_position_id") or "")
-                instrument_id_str = str(payload.get("instrument_id") or "")
-                if nt_pos_id and instrument_id_str:
-                    netting_long = f"{instrument_id_str}-LONG"
-                    netting_short = f"{instrument_id_str}-SHORT"
-                    if nt_pos_id in (netting_long, netting_short):
-                        self.log.warning(
-                            f"[NUIBridge] Skipping foreign cache position "
-                            f"(NETTING-default PositionId): {nt_pos_id}; "
-                            f"likely cross-strategy pollution from shared "
-                            f"venue account",
-                        )
-                        continue
+                log_truth_key = (logical.upper(), direction)
+                rule_a_pass = _has_strategy_prefix(nt_pos_id)
+                rule_b_pass = log_truth_key in pg_open_keys
+                if not (rule_a_pass or rule_b_pass):
+                    self.log.warning(
+                        f"[NUIBridge] log-truth skip foreign cache position: "
+                        f"nt_position_id={nt_pos_id!r} logical={logical} "
+                        f"dir={direction}; no strategy-prefix (rule a) and "
+                        f"no matching open log row (rule b) — likely cross-"
+                        f"strategy phantom from shared venue account",
+                    )
+                    continue
                 cache_index[(logical, direction)] = payload
             except Exception as exc:
                 self.log.warning(f"[NUIBridge] cache position key build failed: {exc}")
-
-        pg_index: dict[tuple[str, str], dict[str, Any]] = {}
-        for row in pg_open:
-            try:
-                symbol = str(row.get("symbol") or "").upper().strip()
-                pos_dir = int(row.get("pos_dir") or 1)
-                direction = "long" if pos_dir >= 1 else "short"
-                if not symbol:
-                    continue
-                pg_index[(symbol, direction)] = row
-            except Exception as exc:
-                self.log.warning(f"[NUIBridge] pg row key build failed: {exc}")
 
         # 4. Issue SQL: INSERT new, UPDATE drift, CLOSE orphans.
         try:
@@ -2830,6 +2886,37 @@ class NUIBridgeActor(Actor):
                 #     default `<INSTRUMENT>-<SIDE>` (cross-strategy pollution).
                 #   - cache_says_closed: legitimate strategy-owned PG row
                 #     whose cache counterpart has gone flat.
+                #
+                # WS-2.1 audit (2026-05-01): cache-empty cold-start guard.
+                # If the cache is empty but PG has open rows AND we have
+                # never observed a populated cache before, the most likely
+                # explanation is a cold-start race -- NT-core's
+                # _check_positions_consistency hasn't fired yet to populate
+                # the cache from venue truth. Closing PG rows here would
+                # discard live positions that NT-core is about to re-adopt
+                # on its next 10s tick. Skip the orphan-close pass entirely
+                # on cold-start; the next bridge cycle will reconcile
+                # correctly once the cache is populated.
+                #
+                # Once we have observed a populated cache, subsequent empty
+                # observations are treated as genuine flat state and the
+                # orphan-close proceeds normally (e.g., user manually closed
+                # all positions on the venue while strategy was running).
+                if cache_positions:
+                    self._has_observed_populated_cache = True
+                if (
+                    not cache_positions
+                    and pg_open
+                    and not self._has_observed_populated_cache
+                ):
+                    self.log.warning(
+                        f"[NUIBridge] orphan-close skipped (cold-start guard): "
+                        f"cache empty but {len(pg_open)} PG rows open for "
+                        f"{self._strategy_id} -- no populated-cache observation "
+                        f"yet; will retry next cycle once L2 reconciliation fires"
+                    )
+                    self._pg_conn.commit() if hasattr(self._pg_conn, "commit") else None
+                    return summary
                 for key, pg_row in pg_index.items():
                     if key in cache_index:
                         continue
@@ -2843,23 +2930,16 @@ class NUIBridgeActor(Actor):
                         # `<NON_PREFIXED>-LONG` / `-SHORT` whose head matches
                         # the symbol string; conservative match avoids false
                         # positives on legitimately-prefixed PositionIds.
+                        # Strategy-owned ids are recognised via the same
+                        # _STRATEGY_PREFIX_TOKENS set used by the cache
+                        # log-truth filter above, ensuring both sides agree
+                        # on what "strategy-owned" means.
                         upper_id = pg_nt_pos_id.upper()
                         if (
                             (upper_id.endswith("-LONG") or upper_id.endswith("-SHORT"))
                             and pg_symbol
                             and pg_symbol in upper_id
-                            and not any(
-                                upper_id.startswith(prefix)
-                                for prefix in (
-                                    "ATV11-",
-                                    "S1-",
-                                    "S1V12-",
-                                    "NS4DCA-",
-                                    "NEWSTRATEGY",  # ns4dca legacy NT-internal id
-                                    "VISION",       # S1 V1 NT-internal id
-                                    "ADAPTIVE",     # AT-V11 NT-internal id
-                                )
-                            )
+                            and not _has_strategy_prefix(pg_nt_pos_id)
                         ):
                             is_cross_strategy_orphan = True
 
@@ -3008,47 +3088,14 @@ class NUIBridgeActor(Actor):
         if recovered:
             self.log.info(f"[NUIBridge] projected {recovered} recovered managed positions into PG")
 
-    def _prune_unmanaged_external_pg_rows(self) -> None:
-        if not self._pg_available:
-            return
-
-        hint_symbols = {symbol for (symbol, _direction) in self._fetch_recent_reconciled_closures(self._strategy_id)}
-        try:
-            with self._pg_conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT id, symbol
-                    FROM live_trades
-                    WHERE strategy_id = %s
-                      AND status = 'open'
-                      AND nt_position_id LIKE %s
-                    """,
-                    (self._strategy_id, "%-EXTERNAL"),
-                )
-                rows = cur.fetchall() or []
-                pruned = 0
-                for row_id, symbol in rows:
-                    if str(symbol or "").upper() in hint_symbols:
-                        continue
-                    cur.execute(
-                        """
-                        UPDATE live_trades
-                        SET status = 'reconciled_closed',
-                            recon_status = 'external_pruned',
-                            recon_ts = now(),
-                            exit_ts = COALESCE(exit_ts, now()),
-                            reason = COALESCE(reason, 'external_pruned')
-                        WHERE id = %s
-                          AND status = 'open'
-                        """,
-                        (row_id,),
-                    )
-                    pruned += cur.rowcount
-                if pruned:
-                    self.log.info(f"[NUIBridge] pruned {pruned} unmanaged external PG rows")
-        except Exception as exc:
-            self.log.warning(f"[NUIBridge] unmanaged external PG prune failed: {exc}")
-            self._reconnect_pg()
+    # WS-2.1 audit (2026-05-01): _prune_unmanaged_external_pg_rows REMOVED.
+    # Its symbol-in-recent_reconciled_closures heuristic had no relationship
+    # to actual venue/cache state. Result: every -EXTERNAL row was pruned
+    # on every restart and then re-INSERTed by the bridge cycle, breaking
+    # the stable-id contract and violating the WS-2.1 single-writer rule.
+    # The bridge cycle's orphan-cleanup pass in `_project_cache_to_pg`
+    # (with the new cache-empty guard) is the canonical reconciler for
+    # `-EXTERNAL` rows. See docs/RECONCILIATION_ARCHITECTURE.md section 13.
 
     def _prune_unproven_managed_pg_rows(self) -> None:
         if not self._pg_available:

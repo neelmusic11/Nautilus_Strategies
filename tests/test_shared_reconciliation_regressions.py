@@ -738,51 +738,20 @@ def test_bridge_projects_recovered_managed_positions_into_pg_from_cache():
     assert insert_params[9] == "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000"
 
 
-def test_bridge_prunes_unmanaged_external_pg_rows():
+def test_bridge_no_longer_has_prune_unmanaged_external_pg_rows():
+    """WS-2.1 audit (2026-05-01): the symbol-in-recent_reconciled_closures
+    heuristic was buggy and pruned every -EXTERNAL row on every restart.
+    The function was removed; bridge orphan-cleanup pass in
+    _project_cache_to_pg (with cache-empty guard) is now the canonical
+    reconciler for -EXTERNAL rows. This test locks in the removal so a
+    future revert would fail loudly."""
     bridge = _load_bridge()
-
-    class _Cursor:
-        def __init__(self):
-            self.calls = []
-            self.rows = [(1, "FIL"), (2, "AAVE")]
-            self.rowcount = 0
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            return False
-
-        def execute(self, sql, params):
-            self.calls.append((sql, params))
-            sql_l = sql.lower()
-            if "select id, symbol" in sql_l:
-                self.rowcount = len(self.rows)
-            elif "update live_trades" in sql_l:
-                self.rowcount = 1
-            else:
-                self.rowcount = 0
-
-        def fetchall(self):
-            return self.rows
-
-    cursor = _Cursor()
-    stub = SimpleNamespace(
-        _pg_available=True,
-        _pg_conn=SimpleNamespace(cursor=lambda: cursor),
-        _reconnect_pg=lambda: None,
-        _strategy_id="ns4dca_ctl_binance_nt",
-        _fetch_recent_reconciled_closures=lambda strategy_id: {
-            ("AAVE", "long"): {"symbol": "AAVE"},
-        },
-        log=SimpleNamespace(info=lambda *args, **kwargs: None, warning=lambda *args, **kwargs: None),
+    assert not hasattr(bridge.NUIBridgeActor, "_prune_unmanaged_external_pg_rows"), (
+        "_prune_unmanaged_external_pg_rows was removed in WS-2.1 audit; "
+        "do not re-add. EXTERNAL row reconciliation is handled by the "
+        "bridge cycle's orphan-cleanup pass with cache-empty guard. See "
+        "docs/RECONCILIATION_ARCHITECTURE.md section 13."
     )
-
-    bridge.NUIBridgeActor._prune_unmanaged_external_pg_rows(stub)
-
-    update_calls = [call for call in cursor.calls if "update live_trades" in call[0].lower()]
-    assert len(update_calls) == 1
-    assert update_calls[0][1] == (1,)
 
 
 def test_bridge_prunes_unproven_managed_rows():
@@ -1126,11 +1095,15 @@ class _ProjectionCursor:
         return rows
 
 
-def _make_projection_stub(bridge, cache_positions, pg_open_rows):
+def _make_projection_stub(bridge, cache_positions, pg_open_rows, has_observed_populated_cache=True):
     """Stub a NUIBridgeActor for `_project_cache_to_pg`-style tests.
 
     `cache_positions`: list of SimpleNamespace simulating NT Position objects.
     `pg_open_rows`: list of dicts simulating live_trades open rows.
+    `has_observed_populated_cache`: WS-2.1 audit cold-start guard state.
+        Default True (post-cold-start steady state). Pass False to test
+        the cold-start race scenario where cache is empty AND we have
+        never observed it populated.
     """
     cursor = _ProjectionCursor(fetch_pg_open=[])
     stub = SimpleNamespace(
@@ -1143,6 +1116,7 @@ def _make_projection_stub(bridge, cache_positions, pg_open_rows):
         _strategy_id="ns4dca_ctl_binance_nt",
         _last_seen_nt_strategy_id="Newstrategy4dcaCTL_NTStrategy-000",
         _fetch_pg_open_trades=lambda strategy_id: list(pg_open_rows),
+        _has_observed_populated_cache=bool(has_observed_populated_cache),
         config=SimpleNamespace(account_type="spot"),
         clock=SimpleNamespace(timestamp_ns=lambda: 1234567890),
         log=SimpleNamespace(
@@ -1520,10 +1494,12 @@ def test_timer_cycle_skips_when_already_running():
 # =============================================================================
 
 
-def test_project_cache_to_pg_skips_foreign_netting_default_position():
-    """Cross-strategy guard: a cache Position with NETTING-default
-    PositionId `<INSTRUMENT>-LONG` must be skipped by `_project_cache_to_pg`.
-    This is the AT_V11 → S1_VD DOGE-PERP scenario."""
+def test_project_cache_to_pg_log_truth_skips_foreign_netting_default_position():
+    """WS-2.1 log-truth filter (rule a deny + rule b deny): a cache Position
+    with NETTING-default PositionId `<INSTRUMENT>-LONG` AND no matching PG
+    open row must be skipped by `_project_cache_to_pg`. This is the
+    AT_V11 → S1_VD DOGE-PERP scenario; under log-truth it is rejected
+    because rule (a) (strategy prefix) AND rule (b) (log entry) both fail."""
     bridge = _load_bridge()
     aave_pos = SimpleNamespace(
         id="AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
@@ -1538,7 +1514,7 @@ def test_project_cache_to_pg_skips_foreign_netting_default_position():
     )
     # Foreign cache position (NETTING-default PositionId — what AT_V11's
     # DOGE-PERP arrived as after NT-core's _process_venue_reported_positions
-    # adopted it into S1_VD's cache pre-PATCH-02).
+    # adopted it into S1_VD's cache).
     foreign_doge_perp = SimpleNamespace(
         id="DOGEUSDT-PERP.BINANCE-LONG",
         instrument_id=SimpleNamespace(
@@ -1565,20 +1541,22 @@ def test_project_cache_to_pg_skips_foreign_netting_default_position():
             inserted_symbols.append(str(params[1]).upper())
 
     assert "AAVE" in inserted_symbols, (
-        f"AAVE (legitimate strategy-prefixed PositionId) must be projected: "
-        f"{inserted_symbols}"
+        f"AAVE (legitimate strategy-prefixed PositionId, rule a pass) must "
+        f"be projected: {inserted_symbols}"
     )
     assert "DOGE" not in inserted_symbols and "DOGEUSDT-PERP" not in inserted_symbols, (
-        f"DOGE-PERP (NETTING-default PositionId, foreign) must NOT be "
-        f"projected: {inserted_symbols}"
+        f"DOGE-PERP (NETTING-default PositionId, rule a fail + rule b fail) "
+        f"must NOT be projected: {inserted_symbols}"
     )
 
 
 def test_project_cache_to_pg_closes_existing_phantom_with_cross_strategy_orphan():
-    """Cleanup pass: a PG row whose nt_position_id matches the NETTING-default
-    pattern AND has no cache counterpart must be closed with
-    recon_status='cross_strategy_orphan'. This is how rows 478, 479 from
-    the production incident get auto-cleaned on first cycle post-deploy."""
+    """Orphan-cleanup pass (unchanged by WS-2.1): a PG row whose
+    nt_position_id matches the NETTING-default pattern AND has no cache
+    counterpart must be closed with recon_status='cross_strategy_orphan'.
+    This is how rows 478, 479 from the production incident get auto-cleaned
+    on first cycle post-deploy. The orphan classifier reuses the same
+    _STRATEGY_PREFIX_TOKENS set as the cache log-truth filter."""
     bridge = _load_bridge()
     # Cache has only the legitimate AAVE; no DOGE-PERP position in cache
     # (because the new NT-core patch prevents adoption of cross-strategy
@@ -1683,4 +1661,410 @@ def test_project_cache_to_pg_does_not_misclassify_legitimate_positions():
     assert len(legit_closes) >= 1, (
         f"legitimate ATV11 row whose cache is gone should still be closed "
         f"with cache_says_closed: {[c[0] for c in cursor.calls]}"
+    )
+
+
+def test_project_cache_to_pg_log_truth_includes_netting_default_when_log_has_entry():
+    """WS-2.1 log-truth filter rule (b) ALLOW path: a cache Position with a
+    NETTING-default PositionId is INCLUDED iff (logical, direction) matches
+    an open PG live_trades row for this strategy. This is the AT-V11
+    fresh-boot scenario — after a restart, save_state may have missed a
+    just-opened position; NT-core rediscovers it from the venue and adopts
+    it into cache with NETTING-default form. The log already knows we own
+    the position (PG row 477), so the bridge must let the projection
+    proceed (qty sync) rather than treat it as cross-strategy phantom."""
+    bridge = _load_bridge()
+    # Cache: NETTING-default DOGE-PERP that NT-core just rediscovered from
+    # the venue (the qty here, 842, matches what's actually on the venue).
+    rediscovered_doge = SimpleNamespace(
+        id="DOGEUSDT-PERP.BINANCE-LONG",
+        instrument_id=SimpleNamespace(
+            value="DOGEUSDT-PERP.BINANCE",
+            symbol=SimpleNamespace(value="DOGEUSDT-PERP"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("842"),
+        avg_px_open=Decimal("0.10"),
+        strategy_id="AdaptiveTrendV11Strategy-000",
+    )
+    # PG already has the open row from before the restart (the row that
+    # would have been re-opened in Stage 5a of the migration plan). Note:
+    # PG `symbol` stores the LOGICAL form (matches `_norm` output), which
+    # is what the rule-b key match compares against.
+    pg_doge = {
+        "id": 477,
+        "strategy_id": "at_v11_ho_binance_nt",
+        "symbol": "DOGE",
+        "pos_dir": 1,
+        "qty": "842",
+        "entry_price": "0.10",
+        "status": "open",
+        "nt_position_id": "ATV11-DOGE-1-LONG",
+    }
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[rediscovered_doge],
+        pg_open_rows=[pg_doge],
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    # Rule (b) pass: the cache position is admitted to cache_index, which
+    # means (a) NO INSERT (PG row already exists), (b) NO close orphan
+    # (cache and PG agree on this key), (c) qty matches so NO drift UPDATE.
+    inserts = [c for c in cursor.calls if "insert into live_trades" in c[0].lower()]
+    assert inserts == [], (
+        f"rule (b) ALLOW: PG row already open for this (logical, direction); "
+        f"no INSERT expected, got {inserts}"
+    )
+    cross_strategy_closes = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower()
+        and "cross_strategy_orphan" in c[0].lower()
+    ]
+    assert cross_strategy_closes == [], (
+        f"rule (b) ALLOW: NETTING-default cache id with matching open log "
+        f"row must NOT be classified as cross-strategy orphan; got "
+        f"{cross_strategy_closes}"
+    )
+    cache_says_closed = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower()
+        and "cache_says_closed" in c[0].lower()
+    ]
+    assert cache_says_closed == [], (
+        f"rule (b) ALLOW: cache and PG agree, no orphan-close should fire; "
+        f"got {cache_says_closed}"
+    )
+
+
+def test_project_cache_to_pg_log_truth_admits_external_import_via_rule_a():
+    """WS-2.1 log-truth filter rule (a) ALLOW path for user-imported wallet
+    holdings. ns4dca-ctl had 5 of 7 production positions with the
+    `-EXTERNAL` suffix as of 2026-05-01 (AXL, BLUR, FIL, STRK, ZRO). These
+    were admitted by the pre-Stage-2 NETTING-default-only check (which
+    only blocked exact `<INSTRUMENT>-LONG/SHORT` ids). The log-truth
+    filter must continue to admit them via rule (a) — the `-EXTERNAL`
+    token is a legitimate ownership marker minted by
+    strategies/shared/position_recovery.py — and not require an existing
+    PG row to do so. NETTING-default phantom ids never contain
+    `-EXTERNAL`, so the substring check is safe."""
+    bridge = _load_bridge()
+    external_axl = SimpleNamespace(
+        id="AXLUSDT.BINANCE-EXTERNAL",
+        instrument_id=SimpleNamespace(
+            value="AXLUSDT.BINANCE",
+            symbol=SimpleNamespace(value="AXLUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("100"),
+        avg_px_open=Decimal("0.50"),
+        strategy_id="EXTERNAL",
+    )
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[external_axl],
+        pg_open_rows=[],  # No PG row yet — relying solely on rule (a)
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    inserts = [c for c in cursor.calls if "insert into live_trades" in c[0].lower()]
+    assert len(inserts) == 1, (
+        f"rule (a) ALLOW for `-EXTERNAL`: AXL must be projected even with "
+        f"empty PG (the position_recovery.py bootstrap path); got "
+        f"{[(c[0][:60], c[1]) for c in cursor.calls]}"
+    )
+    sql, params = inserts[0]
+    assert "AXL" in repr(params), (
+        f"INSERT params should contain symbol AXL: {params}"
+    )
+
+
+def test_project_cache_to_pg_log_truth_skips_netting_default_when_log_lacks_entry():
+    """WS-2.1 log-truth filter rule (b) DENY path: a cache Position with a
+    NETTING-default PositionId AND no matching open PG row is the canonical
+    cross-strategy phantom signature (the AT_V11→S1_VD DOGE-PERP leak).
+    Must be skipped at projection without surfacing into PG. Distinct from
+    rule (a) deny because it isolates rule (b) — the only difference vs
+    the ALLOW test above is the PG row absence."""
+    bridge = _load_bridge()
+    foreign_doge_perp = SimpleNamespace(
+        id="DOGEUSDT-PERP.BINANCE-LONG",
+        instrument_id=SimpleNamespace(
+            value="DOGEUSDT-PERP.BINANCE",
+            symbol=SimpleNamespace(value="DOGEUSDT-PERP"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("842"),
+        avg_px_open=Decimal("0.10"),
+        strategy_id="VisionDonchianV1Strategy-000",
+    )
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[foreign_doge_perp],
+        pg_open_rows=[],  # rule (b) deny: no open log row for this key
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    inserts = [c for c in cursor.calls if "insert into live_trades" in c[0].lower()]
+    assert inserts == [], (
+        f"rule (b) DENY: NETTING-default cache id with no log entry must NOT "
+        f"be projected as a new live_trades row, got {inserts}"
+    )
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# WS-2.1 audit (2026-05-01): cache-empty guard + prune removal regression
+# tests. These cover the 9 failure modes audited before shipping
+# Option B (remove _prune_unmanaged_external_pg_rows) + cache-empty guard.
+# See docs/RECONCILIATION_ARCHITECTURE.md section 13 audit subsection.
+# ════════════════════════════════════════════════════════════════════════════
+
+
+def test_project_cache_to_pg_cache_empty_guard_skips_orphan_close():
+    """Audit failure mode 1 (cold-start race): when cache is empty but PG
+    has open rows, the orphan-cleanup pass MUST skip. Otherwise a
+    cold-start race (NT-core L2 hasn't fired yet) would close all the
+    strategy's legitimate open rows, which would then be re-INSERTed
+    with new ids -- the exact churn pattern Option B is designed to
+    eliminate."""
+    bridge = _load_bridge()
+    aave_pg_row = {
+        "id": 438,
+        "strategy_id": "ns4dca_ctl_binance_nt",
+        "symbol": "AAVE",
+        "pos_dir": 1,
+        "qty": "2.956983",
+        "status": "open",
+        "nt_position_id": "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+    }
+    external_axl_row = {
+        "id": 485,
+        "strategy_id": "ns4dca_ctl_binance_nt",
+        "symbol": "AXL",
+        "pos_dir": 1,
+        "qty": "1846.57158",
+        "status": "open",
+        "nt_position_id": "AXLUSDT.BINANCE-EXTERNAL",
+    }
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[],   # COLD START: cache is empty (NT-core L2 not yet fired)
+        pg_open_rows=[aave_pg_row, external_axl_row],
+        has_observed_populated_cache=False,   # bridge has never seen cache populated yet
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    # Cache-empty guard MUST prevent any orphan-close UPDATEs during cold-start
+    update_calls = [c for c in cursor.calls if "update live_trades" in c[0].lower()]
+    assert update_calls == [], (
+        f"cache-empty cold-start guard MUST skip orphan-close when cache is "
+        f"empty but PG has open rows AND we have never observed cache "
+        f"populated. Otherwise cold-start race would close legitimate "
+        f"positions. Got UPDATEs: {update_calls}"
+    )
+    insert_calls = [c for c in cursor.calls if "insert into live_trades" in c[0].lower()]
+    assert insert_calls == [], (
+        f"empty cache should produce no INSERTs, got {insert_calls}"
+    )
+
+
+def test_project_cache_to_pg_genuinely_flat_after_observed_populated_does_close():
+    """Audit complement: after the bridge has observed a populated cache,
+    a subsequent empty-cache observation IS treated as genuine flat state
+    (e.g., user manually closed all positions on venue while strategy was
+    running). The orphan-close MUST proceed -- otherwise stale PG rows
+    would persist indefinitely. This is the counterpart to the cold-
+    start guard test above and proves the guard is bounded."""
+    bridge = _load_bridge()
+    pg_row = {
+        "id": 100, "strategy_id": "ns4dca_ctl_binance_nt", "symbol": "AAVE",
+        "pos_dir": 1, "qty": "2.956983", "status": "open",
+        "nt_position_id": "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+    }
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[],   # cache went to zero
+        pg_open_rows=[pg_row],
+        has_observed_populated_cache=True,   # but we've seen it populated before
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    cache_says_closed = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower()
+        and "cache_says_closed" in c[0].lower()
+    ]
+    assert len(cache_says_closed) >= 1, (
+        f"genuinely flat case (cache previously populated, now empty): "
+        f"orphan-close MUST fire to clean up the stale PG row. Otherwise "
+        f"PG rows would persist forever after a strategy goes flat. Got: "
+        f"{[(c[0][:60], c[1]) for c in cursor.calls if 'update' in c[0].lower()]}"
+    )
+
+
+def test_project_cache_to_pg_runtime_close_still_works_after_prune_removal():
+    """Audit failure mode 2 (legitimate runtime closure): user manually
+    closes a position on the venue while strategy is running. NT-core
+    drops the position from cache. Bridge's next cycle MUST close the
+    PG row with cache_says_closed. This is the case the removed prune
+    function was supposed to handle but didn't (it only ran at startup);
+    the bridge orphan-cleanup pass already does it correctly."""
+    bridge = _load_bridge()
+    # PG has 2 open positions (a managed AAVE and a user-EXTERNAL AXL)
+    aave_pg = {
+        "id": 438, "strategy_id": "ns4dca_ctl_binance_nt", "symbol": "AAVE",
+        "pos_dir": 1, "qty": "2.956983", "status": "open",
+        "nt_position_id": "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+    }
+    axl_pg = {
+        "id": 485, "strategy_id": "ns4dca_ctl_binance_nt", "symbol": "AXL",
+        "pos_dir": 1, "qty": "1846.57158", "status": "open",
+        "nt_position_id": "AXLUSDT.BINANCE-EXTERNAL",
+    }
+    # Cache: AAVE still present, AXL was just closed by user on venue
+    aave_cache = SimpleNamespace(
+        id="AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        instrument_id=SimpleNamespace(
+            value="AAVEUSDT.BINANCE",
+            symbol=SimpleNamespace(value="AAVEUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("2.956983"),
+        avg_px_open=Decimal("95.6"),
+    )
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[aave_cache],   # AXL gone from cache (user-closed on venue)
+        pg_open_rows=[aave_pg, axl_pg],
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    # AXL row 485 MUST be closed with cache_says_closed (orphan)
+    cache_says_closed = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower()
+        and "cache_says_closed" in c[0].lower()
+        and c[1] and 485 in c[1]
+    ]
+    assert len(cache_says_closed) >= 1, (
+        f"runtime closure case: AXL (cache gone, PG open) MUST be orphan-"
+        f"closed with cache_says_closed; got UPDATEs: "
+        f"{[(c[0][:60], c[1]) for c in cursor.calls if 'update' in c[0].lower()]}"
+    )
+    # AAVE row 438 must NOT be closed (cache and PG agree)
+    aave_closes = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower()
+        and "status" in c[0].lower() and "closed" in c[0].lower()
+        and c[1] and 438 in c[1]
+    ]
+    assert aave_closes == [], (
+        f"AAVE (cache + PG agree) must NOT be closed; got: {aave_closes}"
+    )
+
+
+def test_project_cache_to_pg_stale_external_after_strategy_off_period():
+    """Audit failure mode 5: strategy was off for a week; user manually
+    sold the EXTERNAL position on the venue during that time. On
+    restart, the wallet has no balance for that asset, so the spot
+    adapter does not synthesize a PositionStatusReport for it; cache
+    has the OTHER positions but not the stale one. Bridge MUST close
+    the stale PG row (cache_says_closed) -- and this case must NOT
+    trigger the cache-empty guard (cache is not empty, just missing
+    the one stale entry)."""
+    bridge = _load_bridge()
+    # Cache: 4 of 5 EXTERNAL positions (AXL was sold by user while off)
+    blur_cache = SimpleNamespace(
+        id="BLURUSDT.BINANCE-EXTERNAL",
+        instrument_id=SimpleNamespace(
+            value="BLURUSDT.BINANCE",
+            symbol=SimpleNamespace(value="BLURUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("3623.0121"),
+        avg_px_open=Decimal("0.0309"),
+    )
+    # PG still has stale AXL row from before strategy-off period
+    pg_axl_stale = {
+        "id": 485, "strategy_id": "ns4dca_ctl_binance_nt", "symbol": "AXL",
+        "pos_dir": 1, "qty": "1846.57158", "status": "open",
+        "nt_position_id": "AXLUSDT.BINANCE-EXTERNAL",
+    }
+    pg_blur = {
+        "id": 486, "strategy_id": "ns4dca_ctl_binance_nt", "symbol": "BLUR",
+        "pos_dir": 1, "qty": "3623.0121", "status": "open",
+        "nt_position_id": "BLURUSDT.BINANCE-EXTERNAL",
+    }
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[blur_cache],   # cache has BLUR but NOT AXL
+        pg_open_rows=[pg_axl_stale, pg_blur],
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    # AXL stale row MUST get cache_says_closed
+    axl_closes = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower()
+        and "cache_says_closed" in c[0].lower()
+        and c[1] and 485 in c[1]
+    ]
+    assert len(axl_closes) >= 1, (
+        f"stale AXL row (sold by user during strategy-off period) MUST be "
+        f"closed with cache_says_closed; got UPDATEs: "
+        f"{[(c[0][:60], c[1]) for c in cursor.calls if 'update' in c[0].lower()]}"
+    )
+
+
+def test_project_cache_to_pg_no_external_row_churn_in_steady_state():
+    """Audit failure mode 9 (and the central goal of removing the prune):
+    in steady state where cache and PG agree on -EXTERNAL positions,
+    consecutive bridge cycles MUST be stable. Same row ids preserved.
+    No INSERT, no orphan-close, no qty drift -> no UPDATEs.
+
+    Pre-fix, every restart caused the prune to close all -EXTERNAL rows
+    then the next cycle re-INSERTed them with new ids (stable-id contract
+    broken). Post-fix, the bridge just sees cache-and-PG-match and is
+    a no-op. This locks in that behavior."""
+    bridge = _load_bridge()
+    axl_cache = SimpleNamespace(
+        id="AXLUSDT.BINANCE-EXTERNAL",
+        instrument_id=SimpleNamespace(
+            value="AXLUSDT.BINANCE",
+            symbol=SimpleNamespace(value="AXLUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("1846.57158"),
+        avg_px_open=Decimal("0.0591"),
+    )
+    pg_axl = {
+        "id": 485, "strategy_id": "ns4dca_ctl_binance_nt", "symbol": "AXL",
+        "pos_dir": 1, "qty": "1846.57158", "status": "open",
+        "nt_position_id": "AXLUSDT.BINANCE-EXTERNAL",
+    }
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[axl_cache],
+        pg_open_rows=[pg_axl],
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    inserts = [c for c in cursor.calls if "insert into live_trades" in c[0].lower()]
+    updates = [c for c in cursor.calls if "update live_trades" in c[0].lower()]
+    assert inserts == [], (
+        f"steady state with cache+PG match should produce zero INSERTs; "
+        f"got {inserts} (this would indicate the prune-then-rebuild churn "
+        f"pattern has regressed)"
+    )
+    assert updates == [], (
+        f"steady state with cache+PG agree should produce zero UPDATEs "
+        f"(no qty drift, no orphan close); got {updates}"
     )

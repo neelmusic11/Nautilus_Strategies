@@ -189,6 +189,12 @@ from strategies.shared.log_truth import (
     fetch_log_truth_keys as _fetch_log_truth_keys,
     is_strategy_owned_position as _is_strategy_owned_position,
 )
+
+# Per-strategy prefix tokens for log-truth admission. Narrowing the fleet-wide
+# default prevents cross-strategy phantom adoption (e.g. AT-V11 admitting an
+# S1 or S11 cache position that happens to carry a generic prefix).
+_STRATEGY_PREFIX_TOKENS = frozenset({"ATV11-", "ADAPTIVE", "-EXTERNAL"})
+
 from strategies.shared.position_id import build_hedging_position_id
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.risk_state import (
@@ -3628,7 +3634,7 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
                 pid_str = getattr(pid_obj, "value", "") or str(pid_obj)
                 if not (pid_str and pid_str.endswith(suffix)):
                     continue
-                if not _admit_cache_position(cp, log_keys):
+                if not _admit_cache_position(cp, log_keys, prefix_tokens=_STRATEGY_PREFIX_TOKENS):
                     log.warning(
                         f"[AT-V11] log-truth skip cache position for exit: "
                         f"pid={pid_str} dir={direction} -- no strategy prefix "
@@ -3742,7 +3748,7 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
         )
         admitted_positions = []
         for cp in cache_positions:
-            if _admit_cache_position(cp, log_keys):
+            if _admit_cache_position(cp, log_keys, prefix_tokens=_STRATEGY_PREFIX_TOKENS):
                 admitted_positions.append(cp)
             else:
                 pid_str = getattr(getattr(cp, "id", None), "value", "") or str(getattr(cp, "id", ""))

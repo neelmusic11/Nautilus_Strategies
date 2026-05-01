@@ -104,6 +104,12 @@ from strategies.shared.log_truth import (
     admit_cache_position as _admit_cache_position,
     fetch_log_truth_keys as _fetch_log_truth_keys,
 )
+
+# Per-strategy prefix tokens for log-truth admission. Narrowing the fleet-wide
+# default prevents cross-strategy phantom adoption (e.g. ns4dca-ctl admitting
+# an AT-V11 or S1 cache position that happens to carry a generic prefix).
+_STRATEGY_PREFIX_TOKENS = frozenset({"NS4DCA-", "NEWSTRATEGY", "-EXTERNAL"})
+
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.risk_state import load_peak, save_peak
 from strategies.shared.trade_logging import record_open
@@ -392,7 +398,7 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
             getattr(self._cfg, "nui_strategy_id", "") or "",
         )
         for pos in positions:
-            if not _admit_cache_position(pos, log_keys):
+            if not _admit_cache_position(pos, log_keys, prefix_tokens=_STRATEGY_PREFIX_TOKENS):
                 pid_str = getattr(getattr(pos, "id", None), "value", "") or str(getattr(pos, "id", ""))
                 log.warning(
                     f"[ns4dca] log-truth skip cache position for {sym}: "

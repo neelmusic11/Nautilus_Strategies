@@ -272,6 +272,12 @@ from strategies.shared.log_truth import (
     admit_cache_position as _admit_cache_position,
     fetch_log_truth_keys as _fetch_log_truth_keys,
 )
+
+# Per-strategy prefix tokens for log-truth admission. Narrowing the fleet-wide
+# default prevents cross-strategy phantom adoption (e.g. V1C admitting an
+# AT-V11 or ns4dca cache position that happens to carry a generic prefix).
+_STRATEGY_PREFIX_TOKENS = frozenset({"S1-", "VISION", "-EXTERNAL"})
+
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.futures_risk import (
     FuturesRiskError,
@@ -2167,7 +2173,7 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
         )
         try:
             for position in self.cache.positions_open(strategy_id=getattr(self, "id", None)):
-                if not _admit_cache_position(position, log_keys):
+                if not _admit_cache_position(position, log_keys, prefix_tokens=_STRATEGY_PREFIX_TOKENS):
                     pid_str = getattr(getattr(position, "id", None), "value", "") or str(getattr(position, "id", ""))
                     log.warning(
                         f"[S1] log-truth skip cache position during recon: "
@@ -2535,7 +2541,7 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
                 )
                 result: set[str] = set()
                 for pos in self.cache.positions_open(strategy_id=strategy_id):
-                    if not _admit_cache_position(pos, log_keys):
+                    if not _admit_cache_position(pos, log_keys, prefix_tokens=_STRATEGY_PREFIX_TOKENS):
                         continue
                     sym = self._sym_from_instrument_id(pos.instrument_id)
                     if sym is not None:

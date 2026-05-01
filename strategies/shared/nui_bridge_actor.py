@@ -1971,7 +1971,7 @@ class NUIBridgeActor(Actor):
         try:
             positions = self.cache.positions_open()
         except Exception as exc:
-            self.log.exception("[NUIBridge] cache.positions_open failed during reconciliation", exc)
+            self.log.exception("[NUIBridge] cache.positions_open failed during reconciliation: %s", exc)
             return out
         for pos in positions:
             try:
@@ -2007,7 +2007,7 @@ class NUIBridgeActor(Actor):
                 cols = [desc[0] for desc in cur.description]
                 return [dict(zip(cols, row)) for row in cur.fetchall()]
         except Exception as exc:
-            self.log.exception("[NUIBridge] fetch PG open trades failed", exc)
+            self.log.exception("[NUIBridge] fetch PG open trades failed: %s", exc)
             self._reconnect_pg()
             return []
 
@@ -2069,7 +2069,7 @@ class NUIBridgeActor(Actor):
                     (strategy_id,),
                 )
         except Exception as exc:
-            self.log.exception("[NUIBridge] prepare reconciliation rows failed", exc)
+            self.log.exception("[NUIBridge] prepare reconciliation rows failed: %s", exc)
 
     def _fetch_other_strategy_symbols(self, strategy_id: str) -> set[tuple[str, str]]:
         if not self._pg_available:
@@ -2089,7 +2089,7 @@ class NUIBridgeActor(Actor):
                     out.add((str(symbol).upper(), "long" if int(pos_dir or 1) >= 1 else "short"))
                 return out
         except Exception as exc:
-            self.log.exception("[NUIBridge] fetch other strategy symbols failed", exc)
+            self.log.exception("[NUIBridge] fetch other strategy symbols failed: %s", exc)
             self._reconnect_pg()
             return set()
 
@@ -2141,7 +2141,7 @@ class NUIBridgeActor(Actor):
                         out[(symbol, direction)] = payload
                 return out
         except Exception as exc:
-            self.log.exception("[NUIBridge] fetch recent reconciled closures failed", exc)
+            self.log.exception("[NUIBridge] fetch recent reconciled closures failed: %s", exc)
             self._reconnect_pg()
             return {}
 
@@ -2173,7 +2173,7 @@ class NUIBridgeActor(Actor):
                     out.add((str(symbol).upper(), "long" if int(pos_dir or 1) >= 1 else "short"))
                 return out
         except Exception as exc:
-            self.log.exception("[NUIBridge] fetch proven managed keys failed", exc)
+            self.log.exception("[NUIBridge] fetch proven managed keys failed: %s", exc)
             self._reconnect_pg()
             return set()
 
@@ -2240,7 +2240,7 @@ class NUIBridgeActor(Actor):
                 "duplicate_order_alerts": duplicate_alerts,
             })
         except Exception as exc:
-            self.log.exception("[NUIBridge] reconciliation history replay failed", exc)
+            self.log.exception("[NUIBridge] reconciliation history replay failed: %s", exc)
 
     def _run_reconciliation_cycle(self, event=None) -> None:
         """Run the 60s reconciliation cycle (WS-2 Stage 3, NT-core-native).
@@ -2275,8 +2275,16 @@ class NUIBridgeActor(Actor):
             self._request_native_execution_reconciliation(force=True, reason="timer")
 
             # 2. Publish snapshot for UI (may be empty/stale; UI handles it).
+            # Distinguish a fresh confirmed-flat snapshot ([]) from an
+            # unavailable one (None). Empty list collapsed to None would
+            # mark the venue as unavailable in the UI even when we just
+            # confirmed it is flat. Consult `_native_snapshot_is_fresh`
+            # to decide which side of the fence empty results fall on.
             binance_positions = self._snapshot_native_venue_positions()
-            self._publish_venue_positions_snapshot(binance_positions or None)
+            if binance_positions or self._native_snapshot_is_fresh(binance_positions):
+                self._publish_venue_positions_snapshot(binance_positions or [])
+            else:
+                self._publish_venue_positions_snapshot(None)
 
             # 3. Project NT Cache → PG (THE PRIMARY ACTION).
             summary = self._project_cache_to_pg()
@@ -2289,7 +2297,7 @@ class NUIBridgeActor(Actor):
                 **summary,
             })
         except Exception as exc:
-            self.log.exception("[NUIBridge] reconciliation cycle failed", exc)
+            self.log.exception("[NUIBridge] reconciliation cycle failed: %s", exc)
             self._pg_notify("RECONCILIATION_STATUS", {
                 "strategy_id": self._strategy_id,
                 "cycle_id": cycle_id,
@@ -2817,7 +2825,18 @@ class NUIBridgeActor(Actor):
                 self.log.warning(f"[NUIBridge] cache position key build failed: {exc}")
 
         # 4. Issue SQL: INSERT new, UPDATE drift, CLOSE orphans.
+        # Wrap the multi-statement DML in an explicit transaction so a
+        # failure mid-loop does not leave PG with a partial projection.
+        # Mirrors the autocommit toggle pattern used in
+        # `_apply_reconciliation_actions`.
+        old_autocommit = getattr(self._pg_conn, "autocommit", True)
         try:
+            if old_autocommit:
+                try:
+                    self._pg_conn.rollback()
+                except Exception:
+                    pass
+                self._pg_conn.autocommit = False
             with self._pg_conn.cursor() as cur:
                 # 4a. Cache → PG: INSERT new, UPDATE qty drift
                 for key, payload in cache_index.items():
@@ -2988,13 +3007,21 @@ class NUIBridgeActor(Actor):
 
             self._pg_conn.commit() if hasattr(self._pg_conn, "commit") else None
         except Exception as exc:
-            self.log.exception("[NUIBridge] _project_cache_to_pg failed", exc)
+            self.log.exception("[NUIBridge] _project_cache_to_pg failed: %s", exc)
             try:
                 self._pg_conn.rollback() if hasattr(self._pg_conn, "rollback") else None
             except Exception:
                 pass
             self._reconnect_pg()
             return summary
+        finally:
+            try:
+                self._pg_conn.autocommit = old_autocommit
+            except Exception as autocommit_exc:
+                self.log.exception(
+                    "[NUIBridge] restoring PG autocommit failed (project): %s",
+                    autocommit_exc,
+                )
 
         if summary["inserted"] or summary["qty_synced"] or summary["closed"]:
             self.log.info(
@@ -3170,7 +3197,11 @@ class NUIBridgeActor(Actor):
                 self.log.warning(f"[NUIBridge] native mass-status capture failed: {exc}")
                 return
 
-            self._publish_venue_positions_snapshot(self._snapshot_native_venue_positions())
+            mass_status_snapshot = self._snapshot_native_venue_positions()
+            if mass_status_snapshot or self._native_snapshot_is_fresh(mass_status_snapshot):
+                self._publish_venue_positions_snapshot(mass_status_snapshot or [])
+            else:
+                self._publish_venue_positions_snapshot(None)
             if self._native_recon_waiting:
                 self._native_recon_waiting = False
                 self._run_reconciliation_cycle()
@@ -3369,8 +3400,8 @@ class NUIBridgeActor(Actor):
             try:
                 self._pg_conn.rollback()
             except Exception as rollback_exc:
-                self.log.exception("[NUIBridge] reconciliation rollback failed", rollback_exc)
-            self.log.exception("[NUIBridge] apply reconciliation actions failed", exc)
+                self.log.exception("[NUIBridge] reconciliation rollback failed: %s", rollback_exc)
+            self.log.exception("[NUIBridge] apply reconciliation actions failed: %s", exc)
             self._reconnect_pg()
             return {"status": "failed", "resolved": False, "actions": len(actions)}
         finally:
@@ -3382,7 +3413,7 @@ class NUIBridgeActor(Actor):
                         pass
                 self._pg_conn.autocommit = old_autocommit
             except Exception as autocommit_exc:
-                self.log.exception("[NUIBridge] restoring PG autocommit failed", autocommit_exc)
+                self.log.exception("[NUIBridge] restoring PG autocommit failed: %s", autocommit_exc)
 
         # Content-based dedupe: only emit a Telegram RECONCILIATION_ALERT
         # when the alert payload has changed vs. the last alert for the
@@ -3556,7 +3587,7 @@ class NUIBridgeActor(Actor):
                 self._pg_conn.rollback()
             except Exception:
                 pass
-            self.log.exception("[NUIBridge] replay recent fills failed", exc)
+            self.log.exception("[NUIBridge] replay recent fills failed: %s", exc)
             self._reconnect_pg()
             return inserted
         finally:
@@ -4211,7 +4242,7 @@ class NUIBridgeActor(Actor):
             self._mark_command_done(command_id, success=False, error="recon_adopt failed")
 
         except Exception as exc:
-            self.log.exception(f"[NUIBridge] recon_adopt unhandled exception (command_id={command_id})", exc)
+            self.log.exception(f"[NUIBridge] recon_adopt unhandled exception (command_id={command_id}): %s", exc)
             try:
                 self._mark_command_done(command_id, success=False,
                     error=f"unhandled exception: {exc}")

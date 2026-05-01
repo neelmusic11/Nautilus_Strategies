@@ -89,6 +89,15 @@ try:
 except ImportError:
     _circuit_breaker = None
 
+# WS-2.1 audit (2026-05-01): STRATEGY_PREFIX_TOKENS is the canonical
+# ownership-marker set used by both the bridge L3 filter (this module)
+# and the strategy log-truth helpers (strategies/shared/log_truth.py).
+# Importing from log_truth here makes log_truth.py the single source of
+# truth and eliminates the manual sync-test (which only caught drift
+# after the fact via text-grep). Adding a new strategy now means
+# editing exactly one file: strategies/shared/log_truth.py.
+from strategies.shared.log_truth import STRATEGY_PREFIX_TOKENS as _STRATEGY_PREFIX_TOKENS_CANONICAL
+
 # AL-P3-DATA-006: index price from Binance futures mark-price stream.
 # BinanceFuturesMarkPriceUpdate carries both .mark and .index on the same WS tick.
 # Soft import — only available when the Binance adapter is installed (live / testnet);
@@ -2722,27 +2731,14 @@ class NUIBridgeActor(Actor):
                 "venue_symbol": str(sym_value or ""),
             }
 
-        # WS-2.1 (2026-05-01) — Strategy-prefix tokens used by the bridge's
-        # log-truth filter (cache rule (a)) and the orphan-cleanup pass below.
-        # Match is case-insensitive substring so it covers all three forms
-        # of legitimate ownership marker observed in production:
-        #   • Strategy-prefix:  `ATV11-DOGE-1-LONG`
-        #   • Embedded NT id:   `AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000`
-        #   • External import:  `AXLUSDT.BINANCE-EXTERNAL` (user wallet
-        #                       holdings adopted via position_recovery.py)
-        # NETTING-default phantom ids (`<INSTRUMENT>-LONG`/`-SHORT`) never
-        # contain any of these tokens, so the substring match is sound.
+        # WS-2.1 audit (2026-05-01): the canonical ownership-marker set
+        # is defined in strategies/shared/log_truth.py and imported above
+        # as `_STRATEGY_PREFIX_TOKENS_CANONICAL`. log_truth is the single
+        # source of truth so the L3 bridge filter and L4 strategy filters
+        # cannot drift apart. Local alias preserved for symmetry with the
+        # rest of this function and to flag intent at the call sites.
         # See docs/RECONCILIATION_ARCHITECTURE.md §13.
-        _STRATEGY_PREFIX_TOKENS = (
-            "ATV11-",
-            "S1-",
-            "S1V12-",
-            "NS4DCA-",
-            "NEWSTRATEGY",   # ns4dca NT-internal id (Newstrategy4dcaCTL_NTStrategy-…)
-            "VISION",        # S1 V1 / V1.2 NT-internal id (VisionDonchianV1…)
-            "ADAPTIVE",      # AT-V11 NT-internal id (AdaptiveTrendV11…)
-            "-EXTERNAL",     # user-imported wallet holdings (position_recovery.py)
-        )
+        _STRATEGY_PREFIX_TOKENS = _STRATEGY_PREFIX_TOKENS_CANONICAL
 
         def _has_strategy_prefix(pos_id: str) -> bool:
             if not pos_id:
@@ -2887,33 +2883,49 @@ class NUIBridgeActor(Actor):
                 #   - cache_says_closed: legitimate strategy-owned PG row
                 #     whose cache counterpart has gone flat.
                 #
-                # WS-2.1 audit (2026-05-01): cache-empty cold-start guard.
-                # If the cache is empty but PG has open rows AND we have
-                # never observed a populated cache before, the most likely
-                # explanation is a cold-start race -- NT-core's
-                # _check_positions_consistency hasn't fired yet to populate
-                # the cache from venue truth. Closing PG rows here would
-                # discard live positions that NT-core is about to re-adopt
-                # on its next 10s tick. Skip the orphan-close pass entirely
-                # on cold-start; the next bridge cycle will reconcile
-                # correctly once the cache is populated.
+                # WS-2.1 audit (2026-05-01): admitted-cache cold-start guard.
+                # If the cache has zero ADMITTED rows (post stablecoin
+                # filter and log-truth rule (a)/(b) check) but PG has open
+                # rows AND we have never observed an admitted cache row
+                # before, the most likely explanation is a cold-start race
+                # -- NT-core's _check_positions_consistency hasn't fired
+                # yet to populate the cache from venue truth, OR the only
+                # cache entries are stablecoin chaff and cross-strategy
+                # phantoms. Closing PG rows here would discard live
+                # positions that NT-core is about to re-admit on its next
+                # 10s tick. Skip the orphan-close pass entirely; the next
+                # bridge cycle will reconcile correctly once a real
+                # admitted position appears.
                 #
-                # Once we have observed a populated cache, subsequent empty
-                # observations are treated as genuine flat state and the
-                # orphan-close proceeds normally (e.g., user manually closed
-                # all positions on the venue while strategy was running).
-                if cache_positions:
+                # Critically the gate uses `cache_index` (the post-filter
+                # admitted set) not `cache_positions` (the raw unfiltered
+                # NT cache). NT cache populates stablecoin Position
+                # objects independently and may also contain cross-
+                # strategy phantoms; using the raw list would flip the
+                # flag prematurely and let the orphan-close pass run
+                # against an empty admitted set on the very next cycle.
+                # See nautilus_core PATCHES.md notes + RECONCILIATION_
+                # ARCHITECTURE.md section 13 EXTERNAL-row subsection.
+                #
+                # Once we have observed an admitted cache row, subsequent
+                # empty-admitted observations are treated as genuine flat
+                # state and the orphan-close proceeds normally (e.g.,
+                # user manually closed all positions on the venue while
+                # strategy was running).
+                if cache_index:
                     self._has_observed_populated_cache = True
                 if (
-                    not cache_positions
+                    not cache_index
                     and pg_open
                     and not self._has_observed_populated_cache
                 ):
                     self.log.warning(
                         f"[NUIBridge] orphan-close skipped (cold-start guard): "
-                        f"cache empty but {len(pg_open)} PG rows open for "
-                        f"{self._strategy_id} -- no populated-cache observation "
-                        f"yet; will retry next cycle once L2 reconciliation fires"
+                        f"no admitted cache rows but {len(pg_open)} PG rows "
+                        f"open for {self._strategy_id} (raw cache had "
+                        f"{len(cache_positions)} entries, all filtered out by "
+                        f"stablecoin/log-truth gates) -- no admitted-cache "
+                        f"observation yet; will retry next cycle"
                     )
                     self._pg_conn.commit() if hasattr(self._pg_conn, "commit") else None
                     return summary

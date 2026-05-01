@@ -17,7 +17,11 @@ Two admission rules, mirroring the bridge L3 filter exactly:
 """
 from __future__ import annotations
 
+import logging
 from typing import Any, Iterable, Optional
+
+
+logger = logging.getLogger(__name__)
 
 
 # Strategy ownership markers. KEEP IN SYNC with
@@ -77,8 +81,17 @@ def position_sym_dir(
     if normalize_symbol is not None:
         try:
             raw = str(normalize_symbol(raw) or raw).upper().strip()
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 — best-effort normaliser
+            # The strategy's normalize_symbol callable is best-effort -- a
+            # malformed venue symbol or buggy normaliser must not crash the
+            # log-truth check. Fall back to the raw upper/strip form. Emit a
+            # debug-level log so the failure leaves a trail for future
+            # investigation without polluting production logs.
+            logger.debug(
+                "[log_truth] normalize_symbol(%r) failed (%s: %s); "
+                "using raw upper/strip fallback. normalize_symbol=%r",
+                raw, type(exc).__name__, exc, normalize_symbol,
+            )
     if raw.endswith("USDT"):
         raw = raw[:-4]
     side_raw = str(getattr(position, "side", "") or "").lower()

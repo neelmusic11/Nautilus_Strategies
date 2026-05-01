@@ -279,21 +279,34 @@ def test_pg_fetch_failure_returns_empty_not_none():
     assert isinstance(fetch_log_truth_keys(None, "x"), set)
 
 
-def test_strategy_prefix_tokens_in_sync_with_bridge():
-    """L3 and L4 must use the same ownership token set. Any drift means
-    a position admitted by one layer could be rejected by the other,
-    causing the strategy to silently lose track of its own positions."""
-    import importlib.util
-    spec = importlib.util.spec_from_file_location(
-        "_nui_bridge_actor",
-        REPO_ROOT / "strategies" / "shared" / "nui_bridge_actor.py",
-    )
-    bridge_mod = importlib.util.module_from_spec(spec)
-    # We can't fully load the module (heavy NT deps); instead read the
-    # source and verify the token tuple appears with all expected entries.
+def test_strategy_prefix_tokens_imported_by_bridge_not_duplicated():
+    """L3 (bridge) and L4 (strategy log_truth) must use the SAME ownership
+    token set. Pre-fix the bridge had its own copy and a brittle text-grep
+    sync test caught drift after the fact. Post-fix the bridge imports
+    `STRATEGY_PREFIX_TOKENS` from log_truth so duplication is impossible.
+
+    This test verifies the import lives in nui_bridge_actor.py and the
+    file does NOT contain a redefinition of the tokens (a future revert
+    that re-introduced a local copy would fail this check)."""
     src = (REPO_ROOT / "strategies" / "shared" / "nui_bridge_actor.py").read_text()
-    for token in STRATEGY_PREFIX_TOKENS:
-        assert token in src, (
-            f"_STRATEGY_PREFIX_TOKENS in nui_bridge_actor.py is missing {token!r}; "
-            f"L3 (bridge) and L4 (strategy log_truth) MUST stay in sync."
+    # MUST import the canonical set
+    assert "from strategies.shared.log_truth import STRATEGY_PREFIX_TOKENS" in src, (
+        "nui_bridge_actor.py MUST import STRATEGY_PREFIX_TOKENS from "
+        "strategies.shared.log_truth -- this is the canonical source. "
+        "A future change that drops the import would re-introduce drift "
+        "between L3 (bridge) and L4 (strategy filters). See "
+        "docs/RECONCILIATION_ARCHITECTURE.md section 13."
+    )
+    # MUST NOT redefine the tokens locally as a tuple/list/set/frozenset
+    # (drift hazard). This is a heuristic pattern-match -- any future
+    # local definition would be caught by the absence of the canonical
+    # tokens (since they're now under one of the markers in log_truth).
+    for redefinition_marker in (
+        '"ATV11-",\n            "S1-",',
+        '"ATV11-", "S1-"',
+    ):
+        assert redefinition_marker not in src, (
+            f"nui_bridge_actor.py appears to contain a LOCAL redefinition "
+            f"of STRATEGY_PREFIX_TOKENS (matched pattern {redefinition_marker!r}). "
+            f"Use the canonical import from strategies.shared.log_truth instead."
         )

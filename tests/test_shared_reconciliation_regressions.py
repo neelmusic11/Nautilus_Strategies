@@ -1907,6 +1907,117 @@ def test_project_cache_to_pg_genuinely_flat_after_observed_populated_does_close(
     )
 
 
+def test_project_cache_to_pg_cold_start_guard_uses_admitted_not_raw_cache():
+    """WS-2.1 audit follow-up (2026-05-01): the cold-start guard must
+    flip _has_observed_populated_cache only when at least one cache row
+    is ADMITTED (post stablecoin filter + log-truth rule a/b), not when
+    raw `cache.positions_open()` is non-empty.
+
+    Failure mode this prevents: NT cache populates a stablecoin Position
+    object (USDC) AND a cross-strategy phantom (NETTING-default DOGE-PERP)
+    -- both will be filtered out and `cache_index` will be empty. Under
+    the buggy old check (using raw cache_positions), the flag would flip
+    True, the guard would NOT fire (because cache_positions is non-empty),
+    and the orphan-close pass would close every legitimate PG row. The
+    fix: use `cache_index` (admitted set) instead of `cache_positions`."""
+    bridge = _load_bridge()
+    # Cache: ONLY stablecoin and cross-strategy phantom -- both filtered
+    usdc_cache = SimpleNamespace(
+        id="USDCUSDT.BINANCE-EXTERNAL",
+        instrument_id=SimpleNamespace(
+            value="USDCUSDT.BINANCE",
+            symbol=SimpleNamespace(value="USDCUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("5000"),
+        avg_px_open=Decimal("1.0"),
+    )
+    foreign_doge = SimpleNamespace(
+        id="DOGEUSDT-PERP.BINANCE-LONG",  # NETTING-default, no strategy prefix
+        instrument_id=SimpleNamespace(
+            value="DOGEUSDT-PERP.BINANCE",
+            symbol=SimpleNamespace(value="DOGEUSDT-PERP"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("842"),
+        avg_px_open=Decimal("0.10"),
+    )
+    legitimate_aave_pg = {
+        "id": 100, "strategy_id": "ns4dca_ctl_binance_nt", "symbol": "AAVE",
+        "pos_dir": 1, "qty": "2.956983", "status": "open",
+        "nt_position_id": "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+    }
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[usdc_cache, foreign_doge],   # raw cache non-empty...
+        pg_open_rows=[legitimate_aave_pg],
+        has_observed_populated_cache=False,           # ...but never admitted yet
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    # Stablecoin filter drops USDC; log-truth rule (a) drops the phantom
+    # DOGE (no strategy prefix); rule (b) drops it (no DOGE in PG_open).
+    # cache_index is empty. Guard MUST fire (no admitted-cache observation
+    # yet) and skip the orphan-close pass. Otherwise legitimate AAVE row
+    # 100 would be wrongly closed.
+    update_calls = [c for c in cursor.calls if "update live_trades" in c[0].lower()]
+    assert update_calls == [], (
+        f"cold-start guard MUST fire when cache_index is empty AND we have "
+        f"never observed an admitted-cache row, EVEN IF raw cache_positions "
+        f"is non-empty (stablecoins + phantoms get filtered). Got UPDATEs: "
+        f"{update_calls} -- if this fires, the legitimate AAVE row 100 was "
+        f"wrongly orphan-closed because the guard used cache_positions "
+        f"(raw, unfiltered) instead of cache_index (admitted, post-filter)."
+    )
+    # Stub should still have the flag False (function should NOT have flipped
+    # it, since cache_index ended up empty)
+    assert stub._has_observed_populated_cache is False, (
+        f"flag must NOT flip True when cache_index is empty even if "
+        f"cache_positions is non-empty; stub: "
+        f"{stub._has_observed_populated_cache}"
+    )
+
+
+def test_project_cache_to_pg_flag_flips_when_first_admitted_position_appears():
+    """Complement to the above: flag MUST flip True the first time
+    cache_index is non-empty (first admitted position observed). Subsequent
+    empty-admitted observations then proceed to orphan-close as genuine
+    flat state. This is the 'happy path' that allows orphan-close to work
+    once the strategy has actually had positions to manage."""
+    bridge = _load_bridge()
+    aave_cache = SimpleNamespace(
+        id="AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        instrument_id=SimpleNamespace(
+            value="AAVEUSDT.BINANCE",
+            symbol=SimpleNamespace(value="AAVEUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("2.956983"),
+        avg_px_open=Decimal("95.6"),
+    )
+    aave_pg = {
+        "id": 100, "strategy_id": "ns4dca_ctl_binance_nt", "symbol": "AAVE",
+        "pos_dir": 1, "qty": "2.956983", "status": "open",
+        "nt_position_id": "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+    }
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[aave_cache],
+        pg_open_rows=[aave_pg],
+        has_observed_populated_cache=False,
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    assert stub._has_observed_populated_cache is True, (
+        f"flag MUST flip True after observing an admitted cache row "
+        f"(rule (a) PASS for AAVE-Newstrategy id); subsequent cycles will "
+        f"then allow orphan-close to handle genuine flat state. Got: "
+        f"{stub._has_observed_populated_cache}"
+    )
+
+
 def test_project_cache_to_pg_runtime_close_still_works_after_prune_removal():
     """Audit failure mode 2 (legitimate runtime closure): user manually
     closes a position on the venue while strategy is running. NT-core

@@ -78,7 +78,7 @@ def is_strategy_owned_position(
     if not pid_str:
         return False
     upper = str(pid_str).upper()
-    return any(token in upper for token in prefix_tokens)
+    return any(str(token).upper() in upper for token in prefix_tokens)
 
 
 def position_sym_dir(
@@ -182,12 +182,19 @@ def fetch_log_truth_keys(
                 direction = "long" if pos_dir >= 1 else "short"
                 if symbol:
                     keys.add((symbol, direction))
-    except Exception:
+    except Exception as exc:
+        logger.exception(
+            "[log_truth] fetch_log_truth_keys query failed for strategy_id=%s: %s",
+            strategy_id, exc,
+        )
         try:
             if conn is not None:
                 conn.rollback()
-        except Exception:
-            pass
+        except Exception as rollback_exc:
+            logger.error(
+                "[log_truth] rollback after query failure also failed for strategy_id=%s: %s",
+                strategy_id, rollback_exc,
+            )
         return set()
     return keys
 

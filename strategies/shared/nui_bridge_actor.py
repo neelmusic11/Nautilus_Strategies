@@ -96,7 +96,10 @@ except ImportError:
 # truth and eliminates the manual sync-test (which only caught drift
 # after the fact via text-grep). Adding a new strategy now means
 # editing exactly one file: strategies/shared/log_truth.py.
-from strategies.shared.log_truth import STRATEGY_PREFIX_TOKENS as _STRATEGY_PREFIX_TOKENS_CANONICAL
+try:
+    from strategies.shared.log_truth import STRATEGY_PREFIX_TOKENS as _STRATEGY_PREFIX_TOKENS_CANONICAL
+except ImportError:
+    from .log_truth import STRATEGY_PREFIX_TOKENS as _STRATEGY_PREFIX_TOKENS_CANONICAL
 
 # AL-P3-DATA-006: index price from Binance futures mark-price stream.
 # BinanceFuturesMarkPriceUpdate carries both .mark and .index on the same WS tick.
@@ -2475,11 +2478,18 @@ class NUIBridgeActor(Actor):
         # don't clobber each other. `direction` is normalised to long/short/
         # flat by `_position_status_report_to_row`.
         direction = str(row.get("direction") or "").lower() or "long"
-        key = (instrument_id, direction)
         if Decimal(str(row["quantity"])) == 0:
-            self._native_position_reports.pop(key, None)
+            # CodeRabbit fix (2026-05-01): a flat report (qty=0) means the
+            # venue has no position on this instrument in any direction. Pop
+            # ALL entries for this instrument_id so stale (instrument_id,
+            # "long") / ("short") rows don't survive a transition to flat.
+            keys_to_remove = [
+                k for k in self._native_position_reports if k[0] == instrument_id
+            ]
+            for k in keys_to_remove:
+                self._native_position_reports.pop(k, None)
         else:
-            self._native_position_reports[key] = row
+            self._native_position_reports[(instrument_id, direction)] = row
         self._native_position_reports_ts_ns = self.clock.timestamp_ns()
 
     def _capture_native_mass_status(self, report: ExecutionMassStatus) -> None:
@@ -2779,6 +2789,25 @@ class NUIBridgeActor(Actor):
         _STRATEGY_PREFIX_TOKENS = _STRATEGY_PREFIX_TOKENS_CANONICAL
 
         def _has_strategy_prefix(pos_id: str) -> bool:
+            """Fleet-wide ownership-marker check.
+
+            TODO (CodeRabbit 2026-05-01, multi-strategy phantom risk):
+            Two call sites use this with conflicting semantic needs:
+              • Cache-projection rule (a) at the cache-iteration loop —
+                wants PER-STRATEGY: an "ATV11-" id seen in S1-VD's cache
+                (e.g. via NT-core native-report adoption) should be
+                rejected by S1-VD's projector, not admitted as own.
+              • Cross-strategy orphan detection in the PG-orphan-close
+                loop — wants FLEET-WIDE: any strategy-prefix id is owned
+                by SOME strategy, so not a NETTING-default phantom.
+            Resolving requires a strategy_id-keyed token map (see
+            ``_STRATEGY_PREFIX_TOKENS_CANONICAL`` notes in log_truth.py)
+            and splitting this helper into rule-(a) vs orphan-detection
+            variants. Deferred — log_truth rule (b) (PG live_trades
+            membership) already provides per-strategy gating in practice
+            and the bridge process is per-strategy-container, so the
+            cross-strategy false-positive admit window is narrow.
+            """
             if not pos_id:
                 return False
             upper = pos_id.upper()

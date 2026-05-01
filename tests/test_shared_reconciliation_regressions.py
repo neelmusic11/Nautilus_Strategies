@@ -1497,3 +1497,190 @@ def test_timer_cycle_skips_when_already_running():
     bridge.NUIBridgeActor._run_reconciliation_cycle(stub)
 
     assert calls == [], f"must short-circuit when already running: {calls}"
+
+
+# =============================================================================
+# Cross-strategy pollution defense (defense-in-depth for PATCHES.md patch 02)
+#
+# Background: 2026-05-01 06:01 UTC production incident. AT_V11 opened a real
+# DOGE-PERP position on the shared Binance account. S1_VD and S1_VD_V12_bidir
+# adopted phantom DOGE-PERP positions into their NT caches via
+# `_check_positions_consistency` → `_process_venue_reported_positions` (the
+# pre-PATCH-02 NT-core leak). The phantoms had NETTING-default PositionId
+# `DOGEUSDT-PERP.BINANCE-LONG` (no strategy prefix). The bridge then
+# projected them to PG `live_trades` rows 478, 479.
+#
+# Primary fix: PATCHES.md patch 02 prevents NT-core from adopting cross-
+# strategy reports.
+#
+# Defense-in-depth (these tests): the bridge's `_project_cache_to_pg` must
+# also skip cache positions whose nt_position_id is the NETTING default
+# (no strategy prefix). And it must close PG rows whose nt_position_id
+# matches the same pattern with `recon_status='cross_strategy_orphan'`.
+# =============================================================================
+
+
+def test_project_cache_to_pg_skips_foreign_netting_default_position():
+    """Cross-strategy guard: a cache Position with NETTING-default
+    PositionId `<INSTRUMENT>-LONG` must be skipped by `_project_cache_to_pg`.
+    This is the AT_V11 → S1_VD DOGE-PERP scenario."""
+    bridge = _load_bridge()
+    aave_pos = SimpleNamespace(
+        id="AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        instrument_id=SimpleNamespace(
+            value="AAVEUSDT.BINANCE",
+            symbol=SimpleNamespace(value="AAVEUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("2.956"),
+        avg_px_open=Decimal("93.4"),
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-000",
+    )
+    # Foreign cache position (NETTING-default PositionId — what AT_V11's
+    # DOGE-PERP arrived as after NT-core's _process_venue_reported_positions
+    # adopted it into S1_VD's cache pre-PATCH-02).
+    foreign_doge_perp = SimpleNamespace(
+        id="DOGEUSDT-PERP.BINANCE-LONG",
+        instrument_id=SimpleNamespace(
+            value="DOGEUSDT-PERP.BINANCE",
+            symbol=SimpleNamespace(value="DOGEUSDT-PERP"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("842"),
+        avg_px_open=Decimal("0.10"),
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-000",
+    )
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[aave_pos, foreign_doge_perp],
+        pg_open_rows=[],
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    inserts = [c for c in cursor.calls if "insert into live_trades" in c[0].lower()]
+    inserted_symbols = []
+    for sql, params in inserts:
+        if params and len(params) >= 2:
+            inserted_symbols.append(str(params[1]).upper())
+
+    assert "AAVE" in inserted_symbols, (
+        f"AAVE (legitimate strategy-prefixed PositionId) must be projected: "
+        f"{inserted_symbols}"
+    )
+    assert "DOGE" not in inserted_symbols and "DOGEUSDT-PERP" not in inserted_symbols, (
+        f"DOGE-PERP (NETTING-default PositionId, foreign) must NOT be "
+        f"projected: {inserted_symbols}"
+    )
+
+
+def test_project_cache_to_pg_closes_existing_phantom_with_cross_strategy_orphan():
+    """Cleanup pass: a PG row whose nt_position_id matches the NETTING-default
+    pattern AND has no cache counterpart must be closed with
+    recon_status='cross_strategy_orphan'. This is how rows 478, 479 from
+    the production incident get auto-cleaned on first cycle post-deploy."""
+    bridge = _load_bridge()
+    # Cache has only the legitimate AAVE; no DOGE-PERP position in cache
+    # (because the new NT-core patch prevents adoption of cross-strategy
+    # reports going forward).
+    aave_pos = SimpleNamespace(
+        id="AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        instrument_id=SimpleNamespace(
+            value="AAVEUSDT.BINANCE",
+            symbol=SimpleNamespace(value="AAVEUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("2.956"),
+        avg_px_open=Decimal("93.4"),
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-000",
+    )
+    # PG has a phantom row from the pre-patch incident.
+    phantom_pg_row = {
+        "id": 478,
+        "symbol": "DOGEUSDT-PERP",
+        "pos_dir": 1,
+        "qty": 842,
+        "status": "open",
+        "nt_position_id": "DOGEUSDT-PERP.BINANCE-LONG",
+    }
+    aave_pg_row = {
+        "id": 100,
+        "symbol": "AAVE",
+        "pos_dir": 1,
+        "qty": 2.956,
+        "status": "open",
+        "nt_position_id": "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+    }
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[aave_pos],
+        pg_open_rows=[aave_pg_row, phantom_pg_row],
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    cross_strategy_closes = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower()
+        and "cross_strategy_orphan" in c[0].lower()
+    ]
+    assert len(cross_strategy_closes) >= 1, (
+        f"phantom row 478 (DOGE-PERP NETTING-default) must be closed with "
+        f"recon_status='cross_strategy_orphan': "
+        f"{[c[0] for c in cursor.calls if 'update' in c[0].lower()]}"
+    )
+    # AAVE must NOT be closed (legitimate strategy-prefixed PositionId,
+    # cache and PG agree).
+    aave_orphan_closes = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower()
+        and "cache_says_closed" in c[0].lower()
+        and c[1] and 100 in c[1]
+    ]
+    assert len(aave_orphan_closes) == 0, (
+        f"AAVE row must not be closed (cache and PG agree): {aave_orphan_closes}"
+    )
+
+
+def test_project_cache_to_pg_does_not_misclassify_legitimate_positions():
+    """Regression guard: legitimately-prefixed PositionIds (ATV11-, S1-,
+    S1V12-, NS4DCA-, NewstrategyXXX-, VisionXXX-, AdaptiveXXX-) must NOT
+    be flagged as cross-strategy orphans even if their cache counterpart
+    is missing (which would normally trigger cache_says_closed)."""
+    bridge = _load_bridge()
+    # PG has a legitimate ATV11 row whose cache counterpart is gone
+    # (genuine close, not a cross-strategy phantom).
+    legit_pg_row = {
+        "id": 200,
+        "symbol": "DOGE",
+        "pos_dir": 1,
+        "qty": 842,
+        "status": "open",
+        "nt_position_id": "ATV11-DOGE-1-LONG",
+    }
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[],
+        pg_open_rows=[legit_pg_row],
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    cross_strategy_closes = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower()
+        and "cross_strategy_orphan" in c[0].lower()
+    ]
+    assert len(cross_strategy_closes) == 0, (
+        f"ATV11-prefixed PositionId is legitimate, must not be flagged as "
+        f"cross_strategy_orphan: {cross_strategy_closes}"
+    )
+    legit_closes = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower()
+        and "cache_says_closed" in c[0].lower()
+    ]
+    assert len(legit_closes) >= 1, (
+        f"legitimate ATV11 row whose cache is gone should still be closed "
+        f"with cache_says_closed: {[c[0] for c in cursor.calls]}"
+    )

@@ -2683,6 +2683,10 @@ class NUIBridgeActor(Actor):
             iid = getattr(pos, "instrument_id", None)
             sym_obj = getattr(iid, "symbol", None)
             sym_value = getattr(sym_obj, "value", None) or sym_obj or str(iid or "")
+            # Prefer iid.value when available (NT-core's InstrumentId carries
+            # the canonical string in `.value`). Falls back to str(iid) for
+            # custom types. Both production InstrumentId and test stubs work.
+            iid_value = getattr(iid, "value", None) or str(iid or "")
             logical = _norm(sym_value)
             side_raw = str(getattr(pos, "side", "") or "").lower()
             direction = "short" if "short" in side_raw or "sell" in side_raw else "long"
@@ -2698,7 +2702,7 @@ class NUIBridgeActor(Actor):
                 "qty": qty,
                 "entry_price": entry_price,
                 "nt_position_id": str(getattr(pos, "id", "") or ""),
-                "instrument_id": str(iid or ""),
+                "instrument_id": str(iid_value or ""),
                 "venue_symbol": str(sym_value or ""),
             }
 
@@ -2717,6 +2721,33 @@ class NUIBridgeActor(Actor):
                 # become live_trades rows. See _STABLECOIN_LOGICAL_SYMBOLS.
                 if logical.upper() in _STABLECOIN_LOGICAL_SYMBOLS:
                     continue
+                # 2026-05-01: cross-strategy pollution guard (defense-in-depth
+                # for nautilus_core/PATCHES.md patch 02). When multiple
+                # strategy containers share one venue account, NT-core's
+                # `_check_positions_consistency` could (pre-patch) adopt a
+                # foreign strategy's PositionStatusReport into our cache with
+                # a NETTING-default PositionId of the form
+                # `<INSTRUMENT_ID>-<SIDE>` (e.g. `DOGEUSDT-PERP.BINANCE-LONG`).
+                # Strategy-owned positions carry a prefix
+                # (`ATV11-DOGE-1-LONG`, `Newstrategy4dcaCTL_NTStrategy-000-…`)
+                # or an `-EXTERNAL` suffix (user-imported holdings the
+                # strategy manages). Skip cache positions whose nt_position_id
+                # is exactly the NETTING default — they are foreign noise
+                # that must not be projected to PG. The NT-core patch is the
+                # primary fix; this guard catches anything that slips through.
+                nt_pos_id = str(payload.get("nt_position_id") or "")
+                instrument_id_str = str(payload.get("instrument_id") or "")
+                if nt_pos_id and instrument_id_str:
+                    netting_long = f"{instrument_id_str}-LONG"
+                    netting_short = f"{instrument_id_str}-SHORT"
+                    if nt_pos_id in (netting_long, netting_short):
+                        self.log.warning(
+                            f"[NUIBridge] Skipping foreign cache position "
+                            f"(NETTING-default PositionId): {nt_pos_id}; "
+                            f"likely cross-strategy pollution from shared "
+                            f"venue account",
+                        )
+                        continue
                 cache_index[(logical, direction)] = payload
             except Exception as exc:
                 self.log.warning(f"[NUIBridge] cache position key build failed: {exc}")
@@ -2793,23 +2824,73 @@ class NUIBridgeActor(Actor):
                         except (InvalidOperation, ValueError, TypeError):
                             pass
 
-                # 4b. PG → Cache: CLOSE orphans (PG open but cache flat)
+                # 4b. PG → Cache: CLOSE orphans (PG open but cache flat).
+                # Distinguish two orphan kinds for accurate audit trail:
+                #   - cross_strategy_orphan: nt_position_id is the NETTING
+                #     default `<INSTRUMENT>-<SIDE>` (cross-strategy pollution).
+                #   - cache_says_closed: legitimate strategy-owned PG row
+                #     whose cache counterpart has gone flat.
                 for key, pg_row in pg_index.items():
                     if key in cache_index:
                         continue
-                    cur.execute(
-                        """
-                        UPDATE live_trades
-                        SET status = 'closed',
-                            recon_status = 'cache_says_closed',
-                            recon_ts = now(),
-                            exit_ts = now(),
-                            exit_ts_ns = (extract(epoch from now())*1000000000)::bigint,
-                            reason = 'WS-2 Stage 3b: cache says flat; closing PG row'
-                        WHERE id = %s AND status = 'open'
-                        """,
-                        (pg_row.get("id"),),
-                    )
+                    pg_nt_pos_id = str(pg_row.get("nt_position_id") or "")
+                    pg_symbol = str(pg_row.get("symbol") or "").upper().strip()
+                    is_cross_strategy_orphan = False
+                    if pg_nt_pos_id:
+                        # NETTING-default: `<INSTRUMENT_ID_VALUE>-<SIDE>`.
+                        # We don't know the full instrument_id here (only the
+                        # logical symbol from the PG row), so accept any
+                        # `<NON_PREFIXED>-LONG` / `-SHORT` whose head matches
+                        # the symbol string; conservative match avoids false
+                        # positives on legitimately-prefixed PositionIds.
+                        upper_id = pg_nt_pos_id.upper()
+                        if (
+                            (upper_id.endswith("-LONG") or upper_id.endswith("-SHORT"))
+                            and pg_symbol
+                            and pg_symbol in upper_id
+                            and not any(
+                                upper_id.startswith(prefix)
+                                for prefix in (
+                                    "ATV11-",
+                                    "S1-",
+                                    "S1V12-",
+                                    "NS4DCA-",
+                                    "NEWSTRATEGY",  # ns4dca legacy NT-internal id
+                                    "VISION",       # S1 V1 NT-internal id
+                                    "ADAPTIVE",     # AT-V11 NT-internal id
+                                )
+                            )
+                        ):
+                            is_cross_strategy_orphan = True
+
+                    if is_cross_strategy_orphan:
+                        cur.execute(
+                            """
+                            UPDATE live_trades
+                            SET status = 'closed',
+                                recon_status = 'cross_strategy_orphan',
+                                recon_ts = now(),
+                                exit_ts = now(),
+                                exit_ts_ns = (extract(epoch from now())*1000000000)::bigint,
+                                reason = 'cross-strategy pollution: NETTING-default PositionId, foreign to this strategy'
+                            WHERE id = %s AND status = 'open'
+                            """,
+                            (pg_row.get("id"),),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            UPDATE live_trades
+                            SET status = 'closed',
+                                recon_status = 'cache_says_closed',
+                                recon_ts = now(),
+                                exit_ts = now(),
+                                exit_ts_ns = (extract(epoch from now())*1000000000)::bigint,
+                                reason = 'WS-2 Stage 3b: cache says flat; closing PG row'
+                            WHERE id = %s AND status = 'open'
+                            """,
+                            (pg_row.get("id"),),
+                        )
                     if cur.rowcount > 0:
                         summary["closed"] += 1
 

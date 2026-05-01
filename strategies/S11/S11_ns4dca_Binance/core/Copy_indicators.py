@@ -1,3 +1,12 @@
+# ruff: noqa: ERA001, PLR0913
+# G10 — ERA001 waived module-wide: the Freqtrade formula lines (e.g.
+# `#   rsi = ta.RSI(dataframe)`, `#   fisher = (exp(2x) - 1) / (exp(2x) + 1)`)
+# throughout this file are the reference-implementation specification the port
+# must match bit-identically; removing them would delete the paper trail from
+# TA-Lib / Freqtrade to this implementation. PLR0913 waived module-wide: the
+# indicator helpers take the hyperopt-fixed parameter vectors from Freqtrade
+# V9 — flattening these into a dataclass would add an indirection layer for
+# zero structural benefit and break the 1:1 mapping to the reference code.
 """
 core/indicators.py — All technical indicators for newstrategy4dca.
 

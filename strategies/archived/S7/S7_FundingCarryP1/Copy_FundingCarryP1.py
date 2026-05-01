@@ -1,3 +1,8 @@
+# ruff: noqa: ERA001
+# G10 — ERA001 waived: the Borrageiro-sizer formula comments and `Shape:
+# {(sym, "entry"|"close"): ...}` data-shape comment are algorithm / type
+# documentation, not commented-out code. Ruff false-positives on the
+# colon/arithmetic-operator tokens.
 """
 Copy_FundingCarryP1.py — S7 FundingCarryP1 strategy (LIVE copy).
 
@@ -26,7 +31,14 @@ from nautilus_trader.config import StrategyConfig
 from nautilus_trader.core.datetime import unix_nanos_to_dt
 from nautilus_trader.model.data import Bar, BarSpecification, BarType
 from nautilus_trader.model.enums import BarAggregation, OrderSide, PriceType, TimeInForce
-from nautilus_trader.model.events import OrderDenied, OrderFilled, OrderRejected
+from nautilus_trader.model.events import (
+    OrderCanceled,
+    OrderCancelRejected,
+    OrderDenied,
+    OrderExpired,
+    OrderFilled,
+    OrderRejected,
+)
 from nautilus_trader.model.identifiers import ClientOrderId, InstrumentId
 from nautilus_trader.trading.strategy import Strategy
 
@@ -115,6 +127,14 @@ class FundingRateArb_Cnc_P1Config(StrategyConfig, frozen=True):
 
     # ── Strategy logic ─────────────────────────────────────────────────────
     both_directions: bool = True   # Table 6/7 unrestricted (both C&C directions)
+
+    # ── P04 bar-staleness gate ─────────────────────────────────────────────
+    # Maximum allowed delta between now and bar.ts_event before a signal
+    # evaluation is refused. The computed ρ = κ·log(F/S) is meaningless
+    # if either leg's close is stale — correlated adverse moves happen
+    # on the minute scale, not the hour scale. 300s = 5 min buffer on a
+    # 1h bar is tight enough to catch a wedged venue feed.
+    bar_staleness_seconds: float = 300.0
 
     # ── Warmup / trade gating ──────────────────────────────────────────────
     warmup_bars:  int = 24         # 1 day of 1h bars before going live
@@ -437,12 +457,12 @@ class FundingRateArb_Cnc_P1(Strategy):
         # ── Redis event publisher ────────────────────────────────────────────
         # ONLINE/OFFLINE alerts are sent by the telegram-relay container from
         # Docker daemon events — no strategy-side init/teardown calls needed.
-        self._events = None
+        self._redis_pub = None
         _RedisEventPublisher = _try_import_events()
         if _RedisEventPublisher is not None:
             dry = os.environ.get("STRATEGY_DRY_RUN", "true").lower() == "true"
             try:
-                self._events = _RedisEventPublisher(
+                self._redis_pub = _RedisEventPublisher(
                     strategy_id = config.nui_strategy_id,
                     venue       = "BINANCE",
                     dry_run     = dry,
@@ -505,6 +525,27 @@ class FundingRateArb_Cnc_P1(Strategy):
             self.subscribe_bars(BarType(fut_iid,  bar_spec))
 
             self.log.info(f"[{sym}] Subscribed: spot={spot_str}  fut={fut_str}")
+
+        # G9 — rehydrate pending-order shadow state from the NT cache so
+        # orders that were still open at shutdown don't get their
+        # fill/cancel/reject events silently dropped after restart. NT
+        # persists open orders across restarts via its ExecutionEngine,
+        # and the cache is authoritative for `is_open` / `is_reduce_only`
+        # on handler entry. We rebuild the best-effort pairing here:
+        #
+        #   _order_to_pending[cid] = sym     (entry-leg reverse lookup)
+        #   _close_order_to_sym[cid] = sym   (close-leg reverse lookup)
+        #   _pending_entries[sym]            (half-populated _PendingEntry)
+        #   _pending_closes[sym]             (half-populated _PendingClose)
+        #
+        # Half-populated: we cannot reconstruct the original intended_size,
+        # notional, prev_pos_dir, or fill quantities. We set defaults and
+        # log loudly — an operator receiving a restart with live pending
+        # orders should sanity-check the positions before trading resumes.
+        try:
+            self._rehydrate_pending_from_cache()
+        except Exception as exc:  # noqa: BLE001 — rehydration must not block startup
+            self.log.error(f"[G9] Pending-order rehydration failed: {exc}")
 
         sizer_info = (
             f"use_sizer=True  vol_floor={self.config.vol_floor:.0%}  "
@@ -571,9 +612,9 @@ class FundingRateArb_Cnc_P1(Strategy):
         self._on_nui_heartbeat(None)
 
         # System-level startup-complete event (Redis → telegram-relay)
-        if self._events:
+        if self._redis_pub:
             try:
-                self._events.online(
+                self._redis_pub.online(
                     equity=self.config.notional_usdt * len(self._assets),
                     open_positions=sum(1 for s in self._assets.values() if s.pos_dir != 0),
                 )
@@ -692,6 +733,21 @@ class FundingRateArb_Cnc_P1(Strategy):
             return
 
         self._check_pending_close_timeouts()
+
+        # P04 bar-staleness gate — refuse signal/sizing decisions when the
+        # current bar is older than `bar_staleness_seconds`. History is
+        # still updated above (warmup must complete on backfill replay),
+        # but we will not enter or exit a carry on stale data because ρ
+        # = κ·log(F/S) becomes meaningless when either leg's close is
+        # minutes out of date.
+        max_age = getattr(self.config, "bar_staleness_seconds", 300.0)
+        age_seconds = time.time() - float(bar_ts.timestamp())
+        if age_seconds > max_age:
+            self.log.warning(
+                f"[{sym}][P04] bar stale age={age_seconds:.1f}s > {max_age:.0f}s "
+                f"— signal evaluation skipped  bar_ts={bar_ts}"
+            )
+            return
 
         self.log.debug(
             f"[{sym}][EVAL-CALL] bar_ts={bar_ts}  pos_dir={state.pos_dir}  "
@@ -1190,9 +1246,9 @@ class FundingRateArb_Cnc_P1(Strategy):
             except Exception:
                 pass
 
-        if self._events:
+        if self._redis_pub:
             try:
-                self._events.trade_entry(
+                self._redis_pub.trade_entry(
                     sym       = sym,
                     direction = pending.direction,
                     price     = pending.fut_entry_px,
@@ -1257,9 +1313,9 @@ class FundingRateArb_Cnc_P1(Strategy):
             except Exception:
                 pass
 
-        if self._events:
+        if self._redis_pub:
             try:
-                self._events.trade_exit(
+                self._redis_pub.trade_exit(
                     sym=sym,
                     direction=direction,
                     entry_price=entry_fut_px,
@@ -1547,7 +1603,207 @@ class FundingRateArb_Cnc_P1(Strategy):
         from strategies._binance_error_classifier import notify_rejection
         notify_rejection(event, self._redis_pub)
 
+    def on_order_canceled(self, event: OrderCanceled) -> None:
+        """
+        P05 — handle venue-side order cancellations.
+
+        Cancels arrive for several reasons: post-only maker rejected on
+        crossed book, TIF expiry, partial-IOC tail cancels, operator-
+        initiated cancels, or cancels our own `_abort_pending_entry`
+        cascaded via `self.cancel_order(...)`. We route cancels through
+        the same cleanup paths as rejected/denied:
+
+        - Entry-leg cancel → `_abort_pending_entry` to flatten any
+          already-filled counter-leg and clear shadow state.
+        - Close-leg cancel → `_submit_close_fallback` so the carry does
+          not get stranded with a missed reduce-only exit. If the
+          already-cancelled order was the one our own fallback path
+          cancelled, the fallback is a no-op because pending's new
+          client_id has already replaced the old one.
+        """
+        cid_str = str(event.client_order_id)
+        if cid_str in self._close_order_to_sym:
+            sym = self._close_order_to_sym[cid_str]
+            pending = self._pending_closes.get(sym)
+            self.log.warning(
+                f"[{sym}] Close order CANCELED: client_order_id={cid_str}"
+            )
+            if pending is not None:
+                if cid_str == pending.fut_client_id:
+                    self._submit_close_fallback(sym, pending, "fut", "CANCELED")
+                elif cid_str == pending.spot_client_id:
+                    self._submit_close_fallback(sym, pending, "spot", "CANCELED")
+            return
+        if cid_str not in self._order_to_pending:
+            # Unknown cid — could be from a pre-restart order whose
+            # shadow state never rehydrated. Fall back to the NT cache
+            # so at least the sym is logged.
+            order = self.cache.order(event.client_order_id)
+            if order is not None:
+                iid_str = str(order.instrument_id)
+                sym_leg = self._iid_to_asset.get(iid_str)
+                if sym_leg is not None:
+                    self.log.warning(
+                        f"[{sym_leg[0]}] Unknown-cid cancel via cache: "
+                        f"client_order_id={cid_str} leg={sym_leg[1]}"
+                    )
+            return
+
+        sym = self._order_to_pending[cid_str]
+        self.log.warning(
+            f"[{sym}] Entry order CANCELED: client_order_id={cid_str}"
+        )
+        self._abort_pending_entry(sym, reason="CANCELED")
+
+    def on_order_expired(self, event: OrderExpired) -> None:
+        """P05 — TIF-expired orders share the cancel cleanup path."""
+        cid_str = str(event.client_order_id)
+        if cid_str in self._close_order_to_sym:
+            sym = self._close_order_to_sym[cid_str]
+            pending = self._pending_closes.get(sym)
+            self.log.warning(
+                f"[{sym}] Close order EXPIRED: client_order_id={cid_str}"
+            )
+            if pending is not None:
+                if cid_str == pending.fut_client_id:
+                    self._submit_close_fallback(sym, pending, "fut", "EXPIRED")
+                elif cid_str == pending.spot_client_id:
+                    self._submit_close_fallback(sym, pending, "spot", "EXPIRED")
+            return
+        if cid_str not in self._order_to_pending:
+            return
+        sym = self._order_to_pending[cid_str]
+        self.log.warning(
+            f"[{sym}] Entry order EXPIRED: client_order_id={cid_str}"
+        )
+        self._abort_pending_entry(sym, reason="EXPIRED")
+
+    def on_order_cancel_rejected(self, event: OrderCancelRejected) -> None:
+        """
+        P05 — the venue refused our cancel request.
+
+        Semantic: the original order is still in whatever state it was
+        (typically FILLED-between-cancel-submit-and-arrival, or already
+        terminal). We do NOT clean up shadow state — doing so would
+        make the caller believe the order is gone when it might have
+        just filled. Log loudly so ops can reconcile if a manual
+        position flip is needed.
+        """
+        cid_str = str(event.client_order_id)
+        sym = (self._close_order_to_sym.get(cid_str)
+               or self._order_to_pending.get(cid_str))
+        reason_str = str(getattr(event, "reason", "UNKNOWN"))
+        self.log.error(
+            f"[{sym or '?'}] Cancel REJECTED by venue: client_order_id={cid_str} "
+            f"reason={reason_str} — shadow state preserved; manual reconcile if "
+            f"the order subsequently filled or terminally failed"
+        )
+
     # ── Diagnostics ────────────────────────────────────────────────────────────
+
+    def _rehydrate_pending_from_cache(self) -> None:
+        """
+        G9 — seed _pending_entries / _pending_closes from NT cache.
+
+        Called once at the end of ``on_start`` after the asset map is
+        built. Iterates `self.cache.orders(strategy_id=self.id)` and
+        filters to still-open orders (`order.is_open`). For each live
+        order:
+
+        - `is_reduce_only=True`  → close leg
+        - `is_reduce_only=False` → entry leg
+
+        Pairs legs by base symbol and per-leg side (fut_iid / spot_iid)
+        to best-effort rebuild the pending dataclasses. Any ambiguity
+        is resolved by taking the most-recent order per (sym, leg) and
+        logging a WARNING that manual reconcile may be required.
+        """
+        # orders(strategy_id=…) may not be available on older NT; fall
+        # back to orders_open() filtered by instrument. Both are
+        # guaranteed non-None on handler entry by NT's event pipeline.
+        try:
+            orders = list(self.cache.orders(strategy_id=self.id))
+        except TypeError:
+            # Some NT versions don't accept strategy_id kwarg here.
+            orders = [o for o in self.cache.orders()
+                      if getattr(o, "strategy_id", None) == self.id]
+
+        live = [o for o in orders if getattr(o, "is_open", False)]
+        if not live:
+            self.log.info("[G9] No open orders in cache — fresh start")
+            return
+
+        # Group orders by (sym, leg, is_reduce_only) so we can pair
+        # the two entry legs or the two close legs per symbol.
+        # Shape: {(sym, "entry"|"close"): {"fut": cid, "spot": cid}}
+        paired: dict[tuple[str, str], dict[str, str]] = {}
+
+        for order in live:
+            iid_str = str(order.instrument_id)
+            sym_leg = self._iid_to_asset.get(iid_str)
+            if sym_leg is None:
+                self.log.warning(
+                    f"[G9] Open order for unmapped instrument {iid_str} — skipping"
+                )
+                continue
+            sym, leg = sym_leg
+            kind = "close" if getattr(order, "is_reduce_only", False) else "entry"
+            cid = str(order.client_order_id)
+            paired.setdefault((sym, kind), {})[leg] = cid
+
+        rehydrated_entries = 0
+        rehydrated_closes = 0
+
+        for (sym, kind), legs in paired.items():
+            if kind == "entry":
+                fut_cid = legs.get("fut", "")
+                spot_cid = legs.get("spot", "")
+                pending = _PendingEntry(
+                    intended_pos_dir=0,
+                    intended_size=0.0,
+                    fut_client_id=ClientOrderId(fut_cid) if fut_cid else ClientOrderId("rehydrate-missing-fut"),
+                    spot_client_id=ClientOrderId(spot_cid) if spot_cid else ClientOrderId("rehydrate-missing-spot"),
+                    entry_ts="rehydrated",
+                )
+                self._pending_entries[sym] = pending
+                if fut_cid:
+                    self._order_to_pending[fut_cid] = sym
+                if spot_cid:
+                    self._order_to_pending[spot_cid] = sym
+                rehydrated_entries += 1
+                self.log.warning(
+                    f"[{sym}][G9] Rehydrated PENDING ENTRY from cache — "
+                    f"fut={fut_cid or 'MISSING'} spot={spot_cid or 'MISSING'} — "
+                    f"intended_pos_dir/size unknown; MANUAL VERIFICATION REQUIRED"
+                )
+            else:  # close
+                fut_cid = legs.get("fut", "")
+                spot_cid = legs.get("spot", "")
+                pending = _PendingClose(
+                    prev_pos_dir=0,
+                    prev_entry_size=0.0,
+                    prev_hold_bars=0,
+                    fut_client_id=fut_cid,
+                    spot_client_id=spot_cid,
+                    requested_exit_ts="rehydrated",
+                    exit_reason="rehydrated_on_start",
+                )
+                self._pending_closes[sym] = pending
+                if fut_cid:
+                    self._close_order_to_sym[fut_cid] = sym
+                if spot_cid:
+                    self._close_order_to_sym[spot_cid] = sym
+                rehydrated_closes += 1
+                self.log.warning(
+                    f"[{sym}][G9] Rehydrated PENDING CLOSE from cache — "
+                    f"fut={fut_cid or 'MISSING'} spot={spot_cid or 'MISSING'} — "
+                    f"prev_pos_dir/size unknown; MANUAL VERIFICATION REQUIRED"
+                )
+
+        self.log.info(
+            f"[G9] Rehydrated {rehydrated_entries} pending entry/entries + "
+            f"{rehydrated_closes} pending close(s) from NT cache"
+        )
 
     def on_dispose(self) -> None:
         """Log final position summary."""

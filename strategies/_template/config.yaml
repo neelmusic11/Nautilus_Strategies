@@ -1,0 +1,119 @@
+# ──────────────────────────────────────────────────────────────────────────────
+# Strategy Config Template — NautilusTrader Universal Runner
+# ──────────────────────────────────────────────────────────────────────────────
+#
+# This is the COMPLETE specification to run any NautilusTrader strategy.
+# Copy this file to your strategy folder and fill in the values.
+#
+# Runner:  python run.py --config path/to/this_file.yaml --demo
+# Docker:  python /app/strategies/run.py --config /app/strategies/SXX/.../config.yaml --demo
+#
+# Modes:
+#   --dry-run   Live data, zero orders (no API key needed)
+#   --demo      Paper orders on Binance Demo Trading (demo.binance.com)
+#   --testnet   Paper orders on legacy Binance testnet
+#   --live      REAL MONEY on production Binance
+#
+# New strategy = 2 files:
+#   1. MyStrategy_NT.py   — Strategy subclass + StrategyConfig (signal logic)
+#   2. config.yaml        — this file (all parameters + 3 runner fields)
+# ──────────────────────────────────────────────────────────────────────────────
+
+# ── Runner fields (required) ─────────────────────────────────────────────────
+# strategy_path: "PythonFileName:StrategyClassName" (NautilusTrader importable path)
+# config_path:   "PythonFileName:StrategyConfigClassName"
+# account:       futures | spot | dual
+#
+# Account types:
+#   futures  — Binance USDT-M Futures only (S6 AdaptiveTrend, S1 VisionDonchian)
+#   spot     — Binance Spot only (S11 ns4dca)
+#   dual     — Both Spot + Futures (cash-and-carry arbitrage; no active strategy)
+
+strategy_path: "MyStrategy_NT:MyNTStrategy"
+config_path:   "MyStrategy_NT:MyNTConfig"
+account:       futures
+
+# ── Symbol map (optional) ────────────────────────────────────────────────────
+# Override exchange tickers where needed (e.g. PEPE trades as 1000PEPE on futures).
+# Only needed for account: futures. Omit if no overrides needed.
+# symbol_map:
+#   PEPE: 1000PEPE
+
+# ── Strategy parameters ──────────────────────────────────────────────────────
+# Everything under strategy: is passed directly to your StrategyConfig class.
+# Define defaults in the Config class; override here as needed.
+
+strategy:
+  # Universe: list of base symbols to subscribe.
+  # Empty list = load_all=True (strategy discovers dynamically in on_start).
+  universe:
+    - BTC
+    - ETH
+
+  # Timeframe (informational — used in startup log, not by runner)
+  timeframe: "6h"
+
+  # DB: all data in PostgreSQL (DBV3 canonical).
+  # PG DSN from /run/secrets/pg_strategy_dsn. No trades_db_path needed.
+
+  # Capital
+  initial_equity: 10000.0
+
+  # Add all your strategy-specific parameters below.
+  # They are passed as a dict to your StrategyConfig class.
+  # my_param_1: 42
+  # my_param_2: 0.05
+
+  # ── CID sequence recovery (G1 / K-07) ──────────────────────────────────────
+  # Seed `_order_seq` from the NT cache on restart so structured CIDs
+  # (`{PREFIX}-{sym}-{seq}`) don't collide with replayed pre-restart submits.
+  # True for strategies that mint structured CIDs (S1 V1.2, future S7).
+  # False for strategies using NT-auto CIDs (S6, S11) — NT dedupes those.
+  seq_recovery_enabled: false
+
+  # ── Risk-state persistence (P02 / G4) ──────────────────────────────────────
+  # Persist the drawdown HWM baseline (`_peak_equity`, optionally `_halted`)
+  # to Redis so a container restart does not reset the drawdown circuit
+  # breaker. Default false = bit-identical to the no-Redis path; Redis
+  # outages remain non-fatal (helper returns the caller's fallback).
+  # True once the per-strategy canary confirms `[risk_state] peak rehydrated:
+  # X -> Y` lands on startup.
+  risk_state_persistence_enabled: false
+
+  # ── Margin-ratio liquidation gate (G8 / F16.4) ─────────────────────────────
+  # Pre-submit futures gate: block an entry when opening it would drop the
+  # account's free margin below `margin_buffer * equity`. Opt-in per strategy
+  # via `margin_gate_enabled`. Default false = zero runtime change.
+  #
+  # Helper: strategies/shared/futures_risk.py::margin_ratio_ok(...)
+  # Strategy wire-in: see template MyStrategy_NT.py and STRATEGY_INTEGRATION.md
+  # §"Liquidation-distance enforcement (G8 / F16.4)" for the call pattern.
+  #
+  # Canary sequence: flip on → watch for `[MARGIN] entry blocked: …` lines
+  # under calm markets (should fire rarely); tighten buffer from 0.30 → 0.50
+  # once stable.
+  margin_gate_enabled: false
+  margin_buffer: 0.30          # fraction of equity to keep free after entry
+  leverage: 10.0               # isolated-margin leverage used by the gate
+
+# ── NautilusUI dashboard integration ─────────────────────────────────────────
+# Flattened into nui_* fields by the runner and passed to your StrategyConfig.
+# Set db_path to "" to disable dashboard reporting entirely.
+
+nui:
+  db_path:       /app/nui_db/nautilus_ui.sqlite
+  strategy_id:   my_strategy_binance_nt
+  display_name:  "SXX My Strategy"   # Convention: "S{N} StrategyName" — no engine suffixes
+  version:       "1.0.0"
+  heartbeat_interval_m: 3   # minutes between heartbeat ticks (Docker health + NUI dashboard)
+
+  # ── UPL-1 live uPnL / LTP stream (C9.9) ────────────────────────────────────
+  # Drives the UPNL_TICK Redis stream consumed by NUI + Telegram. Priced from
+  # NT-native `on_mark_price` (Binance futures WS `@markPrice@1s`, 1 Hz push) —
+  # NO custom REST polling. `upnl_stream_interval_ms` is a DISPLAY throttle
+  # upper bound; the underlying cadence is set by the venue.
+  #
+  # MANDATORY for every new strategy. Omit only in dry-run / backtest configs.
+  # See template MyStrategy_NT.py §UPL-1 for the adoption guide.
+  upnl_stream_enabled:      true
+  upnl_stream_interval_ms:  5000   # HFT strategies may drop to 100–1000

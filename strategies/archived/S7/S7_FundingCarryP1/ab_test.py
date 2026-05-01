@@ -1,3 +1,7 @@
+# ruff: noqa: PLR0913
+# G10 — PLR0913 waived: A/B-test Arm records carry the full per-arm
+# observation tuple (ids, symbol, arm, seed, entry/exit timestamps, pnl,
+# size_mult). Each field is a first-class column of the exported frame.
 """
 ab_test.py — Trade-level A/B test framework for S7 EKF sizing overlay.
 
@@ -11,7 +15,7 @@ ensuring reproducibility and ~50% balance across all trade IDs.
 from __future__ import annotations
 
 import random
-from typing import Optional, Tuple
+from typing import Tuple
 
 
 class ABTestResult:

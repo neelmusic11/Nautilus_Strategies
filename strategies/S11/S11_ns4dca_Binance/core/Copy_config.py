@@ -1,3 +1,8 @@
+# ruff: noqa: ERA001
+# G10 — ERA001 waived: the `# Formula: ((max_rate - open_rate) / 100) > ...`
+# line documents the literal Freqtrade V9 trail-exit formula (divisor=100 is
+# an intentional upstream quirk that biases toward high-priced assets). This
+# is reference-spec documentation, not commented-out code.
 """
 core/config.py — All strategy constants for newstrategy4dca VBT port.
 

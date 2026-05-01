@@ -1,3 +1,10 @@
+# ruff: noqa: PLR0913
+# G10 — PLR0913 waived module-wide: `simulate_strategy_month`, the short /
+# stable-vol quality-filter helpers, and `_submit_entry` take the full trade /
+# calibration parameter vector (direction, windows, thresholds, cooldowns,
+# regime bands, stop, weight). Each argument is a first-class concept from
+# the V11 hyperopt spec; collapsing them into a dataclass would add an
+# indirection layer without any structural benefit.
 """
 Copy_AdaptiveTrendV11_NT.py — Self-contained NautilusTrader Strategy for AdaptiveTrend V11 HO (LIVE copy).
 

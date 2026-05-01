@@ -7,20 +7,38 @@
 # Gates: clucha bear gate + nfix29 slope gate
 
 # ── Runner fields (universal runner) ─────────────────────────────────────
-strategy_path: "Copy_Newstrategy4dcaCTL_NT:Newstrategy4dcaCTL_NTStrategy"
-config_path:   "Copy_Newstrategy4dcaCTL_NT:Newstrategy4dcaCTL_NTConfig"
+strategy_path: "Newstrategy4dcaCTL_NT:Newstrategy4dcaCTL_NTStrategy"
+config_path:   "Newstrategy4dcaCTL_NT:Newstrategy4dcaCTL_NTConfig"
 account:       spot
 
 nt:
   oms_type: NETTING
-  capabilities: []
+  capabilities:
+    - native_stop             # AL-P1-CFG-001: manage_stop=True for graceful shutdown position flattening
+    - external_order_claims   # NT-native strategy_id attribution for venue-reconciled positions
+  # AL-P1-ADPT-001: map Binance EXPIRED → NT CANCELED for cleanup safety
+  adapter:
+    treat_expired_as_canceled: true
   exec_engine:
     reconciliation: true
     open_check_interval_secs: 5.0
     position_check_interval_secs: 300.0  # 5min — was 30s, caused 2700+ WARN/day for dust positions
+    # AL-P1-ADPT-003: 4 processes share one Binance account — filter cross-process positions
+    filter_position_reports: true
+    # AL-P1-ADPT-004: periodic audit own vs public order books (detect missed fills)
+    own_books_audit_interval_secs: 30
+    # RECON-LOOKBACK 2026-04-25: extend lookback so NT can recover fills for
+    # zombie positions (default 60min was too short — Binance demo had nothing
+    # to return inside that window). 0 / null on reconciliation_lookback_mins
+    # means "ask venue for max available history".
+    reconciliation_lookback_mins: 0
+    position_check_lookback_mins: 14400
   risk_engine:
     bypass: false
     max_order_submit_rate: "5/00:00:01"
+  # AL-P1-CFG-003: Skip partial startup bar to prevent false signals
+  data_engine:
+    time_bars_skip_first_non_full_bar: true
 
 strategy:
   venue: binance
@@ -30,7 +48,7 @@ strategy:
   # trades_db_path removed — PG is authoritative; NUI audit_log writes to NUI DB only.
 
   # Execution
-  initial_equity: 4000.0
+  initial_equity: 4097.0    # Binance spot wallet (net $5k cap)
   dry_run: false  # Demo mode — submits paper orders to Binance demo environment
   max_open_trades: 15
   fee: 0.001            # 0.10% per side (Binance spot)
@@ -38,6 +56,12 @@ strategy:
   # Universe — empty = auto-discover from core/config.py UNIVERSE
   # Override here to restrict pairs:
   universe: []
+
+  # ── Risk-state persistence (P02 / G4) ────────────────────────────────
+  # When true, _peak_equity is persisted to Redis so a container restart
+  # does not reset the drawdown HWM baseline. Default false → additive,
+  # rollback by flipping to false and restarting.
+  risk_state_persistence_enabled: false
 
 nui:
   db_path: /app/nui_db/nautilus_ui.sqlite

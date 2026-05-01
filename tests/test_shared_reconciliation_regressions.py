@@ -1,0 +1,2181 @@
+from __future__ import annotations
+
+import importlib
+import sys
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+
+from nautilus_trader.core.uuid import UUID4
+from nautilus_trader.execution.reports import ExecutionMassStatus
+from nautilus_trader.model.identifiers import ClientId
+from nautilus_trader.model.identifiers import Venue
+from nautilus_trader.test_kit.stubs.identifiers import TestIdStubs
+
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+
+def _load_reconciler():
+    return importlib.import_module("strategies.shared.position_reconciler")
+
+
+def _load_bridge():
+    return importlib.import_module("strategies.shared.nui_bridge_actor")
+
+
+def test_reconcile_flags_cache_missing_for_managed_futures_position():
+    reconciler = _load_reconciler()
+
+    actions = reconciler.reconcile(
+        binance_positions=[{
+            "logical_symbol": "BNB",
+            "venue_symbol": "BNBUSDT-PERP",
+            "direction": "long",
+            "quantity": "0.71",
+            "entry_price": "601.25",
+            "account_type": "futures",
+        }],
+        pg_open_trades=[{
+            "id": 400,
+            "strategy_id": "at_v11_ho_binance_nt",
+            "symbol": "BNB",
+            "pos_dir": 1,
+            "qty": "0.71",
+            "entry_price": "601.25",
+            "nt_position_id": "ATV11-BNB-1-LONG",
+            "status": "open",
+        }],
+        nt_positions=[],
+        strategy_id="at_v11_ho_binance_nt",
+        managed_symbols={"BNB"},
+    )
+
+    action_types = [action.action_type for action in actions]
+    assert "CACHE_MISSING" in action_types
+    assert "VERIFIED" not in action_types
+
+
+def test_reconcile_flags_cache_missing_for_managed_spot_position():
+    reconciler = _load_reconciler()
+
+    actions = reconciler.reconcile(
+        binance_positions=[{
+            "logical_symbol": "API3",
+            "venue_symbol": "API3USDT",
+            "direction": "long",
+            "quantity": "4225.3",
+            "entry_price": "0",
+            "account_type": "spot",
+        }],
+        pg_open_trades=[{
+            "id": 402,
+            "strategy_id": "ns4dca_ctl_binance_nt",
+            "symbol": "API3",
+            "pos_dir": 1,
+            "qty": "4225.3",
+            "entry_price": "0.3498",
+            "nt_position_id": "API3USDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+            "status": "open",
+        }],
+        nt_positions=[],
+        strategy_id="ns4dca_ctl_binance_nt",
+        managed_symbols={"API3"},
+        managed_keys={("API3", "long")},
+    )
+
+    action_types = [action.action_type for action in actions]
+    assert "CACHE_MISSING" in action_types
+    assert "VERIFIED" not in action_types
+
+
+def test_reconcile_flags_nt_only_phantom_for_spot_short_cache_position():
+    reconciler = _load_reconciler()
+
+    actions = reconciler.reconcile(
+        binance_positions=[{
+            "logical_symbol": "AUDIO",
+            "venue_symbol": "AUDIOUSDT",
+            "direction": "long",
+            "quantity": "25133.0424",
+            "entry_price": "0",
+            "account_type": "spot",
+        }],
+        pg_open_trades=[{
+            "id": 406,
+            "strategy_id": "ns4dca_ctl_binance_nt",
+            "symbol": "AUDIO",
+            "pos_dir": 1,
+            "qty": "25133.0424",
+            "entry_price": "0",
+            "nt_position_id": "AUDIOUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+            "status": "open",
+        }],
+        nt_positions=[{
+            "instrument_id": "AUDIOUSDT.BINANCE",
+            "symbol": "AUDIOUSDT.BINANCE",
+            "direction": "short",
+            "quantity": "41888.2",
+            "entry_price": "0.0201",
+            "position_id": "AUDIOUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+            "strategy_id": "ns4dca_ctl_binance_nt",
+        }],
+        strategy_id="ns4dca_ctl_binance_nt",
+        managed_symbols={"AUDIO"},
+    )
+
+    phantom_actions = [action for action in actions if action.action_type == "NT_ONLY_PHANTOM"]
+    assert len(phantom_actions) == 1
+    assert phantom_actions[0].symbol == "AUDIO"
+    assert phantom_actions[0].direction == "short"
+    assert phantom_actions[0].nt_state["position_id"] == "AUDIOUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000"
+
+
+def test_reconcile_reclaims_recently_reconciled_closed_strategy_position():
+    reconciler = _load_reconciler()
+
+    hint_row = {
+        "id": 403,
+        "strategy_id": "ns4dca_ctl_binance_nt",
+        "symbol": "AAVE",
+        "pos_dir": 1,
+        "entry_price": "95.47",
+        "qty": "2.956983",
+        "nt_position_id": "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        "status": "reconciled_closed",
+        "recon_status": "reconciled_closed",
+    }
+    actions = reconciler.reconcile(
+        binance_positions=[{
+            "logical_symbol": "AAVE",
+            "venue_symbol": "AAVEUSDT",
+            "direction": "long",
+            "quantity": "2.956983",
+            "entry_price": "0",
+            "account_type": "spot",
+        }],
+        pg_open_trades=[],
+        nt_positions=[],
+        strategy_id="ns4dca_ctl_binance_nt",
+        managed_keys={("AAVE", "long")},
+        managed_hints={("AAVE", "long"): hint_row},
+    )
+
+    assert len(actions) == 1
+    assert actions[0].action_type == "MISSED_INSERTED"
+    assert actions[0].pg_state["nt_position_id"] == hint_row["nt_position_id"]
+    assert "Recently strategy-owned" in actions[0].reason
+
+
+def test_reconcile_flags_unowned_nt_external_position_as_external():
+    reconciler = _load_reconciler()
+
+    actions = reconciler.reconcile(
+        binance_positions=[{
+            "logical_symbol": "FIL",
+            "venue_symbol": "FILUSDT",
+            "direction": "long",
+            "quantity": "58.35159",
+            "entry_price": "0",
+            "account_type": "spot",
+        }],
+        pg_open_trades=[],
+        nt_positions=[{
+            "instrument_id": "FILUSDT.BINANCE",
+            "symbol": "FILUSDT.BINANCE",
+            "direction": "long",
+            "quantity": "58.35159",
+            "entry_price": "0",
+            "position_id": "FILUSDT.BINANCE-EXTERNAL",
+            "strategy_id": "EXTERNAL",
+        }],
+        strategy_id="ns4dca_ctl_binance_nt",
+    )
+
+    assert len(actions) == 1
+    assert actions[0].action_type == "EXTERNAL_FLAGGED"
+    assert "no PG/NT owner" in actions[0].reason
+
+
+def test_bridge_heals_cache_missing_and_purges_nt_only_phantom():
+    bridge = _load_bridge()
+    action_missing = SimpleNamespace(
+        action_type="CACHE_MISSING",
+        symbol="BNB",
+        direction="long",
+        binance_state={
+            "logical_symbol": "BNB",
+            "quantity": "0.71",
+            "entry_price": "601.25",
+            "account_type": "futures",
+        },
+        pg_state={
+            "id": 400,
+            "symbol": "BNB",
+            "qty": "0.71",
+            "entry_price": "601.25",
+            "nt_position_id": "ATV11-BNB-1-LONG",
+        },
+        nt_state={},
+    )
+    action_phantom = SimpleNamespace(
+        action_type="NT_ONLY_PHANTOM",
+        symbol="AUDIO",
+        direction="short",
+        binance_state={},
+        pg_state={},
+        nt_state={"position_id": "AUDIOUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000"},
+    )
+
+    adopted = []
+    purged = []
+    stub = SimpleNamespace(
+        _reconciliation_adopt_payload=lambda action: bridge.NUIBridgeActor._reconciliation_adopt_payload(stub, action),
+        _adopt_reconciled_position=lambda payload, source="reconciliation": adopted.append((payload, source)) or True,
+        _purge_nt_phantom_position=lambda action: purged.append(action.nt_state["position_id"]) or True,
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+
+    summary = bridge.NUIBridgeActor._heal_nt_cache_from_reconciliation(
+        stub,
+        [action_missing, action_phantom],
+    )
+
+    assert summary == {"cache_adopted": 1, "cache_purged": 1, "cache_failed": 0}
+    assert adopted == [({
+        "symbol": "BNB",
+        "direction": "long",
+        "qty": "0.71",
+        "entry_price": "601.25",
+        "position_id": "ATV11-BNB-1-LONG",
+    }, "reconciliation")]
+    assert purged == ["AUDIOUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000"]
+
+
+def test_fetch_recent_reconciled_closures_requires_proven_trade_history():
+    bridge = _load_bridge()
+
+    class _Cursor:
+        description = [
+            ("id",), ("strategy_id",), ("symbol",), ("side",), ("pos_dir",),
+            ("entry_price",), ("qty",), ("status",), ("nt_position_id",),
+            ("recon_status",), ("reason",), ("recon_ts",), ("exit_ts",),
+        ]
+
+        def __init__(self):
+            self.calls = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params):
+            self.calls.append((sql, params))
+
+        def fetchall(self):
+            return []
+
+    cursor = _Cursor()
+    stub = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=SimpleNamespace(cursor=lambda: cursor),
+        config=SimpleNamespace(recon_recent_reclaim_lookback_minutes=1440),
+        log=SimpleNamespace(exception=lambda *args, **kwargs: None),
+        _reconnect_pg=lambda: None,
+    )
+
+    result = bridge.NUIBridgeActor._fetch_recent_reconciled_closures(
+        stub,
+        "ns4dca_ctl_binance_nt",
+    )
+
+    assert result == {}
+    sql, params = cursor.calls[0]
+    sql_l = sql.lower()
+    assert "coalesce(proven.reason, '') = 'fill'" in sql_l
+    assert "proven.entry_tag" in sql_l
+    assert "proven.opening_order_id" in sql_l
+    assert "not like '%%-external'" in sql_l
+    assert params == ("ns4dca_ctl_binance_nt", 1440)
+
+
+def test_fetch_proven_managed_keys_requires_trade_provenance():
+    bridge = _load_bridge()
+
+    class _Cursor:
+        def __init__(self):
+            self.calls = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params):
+            self.calls.append((sql, params))
+
+        def fetchall(self):
+            return [("AAVE", 1), ("BLUR", 1)]
+
+    cursor = _Cursor()
+    stub = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=SimpleNamespace(cursor=lambda: cursor),
+        log=SimpleNamespace(exception=lambda *args, **kwargs: None),
+        _reconnect_pg=lambda: None,
+    )
+
+    keys = bridge.NUIBridgeActor._fetch_proven_managed_keys(stub, "ns4dca_ctl_binance_nt")
+
+    assert keys == {("AAVE", "long"), ("BLUR", "long")}
+    sql, params = cursor.calls[0]
+    sql_l = sql.lower()
+    assert "coalesce(reason, '') = 'fill'" in sql_l
+    assert "coalesce(entry_tag, '') <> ''" in sql_l
+    assert "coalesce(opening_order_id, '') <> ''" in sql_l
+    assert "coalesce(venue_order_id, '') <> ''" in sql_l
+    assert params == ("ns4dca_ctl_binance_nt",)
+
+
+def test_bridge_heals_spot_cache_missing_using_pg_entry_price():
+    bridge = _load_bridge()
+    action_missing = SimpleNamespace(
+        action_type="CACHE_MISSING",
+        symbol="API3",
+        direction="long",
+        binance_state={
+            "logical_symbol": "API3",
+            "quantity": "4225.3",
+            "entry_price": "0",
+            "account_type": "spot",
+        },
+        pg_state={
+            "id": 402,
+            "symbol": "API3",
+            "qty": "4225.3",
+            "entry_price": "0.3498",
+            "nt_position_id": "API3USDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        },
+        nt_state={},
+    )
+
+    adopted = []
+    stub = SimpleNamespace(
+        _reconciliation_adopt_payload=lambda action: bridge.NUIBridgeActor._reconciliation_adopt_payload(stub, action),
+        _adopt_reconciled_position=lambda payload, source="reconciliation": adopted.append((payload, source)) or True,
+        _purge_nt_phantom_position=lambda action: False,
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+
+    summary = bridge.NUIBridgeActor._heal_nt_cache_from_reconciliation(stub, [action_missing])
+
+    assert summary == {"cache_adopted": 1, "cache_purged": 0, "cache_failed": 0}
+    assert adopted == [({
+        "symbol": "API3",
+        "direction": "long",
+        "qty": "4225.3",
+        "entry_price": "0.3498",
+        "position_id": "API3USDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+    }, "reconciliation")]
+
+
+def test_bridge_defers_single_empty_snapshot_when_managed_positions_exist():
+    bridge = _load_bridge()
+    stub = SimpleNamespace(
+        _recon_empty_snapshot_count=0,
+        config=SimpleNamespace(recon_empty_snapshot_confirmations=2),
+    )
+
+    first = bridge.NUIBridgeActor._should_defer_empty_native_snapshot(
+        stub,
+        [],
+        [{"id": 402, "symbol": "API3"}],
+        [],
+    )
+    second = bridge.NUIBridgeActor._should_defer_empty_native_snapshot(
+        stub,
+        [],
+        [{"id": 402, "symbol": "API3"}],
+        [],
+    )
+
+    assert first is True
+    assert second is False
+    assert stub._recon_empty_snapshot_count == 2
+
+
+def test_bridge_positionchange_does_not_mutate_qty():
+    bridge = _load_bridge()
+
+    class _Cursor:
+        def __init__(self):
+            self.calls = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params):
+            self.calls.append((sql, params))
+
+    cursor = _Cursor()
+    stub = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=SimpleNamespace(cursor=lambda: cursor),
+        _reconnect_pg=lambda: None,
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+    event = SimpleNamespace(
+        side="SHORT",
+        instrument_id="AUDIOUSDT.BINANCE",
+        quantity=41888.2,
+        avg_px_open=0.0201,
+        unrealized_pnl=0.0,
+        position_id="AUDIOUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+    )
+
+    bridge.NUIBridgeActor._update_live_trade_position(stub, event)
+
+    assert len(cursor.calls) == 1
+    sql, params = cursor.calls[0]
+    assert "qty" not in sql.lower()
+    assert "entry_price" not in sql.lower()
+    assert params == {
+        "nt_position_id": "AUDIOUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        "upnl": 0.0,
+    }
+
+
+def test_bridge_position_report_mutates_qty_from_native_truth():
+    bridge = _load_bridge()
+
+    class _Cursor:
+        def __init__(self):
+            self.calls = []
+            self.rowcount = 1
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params):
+            self.calls.append((sql, params))
+            self.rowcount = 1
+
+    cursor = _Cursor()
+    pos = SimpleNamespace(id="API3USDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000")
+    stub = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=SimpleNamespace(cursor=lambda: cursor),
+        _reconnect_pg=lambda: None,
+        cache=SimpleNamespace(
+            position=lambda venue_position_id: None,
+            positions_open=lambda instrument_id=None: [pos],
+        ),
+        _strategy_id="ns4dca_ctl_binance_nt",
+        _last_seen_nt_strategy_id=None,
+        config=SimpleNamespace(account_type="spot"),
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+    stub._position_status_report_to_row = lambda current_report: bridge.NUIBridgeActor._position_status_report_to_row(stub, current_report)
+    stub._resolve_nt_position_for_report = lambda current_report: bridge.NUIBridgeActor._resolve_nt_position_for_report(stub, current_report)
+    report = SimpleNamespace(
+        instrument_id="API3USDT.BINANCE",
+        position_side="LONG",
+        signed_decimal_qty=Decimal("1822.35767"),
+        avg_px_open=Decimal("0.3498"),
+        venue_position_id=None,
+        ts_last=123,
+        ts_init=123,
+    )
+
+    bridge.NUIBridgeActor._update_live_trade_from_position_report(stub, report)
+
+    assert len(cursor.calls) == 1
+    sql, params = cursor.calls[0]
+    assert "set qty" in sql.lower()
+    assert params["nt_position_id"] == "API3USDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000"
+    assert params["qty"] == 1822.35767
+    assert params["entry_price"] == Decimal("0.3498")
+    assert params["direction"] == "long"
+    assert params["side"] == "buy"
+    assert params["pos_dir"] == 1
+
+
+def test_bridge_position_report_reclaims_recently_reconciled_closed_strategy_position():
+    bridge = _load_bridge()
+
+    class _Cursor:
+        def __init__(self):
+            self.calls = []
+            self.rowcount = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params):
+            self.calls.append((sql, params))
+            if "insert into live_trades" in sql.lower():
+                self.rowcount = 1
+            else:
+                self.rowcount = 0
+
+    cursor = _Cursor()
+    pos = SimpleNamespace(id="AAVEUSDT.BINANCE-EXTERNAL")
+    stub = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=SimpleNamespace(cursor=lambda: cursor),
+        _reconnect_pg=lambda: None,
+        cache=SimpleNamespace(
+            position=lambda venue_position_id: None,
+            positions_open=lambda instrument_id=None: [pos],
+        ),
+        _strategy_id="ns4dca_ctl_binance_nt",
+        _last_seen_nt_strategy_id=None,
+        _fetch_recent_reconciled_closures=lambda strategy_id: {
+            ("AAVE", "long"): {
+                "id": 403,
+                "strategy_id": strategy_id,
+                "symbol": "AAVE",
+                "pos_dir": 1,
+                "entry_price": "95.47",
+                "qty": "2.956983",
+                "nt_position_id": "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+                "status": "reconciled_closed",
+                "recon_status": "reconciled_closed",
+            },
+        },
+        config=SimpleNamespace(account_type="spot"),
+        log=SimpleNamespace(info=lambda *args, **kwargs: None, warning=lambda *args, **kwargs: None),
+    )
+    stub._position_status_report_to_row = lambda current_report: {
+        "instrument_id": "AAVEUSDT.BINANCE",
+        "venue_symbol": "AAVEUSDT",
+        "logical_symbol": "AAVE",
+        "direction": "long",
+        "position_side": "long",
+        "quantity": "2.95708",
+        "signed_quantity": "2.95708",
+        "entry_price": "0",
+        "mark_price": None,
+        "unrealized_pnl": None,
+        "account_type": "spot",
+        "ts_event_ns": 123,
+    }
+    stub._resolve_nt_position_for_report = lambda current_report: bridge.NUIBridgeActor._resolve_nt_position_for_report(stub, current_report)
+    report = SimpleNamespace(
+        instrument_id="AAVEUSDT.BINANCE",
+        position_side="LONG",
+        signed_decimal_qty=Decimal("2.95708"),
+        avg_px_open=Decimal("0"),
+        venue_position_id=None,
+        ts_last=123,
+        ts_init=123,
+    )
+
+    bridge.NUIBridgeActor._update_live_trade_from_position_report(stub, report)
+
+    assert len(cursor.calls) == 3
+    insert_sql, insert_params = cursor.calls[-1]
+    assert "insert into live_trades" in insert_sql.lower()
+    assert insert_params[1] == "AAVE"
+    assert insert_params[4] == Decimal("95.47")
+    assert insert_params[5] == Decimal("95.47")
+    assert insert_params[6] == 2.95708
+    assert insert_params[7] == 2.95708
+    assert insert_params[9] == "AAVEUSDT.BINANCE-EXTERNAL"
+
+
+def test_bridge_position_report_does_not_claim_unhinted_external_position():
+    bridge = _load_bridge()
+
+    class _Cursor:
+        def __init__(self):
+            self.calls = []
+            self.rowcount = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params):
+            self.calls.append((sql, params))
+            self.rowcount = 0
+
+    cursor = _Cursor()
+    pos = SimpleNamespace(id="FILUSDT.BINANCE-EXTERNAL")
+    stub = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=SimpleNamespace(cursor=lambda: cursor),
+        _reconnect_pg=lambda: None,
+        cache=SimpleNamespace(
+            position=lambda venue_position_id: None,
+            positions_open=lambda instrument_id=None: [pos],
+        ),
+        _strategy_id="ns4dca_ctl_binance_nt",
+        _last_seen_nt_strategy_id=None,
+        _fetch_recent_reconciled_closures=lambda strategy_id: {},
+        config=SimpleNamespace(account_type="spot"),
+        log=SimpleNamespace(info=lambda *args, **kwargs: None, warning=lambda *args, **kwargs: None),
+    )
+    stub._position_status_report_to_row = lambda current_report: {
+        "instrument_id": "FILUSDT.BINANCE",
+        "venue_symbol": "FILUSDT",
+        "logical_symbol": "FIL",
+        "direction": "long",
+        "position_side": "long",
+        "quantity": "58.35159",
+        "signed_quantity": "58.35159",
+        "entry_price": "0",
+        "mark_price": None,
+        "unrealized_pnl": None,
+        "account_type": "spot",
+        "ts_event_ns": 123,
+    }
+    stub._resolve_nt_position_for_report = lambda current_report: bridge.NUIBridgeActor._resolve_nt_position_for_report(stub, current_report)
+    report = SimpleNamespace(
+        instrument_id="FILUSDT.BINANCE",
+        position_side="LONG",
+        signed_decimal_qty=Decimal("58.35159"),
+        avg_px_open=Decimal("0"),
+        venue_position_id=None,
+        ts_last=123,
+        ts_init=123,
+    )
+
+    bridge.NUIBridgeActor._update_live_trade_from_position_report(stub, report)
+
+    assert len(cursor.calls) == 2
+    assert all("insert into live_trades" not in sql.lower() for sql, _ in cursor.calls)
+
+
+def test_bridge_projects_recovered_managed_positions_into_pg_from_cache():
+    bridge = _load_bridge()
+
+    class _Cursor:
+        def __init__(self):
+            self.calls = []
+            self.rowcount = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params):
+            self.calls.append((sql, params))
+            sql_l = sql.lower()
+            if "insert into live_trades" in sql_l:
+                self.rowcount = 1
+            else:
+                self.rowcount = 0
+
+    cursor = _Cursor()
+    aave_pos = SimpleNamespace(
+        id="AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        instrument_id=SimpleNamespace(symbol="AAVEUSDT"),
+        side="LONG",
+        quantity=Decimal("2.956983"),
+        avg_px_open=Decimal("95.47"),
+    )
+    fil_pos = SimpleNamespace(
+        id="FILUSDT.BINANCE-EXTERNAL",
+        instrument_id=SimpleNamespace(symbol="FILUSDT"),
+        side="LONG",
+        quantity=Decimal("58.35159"),
+        avg_px_open=Decimal("0"),
+    )
+    stub = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=SimpleNamespace(cursor=lambda: cursor),
+        _reconnect_pg=lambda: None,
+        cache=SimpleNamespace(positions_open=lambda: [aave_pos, fil_pos]),
+        _strategy_id="ns4dca_ctl_binance_nt",
+        _native_position_reports={},
+        _fetch_recent_reconciled_closures=lambda strategy_id: {
+            ("AAVE", "long"): {
+                "id": 403,
+                "strategy_id": strategy_id,
+                "symbol": "AAVE",
+                "pos_dir": 1,
+                "entry_price": "95.47",
+                "qty": "2.956983",
+                "nt_position_id": "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+                "status": "reconciled_closed",
+                "recon_status": "reconciled_closed",
+            },
+        },
+        config=SimpleNamespace(account_type="spot"),
+        clock=SimpleNamespace(timestamp_ns=lambda: 123),
+        log=SimpleNamespace(info=lambda *args, **kwargs: None, warning=lambda *args, **kwargs: None),
+    )
+
+    bridge.NUIBridgeActor._project_recovered_managed_positions_to_pg(stub)
+
+    assert len(cursor.calls) == 3
+    insert_sql, insert_params = cursor.calls[-1]
+    assert "insert into live_trades" in insert_sql.lower()
+    assert insert_params[1] == "AAVE"
+    assert insert_params[4] == Decimal("95.47")
+    assert insert_params[5] == Decimal("95.47")
+    assert insert_params[6] == 2.956983
+    assert insert_params[7] == 2.956983
+    assert insert_params[9] == "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000"
+
+
+def test_bridge_no_longer_has_prune_unmanaged_external_pg_rows():
+    """WS-2.1 audit (2026-05-01): the symbol-in-recent_reconciled_closures
+    heuristic was buggy and pruned every -EXTERNAL row on every restart.
+    The function was removed; bridge orphan-cleanup pass in
+    _project_cache_to_pg (with cache-empty guard) is now the canonical
+    reconciler for -EXTERNAL rows. This test locks in the removal so a
+    future revert would fail loudly."""
+    bridge = _load_bridge()
+    assert not hasattr(bridge.NUIBridgeActor, "_prune_unmanaged_external_pg_rows"), (
+        "_prune_unmanaged_external_pg_rows was removed in WS-2.1 audit; "
+        "do not re-add. EXTERNAL row reconciliation is handled by the "
+        "bridge cycle's orphan-cleanup pass with cache-empty guard. See "
+        "docs/RECONCILIATION_ARCHITECTURE.md section 13."
+    )
+
+
+def test_bridge_prunes_unproven_managed_rows():
+    bridge = _load_bridge()
+
+    class _Cursor:
+        def __init__(self):
+            self.calls = []
+            self.rows = [
+                (438, "AAVE", 1, "reconciliation_inserted"),
+                (439, "AXL", 1, "reconciliation_inserted"),
+            ]
+            self.rowcount = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params):
+            self.calls.append((sql, params))
+            if "update live_trades" in sql.lower():
+                self.rowcount = 1
+            else:
+                self.rowcount = 0
+
+        def fetchall(self):
+            return self.rows
+
+    cursor = _Cursor()
+    stub = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=SimpleNamespace(cursor=lambda: cursor),
+        _strategy_id="ns4dca_ctl_binance_nt",
+        _fetch_proven_managed_keys=lambda strategy_id: {("AAVE", "long")},
+        _reconnect_pg=lambda: None,
+        log=SimpleNamespace(info=lambda *args, **kwargs: None, warning=lambda *args, **kwargs: None),
+    )
+
+    bridge.NUIBridgeActor._prune_unproven_managed_pg_rows(stub)
+
+    update_calls = [call for call in cursor.calls if "update live_trades" in call[0].lower()]
+    assert len(update_calls) == 1
+    assert update_calls[0][1] == (439,)
+
+
+def test_bridge_mark_price_persistence_does_not_backfill_qty():
+    bridge = _load_bridge()
+
+    class _Cursor:
+        def __init__(self):
+            self.calls = []
+            self.rowcount = 1
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params):
+            self.calls.append((sql, params))
+            self.rowcount = 1
+
+    cursor = _Cursor()
+    pos = SimpleNamespace(
+        id="API3USDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        strategy_id="ns4dca_ctl_binance_nt",
+        side="LONG",
+        quantity=2301.44,
+        unrealized_pnl=lambda _price: 12.34,
+    )
+    stub = SimpleNamespace(
+        cache=SimpleNamespace(positions_open=lambda instrument_id=None: [pos]),
+        _pg_available=True,
+        _pg_conn=SimpleNamespace(cursor=lambda: cursor),
+        _reconnect_pg=lambda: None,
+        _persist_mark_price_to_pg=lambda *args, **kwargs: None,
+        _pg_notify=lambda *args, **kwargs: None,
+        _last_upnl_persist_ts=0.0,
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+    mark_price = SimpleNamespace(
+        instrument_id="API3USDT.BINANCE",
+        value=0.3498,
+        ts_event=10_000_000_000,
+    )
+
+    bridge.NUIBridgeActor.on_mark_price(stub, mark_price)
+
+    assert len(cursor.calls) == 1
+    sql, params = cursor.calls[0]
+    assert "qty" not in sql.lower()
+    assert params == (0.3498, 12.34, "API3USDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000")
+
+
+def test_bridge_empty_native_mass_status_is_treated_as_fresh_snapshot():
+    bridge = _load_bridge()
+
+    now_ns = 5_000_000_000
+    notifications = []
+    mass_status = ExecutionMassStatus(
+        client_id=ClientId("BINANCE"),
+        venue=Venue("BINANCE"),
+        account_id=TestIdStubs.account_id(),
+        report_id=UUID4(),
+        ts_init=0,
+    )
+    stub = SimpleNamespace(
+        _native_position_reports={"STALE": {"logical_symbol": "AUDIO"}},
+        _native_position_reports_ts_ns=0,
+        _native_mass_status_ts_ns=0,
+        _native_recon_waiting=False,
+        _strategy_id="ns4dca_ctl_binance_nt",
+        config=SimpleNamespace(
+            recon_native_snapshot_max_age_secs=120,
+            venue="binance",
+            account_type="spot",
+        ),
+        clock=SimpleNamespace(timestamp_ns=lambda: now_ns),
+        _publish_venue_positions_snapshot=lambda rows: notifications.append(rows),
+        _run_reconciliation_cycle=lambda: notifications.append("reconciled"),
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+    stub._snapshot_native_venue_positions = lambda: bridge.NUIBridgeActor._snapshot_native_venue_positions(stub)
+    stub._capture_native_position_report = lambda report: bridge.NUIBridgeActor._capture_native_position_report(stub, report)
+    stub._capture_native_mass_status = lambda report: bridge.NUIBridgeActor._capture_native_mass_status(stub, report)
+
+    bridge.NUIBridgeActor._on_execution_report(stub, mass_status)
+
+    assert stub._native_position_reports == {}
+    assert stub._native_mass_status_ts_ns == now_ns
+    assert bridge.NUIBridgeActor._native_snapshot_is_fresh(stub, []) is True
+    assert notifications == [[]]
+
+
+def test_bridge_flat_snapshot_is_published_as_available():
+    bridge = _load_bridge()
+
+    payloads = []
+    stub = SimpleNamespace(
+        _strategy_id="ns4dca_ctl_binance_nt",
+        config=SimpleNamespace(venue="binance", account_type="spot"),
+        clock=SimpleNamespace(timestamp_ns=lambda: 5_000_000_000),
+        _pg_notify=lambda topic, payload: payloads.append((topic, payload)),
+    )
+
+    bridge.NUIBridgeActor._publish_venue_positions_snapshot(stub, [])
+
+    assert payloads == [(
+        "VENUE_POSITIONS_SNAPSHOT",
+        {
+            "strategy_id": "ns4dca_ctl_binance_nt",
+            "venue": "binance",
+            "account_type": "spot",
+            "ts_ms": 5000,
+            "available": True,
+            "positions_total": 0,
+            "positions_truncated": False,
+            "positions": [],
+        },
+    )]
+
+
+def test_bridge_runtime_disables_reconciliation_without_local_core(monkeypatch):
+    bridge = _load_bridge()
+    monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "vendor")
+
+    stub = SimpleNamespace(
+        config=SimpleNamespace(recon_enabled=True),
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+
+    assert bridge.NUIBridgeActor._reconciliation_runtime_enabled(stub) is False
+
+
+def test_bridge_runtime_allows_reconciliation_for_release_wheel(monkeypatch):
+    bridge = _load_bridge()
+    monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "release-wheel")
+
+    stub = SimpleNamespace(
+        config=SimpleNamespace(recon_enabled=True),
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+
+    assert bridge.NUIBridgeActor._reconciliation_runtime_enabled(stub) is True
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# WS-2 Stage 3a — Stablecoin guard
+#
+# The Binance spot adapter emits one PositionStatusReport per non-zero asset
+# balance. Stablecoins (USDC/USDT/etc.) are quote-currency cash, NOT positions.
+# They must never enter `_native_position_reports` — that's where the original
+# 2026-04-30 bug seeded fake live_trades rows for USDC=5000 and USDTUSD=3338.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _stablecoin_guard_stub(bridge, row_dict):
+    """Build a stub for _capture_native_position_report that records what
+    ends up in `_native_position_reports`."""
+    captured = {}
+    captured_ts = []
+    stub = SimpleNamespace(
+        _native_position_reports=captured,
+        _native_position_reports_ts_ns=0,
+        _position_status_report_to_row=lambda r: row_dict,
+        clock=SimpleNamespace(timestamp_ns=lambda: 12345),
+    )
+    return stub, captured
+
+
+def test_capture_native_position_report_drops_USDC_stablecoin():
+    bridge = _load_bridge()
+    stub, captured = _stablecoin_guard_stub(
+        bridge,
+        {
+            "instrument_id": "USDCUSDT.BINANCE",
+            "logical_symbol": "USDC",
+            "venue_symbol": "USDCUSDT",
+            "quantity": "5000",
+            "direction": "long",
+            "entry_price": "0",
+            "account_type": "spot",
+        },
+    )
+
+    bridge.NUIBridgeActor._capture_native_position_report(stub, SimpleNamespace())
+
+    assert captured == {}, "USDC stablecoin balance must not be captured as a position"
+
+
+def test_capture_native_position_report_drops_USDT_stablecoin():
+    bridge = _load_bridge()
+    stub, captured = _stablecoin_guard_stub(
+        bridge,
+        {
+            "instrument_id": "USDTUSDC.BINANCE",
+            "logical_symbol": "USDT",
+            "venue_symbol": "USDTUSDC",
+            "quantity": "1000",
+            "direction": "long",
+            "entry_price": "0",
+            "account_type": "spot",
+        },
+    )
+
+    bridge.NUIBridgeActor._capture_native_position_report(stub, SimpleNamespace())
+
+    assert captured == {}, "USDT stablecoin balance must not be captured as a position"
+
+
+def test_capture_native_position_report_drops_USDTUSD_artificial_pair():
+    bridge = _load_bridge()
+    stub, captured = _stablecoin_guard_stub(
+        bridge,
+        {
+            "instrument_id": "USDTUSD.BINANCE",
+            "logical_symbol": "USDTUSD",
+            "venue_symbol": "USDTUSD",
+            "quantity": "3338.003505",
+            "direction": "long",
+            "entry_price": "0",
+            "account_type": "spot",
+        },
+    )
+
+    bridge.NUIBridgeActor._capture_native_position_report(stub, SimpleNamespace())
+
+    assert captured == {}, "USDTUSD artificial pair must not be captured as a position"
+
+
+def test_capture_native_position_report_keeps_normal_asset():
+    """Sanity: non-stablecoin assets must still be captured. AAVE has a real
+    position lifecycle and must reach `_native_position_reports`."""
+    bridge = _load_bridge()
+    stub, captured = _stablecoin_guard_stub(
+        bridge,
+        {
+            "instrument_id": "AAVEUSDT.BINANCE",
+            "logical_symbol": "AAVE",
+            "venue_symbol": "AAVEUSDT",
+            "quantity": "2.956",
+            "direction": "long",
+            "entry_price": "93.4",
+            "account_type": "spot",
+        },
+    )
+
+    bridge.NUIBridgeActor._capture_native_position_report(stub, SimpleNamespace())
+
+    assert "AAVEUSDT.BINANCE" in captured, "AAVE must be captured as a real position"
+    assert captured["AAVEUSDT.BINANCE"]["logical_symbol"] == "AAVE"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# WS-2 Stage 3b — Cache→PG projection
+#
+# NT Cache is the single source of truth for strategy-side state. The bridge's
+# only job is to mirror Cache state into PG live_trades as a write-through
+# projection. Critically: the projection must NEVER re-adopt positions based
+# on "recent_reconciled_closures" hints — that's the 2026-04-30 re-latch bug
+# where ZRO cycled adopt → close → re-adopt 7 times.
+#
+# The new `_project_cache_to_pg` method:
+#   1. INSERT for each cache.positions_open(self.id) not in PG-open
+#   2. UPDATE qty for each cache position with drift vs PG row
+#   3. CLOSE each PG-open row not in cache (cache is the truth)
+#   4. NEVER consult `_fetch_recent_reconciled_closures` or any hint source
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class _ProjectionCursor:
+    """Records every execute() call. INSERT marks rowcount=1, UPDATE rowcount=1
+    so the bridge sees both as taking effect."""
+    def __init__(self, fetch_pg_open=()):
+        self.calls = []
+        self.rowcount = 0
+        self._fetch_pg_open = list(fetch_pg_open)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def execute(self, sql, params=None):
+        self.calls.append((sql.strip(), params))
+        sql_l = sql.lower()
+        if "insert into live_trades" in sql_l:
+            self.rowcount = 1
+        elif "update live_trades" in sql_l:
+            self.rowcount = 1
+        else:
+            self.rowcount = 0
+
+    def fetchall(self):
+        rows = self._fetch_pg_open
+        self._fetch_pg_open = []
+        return rows
+
+
+def _make_projection_stub(bridge, cache_positions, pg_open_rows, has_observed_populated_cache=True):
+    """Stub a NUIBridgeActor for `_project_cache_to_pg`-style tests.
+
+    `cache_positions`: list of SimpleNamespace simulating NT Position objects.
+    `pg_open_rows`: list of dicts simulating live_trades open rows.
+    `has_observed_populated_cache`: WS-2.1 audit cold-start guard state.
+        Default True (post-cold-start steady state). Pass False to test
+        the cold-start race scenario where cache is empty AND we have
+        never observed it populated.
+    """
+    cursor = _ProjectionCursor(fetch_pg_open=[])
+    stub = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=SimpleNamespace(cursor=lambda: cursor),
+        _reconnect_pg=lambda: None,
+        cache=SimpleNamespace(
+            positions_open=lambda strategy_id=None: list(cache_positions),
+        ),
+        _strategy_id="ns4dca_ctl_binance_nt",
+        _last_seen_nt_strategy_id="Newstrategy4dcaCTL_NTStrategy-000",
+        _fetch_pg_open_trades=lambda strategy_id: list(pg_open_rows),
+        _has_observed_populated_cache=bool(has_observed_populated_cache),
+        config=SimpleNamespace(account_type="spot"),
+        clock=SimpleNamespace(timestamp_ns=lambda: 1234567890),
+        log=SimpleNamespace(
+            info=lambda *args, **kwargs: None,
+            warning=lambda *args, **kwargs: None,
+            exception=lambda *args, **kwargs: None,
+        ),
+    )
+    return stub, cursor
+
+
+def test_project_cache_to_pg_inserts_when_cache_has_position_pg_empty():
+    """Cache has 1 open position; PG has zero open rows for that strategy.
+    Result: 1 INSERT into live_trades."""
+    bridge = _load_bridge()
+    aave = SimpleNamespace(
+        id="AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        instrument_id=SimpleNamespace(
+            value="AAVEUSDT.BINANCE",
+            symbol=SimpleNamespace(value="AAVEUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("2.956"),
+        avg_px_open=Decimal("93.4"),
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-000",
+    )
+    stub, cursor = _make_projection_stub(bridge, [aave], pg_open_rows=[])
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    inserts = [c for c in cursor.calls if "insert into live_trades" in c[0].lower()]
+    assert len(inserts) == 1, f"expected 1 INSERT, got {len(inserts)}: {cursor.calls}"
+    sql, params = inserts[0]
+    assert "AAVE" in repr(params), f"INSERT params should contain symbol AAVE: {params}"
+
+
+def test_project_cache_to_pg_does_not_re_insert_when_cache_flat_pg_closed():
+    """Regression for 2026-04-30 re-latch bug: cache says flat (empty), and PG
+    has a `reconciled_closed` row from a prior cycle. Bridge must NOT re-INSERT
+    a new open row — even if a 'recent_reconciled_closures' hint exists."""
+    bridge = _load_bridge()
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[],   # cache says strategy is flat for everything
+        pg_open_rows=[],      # PG also has nothing open (the closed row is in PG, not in this fetch)
+    )
+    # Even if the bug had a hint to re-adopt, the new method has no hint gate.
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    inserts = [c for c in cursor.calls if "insert into live_trades" in c[0].lower()]
+    assert inserts == [], f"must not re-INSERT when cache is flat: {cursor.calls}"
+
+
+def test_project_cache_to_pg_closes_pg_row_when_cache_says_flat():
+    """PG has 1 open row; cache says strategy is flat. Bridge must UPDATE
+    status='closed' on the PG row (cache is the truth)."""
+    bridge = _load_bridge()
+    pg_aave = {
+        "id": 100,
+        "strategy_id": "ns4dca_ctl_binance_nt",
+        "symbol": "AAVE",
+        "pos_dir": 1,
+        "qty": "2.956",
+        "entry_price": "93.4",
+        "status": "open",
+        "nt_position_id": "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+    }
+    stub, cursor = _make_projection_stub(bridge, [], [pg_aave])
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    closes = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower() and "status" in c[0].lower()
+    ]
+    assert len(closes) >= 1, (
+        f"expected at least one UPDATE status=closed, got {cursor.calls}"
+    )
+    # First close should reference the orphan PG row id 100
+    sql, params = closes[0]
+    assert 100 in (params or ()), f"close UPDATE should target id=100: {params}"
+
+
+def test_project_cache_to_pg_drops_stablecoin_cache_positions():
+    """REGRESSION (2026-05-01 prod): NT-core's Cache contains a Position for
+    every non-zero spot asset balance, including USDC/USDT/USDTUSD. The
+    Stage 3a guard at `_capture_native_position_report` only filters the
+    bridge's local `_native_position_reports` dict, NOT NT Cache. So
+    `_project_cache_to_pg` must independently filter stablecoin
+    `logical_symbol` values to prevent USDC=5000 / USDTUSD=3338 from being
+    inserted into live_trades."""
+    bridge = _load_bridge()
+    aave_pos = SimpleNamespace(
+        id="AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        instrument_id=SimpleNamespace(
+            value="AAVEUSDT.BINANCE",
+            symbol=SimpleNamespace(value="AAVEUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("2.956"),
+        avg_px_open=Decimal("93.4"),
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-000",
+    )
+    usdc_pos = SimpleNamespace(
+        id="USDCUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        instrument_id=SimpleNamespace(
+            value="USDCUSDT.BINANCE",
+            symbol=SimpleNamespace(value="USDCUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("5000"),
+        avg_px_open=Decimal("1.0"),
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-000",
+    )
+    usdtusd_pos = SimpleNamespace(
+        id="USDTUSD.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        instrument_id=SimpleNamespace(
+            value="USDTUSD.BINANCE",
+            symbol=SimpleNamespace(value="USDTUSD"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("3338"),
+        avg_px_open=Decimal("1.0"),
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-000",
+    )
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[aave_pos, usdc_pos, usdtusd_pos],
+        pg_open_rows=[],
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    inserts = [c for c in cursor.calls if "insert into live_trades" in c[0].lower()]
+    inserted_symbols = []
+    for sql, params in inserts:
+        # Symbol is the 2nd parameter in the INSERT
+        if params and len(params) >= 2:
+            inserted_symbols.append(str(params[1]).upper())
+
+    assert "AAVE" in inserted_symbols, f"AAVE must be projected: {inserted_symbols}"
+    assert "USDC" not in inserted_symbols, (
+        f"USDC stablecoin must NOT be projected from cache: {inserted_symbols}"
+    )
+    assert "USDTUSD" not in inserted_symbols, (
+        f"USDTUSD stablecoin must NOT be projected from cache: {inserted_symbols}"
+    )
+
+
+def test_project_cache_to_pg_idempotent_when_cache_pg_agree():
+    """Cache and PG agree on one open AAVE position with matching qty/entry.
+    Bridge must NOT issue any INSERT or status-change UPDATE."""
+    bridge = _load_bridge()
+    aave_pos = SimpleNamespace(
+        id="AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        instrument_id=SimpleNamespace(
+            value="AAVEUSDT.BINANCE",
+            symbol=SimpleNamespace(value="AAVEUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("2.956"),
+        avg_px_open=Decimal("93.4"),
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-000",
+    )
+    pg_aave = {
+        "id": 100,
+        "strategy_id": "ns4dca_ctl_binance_nt",
+        "symbol": "AAVE",
+        "pos_dir": 1,
+        "qty": "2.956",
+        "entry_price": "93.4",
+        "status": "open",
+        "nt_position_id": "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+    }
+    stub, cursor = _make_projection_stub(bridge, [aave_pos], [pg_aave])
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    inserts = [c for c in cursor.calls if "insert into live_trades" in c[0].lower()]
+    closes = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower()
+        and "status" in c[0].lower()
+        and "closed" in repr(c[1] or "").lower()
+    ]
+    assert inserts == [], f"idempotent: must not INSERT when in sync: {inserts}"
+    assert closes == [], f"idempotent: must not close when in sync: {closes}"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# WS-2 Stage 3d — Bridge startup sweep
+#
+# Bridge.on_start() must run a one-shot Cache→PG projection (Stage 3b) AT
+# STARTUP so a container restart with positions in NT cache but not yet in
+# PG aligns immediately, without waiting for the 60s reconciliation timer.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_bridge_startup_sweep_calls_project_cache_to_pg():
+    """The new helper `_run_startup_cache_projection` must be the single
+    on_start sweep for cache→PG alignment. It calls `_project_cache_to_pg`
+    when PG is available; it must NOT call the old hint-gated
+    `_project_recovered_managed_positions_to_pg` (deprecated)."""
+    bridge = _load_bridge()
+    calls = []
+    stub = SimpleNamespace(
+        _pg_available=True,
+        _project_cache_to_pg=lambda: calls.append("project_cache_to_pg") or {"inserted": 0, "qty_synced": 0, "closed": 0},
+        _project_recovered_managed_positions_to_pg=lambda: calls.append("DEPRECATED_should_not_run"),
+        log=SimpleNamespace(
+            info=lambda *args, **kwargs: None,
+            warning=lambda *args, **kwargs: None,
+        ),
+    )
+
+    bridge.NUIBridgeActor._run_startup_cache_projection(stub)
+
+    assert calls == ["project_cache_to_pg"], (
+        f"startup must call project_cache_to_pg exactly once and never the "
+        f"deprecated hint-gated path: {calls}"
+    )
+
+
+def test_bridge_startup_sweep_skips_when_pg_unavailable():
+    """If PG isn't connected at startup, the sweep is a safe no-op."""
+    bridge = _load_bridge()
+    calls = []
+    stub = SimpleNamespace(
+        _pg_available=False,
+        _project_cache_to_pg=lambda: calls.append("project") or {},
+        log=SimpleNamespace(
+            info=lambda *args, **kwargs: None,
+            warning=lambda *args, **kwargs: None,
+        ),
+    )
+
+    bridge.NUIBridgeActor._run_startup_cache_projection(stub)
+
+    assert calls == [], f"must not project when PG unavailable: {calls}"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# WS-2 Stage 3e — Timer reconciliation cycle calls Cache→PG projection
+#
+# The 60s reconciliation timer must call `_project_cache_to_pg` instead of the
+# old OR-chain `reconcile()` + `_apply_reconciliation_actions` path. The
+# OR-chain is gone; with it goes:
+#   • the freshness gate (`_native_snapshot_is_fresh` check) — Cache is always
+#     fresh from NT-core's perspective, no need to gate
+#   • `_fetch_recent_reconciled_closures` (RE-LATCH SOURCE)
+#   • `managed_symbols` / `managed_keys` / `managed_hints` plumbing
+#   • `_should_defer_empty_native_snapshot`
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _timer_cycle_stub(bridge):
+    """Build a stub for testing the new `_run_reconciliation_cycle` body."""
+    calls = []
+    notifies = []
+    stub = SimpleNamespace(
+        _recon_running=False,
+        _reconciliation_runtime_enabled=lambda: True,
+        _pg_available=True,
+        _request_native_execution_reconciliation=lambda *, force, reason: (
+            calls.append(("request_native_recon", reason)) or True
+        ),
+        _snapshot_native_venue_positions=lambda: (
+            calls.append(("snapshot_venue",)) or [{"logical_symbol": "AAVE"}]
+        ),
+        _publish_venue_positions_snapshot=lambda v: calls.append(("publish_snapshot", bool(v))),
+        _project_cache_to_pg=lambda: (
+            calls.append(("project_cache_to_pg",))
+            or {"inserted": 0, "qty_synced": 0, "closed": 0}
+        ),
+        # DEPRECATED methods that the new cycle MUST NOT call:
+        _native_snapshot_is_fresh=lambda v: calls.append(("DEPRECATED_freshness_gate",)) or True,
+        _apply_reconciliation_actions=lambda *a, **kw: calls.append(("DEPRECATED_apply_actions",)) or {},
+        _fetch_recent_reconciled_closures=lambda sid: calls.append(("DEPRECATED_recent_closures",)) or {},
+        _heal_nt_cache_from_reconciliation=lambda actions: calls.append(("DEPRECATED_heal_cache",)) or {},
+        _should_defer_empty_native_snapshot=lambda *a, **kw: calls.append(("DEPRECATED_defer_empty",)) or False,
+        _strategy_id="ns4dca_ctl_binance_nt",
+        _native_recon_waiting=False,
+        _recon_initial_done=False,
+        _pg_notify=lambda topic, payload: notifies.append((topic, payload)),
+        log=SimpleNamespace(
+            info=lambda *args, **kwargs: None,
+            warning=lambda *args, **kwargs: None,
+            exception=lambda *args, **kwargs: None,
+        ),
+    )
+    return stub, calls, notifies
+
+
+def test_timer_cycle_calls_project_cache_to_pg_not_or_chain():
+    """The reconciliation timer MUST call `_project_cache_to_pg` and MUST NOT
+    invoke any of the deprecated OR-chain methods (apply_actions, recent_
+    closures, heal_cache, defer_empty)."""
+    bridge = _load_bridge()
+    stub, calls, notifies = _timer_cycle_stub(bridge)
+
+    bridge.NUIBridgeActor._run_reconciliation_cycle(stub)
+
+    method_names = [c[0] for c in calls]
+    assert "project_cache_to_pg" in method_names, (
+        f"timer must call _project_cache_to_pg: got {method_names}"
+    )
+    deprecated = [n for n in method_names if n.startswith("DEPRECATED_")]
+    assert deprecated == [], (
+        f"timer must not call any deprecated OR-chain methods, got: {deprecated}"
+    )
+
+
+def test_timer_cycle_triggers_native_recon_and_publishes_snapshot():
+    """The timer must still trigger NT-native ExecutionEngine reconciliation
+    (so NT's own Cache↔venue logic runs) AND publish a venue snapshot to PG
+    NOTIFY for the UI feed. Both are NT-core-friendly side effects that don't
+    duplicate OR-chain logic."""
+    bridge = _load_bridge()
+    stub, calls, notifies = _timer_cycle_stub(bridge)
+
+    bridge.NUIBridgeActor._run_reconciliation_cycle(stub)
+
+    method_names = [c[0] for c in calls]
+    assert "request_native_recon" in method_names, "must trigger NT recon"
+    assert "publish_snapshot" in method_names, "must publish venue snapshot for UI"
+
+
+def test_timer_cycle_releases_running_flag_on_failure():
+    """If `_project_cache_to_pg` raises, the cycle must still release the
+    `_recon_running` flag so subsequent timer ticks aren't blocked."""
+    bridge = _load_bridge()
+    stub, calls, notifies = _timer_cycle_stub(bridge)
+    def boom():
+        raise RuntimeError("simulated PG outage")
+    stub._project_cache_to_pg = boom
+
+    bridge.NUIBridgeActor._run_reconciliation_cycle(stub)
+
+    assert stub._recon_running is False, "must release lock on failure"
+    failure_notifies = [n for n in notifies if n[1].get("status") == "failed"]
+    assert len(failure_notifies) >= 1, "must emit RECONCILIATION_STATUS failed"
+
+
+def test_timer_cycle_skips_when_already_running():
+    """Re-entrancy guard: if a cycle is already in flight, the timer is a
+    no-op."""
+    bridge = _load_bridge()
+    stub, calls, notifies = _timer_cycle_stub(bridge)
+    stub._recon_running = True
+
+    bridge.NUIBridgeActor._run_reconciliation_cycle(stub)
+
+    assert calls == [], f"must short-circuit when already running: {calls}"
+
+
+# =============================================================================
+# Cross-strategy pollution defense (defense-in-depth for PATCHES.md patch 02)
+#
+# Background: 2026-05-01 06:01 UTC production incident. AT_V11 opened a real
+# DOGE-PERP position on the shared Binance account. S1_VD and S1_VD_V12_bidir
+# adopted phantom DOGE-PERP positions into their NT caches via
+# `_check_positions_consistency` → `_process_venue_reported_positions` (the
+# pre-PATCH-02 NT-core leak). The phantoms had NETTING-default PositionId
+# `DOGEUSDT-PERP.BINANCE-LONG` (no strategy prefix). The bridge then
+# projected them to PG `live_trades` rows 478, 479.
+#
+# Primary fix: PATCHES.md patch 02 prevents NT-core from adopting cross-
+# strategy reports.
+#
+# Defense-in-depth (these tests): the bridge's `_project_cache_to_pg` must
+# also skip cache positions whose nt_position_id is the NETTING default
+# (no strategy prefix). And it must close PG rows whose nt_position_id
+# matches the same pattern with `recon_status='cross_strategy_orphan'`.
+# =============================================================================
+
+
+def test_project_cache_to_pg_log_truth_skips_foreign_netting_default_position():
+    """WS-2.1 log-truth filter (rule a deny + rule b deny): a cache Position
+    with NETTING-default PositionId `<INSTRUMENT>-LONG` AND no matching PG
+    open row must be skipped by `_project_cache_to_pg`. This is the
+    AT_V11 → S1_VD DOGE-PERP scenario; under log-truth it is rejected
+    because rule (a) (strategy prefix) AND rule (b) (log entry) both fail."""
+    bridge = _load_bridge()
+    aave_pos = SimpleNamespace(
+        id="AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        instrument_id=SimpleNamespace(
+            value="AAVEUSDT.BINANCE",
+            symbol=SimpleNamespace(value="AAVEUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("2.956"),
+        avg_px_open=Decimal("93.4"),
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-000",
+    )
+    # Foreign cache position (NETTING-default PositionId — what AT_V11's
+    # DOGE-PERP arrived as after NT-core's _process_venue_reported_positions
+    # adopted it into S1_VD's cache).
+    foreign_doge_perp = SimpleNamespace(
+        id="DOGEUSDT-PERP.BINANCE-LONG",
+        instrument_id=SimpleNamespace(
+            value="DOGEUSDT-PERP.BINANCE",
+            symbol=SimpleNamespace(value="DOGEUSDT-PERP"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("842"),
+        avg_px_open=Decimal("0.10"),
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-000",
+    )
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[aave_pos, foreign_doge_perp],
+        pg_open_rows=[],
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    inserts = [c for c in cursor.calls if "insert into live_trades" in c[0].lower()]
+    inserted_symbols = []
+    for sql, params in inserts:
+        if params and len(params) >= 2:
+            inserted_symbols.append(str(params[1]).upper())
+
+    assert "AAVE" in inserted_symbols, (
+        f"AAVE (legitimate strategy-prefixed PositionId, rule a pass) must "
+        f"be projected: {inserted_symbols}"
+    )
+    assert "DOGE" not in inserted_symbols and "DOGEUSDT-PERP" not in inserted_symbols, (
+        f"DOGE-PERP (NETTING-default PositionId, rule a fail + rule b fail) "
+        f"must NOT be projected: {inserted_symbols}"
+    )
+
+
+def test_project_cache_to_pg_closes_existing_phantom_with_cross_strategy_orphan():
+    """Orphan-cleanup pass (unchanged by WS-2.1): a PG row whose
+    nt_position_id matches the NETTING-default pattern AND has no cache
+    counterpart must be closed with recon_status='cross_strategy_orphan'.
+    This is how rows 478, 479 from the production incident get auto-cleaned
+    on first cycle post-deploy. The orphan classifier reuses the same
+    _STRATEGY_PREFIX_TOKENS set as the cache log-truth filter."""
+    bridge = _load_bridge()
+    # Cache has only the legitimate AAVE; no DOGE-PERP position in cache
+    # (because the new NT-core patch prevents adoption of cross-strategy
+    # reports going forward).
+    aave_pos = SimpleNamespace(
+        id="AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        instrument_id=SimpleNamespace(
+            value="AAVEUSDT.BINANCE",
+            symbol=SimpleNamespace(value="AAVEUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("2.956"),
+        avg_px_open=Decimal("93.4"),
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-000",
+    )
+    # PG has a phantom row from the pre-patch incident.
+    phantom_pg_row = {
+        "id": 478,
+        "symbol": "DOGEUSDT-PERP",
+        "pos_dir": 1,
+        "qty": 842,
+        "status": "open",
+        "nt_position_id": "DOGEUSDT-PERP.BINANCE-LONG",
+    }
+    aave_pg_row = {
+        "id": 100,
+        "symbol": "AAVE",
+        "pos_dir": 1,
+        "qty": 2.956,
+        "status": "open",
+        "nt_position_id": "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+    }
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[aave_pos],
+        pg_open_rows=[aave_pg_row, phantom_pg_row],
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    cross_strategy_closes = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower()
+        and "cross_strategy_orphan" in c[0].lower()
+    ]
+    assert len(cross_strategy_closes) >= 1, (
+        f"phantom row 478 (DOGE-PERP NETTING-default) must be closed with "
+        f"recon_status='cross_strategy_orphan': "
+        f"{[c[0] for c in cursor.calls if 'update' in c[0].lower()]}"
+    )
+    # AAVE must NOT be closed (legitimate strategy-prefixed PositionId,
+    # cache and PG agree).
+    aave_orphan_closes = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower()
+        and "cache_says_closed" in c[0].lower()
+        and c[1] and 100 in c[1]
+    ]
+    assert len(aave_orphan_closes) == 0, (
+        f"AAVE row must not be closed (cache and PG agree): {aave_orphan_closes}"
+    )
+
+
+def test_project_cache_to_pg_does_not_misclassify_legitimate_positions():
+    """Regression guard: legitimately-prefixed PositionIds (ATV11-, S1-,
+    S1V12-, NS4DCA-, NewstrategyXXX-, VisionXXX-, AdaptiveXXX-) must NOT
+    be flagged as cross-strategy orphans even if their cache counterpart
+    is missing (which would normally trigger cache_says_closed)."""
+    bridge = _load_bridge()
+    # PG has a legitimate ATV11 row whose cache counterpart is gone
+    # (genuine close, not a cross-strategy phantom).
+    legit_pg_row = {
+        "id": 200,
+        "symbol": "DOGE",
+        "pos_dir": 1,
+        "qty": 842,
+        "status": "open",
+        "nt_position_id": "ATV11-DOGE-1-LONG",
+    }
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[],
+        pg_open_rows=[legit_pg_row],
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    cross_strategy_closes = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower()
+        and "cross_strategy_orphan" in c[0].lower()
+    ]
+    assert len(cross_strategy_closes) == 0, (
+        f"ATV11-prefixed PositionId is legitimate, must not be flagged as "
+        f"cross_strategy_orphan: {cross_strategy_closes}"
+    )
+    legit_closes = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower()
+        and "cache_says_closed" in c[0].lower()
+    ]
+    assert len(legit_closes) >= 1, (
+        f"legitimate ATV11 row whose cache is gone should still be closed "
+        f"with cache_says_closed: {[c[0] for c in cursor.calls]}"
+    )
+
+
+def test_project_cache_to_pg_log_truth_includes_netting_default_when_log_has_entry():
+    """WS-2.1 log-truth filter rule (b) ALLOW path: a cache Position with a
+    NETTING-default PositionId is INCLUDED iff (logical, direction) matches
+    an open PG live_trades row for this strategy. This is the AT-V11
+    fresh-boot scenario — after a restart, save_state may have missed a
+    just-opened position; NT-core rediscovers it from the venue and adopts
+    it into cache with NETTING-default form. The log already knows we own
+    the position (PG row 477), so the bridge must let the projection
+    proceed (qty sync) rather than treat it as cross-strategy phantom."""
+    bridge = _load_bridge()
+    # Cache: NETTING-default DOGE-PERP that NT-core just rediscovered from
+    # the venue (the qty here, 842, matches what's actually on the venue).
+    rediscovered_doge = SimpleNamespace(
+        id="DOGEUSDT-PERP.BINANCE-LONG",
+        instrument_id=SimpleNamespace(
+            value="DOGEUSDT-PERP.BINANCE",
+            symbol=SimpleNamespace(value="DOGEUSDT-PERP"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("842"),
+        avg_px_open=Decimal("0.10"),
+        strategy_id="AdaptiveTrendV11Strategy-000",
+    )
+    # PG already has the open row from before the restart (the row that
+    # would have been re-opened in Stage 5a of the migration plan). Note:
+    # PG `symbol` stores the LOGICAL form (matches `_norm` output), which
+    # is what the rule-b key match compares against.
+    pg_doge = {
+        "id": 477,
+        "strategy_id": "at_v11_ho_binance_nt",
+        "symbol": "DOGE",
+        "pos_dir": 1,
+        "qty": "842",
+        "entry_price": "0.10",
+        "status": "open",
+        "nt_position_id": "ATV11-DOGE-1-LONG",
+    }
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[rediscovered_doge],
+        pg_open_rows=[pg_doge],
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    # Rule (b) pass: the cache position is admitted to cache_index, which
+    # means (a) NO INSERT (PG row already exists), (b) NO close orphan
+    # (cache and PG agree on this key), (c) qty matches so NO drift UPDATE.
+    inserts = [c for c in cursor.calls if "insert into live_trades" in c[0].lower()]
+    assert inserts == [], (
+        f"rule (b) ALLOW: PG row already open for this (logical, direction); "
+        f"no INSERT expected, got {inserts}"
+    )
+    cross_strategy_closes = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower()
+        and "cross_strategy_orphan" in c[0].lower()
+    ]
+    assert cross_strategy_closes == [], (
+        f"rule (b) ALLOW: NETTING-default cache id with matching open log "
+        f"row must NOT be classified as cross-strategy orphan; got "
+        f"{cross_strategy_closes}"
+    )
+    cache_says_closed = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower()
+        and "cache_says_closed" in c[0].lower()
+    ]
+    assert cache_says_closed == [], (
+        f"rule (b) ALLOW: cache and PG agree, no orphan-close should fire; "
+        f"got {cache_says_closed}"
+    )
+
+
+def test_project_cache_to_pg_log_truth_admits_external_import_via_rule_a():
+    """WS-2.1 log-truth filter rule (a) ALLOW path for user-imported wallet
+    holdings. ns4dca-ctl had 5 of 7 production positions with the
+    `-EXTERNAL` suffix as of 2026-05-01 (AXL, BLUR, FIL, STRK, ZRO). These
+    were admitted by the pre-Stage-2 NETTING-default-only check (which
+    only blocked exact `<INSTRUMENT>-LONG/SHORT` ids). The log-truth
+    filter must continue to admit them via rule (a) — the `-EXTERNAL`
+    token is a legitimate ownership marker minted by
+    strategies/shared/position_recovery.py — and not require an existing
+    PG row to do so. NETTING-default phantom ids never contain
+    `-EXTERNAL`, so the substring check is safe."""
+    bridge = _load_bridge()
+    external_axl = SimpleNamespace(
+        id="AXLUSDT.BINANCE-EXTERNAL",
+        instrument_id=SimpleNamespace(
+            value="AXLUSDT.BINANCE",
+            symbol=SimpleNamespace(value="AXLUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("100"),
+        avg_px_open=Decimal("0.50"),
+        strategy_id="EXTERNAL",
+    )
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[external_axl],
+        pg_open_rows=[],  # No PG row yet — relying solely on rule (a)
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    inserts = [c for c in cursor.calls if "insert into live_trades" in c[0].lower()]
+    assert len(inserts) == 1, (
+        f"rule (a) ALLOW for `-EXTERNAL`: AXL must be projected even with "
+        f"empty PG (the position_recovery.py bootstrap path); got "
+        f"{[(c[0][:60], c[1]) for c in cursor.calls]}"
+    )
+    sql, params = inserts[0]
+    assert "AXL" in repr(params), (
+        f"INSERT params should contain symbol AXL: {params}"
+    )
+
+
+def test_project_cache_to_pg_log_truth_skips_netting_default_when_log_lacks_entry():
+    """WS-2.1 log-truth filter rule (b) DENY path: a cache Position with a
+    NETTING-default PositionId AND no matching open PG row is the canonical
+    cross-strategy phantom signature (the AT_V11→S1_VD DOGE-PERP leak).
+    Must be skipped at projection without surfacing into PG. Distinct from
+    rule (a) deny because it isolates rule (b) — the only difference vs
+    the ALLOW test above is the PG row absence."""
+    bridge = _load_bridge()
+    foreign_doge_perp = SimpleNamespace(
+        id="DOGEUSDT-PERP.BINANCE-LONG",
+        instrument_id=SimpleNamespace(
+            value="DOGEUSDT-PERP.BINANCE",
+            symbol=SimpleNamespace(value="DOGEUSDT-PERP"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("842"),
+        avg_px_open=Decimal("0.10"),
+        strategy_id="VisionDonchianV1Strategy-000",
+    )
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[foreign_doge_perp],
+        pg_open_rows=[],  # rule (b) deny: no open log row for this key
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    inserts = [c for c in cursor.calls if "insert into live_trades" in c[0].lower()]
+    assert inserts == [], (
+        f"rule (b) DENY: NETTING-default cache id with no log entry must NOT "
+        f"be projected as a new live_trades row, got {inserts}"
+    )
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# WS-2.1 audit (2026-05-01): cache-empty guard + prune removal regression
+# tests. These cover the 9 failure modes audited before shipping
+# Option B (remove _prune_unmanaged_external_pg_rows) + cache-empty guard.
+# See docs/RECONCILIATION_ARCHITECTURE.md section 13 audit subsection.
+# ════════════════════════════════════════════════════════════════════════════
+
+
+def test_project_cache_to_pg_cache_empty_guard_skips_orphan_close():
+    """Audit failure mode 1 (cold-start race): when cache is empty but PG
+    has open rows, the orphan-cleanup pass MUST skip. Otherwise a
+    cold-start race (NT-core L2 hasn't fired yet) would close all the
+    strategy's legitimate open rows, which would then be re-INSERTed
+    with new ids -- the exact churn pattern Option B is designed to
+    eliminate."""
+    bridge = _load_bridge()
+    aave_pg_row = {
+        "id": 438,
+        "strategy_id": "ns4dca_ctl_binance_nt",
+        "symbol": "AAVE",
+        "pos_dir": 1,
+        "qty": "2.956983",
+        "status": "open",
+        "nt_position_id": "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+    }
+    external_axl_row = {
+        "id": 485,
+        "strategy_id": "ns4dca_ctl_binance_nt",
+        "symbol": "AXL",
+        "pos_dir": 1,
+        "qty": "1846.57158",
+        "status": "open",
+        "nt_position_id": "AXLUSDT.BINANCE-EXTERNAL",
+    }
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[],   # COLD START: cache is empty (NT-core L2 not yet fired)
+        pg_open_rows=[aave_pg_row, external_axl_row],
+        has_observed_populated_cache=False,   # bridge has never seen cache populated yet
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    # Cache-empty guard MUST prevent any orphan-close UPDATEs during cold-start
+    update_calls = [c for c in cursor.calls if "update live_trades" in c[0].lower()]
+    assert update_calls == [], (
+        f"cache-empty cold-start guard MUST skip orphan-close when cache is "
+        f"empty but PG has open rows AND we have never observed cache "
+        f"populated. Otherwise cold-start race would close legitimate "
+        f"positions. Got UPDATEs: {update_calls}"
+    )
+    insert_calls = [c for c in cursor.calls if "insert into live_trades" in c[0].lower()]
+    assert insert_calls == [], (
+        f"empty cache should produce no INSERTs, got {insert_calls}"
+    )
+
+
+def test_project_cache_to_pg_genuinely_flat_after_observed_populated_does_close():
+    """Audit complement: after the bridge has observed a populated cache,
+    a subsequent empty-cache observation IS treated as genuine flat state
+    (e.g., user manually closed all positions on venue while strategy was
+    running). The orphan-close MUST proceed -- otherwise stale PG rows
+    would persist indefinitely. This is the counterpart to the cold-
+    start guard test above and proves the guard is bounded."""
+    bridge = _load_bridge()
+    pg_row = {
+        "id": 100, "strategy_id": "ns4dca_ctl_binance_nt", "symbol": "AAVE",
+        "pos_dir": 1, "qty": "2.956983", "status": "open",
+        "nt_position_id": "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+    }
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[],   # cache went to zero
+        pg_open_rows=[pg_row],
+        has_observed_populated_cache=True,   # but we've seen it populated before
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    cache_says_closed = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower()
+        and "cache_says_closed" in c[0].lower()
+    ]
+    assert len(cache_says_closed) >= 1, (
+        f"genuinely flat case (cache previously populated, now empty): "
+        f"orphan-close MUST fire to clean up the stale PG row. Otherwise "
+        f"PG rows would persist forever after a strategy goes flat. Got: "
+        f"{[(c[0][:60], c[1]) for c in cursor.calls if 'update' in c[0].lower()]}"
+    )
+
+
+def test_project_cache_to_pg_cold_start_guard_uses_admitted_not_raw_cache():
+    """WS-2.1 audit follow-up (2026-05-01): the cold-start guard must
+    flip _has_observed_populated_cache only when at least one cache row
+    is ADMITTED (post stablecoin filter + log-truth rule a/b), not when
+    raw `cache.positions_open()` is non-empty.
+
+    Failure mode this prevents: NT cache populates a stablecoin Position
+    object (USDC) AND a cross-strategy phantom (NETTING-default DOGE-PERP)
+    -- both will be filtered out and `cache_index` will be empty. Under
+    the buggy old check (using raw cache_positions), the flag would flip
+    True, the guard would NOT fire (because cache_positions is non-empty),
+    and the orphan-close pass would close every legitimate PG row. The
+    fix: use `cache_index` (admitted set) instead of `cache_positions`."""
+    bridge = _load_bridge()
+    # Cache: ONLY stablecoin and cross-strategy phantom -- both filtered
+    usdc_cache = SimpleNamespace(
+        id="USDCUSDT.BINANCE-EXTERNAL",
+        instrument_id=SimpleNamespace(
+            value="USDCUSDT.BINANCE",
+            symbol=SimpleNamespace(value="USDCUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("5000"),
+        avg_px_open=Decimal("1.0"),
+    )
+    foreign_doge = SimpleNamespace(
+        id="DOGEUSDT-PERP.BINANCE-LONG",  # NETTING-default, no strategy prefix
+        instrument_id=SimpleNamespace(
+            value="DOGEUSDT-PERP.BINANCE",
+            symbol=SimpleNamespace(value="DOGEUSDT-PERP"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("842"),
+        avg_px_open=Decimal("0.10"),
+    )
+    legitimate_aave_pg = {
+        "id": 100, "strategy_id": "ns4dca_ctl_binance_nt", "symbol": "AAVE",
+        "pos_dir": 1, "qty": "2.956983", "status": "open",
+        "nt_position_id": "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+    }
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[usdc_cache, foreign_doge],   # raw cache non-empty...
+        pg_open_rows=[legitimate_aave_pg],
+        has_observed_populated_cache=False,           # ...but never admitted yet
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    # Stablecoin filter drops USDC; log-truth rule (a) drops the phantom
+    # DOGE (no strategy prefix); rule (b) drops it (no DOGE in PG_open).
+    # cache_index is empty. Guard MUST fire (no admitted-cache observation
+    # yet) and skip the orphan-close pass. Otherwise legitimate AAVE row
+    # 100 would be wrongly closed.
+    update_calls = [c for c in cursor.calls if "update live_trades" in c[0].lower()]
+    assert update_calls == [], (
+        f"cold-start guard MUST fire when cache_index is empty AND we have "
+        f"never observed an admitted-cache row, EVEN IF raw cache_positions "
+        f"is non-empty (stablecoins + phantoms get filtered). Got UPDATEs: "
+        f"{update_calls} -- if this fires, the legitimate AAVE row 100 was "
+        f"wrongly orphan-closed because the guard used cache_positions "
+        f"(raw, unfiltered) instead of cache_index (admitted, post-filter)."
+    )
+    # Stub should still have the flag False (function should NOT have flipped
+    # it, since cache_index ended up empty)
+    assert stub._has_observed_populated_cache is False, (
+        f"flag must NOT flip True when cache_index is empty even if "
+        f"cache_positions is non-empty; stub: "
+        f"{stub._has_observed_populated_cache}"
+    )
+
+
+def test_project_cache_to_pg_flag_flips_when_first_admitted_position_appears():
+    """Complement to the above: flag MUST flip True the first time
+    cache_index is non-empty (first admitted position observed). Subsequent
+    empty-admitted observations then proceed to orphan-close as genuine
+    flat state. This is the 'happy path' that allows orphan-close to work
+    once the strategy has actually had positions to manage."""
+    bridge = _load_bridge()
+    aave_cache = SimpleNamespace(
+        id="AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        instrument_id=SimpleNamespace(
+            value="AAVEUSDT.BINANCE",
+            symbol=SimpleNamespace(value="AAVEUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("2.956983"),
+        avg_px_open=Decimal("95.6"),
+    )
+    aave_pg = {
+        "id": 100, "strategy_id": "ns4dca_ctl_binance_nt", "symbol": "AAVE",
+        "pos_dir": 1, "qty": "2.956983", "status": "open",
+        "nt_position_id": "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+    }
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[aave_cache],
+        pg_open_rows=[aave_pg],
+        has_observed_populated_cache=False,
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    assert stub._has_observed_populated_cache is True, (
+        f"flag MUST flip True after observing an admitted cache row "
+        f"(rule (a) PASS for AAVE-Newstrategy id); subsequent cycles will "
+        f"then allow orphan-close to handle genuine flat state. Got: "
+        f"{stub._has_observed_populated_cache}"
+    )
+
+
+def test_project_cache_to_pg_runtime_close_still_works_after_prune_removal():
+    """Audit failure mode 2 (legitimate runtime closure): user manually
+    closes a position on the venue while strategy is running. NT-core
+    drops the position from cache. Bridge's next cycle MUST close the
+    PG row with cache_says_closed. This is the case the removed prune
+    function was supposed to handle but didn't (it only ran at startup);
+    the bridge orphan-cleanup pass already does it correctly."""
+    bridge = _load_bridge()
+    # PG has 2 open positions (a managed AAVE and a user-EXTERNAL AXL)
+    aave_pg = {
+        "id": 438, "strategy_id": "ns4dca_ctl_binance_nt", "symbol": "AAVE",
+        "pos_dir": 1, "qty": "2.956983", "status": "open",
+        "nt_position_id": "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+    }
+    axl_pg = {
+        "id": 485, "strategy_id": "ns4dca_ctl_binance_nt", "symbol": "AXL",
+        "pos_dir": 1, "qty": "1846.57158", "status": "open",
+        "nt_position_id": "AXLUSDT.BINANCE-EXTERNAL",
+    }
+    # Cache: AAVE still present, AXL was just closed by user on venue
+    aave_cache = SimpleNamespace(
+        id="AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        instrument_id=SimpleNamespace(
+            value="AAVEUSDT.BINANCE",
+            symbol=SimpleNamespace(value="AAVEUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("2.956983"),
+        avg_px_open=Decimal("95.6"),
+    )
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[aave_cache],   # AXL gone from cache (user-closed on venue)
+        pg_open_rows=[aave_pg, axl_pg],
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    # AXL row 485 MUST be closed with cache_says_closed (orphan)
+    cache_says_closed = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower()
+        and "cache_says_closed" in c[0].lower()
+        and c[1] and 485 in c[1]
+    ]
+    assert len(cache_says_closed) >= 1, (
+        f"runtime closure case: AXL (cache gone, PG open) MUST be orphan-"
+        f"closed with cache_says_closed; got UPDATEs: "
+        f"{[(c[0][:60], c[1]) for c in cursor.calls if 'update' in c[0].lower()]}"
+    )
+    # AAVE row 438 must NOT be closed (cache and PG agree)
+    aave_closes = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower()
+        and "status" in c[0].lower() and "closed" in c[0].lower()
+        and c[1] and 438 in c[1]
+    ]
+    assert aave_closes == [], (
+        f"AAVE (cache + PG agree) must NOT be closed; got: {aave_closes}"
+    )
+
+
+def test_project_cache_to_pg_stale_external_after_strategy_off_period():
+    """Audit failure mode 5: strategy was off for a week; user manually
+    sold the EXTERNAL position on the venue during that time. On
+    restart, the wallet has no balance for that asset, so the spot
+    adapter does not synthesize a PositionStatusReport for it; cache
+    has the OTHER positions but not the stale one. Bridge MUST close
+    the stale PG row (cache_says_closed) -- and this case must NOT
+    trigger the cache-empty guard (cache is not empty, just missing
+    the one stale entry)."""
+    bridge = _load_bridge()
+    # Cache: 4 of 5 EXTERNAL positions (AXL was sold by user while off)
+    blur_cache = SimpleNamespace(
+        id="BLURUSDT.BINANCE-EXTERNAL",
+        instrument_id=SimpleNamespace(
+            value="BLURUSDT.BINANCE",
+            symbol=SimpleNamespace(value="BLURUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("3623.0121"),
+        avg_px_open=Decimal("0.0309"),
+    )
+    # PG still has stale AXL row from before strategy-off period
+    pg_axl_stale = {
+        "id": 485, "strategy_id": "ns4dca_ctl_binance_nt", "symbol": "AXL",
+        "pos_dir": 1, "qty": "1846.57158", "status": "open",
+        "nt_position_id": "AXLUSDT.BINANCE-EXTERNAL",
+    }
+    pg_blur = {
+        "id": 486, "strategy_id": "ns4dca_ctl_binance_nt", "symbol": "BLUR",
+        "pos_dir": 1, "qty": "3623.0121", "status": "open",
+        "nt_position_id": "BLURUSDT.BINANCE-EXTERNAL",
+    }
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[blur_cache],   # cache has BLUR but NOT AXL
+        pg_open_rows=[pg_axl_stale, pg_blur],
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    # AXL stale row MUST get cache_says_closed
+    axl_closes = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower()
+        and "cache_says_closed" in c[0].lower()
+        and c[1] and 485 in c[1]
+    ]
+    assert len(axl_closes) >= 1, (
+        f"stale AXL row (sold by user during strategy-off period) MUST be "
+        f"closed with cache_says_closed; got UPDATEs: "
+        f"{[(c[0][:60], c[1]) for c in cursor.calls if 'update' in c[0].lower()]}"
+    )
+
+
+def test_project_cache_to_pg_no_external_row_churn_in_steady_state():
+    """Audit failure mode 9 (and the central goal of removing the prune):
+    in steady state where cache and PG agree on -EXTERNAL positions,
+    consecutive bridge cycles MUST be stable. Same row ids preserved.
+    No INSERT, no orphan-close, no qty drift -> no UPDATEs.
+
+    Pre-fix, every restart caused the prune to close all -EXTERNAL rows
+    then the next cycle re-INSERTed them with new ids (stable-id contract
+    broken). Post-fix, the bridge just sees cache-and-PG-match and is
+    a no-op. This locks in that behavior."""
+    bridge = _load_bridge()
+    axl_cache = SimpleNamespace(
+        id="AXLUSDT.BINANCE-EXTERNAL",
+        instrument_id=SimpleNamespace(
+            value="AXLUSDT.BINANCE",
+            symbol=SimpleNamespace(value="AXLUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("1846.57158"),
+        avg_px_open=Decimal("0.0591"),
+    )
+    pg_axl = {
+        "id": 485, "strategy_id": "ns4dca_ctl_binance_nt", "symbol": "AXL",
+        "pos_dir": 1, "qty": "1846.57158", "status": "open",
+        "nt_position_id": "AXLUSDT.BINANCE-EXTERNAL",
+    }
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[axl_cache],
+        pg_open_rows=[pg_axl],
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    inserts = [c for c in cursor.calls if "insert into live_trades" in c[0].lower()]
+    updates = [c for c in cursor.calls if "update live_trades" in c[0].lower()]
+    assert inserts == [], (
+        f"steady state with cache+PG match should produce zero INSERTs; "
+        f"got {inserts} (this would indicate the prune-then-rebuild churn "
+        f"pattern has regressed)"
+    )
+    assert updates == [], (
+        f"steady state with cache+PG agree should produce zero UPDATEs "
+        f"(no qty drift, no orphan close); got {updates}"
+    )

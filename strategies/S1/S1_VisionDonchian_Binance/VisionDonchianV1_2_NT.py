@@ -1,3 +1,7 @@
+# ruff: noqa: ERA001
+# G10 — ERA001 waived: the `# PnL: direction-aware` style comments in this
+# module are section headers, not commented-out code. Ruff false-positives
+# on the colon-separated identifier.
 from __future__ import annotations
 
 """
@@ -85,13 +89,13 @@ class VisionDonchianV1_2_NTConfig(StrategyConfig, frozen=True):
     preload_end_ts_ns: int | None = None
     fixed_regime_state: str = ""
     fixed_regime_leverage: float = 0.0
-    funding_gate_contract: dict[str, dict[str, float]] = field(default_factory=dict)
+    funding_gate_contract: dict[str, dict[str, float]] | None = None
 
     g9_mode: str = "rolling"
-    g9_monthly_universes: dict = field(default_factory=dict)
+    g9_monthly_universes: dict | None = None
 
     # ── Execution ────────────────────────────────────────────────────────
-    initial_equity: float = 4000.0
+    initial_equity: float = 1000.0
     dry_run:        bool  = True
 
     # ── Long Donchian signal (immutable — WF validated) ──────────────────
@@ -184,6 +188,12 @@ class VisionDonchianV1_2_NTConfig(StrategyConfig, frozen=True):
     # Shorting illiquid micro-caps is dangerous — restrict to liquid alts.
     short_min_daily_notional_usdt: float = 2_000_000.0  # 2× the long threshold
 
+    # ── Risk state persistence (P02 / G4) ────────────────────────────────
+    # When True, _peak_equity is persisted to Redis so that container
+    # restarts do not reset the drawdown HWM baseline. Default False;
+    # flag-gated per-strategy for independent canaries.
+    risk_state_persistence_enabled: bool = False
+
     # ── NautilusUI ───────────────────────────────────────────────────────
     nui_db_path:      str = ""
     nui_strategy_id:  str = "s1_vd_v12_binance_nt"
@@ -191,6 +201,22 @@ class VisionDonchianV1_2_NTConfig(StrategyConfig, frozen=True):
     nui_version:      str = "1.2.0"
     nui_mode:         str = "dry"
     nui_heartbeat_interval_m: int = 3
+
+    # ── UPL-1 + B2 dynamic leverage + NTI-F1 HEDGING PID ────────────────
+    # mark_price_enabled: subscribe to @markPrice@1s stream and prefer the
+    #   pushed mark over last-close when computing uPnL. Fixes the "stuck
+    #   UPNL" class of bugs and tightens _current_equity accuracy.
+    # leverage_enabled: call Binance /fapi/v1/leverage (+ marginType) on
+    #   every regime transition. Keeps exchange-side leverage in lock-step
+    #   with the strategy's notional sizing model (long + short legs).
+    # leverage_margin_type: ISOLATED | CROSSED. ISOLATED is safer for
+    #   multi-strategy sub-accounts (per-symbol margin pool).
+    # pg_nt_position_id_enabled: thread nt_position_id through pg_dual_write
+    #   calls so the PG trades table can join to NT's PositionId.
+    mark_price_enabled: bool = True
+    leverage_enabled: bool = True
+    leverage_margin_type: str = "ISOLATED"
+    pg_nt_position_id_enabled: bool = True
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -211,17 +237,45 @@ import pandas as pd
 
 from nautilus_trader.core.datetime import unix_nanos_to_dt
 from nautilus_trader.common.events import TimeEvent
-from nautilus_trader.model.data import Bar, BarSpecification, BarType
+from nautilus_trader.model.data import Bar, BarSpecification, BarType, MarkPriceUpdate
 from nautilus_trader.model.enums import (
     BarAggregation,
     OrderSide,
+    PositionSide,
     PriceType,
     TimeInForce,
 )
-from nautilus_trader.model.events import OrderDenied, OrderFilled, OrderRejected
+from nautilus_trader.model.events import (
+    OrderCanceled,
+    OrderDenied,
+    OrderExpired,
+    OrderFilled,
+    OrderRejected,
+)
 from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.model.identifiers import ClientOrderId, InstrumentId, PositionId
+from nautilus_trader.model.objects import Price
 from nautilus_trader.trading.strategy import Strategy
+
+from strategies.shared.log_truth import (
+    admit_cache_position as _admit_cache_position,
+    fetch_log_truth_keys as _fetch_log_truth_keys,
+)
+
+# Per-strategy prefix tokens for log-truth admission. Narrowing the fleet-wide
+# default prevents cross-strategy phantom adoption (e.g. V1.2 admitting an
+# AT-V11 or ns4dca cache position that happens to carry a generic prefix).
+_STRATEGY_PREFIX_TOKENS = frozenset({"S1-", "S1V12-", "VISION", "-EXTERNAL"})
+
+from strategies.shared.futures_risk import (
+    FuturesRiskError,
+    configure as _fr_configure,
+    get_strategy_equity,
+    set_symbol_leverage,
+)
+from strategies.shared.position_id import build_hedging_position_id
+from strategies.shared.risk_state import load_peak, save_peak
+from strategies.shared.trade_logging import record_open
 
 log = logging.getLogger(__name__)
 
@@ -247,6 +301,41 @@ def _read_pg_dsn() -> str:
     return os.environ.get("POSTGRES_DSN", "")
 
 
+def _read_binance_credentials() -> tuple[str, str, str]:
+    """Resolve Binance futures API credentials for B2 dynamic leverage.
+
+    Resolution order:
+      1. Docker secrets /run/secrets/binance_api_{key,secret}
+         (or legacy /run/secrets/binance_demo_api_{key,secret})
+      2. Env var BINANCE_API_KEY / BINANCE_API_SECRET
+    base_url defaults to production fapi; override via BINANCE_FAPI_BASE_URL.
+    Returns ("","","") if nothing is available — leverage configuration is
+    then SKIPPED so the strategy can still boot in dry-run/backtest.
+    """
+    from pathlib import Path as _Path3
+
+    def _read_first(candidates: list[str]) -> str:
+        for name in candidates:
+            p = _Path3(f"/run/secrets/{name}")
+            if p.exists():
+                try:
+                    v = p.read_text().strip()
+                    if v:
+                        return v
+                except (OSError, PermissionError):
+                    pass
+        return ""
+
+    api_key = _read_first(["binance_api_key", "binance_demo_api_key"])
+    api_secret = _read_first(["binance_api_secret", "binance_demo_api_secret"])
+    if not api_key:
+        api_key = os.environ.get("BINANCE_API_KEY", "")
+    if not api_secret:
+        api_secret = os.environ.get("BINANCE_API_SECRET", "")
+    base_url = os.environ.get("BINANCE_FAPI_BASE_URL", "https://fapi.binance.com")
+    return api_key, api_secret, base_url
+
+
 class _NullNUIClient:
     def register(self, *args, **kwargs) -> None: return None
     def unregister(self, *args, **kwargs) -> None: return None
@@ -257,6 +346,7 @@ class _NullNUIClient:
     def report_closed_trade(self, *args, **kwargs) -> None: return None
     def set_config(self, *args, **kwargs) -> None: return None
     def set_metadata(self, *args, **kwargs) -> None: return None
+    def set_command_callback(self, *args, **kwargs) -> None: return None
 
 
 BLACKLIST = frozenset(["LUNA", "LUNC", "USTC", "BNB"])
@@ -291,6 +381,7 @@ class OpenPosition:
     leverage:         float
     size_usdt:        float
     exit_pending:     bool = False
+    nt_position_id:   str  = ""      # NTI-F1: PositionId minted at entry
 
 
 @dataclass
@@ -312,6 +403,7 @@ class PendingEntryContext:
     leverage:      float
     size_usdt:     float
     direction:     str = "long"      # "long" or "short"
+    nt_position_id: str = ""         # NTI-F1: PositionId minted at submit
 
 
 _STATE_SCHEMA_VERSION = 2   # version 2: adds direction + trough_price
@@ -410,16 +502,6 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
         self._nui_client = None
         self._nui_sdk    = None
 
-        # ── Redis event publisher ───────────────────────────────────────
-        self._redis_pub = None
-        try:
-            from strategies.redis_events import RedisEventPublisher
-            self._redis_pub = RedisEventPublisher(
-                strategy_id=self._cfg.nui_strategy_id,
-            )
-        except Exception:
-            pass
-
         # ── Regime recompute tracking ───────────────────────────────────
         self._last_regime_date: str = ""
 
@@ -428,6 +510,22 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
 
         # ── PostgreSQL dual-write ───────────────────────────────────────
         self._pg = None
+
+        # ── UPL-1 + B2 dynamic leverage + F08 recovery guard ────────────
+        # _latest_mark: push-driven mark cache keyed by InstrumentId,
+        #   updated by on_mark_price (@markPrice@1s). Preferred over
+        #   last-close buffers when computing uPnL.
+        # _realized_pnl_tally: strategy-local realised PnL since boot.
+        #   Feeds get_strategy_equity so multi-strategy sub-accounts
+        #   stay isolated.
+        # _recovery_complete: flipped True at the end of on_start once
+        #   state-load finishes. _enter_long/_enter_short refuse entries
+        #   while False to avoid duplicating a position across restart.
+        # _fr_ready: True after FuturesRiskClient.configure() succeeded.
+        self._latest_mark: dict[InstrumentId, Price] = {}
+        self._realized_pnl_tally: float = 0.0
+        self._recovery_complete: bool = False
+        self._fr_ready: bool = False
 
     # ═══════════════════════════════════════════════════════════════════
     # on_start
@@ -479,6 +577,10 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             if instrument is None:
                 skipped_syms.append(sym)
                 continue
+            if instrument.is_spread():
+                raise RuntimeError(
+                    f"[V1.2] Spread instrument is not supported for this strategy: {iid}",
+                )
 
             bar_type = BarType(iid, bar_spec)
             self._bar_types[sym] = bar_type
@@ -495,6 +597,13 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             self._atr_count[sym] = 0
 
             self.subscribe_bars(bar_type)
+
+            # UPL-1: mark-price @1s subscription for push-driven uPnL.
+            if self._cfg.mark_price_enabled:
+                try:
+                    self.subscribe_mark_prices(iid)
+                except Exception as exc:
+                    log.warning(f"[V1.2] mark_price subscribe failed for {sym}: {exc}")
 
             if (i + 1) % self.SUBSCRIBE_BATCH_SIZE == 0:
                 self._nui_log("INFO", f"  Subscribed: {len(self._bar_types)}/{len(universe)}")
@@ -519,8 +628,49 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
         self._nui_log("INFO", f"  Regime: {self._regime_state} | bull={self._btc_is_bull} | long_lev={self._regime_leverage:.1f}x | short_lev={self._short_leverage:.1f}x")
         self._nui_log("INFO", f"  Bear persist: {self._bear_day_count}d (threshold={self._cfg.bear_persist_days}d) shorts_unlocked={self._shorts_unlocked}")
 
+        # ── B2 dynamic leverage: configure FuturesRiskClient ──────────
+        # Credentials resolved from Docker secrets / env. Missing ->
+        # leverage configuration is SKIPPED (strategy boots at venue
+        # default leverage). Idempotent.
+        if self._cfg.leverage_enabled:
+            api_key, api_secret, base_url = _read_binance_credentials()
+            if api_key and api_secret:
+                try:
+                    _fr_configure(
+                        api_key=api_key,
+                        api_secret=api_secret,
+                        base_url=base_url,
+                    )
+                    self._fr_ready = True
+                    self._nui_log("INFO", f"  FuturesRiskClient configured (base_url={base_url})")
+                except Exception as exc:
+                    log.warning(f"[V1.2] FuturesRiskClient configure failed: {exc}")
+                    self._fr_ready = False
+            else:
+                self._nui_log(
+                    "WARNING",
+                    "  Binance credentials missing — leverage configuration skipped",
+                )
+
+        # Apply initial leverage per regime to every subscribed symbol.
+        if self._cfg.leverage_enabled and self._fr_ready:
+            self._apply_regime_leverage_all()
+
         if not self._cfg.dry_run:
             self._reconcile_loaded_auxiliary_state()
+
+        # ── Restart-safe risk state (P02 / G4) ───────────────────────
+        # Rehydrate _peak_equity from Redis so the drawdown HWM survives
+        # container restart. Flag-gated; default off. Fail-safe: Redis
+        # unavailable → keep __init__ value (today's behaviour).
+        if self._cfg.risk_state_persistence_enabled:
+            sid = self._cfg.nui_strategy_id
+            old_peak = self._peak_equity
+            self._peak_equity = load_peak(sid, fallback=self._cfg.initial_equity)
+            self._nui_log(
+                "INFO",
+                f"[risk_state] peak rehydrated: {old_peak:,.2f} -> {self._peak_equity:,.2f}",
+            )
 
         # ── Start heartbeat ───────────────────────────────────────────
         hb_m = self._cfg.nui_heartbeat_interval_m
@@ -551,15 +701,11 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             except Exception:
                 pass
 
-        if self._redis_pub:
-            try:
-                self._redis_pub.online(
-                    equity=self._current_equity(),
-                    open_positions=self._current_open_position_count(),
-                    regime=self._regime_state,
-                )
-            except Exception:
-                pass
+        # ── F08 recovery guard: flip AFTER all state-loading finishes ──
+        # _enter_long / _enter_short refuse entries while False; prevents
+        # a restart mid-fill from duplicating a position.
+        self._recovery_complete = True
+        self._nui_log("INFO", "[V1.2] recovery_complete = True")
 
     # ═══════════════════════════════════════════════════════════════════
     # on_bar — Main processing loop
@@ -978,7 +1124,8 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
         leverage = min(long_leverage_map[state], self._cfg.max_leverage)
         short_lev = min(short_leverage_map.get(state, 1.0), self._cfg.max_leverage)
 
-        if state != self._regime_state:
+        regime_changed = state != self._regime_state
+        if regime_changed:
             log.info(
                 f"[V1.2] Regime: {self._regime_state} → {state} "
                 f"(bull={is_bull}, atr_rank={atr_rank:.3f}, "
@@ -989,6 +1136,13 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
         self._regime_leverage = leverage
         self._short_leverage = short_lev
         self._btc_is_bull = is_bull
+
+        # B2 dynamic leverage: on a regime transition, re-apply leverage
+        # to every subscribed symbol. The FuturesRiskClient cache is keyed
+        # by (sym, lev, mt) so unchanged tuples are no-ops; new tuple
+        # (e.g. A→C flipping from long 3× to short 1.5×) re-issues REST.
+        if regime_changed and self._cfg.leverage_enabled and self._fr_ready:
+            self._apply_regime_leverage_all()
 
     def _warmup_bear_persistence(self) -> None:
         """Replay recent BTC daily closes through bear persistence logic.
@@ -1266,6 +1420,13 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
         if sym in self._current_open_position_symbols() or sym in self._pending_entry_context:
             return
 
+        # F08 recovery guard: refuse entries until on_start's state load
+        # completes. Prevents a restart mid-fill from duplicating a
+        # position before NT cache has reconciled open positions.
+        if not self._recovery_complete:
+            log.warning(f"[V1.2] Entry LONG {sym} skipped — recovery not complete")
+            return
+
         iid = self._instrument_ids.get(sym)
         if iid is None:
             return
@@ -1288,13 +1449,23 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             if qty_base <= 0 or qty_base < float(instrument.size_increment):
                 return
 
+            # NTI-F1: HEDGING PositionId — suffix MUST end with LONG/SHORT,
+            # not with a numeric sequence. The previous format
+            # "V12-{sym}-LONG-{seq}" ended with a number -> Binance adapter
+            # mis-routes reduces in HEDGING mode and leaks open quantity.
+            position_id = build_hedging_position_id(
+                prefix="V12",
+                symbol=sym,
+                sequence=self._order_seq,
+                side=PositionSide.LONG,
+            )
             self._pending_entries[order_id.value] = sym
             self._pending_entry_context[sym] = PendingEntryContext(
                 entry_ts=ts, stop_fraction=stop_frac,
                 leverage=self._regime_leverage, size_usdt=size_usdt,
                 direction="long",
+                nt_position_id=str(position_id),
             )
-            position_id = PositionId(f"V12-{sym}-LONG-{self._order_seq}")
             order = MarketOrder(
                 trader_id=self.trader_id,
                 strategy_id=self.id,
@@ -1308,6 +1479,15 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             )
             self.submit_order(order, position_id=position_id)
         else:
+            # Dry-run also mints a PID for parity with live flow so the
+            # pg_dual_write row carries a usable nt_position_id key.
+            self._order_seq += 1
+            dry_pid = build_hedging_position_id(
+                prefix="V12",
+                symbol=sym,
+                sequence=self._order_seq,
+                side=PositionSide.LONG,
+            )
             pos = OpenPosition(
                 symbol=sym, direction="long",
                 entry_price=price, entry_ts=ts,
@@ -1315,25 +1495,37 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
                 stop_fraction=stop_frac,
                 leverage=self._regime_leverage,
                 size_usdt=size_usdt,
+                nt_position_id=str(dry_pid),
             )
             self._open_positions[sym] = pos
             log.info(
                 f"[V1.2] DRY long: {sym} @ {price:.4f} "
                 f"size=${size_usdt:,.0f} lev={self._regime_leverage:.1f}x stop={stop_frac:.4f}"
             )
-            if self._pg:
-                self._pg.log_trade_open(
-                    symbol=sym, direction="long",
-                    entry_price=price, entry_time_ns=int(ts.value),
-                    strategy_version=self._cfg.nui_version,
-                    month_key="", theta=0.0, alpha=0.0, l_val=0.0,
-                    is_sharpe=0.0, weight=size_usdt, dry_run=True,
-                    stop_at_entry=stop_frac,
-                )
+            _pg_nt_pid = (
+                str(dry_pid) if self._cfg.pg_nt_position_id_enabled else None
+            )
+            record_open(
+                self._pg,
+                symbol=sym, direction="long",
+                entry_price=price,
+                size_usdt=size_usdt,
+                entry_time_ns=int(ts.value),
+                strategy_version=self._cfg.nui_version,
+                weight=size_usdt, dry_run=True,
+                stop_at_entry=stop_frac,
+                nt_position_id=_pg_nt_pid,
+            )
 
     def _enter_short(self, sym: str, price: float, ts: pd.Timestamp, stop_frac: float) -> None:
         """Submit a market sell order for a short entry."""
         if sym in self._current_open_position_symbols() or sym in self._pending_entry_context:
+            return
+
+        # F08 recovery guard: refuse entries until on_start's state load
+        # completes.
+        if not self._recovery_complete:
+            log.warning(f"[V1.2] Entry SHORT {sym} skipped — recovery not complete")
             return
 
         iid = self._instrument_ids.get(sym)
@@ -1358,13 +1550,22 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             if qty_base <= 0 or qty_base < float(instrument.size_increment):
                 return
 
+            # NTI-F1: HEDGING PositionId — suffix MUST end with LONG/SHORT,
+            # not a numeric sequence. Prior "V12-{sym}-SHORT-{seq}" ended
+            # with a number and mis-routed HEDGING reduces.
+            position_id = build_hedging_position_id(
+                prefix="V12",
+                symbol=sym,
+                sequence=self._order_seq,
+                side=PositionSide.SHORT,
+            )
             self._pending_entries[order_id.value] = sym
             self._pending_entry_context[sym] = PendingEntryContext(
                 entry_ts=ts, stop_fraction=stop_frac,
                 leverage=self._short_leverage, size_usdt=size_usdt,
                 direction="short",
+                nt_position_id=str(position_id),
             )
-            position_id = PositionId(f"V12-{sym}-SHORT-{self._order_seq}")
             order = MarketOrder(
                 trader_id=self.trader_id,
                 strategy_id=self.id,
@@ -1378,6 +1579,15 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             )
             self.submit_order(order, position_id=position_id)
         else:
+            # Dry-run PID parity so the pg_dual_write row carries a usable
+            # nt_position_id key for downstream joins.
+            self._order_seq += 1
+            dry_pid = build_hedging_position_id(
+                prefix="V12",
+                symbol=sym,
+                sequence=self._order_seq,
+                side=PositionSide.SHORT,
+            )
             pos = OpenPosition(
                 symbol=sym, direction="short",
                 entry_price=price, entry_ts=ts,
@@ -1385,27 +1595,33 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
                 stop_fraction=stop_frac,
                 leverage=self._short_leverage,
                 size_usdt=size_usdt,
+                nt_position_id=str(dry_pid),
             )
             self._open_positions[sym] = pos
             log.info(
                 f"[V1.2] DRY short: {sym} @ {price:.4f} "
                 f"size=${size_usdt:,.0f} lev={self._short_leverage:.1f}x stop={stop_frac:.4f}"
             )
-            if self._pg:
-                self._pg.log_trade_open(
-                    symbol=sym, direction="short",
-                    entry_price=price, entry_time_ns=int(ts.value),
-                    strategy_version=self._cfg.nui_version,
-                    month_key="", theta=0.0, alpha=0.0, l_val=0.0,
-                    is_sharpe=0.0, weight=size_usdt, dry_run=True,
-                    stop_at_entry=stop_frac,
-                )
+            _pg_nt_pid = (
+                str(dry_pid) if self._cfg.pg_nt_position_id_enabled else None
+            )
+            record_open(
+                self._pg,
+                symbol=sym, direction="short",
+                entry_price=price,
+                size_usdt=size_usdt,
+                entry_time_ns=int(ts.value),
+                strategy_version=self._cfg.nui_version,
+                weight=size_usdt, dry_run=True,
+                stop_at_entry=stop_frac,
+                nt_position_id=_pg_nt_pid,
+            )
 
-    def _exit_position(self, sym: str, reason: str, exit_price: float | None = None) -> None:
+    def _exit_position(self, sym: str, reason: str, exit_price: float | None = None) -> bool:
         """Submit a market order to close a position (long or short)."""
         pos = self._open_positions.get(sym)
         if pos is None or pos.exit_pending:
-            return
+            return False
 
         iid = self._instrument_ids.get(sym)
         last_close = self._close_buffers[sym][-1] if self._close_buffers[sym] else pos.entry_price
@@ -1423,16 +1639,46 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             nt_positions = self.cache.positions_open(strategy_id=self.id, instrument_id=iid)
             if not nt_positions:
                 self._open_positions.pop(sym, None)
-                return
+                return False
             nt_position = nt_positions[0]
             self._pending_exit_reasons[sym] = reason
             pos.exit_pending = True
-            self.close_position(nt_position)
+            # WS-2.1 Stage 3a (2026-05-01): route close through central
+            # SDK API (L4 of the log-truth architecture). See
+            # docs/RECONCILIATION_ARCHITECTURE.md section 13 and
+            # VisionDonchianV1C_NT.py:1637 for the canonical comment.
+            close_ok = False
+            if self._nui_client is not None:
+                try:
+                    close_ok = self._nui_client.close_position(
+                        str(nt_position.id),
+                        order_type="market",
+                        reduce_only=True,
+                    )
+                except Exception as exc:
+                    log.error(
+                        f"[V1.2] close via SDK raised for {sym} "
+                        f"pos_id={nt_position.id}: {exc}"
+                    )
+                    close_ok = False
+            if not close_ok:
+                log.error(
+                    f"[V1.2] close REJECTED by log-truth gate: {sym} "
+                    f"pos_id={nt_position.id} -- not in live_trades for "
+                    f"this strategy. NO order submitted; clearing exit_pending."
+                )
+                pos.exit_pending = False
+                self._pending_exit_reasons.pop(sym, None)
+                return False
+            return True
         else:
             self._open_positions.pop(sym, None)
             self._equity += pnl_usdt
+            self._realized_pnl_tally += pnl_usdt
             if self._equity > self._peak_equity:
                 self._peak_equity = self._equity
+                if self._cfg.risk_state_persistence_enabled:
+                    save_peak(self._cfg.nui_strategy_id, self._peak_equity)
             log.info(
                 f"[V1.2] DRY exit: {sym} dir={pos.direction} reason={reason} "
                 f"entry={pos.entry_price:.4f} exit={effective_exit:.4f} "
@@ -1442,12 +1688,17 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
         self._nui_report_close(sym, pos, pnl_pct, reason)
         if self._pg and self._cfg.dry_run:
             entry_ns = int(pos.entry_ts.value) if hasattr(pos.entry_ts, "value") else int(pos.entry_ts.timestamp() * 1e9)
+            _pg_close_kwargs = {}
+            if self._cfg.pg_nt_position_id_enabled and pos.nt_position_id:
+                _pg_close_kwargs["nt_position_id"] = pos.nt_position_id
             self._pg.log_trade_close(
                 symbol=sym, entry_time_ns=entry_ns,
                 exit_price=effective_exit,
                 exit_time_ns=self.clock.timestamp_ns(),
                 exit_reason=reason, pnl_pct=pnl_pct / 100.0,
+                **_pg_close_kwargs,
             )
+        return True
 
     # ═══════════════════════════════════════════════════════════════════
     # Universe Discovery
@@ -1576,33 +1827,93 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
 
     def on_order_rejected(self, event: OrderRejected) -> None:
         oid = event.client_order_id.value
-        rejected_sym = self._pop_pending_order_symbol(oid)
+        sym, kind = self._resolve_order_sym_and_kind(event)
         reason = getattr(event, "reason", "unknown")
-        log.warning(f"[V1.2] Order {oid} rejected: {rejected_sym} — {reason}")
-        if rejected_sym and "ENTRY" in oid:
-            self._pending_entry_context.pop(rejected_sym, None)
-        elif rejected_sym and "EXIT" in oid:
-            self._pending_exit_reasons.pop(rejected_sym, None)
-            pos = self._open_positions.get(rejected_sym)
-            if pos is not None:
-                pos.exit_pending = False
+        log.warning(f"[V1.2] Order {oid} rejected: {sym} kind={kind} — {reason}")
+        self._cleanup_pending_for_kind(sym, kind)
         from strategies._binance_error_classifier import notify_rejection
-        notify_rejection(event, self._redis_pub)
+        notify_rejection(event, strategy_id=self._cfg.nui_strategy_id)
 
     def on_order_denied(self, event: OrderDenied) -> None:
         oid = event.client_order_id.value
-        rejected_sym = self._pop_pending_order_symbol(oid)
+        sym, kind = self._resolve_order_sym_and_kind(event)
         reason = getattr(event, "reason", "unknown")
-        log.warning(f"[V1.2] Order {oid} denied: {rejected_sym} — {reason}")
-        if rejected_sym and "ENTRY" in oid:
-            self._pending_entry_context.pop(rejected_sym, None)
-        elif rejected_sym and "EXIT" in oid:
-            self._pending_exit_reasons.pop(rejected_sym, None)
-            pos = self._open_positions.get(rejected_sym)
-            if pos is not None:
-                pos.exit_pending = False
+        log.warning(f"[V1.2] Order {oid} denied: {sym} kind={kind} — {reason}")
+        self._cleanup_pending_for_kind(sym, kind)
         from strategies._binance_error_classifier import notify_rejection
-        notify_rejection(event, self._redis_pub)
+        notify_rejection(event, strategy_id=self._cfg.nui_strategy_id)
+
+    def on_order_canceled(self, event: OrderCanceled) -> None:
+        """Cancel cleanup (G2 / K-08).
+
+        Venue-emitted cancels bypass on_order_rejected/denied. Without this
+        handler, pos.exit_pending stays True forever on a canceled exit and
+        the position can never exit again. Cancels for close_position()
+        live exits use NT-auto-generated cids, so we resolve the symbol via
+        the cache when shadow maps miss.
+        """
+        oid = event.client_order_id.value
+        sym, kind = self._resolve_order_sym_and_kind(event)
+        log.info(f"[V1.2] Order {oid} canceled: {sym} kind={kind}")
+        self._cleanup_pending_for_kind(sym, kind)
+
+    def on_order_expired(self, event: OrderExpired) -> None:
+        """TIF expiry cleanup — identical to cancel (terminal-but-not-filled)."""
+        oid = event.client_order_id.value
+        sym, kind = self._resolve_order_sym_and_kind(event)
+        log.info(f"[V1.2] Order {oid} expired: {sym} kind={kind}")
+        self._cleanup_pending_for_kind(sym, kind)
+
+    # ── UPL-1: mark-price push handler ─────────────────────────────────
+    def on_mark_price(self, mark: MarkPriceUpdate) -> None:
+        """Cache latest mark price for push-driven uPnL.
+
+        Binance USDT-M @markPrice@1s emits one update per symbol per
+        second. Consumers (_current_equity, get_strategy_equity) read
+        from _latest_mark without any additional I/O.
+        """
+        self._latest_mark[mark.instrument_id] = mark.value
+
+    # ── B2 dynamic leverage: regime -> exchange-side leverage ─────────
+    def _leverage_for_regime(self) -> int:
+        """Map the current regime to an integer Binance leverage.
+
+        V1.2 has both long leverage (_regime_leverage) and short leverage
+        (_short_leverage). We take max() so the exchange-side cap is
+        never smaller than either leg's internal sizing model —
+        undersizing the exchange side would reject orders. Binance
+        /fapi/v1/leverage accepts integer 1..125; ceil so fractional
+        1.5× / 3.0× round UP.
+        """
+        import math
+        lev = max(self._regime_leverage, self._short_leverage)
+        try:
+            lev_int = max(1, min(125, int(math.ceil(float(lev)))))
+        except Exception:
+            lev_int = 1
+        return lev_int
+
+    def _apply_regime_leverage_all(self) -> None:
+        """Apply _leverage_for_regime() to every subscribed symbol.
+
+        Idempotent: FuturesRiskClient's (sym, lev, margin_type) cache
+        makes steady-state regimes a single REST round-trip per new
+        symbol. Regime flips re-issue the REST call once per symbol.
+        """
+        lev = self._leverage_for_regime()
+        mt = self._cfg.leverage_margin_type
+        for sym, iid in self._instrument_ids.items():
+            try:
+                futures_sym = str(iid.symbol).split("-")[0]
+                set_symbol_leverage(
+                    symbol=futures_sym,
+                    leverage=lev,
+                    margin_type=mt,
+                )
+            except FuturesRiskError as exc:
+                log.warning(f"[V1.2] set_symbol_leverage failed for {sym}: {exc}")
+            except Exception as exc:
+                log.warning(f"[V1.2] set_symbol_leverage unexpected error for {sym}: {exc}")
 
     def on_event(self, event) -> None:
         if isinstance(event, TimeEvent):
@@ -1615,6 +1926,13 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             f"[V1.2] on_stop — positions={self._current_open_position_count()} "
             f"equity=${self._current_equity():,.0f}"
         )
+        # UPL-1: symmetric mark-price teardown.
+        if self._cfg.mark_price_enabled:
+            for sym, iid in self._instrument_ids.items():
+                try:
+                    self.unsubscribe_mark_prices(iid)
+                except Exception:
+                    pass
         if self._signal_queue:
             self._signal_queue.clear()
         if self._pg:
@@ -1745,8 +2063,24 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
 
     def _reconcile_loaded_auxiliary_state(self) -> None:
         nt_open_positions: dict[str, object] = {}
+        # WS-2.1 Stage 3b (2026-05-01): log-truth filter at the cache-read
+        # population site. See docs/RECONCILIATION_ARCHITECTURE.md section 13
+        # and VisionDonchianV1C_NT.py:_reconcile_loaded_auxiliary_state for
+        # the canonical comment.
+        log_keys = _fetch_log_truth_keys(
+            getattr(self, "_pg", None),
+            getattr(self._cfg, "nui_strategy_id", "") or "",
+        )
         try:
             for position in self.cache.positions_open(strategy_id=getattr(self, "id", None)):
+                if not _admit_cache_position(position, log_keys, prefix_tokens=_STRATEGY_PREFIX_TOKENS):
+                    pid_str = getattr(getattr(position, "id", None), "value", "") or str(getattr(position, "id", ""))
+                    log.warning(
+                        f"[V1.2] log-truth skip cache position during recon: "
+                        f"pid={pid_str} -- no strategy prefix and not in "
+                        f"live_trades log; refusing to seed strategy state"
+                    )
+                    continue
                 sym = self._sym_from_instrument_id(position.instrument_id)
                 if sym is not None:
                     nt_open_positions[sym] = position
@@ -1815,6 +2149,53 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             return self._pending_exits.pop(oid)
         return None
 
+    def _resolve_order_sym_and_kind(self, event) -> tuple[Optional[str], Optional[str]]:
+        """Resolve (sym, kind) for an order lifecycle event.
+
+        Shadow maps take priority (structured entry cids like
+        ``V12-LENTRY-<sym>-<seq>`` / ``V12-SENTRY-...`` / ``V12-EXIT-...``
+        live in ``_pending_entries`` / ``_pending_exits``). For unknown cids
+        — notably the NT-auto-minted cids produced by ``close_position()``
+        for live exits — the cache is authoritative:
+        ``cache.order(cid).instrument_id`` maps to the symbol and
+        ``is_reduce_only`` classifies entry vs exit (``close_position``
+        sets ``reduce_only=True`` internally).
+
+        Returns
+        -------
+        (sym, kind) : tuple[str | None, {'entry', 'exit'} | None]
+            Both ``None`` when the event cannot be resolved (cache miss).
+        """
+        oid = event.client_order_id.value
+        if oid in self._pending_entries:
+            return self._pending_entries.pop(oid), "entry"
+        if oid in self._pending_exits:
+            return self._pending_exits.pop(oid), "exit"
+        order = self.cache.order(event.client_order_id)
+        if order is None:
+            return None, None
+        sym = self._sym_from_instrument_id(order.instrument_id)
+        kind = "exit" if bool(getattr(order, "is_reduce_only", False)) else "entry"
+        return sym, kind
+
+    def _cleanup_pending_for_kind(self, sym: Optional[str], kind: Optional[str]) -> None:
+        """Reset shadow state for a terminal-but-not-filled order.
+
+        Shared by on_order_canceled / on_order_expired / on_order_rejected /
+        on_order_denied — all four leave the order unfilled and must release
+        pending-side locks (``_pending_entry_context`` for entries,
+        ``_pending_exit_reasons`` + ``pos.exit_pending`` for exits).
+        """
+        if not sym or kind is None:
+            return
+        if kind == "entry":
+            self._pending_entry_context.pop(sym, None)
+        elif kind == "exit":
+            self._pending_exit_reasons.pop(sym, None)
+            pos = self._open_positions.get(sym)
+            if pos is not None:
+                pos.exit_pending = False
+
     # ═══════════════════════════════════════════════════════════════════
     # NautilusUI Integration
     # ═══════════════════════════════════════════════════════════════════
@@ -1846,7 +2227,22 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
                         # ops/docs/system/CAPITAL_TRUTH_SOURCE.md.
                         initial_equity=float(self._cfg.initial_equity),
                     )
-                    self._nui_client.register()
+                    # actor=self auto-wires SDK default handlers for
+                    # force_exit, reduce_position, resubmit_order via NT
+                    # primitives. Custom callback below overwrites the
+                    # force_exit default.
+                    self._nui_client.register(actor=self)
+                    self._nui_client.set_command_callback("force_exit", self._handle_force_exit_command)
+                    self._nui_client.set_metadata("cap_force_exit_all", "true")
+                    # CAP-FLAG-RESTORE 2026-04-26: cap_pause_entries was set
+                    # in V2; cutover dropped it → NUI Pause-Entries button
+                    # greyed out. The pause command is handled natively by
+                    # the SDK (no strategy callback needed).
+                    self._nui_client.set_metadata("cap_pause_entries", "true")
+                    # NT-V3 item 51-C/a: KILL SWITCH /risk/set-state was 409'ing
+                    # because cap_reset_halt was unset. Bridge actor routes the
+                    # state change into circuit_breaker.
+                    self._nui_client.set_metadata("cap_reset_halt", "true")
                     return
         except Exception as e:
             log.warning(f"[V1.2] NUI init failed: {e}")
@@ -1855,9 +2251,10 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
         self._nui_client = null_client
 
     def _init_pg(self) -> None:
+        """Initialize PostgreSQL trade writer (W2-004). Graceful fallback."""
         try:
-            from sdk.pg_dual_write import PgDualWriter
-            self._pg = PgDualWriter(
+            from sdk.pg_trade_writer import PgTradeWriter
+            self._pg = PgTradeWriter(
                 strategy_id=self._cfg.nui_strategy_id,
                 venue=self._cfg.venue.upper(),
             )
@@ -1888,17 +2285,21 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
                 if realized_pnl is not None:
                     equity += float(realized_pnl.as_double())
             for position in self.cache.positions_open(strategy_id=strategy_id):
-                sym = self._sym_from_instrument_id(position.instrument_id)
-                last_close = None
-                if sym is not None and self._close_buffers.get(sym):
-                    last_close = self._close_buffers[sym][-1]
+                # UPL-1: prefer pushed mark price (subscribe_mark_prices)
+                # over last close-bar. Mark cache is updated once per
+                # second so uPnL tracks live market rather than the last
+                # completed 1h bar — fixes the "stuck UPNL" bug family.
+                mark_price = self._latest_mark.get(position.instrument_id)
+                if mark_price is not None:
+                    px = mark_price
                 else:
-                    last_close = float(getattr(position, "avg_px_open", 0.0))
-                equity += float(
-                    position.unrealized_pnl(
-                        self.cache.instrument(position.instrument_id).make_price(last_close),
-                    ).as_double(),
-                )
+                    sym = self._sym_from_instrument_id(position.instrument_id)
+                    if sym is not None and self._close_buffers.get(sym):
+                        last_close = self._close_buffers[sym][-1]
+                    else:
+                        last_close = float(getattr(position, "avg_px_open", 0.0))
+                    px = self.cache.instrument(position.instrument_id).make_price(last_close)
+                equity += float(position.unrealized_pnl(px).as_double())
         except Exception:
             return self._last_live_equity_snapshot
 
@@ -1906,10 +2307,20 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
         return equity
 
     def _current_open_position_symbols(self) -> set[str]:
+        # WS-2.1 audit H2 (2026-05-01): apply log-truth filter so foreign
+        # cross-strategy phantoms do not pollute entry gating. See
+        # docs/RECONCILIATION_ARCHITECTURE.md section 13 and
+        # VisionDonchianV1C_NT.py for the canonical comment.
         if getattr(self, "is_running", False) and not self._cfg.dry_run:
             try:
+                log_keys = _fetch_log_truth_keys(
+                    getattr(self, "_pg", None),
+                    getattr(self._cfg, "nui_strategy_id", "") or "",
+                )
                 result: set[str] = set()
                 for pos in self.cache.positions_open(strategy_id=getattr(self, "id", None)):
+                    if not _admit_cache_position(pos, log_keys, prefix_tokens=_STRATEGY_PREFIX_TOKENS):
+                        continue
                     sym = self._sym_from_instrument_id(pos.instrument_id)
                     if sym is not None:
                         result.add(sym)
@@ -1919,12 +2330,86 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
         return set(self._open_positions)
 
     def _current_open_position_count(self) -> int:
+        # WS-2.1 audit H2 (2026-05-01): align count with the log-truth
+        # admitted set used by _current_open_position_symbols. Used by
+        # max_open_trades gating; phantom-inflated counts would falsely
+        # trigger the cap.
         if getattr(self, "is_running", False) and not self._cfg.dry_run:
-            try:
-                return int(self.cache.positions_open_count(strategy_id=getattr(self, "id", None)))
-            except Exception:
-                return len(self._open_positions)
+            return len(self._current_open_position_symbols())
         return len(self._open_positions)
+
+    # ── Operator force_exit (restored from V2 — was dropped during NUI V3 cutover) ──
+
+    def _resolve_operator_exit_price(self, sym: str) -> float | None:
+        """Best-effort operator-exit price resolver."""
+        try:
+            close_buf = self._close_buffers.get(sym)
+            if close_buf:
+                px = float(close_buf[-1])
+                if np.isfinite(px) and px > 0.0:
+                    return px
+        except Exception:
+            pass
+        try:
+            pos = self._open_positions.get(sym)
+            if pos is not None:
+                px = float(getattr(pos, "entry_price", 0.0) or 0.0)
+                if np.isfinite(px) and px > 0.0:
+                    return px
+        except Exception:
+            pass
+        return None
+
+    def _handle_force_exit_command(self, payload: dict) -> None:
+        """NautilusUI callback for force-exit — delegates to the central
+        ``NautilusUIClient.close_position`` / ``close_all_positions`` API.
+
+        Direction is resolved from PG ``live_trades.pos_dir`` inside the
+        SDK helper. The strategy's own ``_exit_position`` remains for
+        strategy-driven exits and is not consulted for operator force-exits,
+        which eliminates the chance of the spot wrong-direction bug
+        infecting operator actions on this bidirectional Donchian variant.
+        """
+        raw_tid = str(payload.get("tradeid", "all")).strip()
+        order_type = str(payload.get("ordertype") or payload.get("order_type") or "market")
+        try:
+            limit_price: float | None = (
+                float(payload["price"]) if payload.get("price") is not None
+                else float(payload["limit_price"]) if payload.get("limit_price") is not None
+                else None
+            )
+        except (TypeError, ValueError):
+            limit_price = None
+
+        if raw_tid.lower() == "all":
+            try:
+                n = self._nui_client.close_all_positions(
+                    order_type=order_type,
+                    symbol=payload.get("symbol"),
+                )
+            except Exception as exc:
+                self._nui_log("ERROR", f"[CMD] force_exit ALL failed: {exc}")
+                raise
+            self._nui_log("INFO", f"[CMD] force_exit ALL submitted={n}")
+            return
+
+        try:
+            ok = self._nui_client.close_position(
+                raw_tid,
+                order_type=order_type,
+                limit_price=limit_price,
+                reduce_only=False,
+            )
+        except Exception as exc:
+            self._nui_log("ERROR", f"[CMD] force_exit {raw_tid} failed: {exc}")
+            raise
+
+        if not ok:
+            raise RuntimeError(
+                f"force_exit could not submit close for tradeid={raw_tid} "
+                "(no matching open live_trades row)"
+            )
+        self._nui_log("INFO", f"[CMD] force_exit submitted=1 tradeid={raw_tid}")
 
     def _nui_heartbeat(self) -> None:
         if self._nui_client:
@@ -1956,6 +2441,13 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
 
         fill_price = float(event.avg_px_open)
         direction = pending.direction if pending is not None else "long"
+        pid_str = pending.nt_position_id if pending is not None else ""
+        # Fallback: NT-side position_id from the event if the pending
+        # context lost the mint.
+        if not pid_str:
+            evt_pid = getattr(event, "position_id", None)
+            if evt_pid is not None:
+                pid_str = str(evt_pid)
         self._open_positions[sym] = OpenPosition(
             symbol=sym,
             direction=direction,
@@ -1966,19 +2458,25 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             stop_fraction=pending.stop_fraction if pending else self._cfg.stoploss,
             leverage=pending.leverage if pending else self._regime_leverage,
             size_usdt=pending.size_usdt if pending else 0.0,
+            nt_position_id=pid_str,
         )
-        if self._pg:
-            entry_ns = int(event.ts_opened) if hasattr(event, "ts_opened") else self.clock.timestamp_ns()
-            self._pg.log_trade_open(
-                symbol=sym, direction=direction,
-                entry_price=fill_price, entry_time_ns=entry_ns,
-                strategy_version=self._cfg.nui_version,
-                month_key="", theta=0.0, alpha=0.0, l_val=0.0,
-                is_sharpe=0.0,
-                weight=pending.size_usdt if pending else 0.0,
-                dry_run=False,
-                stop_at_entry=pending.stop_fraction if pending else None,
-            )
+        entry_ns = int(event.ts_opened) if hasattr(event, "ts_opened") else self.clock.timestamp_ns()
+        _pg_nt_pid = (
+            pid_str if self._cfg.pg_nt_position_id_enabled and pid_str else None
+        )
+        fill_qty = float(getattr(event, "last_qty", 0.0) or 0.0)
+        record_open(
+            self._pg,
+            symbol=sym, direction=direction,
+            entry_price=fill_price,
+            qty=fill_qty,
+            entry_time_ns=entry_ns,
+            strategy_version=self._cfg.nui_version,
+            weight=pending.size_usdt if pending else 0.0,
+            dry_run=False,
+            stop_at_entry=pending.stop_fraction if pending else None,
+            nt_position_id=_pg_nt_pid,
+        )
 
     def on_position_closed(self, event) -> None:
         sym = self._sym_from_instrument_id(event.instrument_id)
@@ -1991,15 +2489,30 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             return
 
         pnl_pct = float(getattr(event, "realized_return", 0.0)) * 100.0
+        # Tally strategy-local realised PnL so get_strategy_equity can
+        # isolate this strategy from others on the same sub-account.
+        # Prefer NT Money object; fall back to pct × notional approximation.
+        realized_money = getattr(event, "realized_pnl", None)
+        if realized_money is not None:
+            try:
+                self._realized_pnl_tally += float(realized_money.as_double())
+            except Exception:
+                self._realized_pnl_tally += pos.size_usdt * (pnl_pct / 100.0)
+        else:
+            self._realized_pnl_tally += pos.size_usdt * (pnl_pct / 100.0)
         self._nui_report_close(sym, pos, pnl_pct, reason)
         if self._pg:
             entry_ns = int(pos.entry_ts.value) if hasattr(pos.entry_ts, "value") else int(pos.entry_ts.timestamp() * 1e9)
             exit_ns = int(getattr(event, "ts_closed", self.clock.timestamp_ns()))
             exit_price = self._close_buffers[sym][-1] if self._close_buffers.get(sym) else pos.entry_price
+            _pg_close_kwargs = {}
+            if self._cfg.pg_nt_position_id_enabled and pos.nt_position_id:
+                _pg_close_kwargs["nt_position_id"] = pos.nt_position_id
             self._pg.log_trade_close(
                 symbol=sym, entry_time_ns=entry_ns,
                 exit_price=float(exit_price), exit_time_ns=exit_ns,
                 exit_reason=reason, pnl_pct=pnl_pct / 100.0,
+                **_pg_close_kwargs,
             )
 
     def _nui_report_close(self, sym: str, pos: OpenPosition, pnl_pct: float, reason: str) -> None:

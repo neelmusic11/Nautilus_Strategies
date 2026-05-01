@@ -5,8 +5,8 @@
 # Runner: python run.py --config <this file> --demo
 
 # ── Runner fields (universal runner) ─────────────────────────────────────
-strategy_path: "Copy_VisionDonchianV1C_NT:VisionDonchianV1C_NTStrategy"
-config_path:   "Copy_VisionDonchianV1C_NT:VisionDonchianV1C_NTConfig"
+strategy_path: "VisionDonchianV1C_NT:VisionDonchianV1C_NTStrategy"
+config_path:   "VisionDonchianV1C_NT:VisionDonchianV1C_NTConfig"
 account:       futures
 
 nt:
@@ -14,13 +14,64 @@ nt:
   capabilities:
     - native_stop
     - native_trailing_stop
+    - external_order_claims   # NT-native strategy_id attribution for venue-reconciled positions
+  stop_flattening:
+    enabled: true
+    mode: native_nt
+  # AL-P1-ADPT-001: map Binance EXPIRED → NT CANCELED for GTD cleanup safety
+  adapter:
+    treat_expired_as_canceled: true
   exec_engine:
     reconciliation: true
     open_check_interval_secs: 5.0
     position_check_interval_secs: 30.0
+    # AL-P1-ADPT-003: 4 processes share one Binance account — filter cross-process positions
+    filter_position_reports: true
+    # AL-P2-EXEC-004: filter manual trades on shared Binance account from reconciliation
+    filter_unclaimed_external_orders: true
+    # AL-P1-ADPT-004: periodic audit own vs public order books (detect missed fills)
+    own_books_audit_interval_secs: 30
+    # AL-P2-EXEC-002: periodic position state snapshots for crash recovery audit trail
+    snapshot_positions: true
+    snapshot_positions_interval_secs: 60
+    # AL-P2-CACHE-004: prevent memory growth from accumulated closed orders/positions
+    purge_closed_orders_interval_mins: 60
+    purge_closed_positions_interval_mins: 60
+    # RECON-LOOKBACK 2026-04-25: extend lookback so NT can recover fills for
+    # zombie positions (default 60min was too short — Binance demo had nothing
+    # to return inside that window). 0 / null on reconciliation_lookback_mins
+    # means "ask venue for max available history".
+    reconciliation_lookback_mins: 0
+    position_check_lookback_mins: 14400
   risk_engine:
     bypass: false
     max_order_submit_rate: "5/00:00:01"
+  # AL-P1-CFG-002: Use mark price for futures uPnL (matches exchange margin calc)
+  portfolio:
+    use_mark_prices: true
+    # AL-P3-CFG-005: pin behaviour-critical defaults explicitly
+    bar_updates: true
+    convert_to_account_base_currency: false
+    # AL-P3-CFG-009: reduce account-state log spam during high fill velocity
+    min_account_state_logging_interval_ms: 500
+  # AL-P1-CFG-003: Skip partial startup bar to prevent false signals
+  data_engine:
+    time_bars_skip_first_non_full_bar: true
+    # AL-P3-CFG-005: deterministic data-engine pins
+    time_bars_interval_type: left-open
+    time_bars_build_with_no_updates: true
+    # AL-P2-DENG-001: reject out-of-order data in live mode (log & discard)
+    validate_data_sequence: true
+  # AL-P2-DENG-004: MessageBus heartbeat for liveness monitoring
+  message_bus:
+    heartbeat_interval_secs: 30
+  # AL-P2-ARCH-001: crash-only startup — NT kernel saves/loads strategy state
+  save_state: true
+  load_state: true
+  # AL-P3-CFG-001: reduce DataEngine log noise; retain RiskEngine + strategy detail
+  log_component_levels:
+    DataEngine: WARNING
+    RiskEngine: INFO
 
 strategy:
   # Dynamic universe: empty = auto-discover from DB + exchange.
@@ -37,8 +88,10 @@ strategy:
   # DB: marketdata + trades both in PostgreSQL (DBV3 canonical).
   # trades_db_path removed — PG is authoritative; NUI audit_log writes to NUI DB only.
 
-  initial_equity: 4000.0
+  initial_equity: 1000.0    # Binance futures wallet shared across S1 V1C + V1.2 + S6 (net $5k cap)
   dry_run: false    # Demo mode submits paper orders to demo.binance.com
+  # AL-P3-CFG-006: UUID4 client order ids avoid collisions across instances
+  use_uuid_client_order_ids: true
 
   # ── Donchian signal (immutable — WF validated) ────────────────────────
   donchian_n:  1200     # 50 days at 1h
@@ -98,4 +151,4 @@ nui:
   strategy_id:   s1_vd_binance_nt
   display_name:  "VisionDonchian V1 (NT)"
   version:       "1.0.0"
-  heartbeat_interval_m: 3   # minutes between heartbeat ticks (Docker health + NUI dashboard)
+  heartbeat_interval_m: 1   # 1m cadence for live NUI/PnL/LTP refresh

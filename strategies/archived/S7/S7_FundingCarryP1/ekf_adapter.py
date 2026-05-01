@@ -1,3 +1,7 @@
+# ruff: noqa: PLR0913
+# G10 — PLR0913 waived: the picklable state snapshot carries the full
+# EKF posterior (W_out, P, n_updates, last_sr, fallback flag, asset tag).
+# Each field is required for restart-from-snapshot semantics.
 """
 ekf_adapter.py — Online EKF adapter for S7 ESN W_out weights.
 
@@ -13,7 +17,7 @@ from __future__ import annotations
 
 import json
 import pickle
-from typing import Dict, Optional
+from typing import Dict
 
 import numpy as np
 

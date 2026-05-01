@@ -914,6 +914,7 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
                     self._pg.log_trade_open(
                         symbol=sym, direction="long",
                         entry_price=fill_price,
+                        qty=float(event.last_qty),
                         entry_time_ns=int(event.ts_event),
                         strategy_version=self._cfg.nui_version,
                         month_key="",
@@ -1263,6 +1264,7 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
             self._pg.log_trade_open(
                 symbol=sym, direction="long",
                 entry_price=price,
+                qty=(STAKE_AMOUNT / price) if price > 0 else 0.0,
                 entry_time_ns=entry_ns,
                 strategy_version=self._cfg.nui_version,
                 month_key="",

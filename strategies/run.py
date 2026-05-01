@@ -1,0 +1,1740 @@
+#!/usr/bin/env python3
+"""
+run.py — Universal NautilusTrader strategy runner.
+
+ONE runner for ALL NautilusTrader strategies. Each strategy is defined by:
+  1. A Python module (.py) with a Strategy subclass + StrategyConfig
+  2. A YAML config file with 3 runner fields + all strategy params
+
+The runner reads the YAML, builds a TradingNode, and launches the strategy.
+It knows nothing about any specific strategy — all strategy-specific logic
+lives in the strategy module.
+
+Required YAML fields (top-level):
+  strategy_path: "ModuleName:StrategyClass"     # NautilusTrader importable path
+  config_path:   "ModuleName:StrategyConfigClass"
+  account:       futures | spot | dual           # Binance account type(s)
+
+Usage:
+  python run.py --config path/to/config.yaml --dry-run
+  python run.py --config path/to/config.yaml --demo
+  python run.py --config path/to/config.yaml --testnet
+  python run.py --config path/to/config.yaml --live
+
+Modes:
+  --dry-run   Live Binance data, zero orders (safe — no API key needed)
+  --demo      Paper orders on Binance Demo Trading (demo.binance.com)
+  --testnet   Paper orders on legacy Binance testnet
+  --live      REAL MONEY — production Binance accounts
+
+Account types:
+  futures     Single venue: Binance USDT-M Futures (S6 AdaptiveTrend, S1 VisionDonchian)
+  spot        Single venue: Binance Spot (S13 ns4dca)
+  dual        Two venues: Binance Spot + USDT-M Futures (S7 FundingCarry)
+
+Docker:
+  Strategies are volume-mounted at /app/strategies/:ro
+  This file lives at /app/strategies/run.py
+  CMD: python /app/strategies/run.py --config /app/strategies/S6/.../config.yaml --demo
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import sqlite3
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+# ---------------------------------------------------------------------------
+# Logging — matches existing strategy runner format
+# ---------------------------------------------------------------------------
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s  %(levelname)-8s  %(message)s",
+    datefmt="%Y-%m-%dT%H:%M:%S",
+)
+log = logging.getLogger("nautilus_runner")
+
+_SECRET_METADATA_TOKENS = (
+    "api_key",
+    "api_secret",
+    "apikey",
+    "secret",
+    "token",
+    "password",
+)
+_ALLOWED_NT_CAPABILITIES = frozenset({
+    "native_stop",
+    "native_trailing_stop",
+    "contingent_orders",
+    "managed_gtd",
+    "external_order_claims",
+})
+_ALLOWED_EXEC_ENGINE_KEYS = frozenset({
+    "reconciliation",
+    "reconciliation_lookback_mins",       # RR-W0-003: NT live/config.py:200 NonNegativeInt|None
+    "filter_unclaimed_external_orders",
+    "filter_position_reports",
+    "open_check_interval_secs",
+    "open_check_lookback_mins",
+    "open_check_threshold_ms",             # AL-P2-MISC-001: open order age threshold before alert (ms)
+    "position_check_interval_secs",
+    "position_check_lookback_mins",
+    "purge_closed_orders_interval_mins",  # RR-W0-007: NT live/config.py:222 PositiveInt|None
+    "purge_closed_positions_interval_mins",  # AL-P2-CACHE-004: prevent memory growth from closed positions
+    "snapshot_orders",                     # AL-P1-CFG-004: order state snapshots for audit trail
+    "snapshot_positions",                  # AL-P1-CFG-004: position state snapshots
+    "snapshot_positions_interval_secs",    # AL-P1-CFG-004: position snapshot interval
+    "own_books_audit_interval_secs",       # AL-P1-ADPT-004: periodic audit own vs public order books
+    "allow_overfills",                     # AL-P2-ACCT-005: graceful overfill handling (log warning, don't crash)
+})
+_ALLOWED_RISK_ENGINE_KEYS = frozenset({
+    "bypass",
+    "max_order_submit_rate",
+    "max_order_modify_rate",
+    "max_notional_per_order",
+    "debug",
+})
+# G6 / K-05: keys that MUST be explicitly set in nt.risk_engine when running
+# in live mode. NT defaults (100/00:00:01 submit, 100/00:00:01 modify, empty
+# notional dict) are too permissive for real-capital deployment; the YAML
+# must force the operator to think about the envelope. See
+# Development/audits/week1_critical_path/phase3_solutions/PHASE3_HIGH_GROUPS.md §G6
+# and Obsidian vault KNOWN_ISSUES_FLAGGED.md K-05.
+_REQUIRED_LIVE_RISK_KEYS: tuple[str, ...] = (
+    "max_order_submit_rate",
+    "max_order_modify_rate",
+    "max_notional_per_order",
+)
+# AL-P1-ADPT-001..002: BinanceExecClientConfig keys exposed via nt.adapter YAML.
+# These are adapter-level (not exec-engine-level) and passed through to the
+# BinanceExecClientConfig constructor in _build_exec_clients().
+_ALLOWED_ADAPTER_KEYS = frozenset({
+    "treat_expired_as_canceled",           # AL-P1-ADPT-001: map EXPIRED → CANCELED for GTD cleanup
+    "use_position_ids",                    # AL-P1-ADPT-002: hedge-mode position IDs (default True)
+})
+# AL-P2-DENG-004: MessageBusConfig keys exposed via nt.message_bus YAML section.
+# NT core ref: common/config.py:360-418 — MessageBusConfig params.
+_ALLOWED_MESSAGE_BUS_KEYS = frozenset({
+    "heartbeat_interval_secs",             # AL-P2-DENG-004: periodic liveness signal (PositiveInt|None)
+    "buffer_interval_ms",                  # MessageBusConfig: buffer events before publishing
+    "autotrim_mins",                       # MessageBusConfig: auto-trim stream length
+    "timestamps_as_iso8601",               # MessageBusConfig: ISO 8601 timestamp encoding
+})
+_SINGLE_ACCOUNT_OMS_TYPES = {
+    "futures": "HEDGING",
+    "spot": "NETTING",
+}
+_DUAL_ACCOUNT_OMS_TYPES = {
+    "BINANCE_SPOT": "NETTING",
+    "BINANCE_FUTURES": "HEDGING",
+}
+
+
+def _resolve_mode_str(dry_run: bool, demo: bool, testnet: bool) -> str:
+    return (
+        "dry" if dry_run else
+        "demo" if demo else
+        "testnet" if testnet else
+        "live"
+    )
+
+
+def _nt_core_build_mode() -> str:
+    raw = str(os.environ.get("NTV3_NT_CORE_BUILD_MODE", "vendor") or "vendor").strip().lower()
+    return raw or "vendor"
+
+
+def _trusted_nt_core_build_available() -> bool:
+    return _nt_core_build_mode() in {"local", "release-wheel"}
+
+
+def _is_public_metadata_key(key: str) -> bool:
+    lowered = key.lower()
+    return not any(token in lowered for token in _SECRET_METADATA_TOKENS)
+
+
+def _validate_known_keys(section_name: str, values: dict[str, Any], allowed: frozenset[str]) -> None:
+    unknown = sorted(set(values) - allowed)
+    if unknown:
+        raise ValueError(f"{section_name} contains unsupported keys: {', '.join(unknown)}")
+
+
+# ── Subscription Lifecycle Contract (NTI-031/036, UPL-1) ──────────────────────
+# Every strategy using this runner MUST follow this subscription lifecycle:
+#
+# 1. DECLARE (on_start, before subscribe_bars):
+#    - Call self.subscribe_bars(bar_type) for each subscribed instrument
+#    - Call self.subscribe_mark_prices(instrument_id) — MANDATORY for futures
+#      live uPnL (UPL-1). Futures legs without this fall back to stale data.
+#    - Call self.subscribe_quote_ticks(instrument_id) — MANDATORY for spot
+#      live uPnL (UPL-1). Spot strategies with >100 symbols should scope
+#      the subscription to open positions only (see S11 pattern).
+#    - Call self.subscribe_funding_rates(instrument_id) if funding needed (S7)
+#
+# 2. WARMUP (on_start, after subscribe):
+#    - Load historical bars from SQLite for signal initialization only
+#    - Do NOT use SQLite bars as live feed — they are warmup-only
+#    - Set a warmup_complete flag; do not trade until warmup_complete=True
+#
+# 3. LIVE FEED (on_bar / on_mark_price / on_quote_tick):
+#    - All bars during live execution come from NT subscriptions, not SQLite
+#    - Historical preload is complete before first live on_bar fires
+#    - on_mark_price / on_quote_tick drive UPL-1 UPNL_TICK emission; no timer
+#      polling, no avg_px_open fallback. Positions with no fresh mark are
+#      OMITTED from the envelope, never backfilled.
+#
+# 4. TEARDOWN (on_stop):
+#    - Call self.unsubscribe_bars(bar_type) for each subscribed bar type
+#    - Call self.unsubscribe_mark_prices / unsubscribe_quote_ticks symmetric
+#      to step 1 (tracked via _mark_subscribed_iids / _quote_subscribed_iids)
+#    - Call self.unsubscribe_funding_rates if subscribed
+#    - Clear internal state that should not persist (signal buffers, etc.)
+#    NOTE: The template strategy (template/MyStrategy_NT.py) enforces this via
+#    _subscribe_bars() wrapper + _subscribed_bar_types tracking. New strategies
+#    MUST use this pattern. Existing strategies (S1/S6/S7/S11) should be
+#    backfilled to call unsubscribe_bars() in their own on_stop() methods.
+#
+# NTI-031: Live-bar source authority — NT subscriptions, not DB polling
+# NTI-036: Explicit unsubscribe on stop — template enforces pattern; existing strategies pending
+# UPL-1:   Push-driven uPnL — subscribe_mark_prices (futures) or
+#          subscribe_quote_ticks (spot) is MANDATORY when
+#          nui.upnl_stream_enabled=true. Enforced by the preflight check
+#          in main() via strategies/shared/upnl_preflight.py.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def build_nt_platform_contract(
+    cfg: dict,
+    dry_run: bool,
+    *,
+    demo: bool = False,
+    testnet: bool = False,
+) -> dict[str, Any]:
+    nt_cfg = cfg.get("nt")
+    if not isinstance(nt_cfg, dict):
+        raise ValueError("Missing required top-level nt section")
+
+    account = str(cfg.get("account", "") or "")
+    oms_type = str(nt_cfg.get("oms_type", "") or "").upper()
+
+    raw_capabilities = nt_cfg.get("capabilities") or []
+    if not isinstance(raw_capabilities, list):
+        raise ValueError("nt.capabilities must be a list")
+    capabilities = tuple(str(item) for item in raw_capabilities)
+    unknown_capabilities = sorted(set(capabilities) - _ALLOWED_NT_CAPABILITIES)
+    if unknown_capabilities:
+        raise ValueError(
+            f"nt.capabilities contains unsupported values: {', '.join(unknown_capabilities)}"
+        )
+
+    raw_exec_engine = nt_cfg.get("exec_engine") or {}
+    raw_risk_engine = nt_cfg.get("risk_engine") or {}
+    if not isinstance(raw_exec_engine, dict):
+        raise ValueError("nt.exec_engine must be a mapping")
+    if not isinstance(raw_risk_engine, dict):
+        raise ValueError("nt.risk_engine must be a mapping")
+
+    # AL-P1-ADPT-001..002: adapter-level overrides for BinanceExecClientConfig.
+    raw_adapter = nt_cfg.get("adapter") or {}
+    if not isinstance(raw_adapter, dict):
+        raise ValueError("nt.adapter must be a mapping")
+    adapter = dict(raw_adapter)
+    _validate_known_keys("nt.adapter", adapter, _ALLOWED_ADAPTER_KEYS)
+
+    exec_engine = dict(raw_exec_engine)
+    risk_engine = dict(raw_risk_engine)
+    _validate_known_keys("nt.exec_engine", exec_engine, _ALLOWED_EXEC_ENGINE_KEYS)
+    _validate_known_keys("nt.risk_engine", risk_engine, _ALLOWED_RISK_ENGINE_KEYS)
+
+    if risk_engine.get("bypass"):
+        raise ValueError("nt.risk_engine.bypass must remain false in Phase 1")
+
+    # G6 / K-05: fail-fast config assertion — in live mode (not dry-run, not
+    # demo, not testnet) the YAML must explicitly specify all three rate/
+    # notional limit keys. Absence is treated as accepting NT's permissive
+    # defaults, which is not acceptable for real-capital deployment.
+    if not dry_run and not demo and not testnet:
+        missing_risk_keys = [k for k in _REQUIRED_LIVE_RISK_KEYS if k not in raw_risk_engine]
+        if missing_risk_keys:
+            raise ValueError(
+                "nt.risk_engine missing required keys in live mode: "
+                f"{missing_risk_keys}. All of {list(_REQUIRED_LIVE_RISK_KEYS)} "
+                "must be set explicitly with non-empty values. "
+                "See REPAIR_VS_REDO_CHECKLIST.md RR-W0-002."
+            )
+        # RR-W0-002: Reject empty max_notional_per_order in live mode.
+        # NT default is {} (no cap per risk/config.py:44 — dict[str, int]).
+        # For real-capital deployment, every order must have a notional cap
+        # to prevent fat-finger errors. Use per-instrument caps:
+        #   {"BTCUSDT-PERP.BINANCE": 5000, "ETHUSDT-PERP.BINANCE": 3000}
+        # Formula: initial_equity × max_leverage × 1.5 (safety margin).
+        max_notional = raw_risk_engine.get("max_notional_per_order")
+        if isinstance(max_notional, dict) and not max_notional:
+            raise ValueError(
+                "nt.risk_engine.max_notional_per_order must not be empty {} "
+                "in live mode — fat-finger protection requires per-instrument "
+                "caps. Formula: initial_equity × max_leverage × 1.5. "
+                "Example: {\"BTCUSDT-PERP.BINANCE\": 5000}. "
+                "See REPAIR_VS_REDO_CHECKLIST.md RR-W0-002."
+            )
+
+    strategy_oms_type: str | None = None
+    venue_oms_types: dict[str, str] = {}
+
+    if account in _SINGLE_ACCOUNT_OMS_TYPES:
+        expected = _SINGLE_ACCOUNT_OMS_TYPES[account]
+        if oms_type != expected:
+            raise ValueError(
+                f"nt.oms_type {oms_type!r} does not match account {account!r}; expected {expected}"
+            )
+        strategy_oms_type = expected
+    elif account == "dual":
+        if oms_type != "MIXED":
+            raise ValueError("nt.oms_type must be 'MIXED' for dual account strategies")
+        raw_venue_oms_types = nt_cfg.get("venue_oms_types") or {}
+        if not isinstance(raw_venue_oms_types, dict):
+            raise ValueError("nt.venue_oms_types must be a mapping")
+        venue_oms_types = {
+            str(key): str(value).upper()
+            for key, value in raw_venue_oms_types.items()
+        }
+        if venue_oms_types != _DUAL_ACCOUNT_OMS_TYPES:
+            raise ValueError(
+                "nt.venue_oms_types must explicitly declare BINANCE_SPOT=NETTING "
+                "and BINANCE_FUTURES=HEDGING"
+            )
+    else:
+        raise ValueError(f"Unsupported account type for nt contract: {account!r}")
+
+    return {
+        "oms_type": oms_type,
+        "strategy_oms_type": strategy_oms_type,
+        "venue_oms_types": venue_oms_types,
+        "capabilities": capabilities,
+        "exec_engine": exec_engine,
+        "risk_engine": risk_engine,
+        "adapter": adapter,
+        "dry_run": dry_run,
+    }
+
+
+def build_exec_engine_config_values(
+    cfg: dict,
+    dry_run: bool,
+    *,
+    demo: bool = False,
+    testnet: bool = False,
+) -> dict[str, Any] | None:
+    if dry_run:
+        return None
+
+    contract = build_nt_platform_contract(cfg, dry_run=dry_run, demo=demo, testnet=testnet)
+    trusted_core_build = _trusted_nt_core_build_available()
+    values = {"reconciliation": trusted_core_build}
+    values.update(contract["exec_engine"])
+
+    if not trusted_core_build:
+        if values.get("reconciliation", True):
+            log.warning(
+                "[runner] NTV3_NT_CORE_BUILD_MODE=%s -> disabling execution reconciliation. "
+                "Only local/release-wheel NT builds are supported for managed reduce/reconciliation.",
+                _nt_core_build_mode(),
+            )
+        values["reconciliation"] = False
+        values.pop("position_check_interval_secs", None)
+        values.pop("reconciliation_lookback_mins", None)
+        return values
+
+    # RR-W0-003: Default reconciliation intervals for non-dry-run mode.
+    # NT defaults are None (no interval checks). Without these, orphan
+    # orders and ghost positions go undetected until manual intervention.
+    # NT core types: open_check_interval_secs: PositiveFloat|None (live/config.py:210)
+    #                position_check_interval_secs: PositiveFloat|None (live/config.py:217)
+    #                reconciliation_lookback_mins: NonNegativeInt|None (live/config.py:200)
+    values.setdefault("open_check_interval_secs", 10.0)
+    values.setdefault("position_check_interval_secs", 30.0)
+    values.setdefault("reconciliation_lookback_mins", 120)
+
+    return values
+
+
+def build_risk_engine_config_values(
+    cfg: dict,
+    dry_run: bool,
+    *,
+    demo: bool = False,
+    testnet: bool = False,
+) -> dict[str, Any] | None:
+    if dry_run:
+        return None
+
+    contract = build_nt_platform_contract(cfg, dry_run=dry_run, demo=demo, testnet=testnet)
+    values = {"bypass": False}
+    values.update(contract["risk_engine"])
+    return values
+
+
+def _build_external_order_claims(cfg: dict) -> list[str]:
+    """Derive NT `external_order_claims` InstrumentId strings.
+
+    Two sources are merged:
+
+    1. ``strategy.universe`` + ``symbol_map`` (YAML-declared seed universe).
+    2. ``live_trades`` ownership hints from Postgres:
+       - currently open rows with positive quantity
+       - recently ``reconciled_closed`` rows
+
+       The second bucket matters when a restart lands after PG was
+       conservatively closed by reconciliation while the venue position
+       still exists. Seeding ``external_order_claims`` from that recent
+       ownership hint lets NT re-tag the venue position to the strategy
+       instead of leaving it ``EXTERNAL`` forever.
+
+    Strategy_id attribution for venue-reconciled positions requires NT to
+    know which strategy owns which instruments at boot time (see
+    ``nautilus_trader/live/execution_engine.py:3415-3426`` — unclaimed
+    reconciliation fills get tagged ``StrategyId("EXTERNAL")``, which
+    permanently orphans them from ``cache.positions_open(strategy_id=...)``).
+    PG ``live_trades`` is the per-strategy ownership source of truth:
+    every dual-written fill carries ``strategy_id`` + ``nt_position_id``,
+    so on restart we can re-claim exactly the symbols this strategy
+    actually holds on the venue.
+
+    Returns [] if neither source yields any symbol (e.g. dry-run with
+    empty universe and no prior trades).
+    """
+    strat_cfg = cfg.get("strategy", {}) or {}
+    account = str(cfg.get("account", "") or "").lower()
+    venue = str(strat_cfg.get("venue", "binance") or "binance").upper()
+    symbol_map = cfg.get("symbol_map", {}) or {}
+    if account == "futures":
+        suffix = "USDT-PERP"
+    elif account == "spot":
+        suffix = "USDT"
+    else:
+        return []
+
+    # Source 1: YAML universe (static seed — may be empty for dynamic strategies)
+    claims: set[str] = set()
+    for sym in strat_cfg.get("universe", []) or []:
+        base = str(symbol_map.get(sym, sym))
+        claims.add(f"{base}{suffix}.{venue}")
+
+    # Source 2: PG live_trades (authoritative per-strategy ownership ledger)
+    nui_strategy_id = str((cfg.get("nui", {}) or {}).get("strategy_id", "") or "")
+    if nui_strategy_id:
+        for sym in _pg_claim_symbols_for_strategy(nui_strategy_id):
+            base = str(symbol_map.get(sym, sym))
+            claims.add(f"{base}{suffix}.{venue}")
+
+    return sorted(claims)
+
+
+def _pg_claim_symbols_for_strategy(strategy_id: str) -> list[str]:
+    """Return symbols that should be boot-time-claimed for ``strategy_id``.
+
+    Sources:
+    - open ``live_trades`` rows with positive quantity
+    - recent ``reconciled_closed`` rows (24h lookback)
+
+    Best-effort: returns [] on any failure (missing DSN, table absent,
+    connection error). Callers must be resilient to an empty result.
+    """
+    dsn, _src = _read_dsn_from_file_env("POSTGRES_DSN_FILE", "pg_strategy_dsn")
+    if not dsn:
+        return []
+    try:
+        conn = _pg_connect(dsn)
+    except Exception:
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT DISTINCT symbol
+                FROM live_trades
+                WHERE strategy_id = %s
+                  AND COALESCE(nt_position_id, '') NOT LIKE '%%-EXTERNAL'
+                  AND EXISTS (
+                    SELECT 1
+                    FROM live_trades AS proven
+                    WHERE proven.strategy_id = live_trades.strategy_id
+                      AND proven.symbol = live_trades.symbol
+                      AND COALESCE(proven.pos_dir, 1) = COALESCE(live_trades.pos_dir, 1)
+                      AND COALESCE(proven.nt_position_id, '') NOT LIKE '%%-EXTERNAL'
+                      AND (
+                        COALESCE(proven.reason, '') = 'fill'
+                        OR COALESCE(proven.entry_tag, '') <> ''
+                        OR COALESCE(proven.opening_order_id, '') <> ''
+                        OR COALESCE(proven.trade_id, '') <> ''
+                        OR COALESCE(proven.venue_order_id, '') <> ''
+                      )
+                  )
+                  AND (
+                    (status = 'open' AND qty IS NOT NULL AND qty > 0)
+                    OR (
+                        status = 'reconciled_closed'
+                        AND recon_status = 'reconciled_closed'
+                        AND COALESCE(exit_ts, recon_ts, created_ts) >= now() - interval '24 hours'
+                    )
+                  )
+                """,
+                (strategy_id,),
+            )
+            rows = cur.fetchall()
+    except Exception:
+        rows = []
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    return [str(r[0]) for r in rows if r and r[0]]
+
+
+def _build_strategy_config_dict(
+    cfg: dict,
+    dry_run: bool,
+    demo: bool,
+    testnet: bool,
+) -> dict[str, Any]:
+    """Build the effective strategy config passed into ImportableStrategyConfig."""
+    strat_cfg = cfg.get("strategy", {})
+    nui_cfg = cfg.get("nui", {})
+    mode_str = _resolve_mode_str(dry_run, demo, testnet)
+    nt_contract = build_nt_platform_contract(cfg, dry_run=dry_run, demo=demo, testnet=testnet)
+
+    strategy_config_dict = dict(strat_cfg)
+    if nt_contract["strategy_oms_type"] is not None:
+        strategy_config_dict["oms_type"] = nt_contract["strategy_oms_type"]
+    if "contingent_orders" in nt_contract["capabilities"]:
+        strategy_config_dict["manage_contingent_orders"] = True
+    if "managed_gtd" in nt_contract["capabilities"]:
+        strategy_config_dict["manage_gtd_expiry"] = True
+    # AL-P1-CFG-001: native_stop → manage_stop=True
+    # NT auto-calls market_exit() on strategy.stop(), ensuring positions are
+    # flattened before shutdown. market_exit_reduce_only defaults to True.
+    if "native_stop" in nt_contract["capabilities"]:
+        strategy_config_dict["manage_stop"] = True
+    if "external_order_claims" in nt_contract["capabilities"]:
+        claims = _build_external_order_claims(cfg)
+        if claims:
+            strategy_config_dict["external_order_claims"] = claims
+            log.info(
+                f"[runner] external_order_claims: {len(claims)} instruments "
+                f"registered for venue attribution"
+            )
+        else:
+            log.warning(
+                "[runner] nt.capabilities includes 'external_order_claims' but "
+                "strategy.universe is empty (dynamic) — venue-reconciled "
+                "positions will not carry strategy_id on this boot."
+            )
+    strategy_config_dict["dry_run"] = dry_run
+    strategy_config_dict["nui_db_path"] = nui_cfg.get("db_path", "")
+    strategy_config_dict["nui_strategy_id"] = nui_cfg.get("strategy_id", "")
+    strategy_config_dict["nui_display_name"] = nui_cfg.get("display_name", "")
+    strategy_config_dict["nui_version"] = nui_cfg.get("version", "1.0.0")
+    strategy_config_dict["nui_mode"] = mode_str
+    strategy_config_dict["nui_heartbeat_interval_m"] = nui_cfg.get("heartbeat_interval_m", 3)
+    strategy_config_dict["nui_upnl_stream_interval_ms"] = int(
+        nui_cfg.get("upnl_stream_interval_ms", 5000) or 5000,
+    )
+    strategy_config_dict["nui_upnl_stream_enabled"] = bool(
+        nui_cfg.get("upnl_stream_enabled", True),
+    )
+    return strategy_config_dict
+
+
+# AL-P1-CFG-003: Data engine config from YAML nt.data_engine section
+_ALLOWED_DATA_ENGINE_KEYS = frozenset({
+    "time_bars_skip_first_non_full_bar",
+    "time_bars_interval_type",
+    "time_bars_timestamp_on_close",
+    "time_bars_build_with_no_updates",
+    "time_bars_origin_offset",
+    "time_bars_build_delay",
+    "validate_data_sequence",              # AL-P2-DENG-001: reject out-of-order data in live mode
+    "buffer_deltas",                       # AL-P2-DATA-003: buffer order book deltas until F_LAST
+    "emit_quotes_from_book",               # DataEngineConfig: emit quotes from order book updates
+    "emit_quotes_from_book_depths",        # DataEngineConfig: emit quotes from depth updates
+})
+
+
+def _build_data_engine_config(nt_cfg: dict):
+    """Build LiveDataEngineConfig from nt.data_engine YAML section."""
+    from nautilus_trader.config import LiveDataEngineConfig
+
+    raw = nt_cfg.get("data_engine") or {}
+    if not isinstance(raw, dict) or not raw:
+        return LiveDataEngineConfig()
+    filtered = {k: v for k, v in raw.items() if k in _ALLOWED_DATA_ENGINE_KEYS}
+    unknown = sorted(set(raw) - _ALLOWED_DATA_ENGINE_KEYS)
+    if unknown:
+        log.warning(f"[runner] nt.data_engine ignoring unknown keys: {', '.join(unknown)}")
+    return LiveDataEngineConfig(**filtered)
+
+
+# AL-P2-DENG-004: MessageBusConfig from nt.message_bus YAML section.
+# NT core ref: common/config.py:360-418.
+def _build_message_bus_config(nt_cfg: dict):
+    """Build MessageBusConfig from nt.message_bus YAML section.
+
+    Returns None if no message_bus section is configured (NT uses defaults).
+    """
+    raw = nt_cfg.get("message_bus") or {}
+    if not isinstance(raw, dict) or not raw:
+        return None
+    filtered = {k: v for k, v in raw.items() if k in _ALLOWED_MESSAGE_BUS_KEYS}
+    unknown = sorted(set(raw) - _ALLOWED_MESSAGE_BUS_KEYS)
+    if unknown:
+        log.warning(f"[runner] nt.message_bus ignoring unknown keys: {', '.join(unknown)}")
+    if not filtered:
+        return None
+    try:
+        from nautilus_trader.common.config import MessageBusConfig
+        msg_bus_cfg = MessageBusConfig(**filtered)
+        log.info(f"[runner] MessageBusConfig: {filtered}")
+        return msg_bus_cfg
+    except ImportError:
+        log.warning("[runner] MessageBusConfig import failed — using defaults")
+        return None
+
+
+def build_nui_runtime_metadata(
+    cfg: dict,
+    dry_run: bool,
+    demo: bool,
+    testnet: bool,
+) -> dict[str, Any]:
+    """
+    Build the effective runtime config metadata published to NautilusUI.
+
+    This makes the deployed YAML the source of truth for config displays, rather
+    than relying on strategy-class defaults or container-local file discovery.
+    """
+    strategy_config = _build_strategy_config_dict(cfg, dry_run, demo, testnet)
+    nt_contract = build_nt_platform_contract(cfg, dry_run=dry_run, demo=demo, testnet=testnet)
+    metadata = {
+        key: value
+        for key, value in strategy_config.items()
+        if not key.startswith("nui_") and _is_public_metadata_key(key)
+    }
+    metadata["account"] = cfg.get("account", "")
+    metadata["strategy_path"] = cfg.get("strategy_path", "")
+    metadata["config_path"] = cfg.get("config_path", "")
+    metadata["runtime_mode"] = _resolve_mode_str(dry_run, demo, testnet)
+    metadata["nt_core_build_mode"] = _nt_core_build_mode()
+    metadata["config_source"] = "deployment_yaml"
+    metadata["oms_type"] = nt_contract["oms_type"]
+    metadata["nt_capabilities"] = list(nt_contract["capabilities"])
+    metadata["exec_reconciliation"] = (
+        _trusted_nt_core_build_available()
+        and nt_contract["exec_engine"].get("reconciliation", True)
+    )
+    metadata["operator_reduce_enabled"] = _trusted_nt_core_build_available()
+    metadata["risk_bypass"] = nt_contract["risk_engine"].get("bypass", False)
+    if "open_check_interval_secs" in nt_contract["exec_engine"]:
+        metadata["exec_open_check_interval_secs"] = nt_contract["exec_engine"]["open_check_interval_secs"]
+    if "position_check_interval_secs" in nt_contract["exec_engine"]:
+        metadata["exec_position_check_interval_secs"] = nt_contract["exec_engine"]["position_check_interval_secs"]
+    # G6 / K-05: surface all three rate/notional keys to UI metadata, not
+    # only submit_rate (F4.1). Makes the full risk envelope visible in NUI.
+    if "max_order_submit_rate" in nt_contract["risk_engine"]:
+        metadata["risk_max_order_submit_rate"] = nt_contract["risk_engine"]["max_order_submit_rate"]
+    if "max_order_modify_rate" in nt_contract["risk_engine"]:
+        metadata["risk_max_order_modify_rate"] = nt_contract["risk_engine"]["max_order_modify_rate"]
+    if "max_notional_per_order" in nt_contract["risk_engine"]:
+        metadata["risk_max_notional_per_order"] = nt_contract["risk_engine"]["max_notional_per_order"]
+    if nt_contract["venue_oms_types"]:
+        metadata["venue_oms_types"] = nt_contract["venue_oms_types"]
+
+    if "initial_equity" in metadata:
+        initial_equity = float(metadata["initial_equity"])
+        metadata.update({
+            "capital_model": "initial_equity",
+            "capital_config_key": "initial_equity",
+            "configured_capital": initial_equity,
+            "configured_capital_label": "Initial Equity",
+            "configured_capital_currency": "USD",
+        })
+    elif "notional_usdt" in metadata:
+        notional_usdt = float(metadata["notional_usdt"])
+        assets = strategy_config.get("assets") or strategy_config.get("asset_pairs") or ()
+        configured_assets = len(assets)
+        configured_capital = (
+            notional_usdt * configured_assets if configured_assets else notional_usdt
+        )
+        gross_notional = (
+            notional_usdt * configured_assets * 2 if configured_assets else notional_usdt * 2
+        )
+        metadata.update({
+            "capital_model": "notional_usdt",
+            "capital_config_key": "notional_usdt",
+            "configured_assets": configured_assets,
+            "configured_capital": configured_capital,
+            "configured_capital_label": "Configured Capital",
+            "configured_capital_currency": "USDT",
+            "gross_notional_usdt": gross_notional,
+        })
+
+    return metadata
+
+
+def _metadata_value_to_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, (list, tuple, dict)):
+        return json.dumps(value)
+    return str(value)
+
+
+def write_nui_runtime_metadata(
+    db_path: str,
+    strategy_id: str,
+    metadata: dict[str, Any],
+) -> None:
+    """Upsert flattened runtime config into NautilusUI metadata as config_* keys."""
+    if not db_path or not strategy_id:
+        return
+
+    conn = sqlite3.connect(db_path, timeout=30)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS metadata (
+                strategy_id TEXT NOT NULL,
+                key         TEXT NOT NULL,
+                value       TEXT,
+                updated_at  REAL,
+                PRIMARY KEY (strategy_id, key)
+            )
+            """
+        )
+        now = time.time()
+        rows = [
+            (strategy_id, f"config_{key}", _metadata_value_to_text(value), now)
+            for key, value in metadata.items()
+        ]
+        conn.executemany(
+            """
+            INSERT INTO metadata (strategy_id, key, value, updated_at)
+            VALUES (?,?,?,?)
+            ON CONFLICT(strategy_id, key) DO UPDATE SET
+                value      = excluded.value,
+                updated_at = excluded.updated_at
+            """,
+            rows,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def publish_nui_runtime_metadata(
+    cfg: dict,
+    dry_run: bool,
+    demo: bool,
+    testnet: bool,
+) -> bool:
+    """Publish the effective deployed config to NautilusUI if NUI is configured."""
+    nui_cfg = cfg.get("nui", {})
+    db_path = str(nui_cfg.get("db_path", "") or "")
+    strategy_id = str(nui_cfg.get("strategy_id", "") or "")
+    if not db_path or not strategy_id:
+        return False
+
+    metadata = build_nui_runtime_metadata(cfg, dry_run, demo, testnet)
+    write_nui_runtime_metadata(db_path, strategy_id, metadata)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Credential handling — Docker secrets with env var fallback
+# ---------------------------------------------------------------------------
+def _read_secret(name: str, env_fallback: str = "") -> str:
+    """Read credential from Docker secret file at /run/secrets/<name>.
+
+    Precedence:
+      1. /run/secrets/<name>       — Docker secret file (production)
+      2. os.environ[env_fallback]  — env var (local dev without Docker)
+      3. ""                        — missing (caller decides if fatal)
+
+    Never logs the value — only presence/absence.
+    """
+    p = Path(f"/run/secrets/{name}")
+    if p.exists():
+        val = p.read_text().strip()
+        if val:
+            return val
+    if env_fallback:
+        return os.environ.get(env_fallback, "")
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# Account type → Binance client configuration
+# ---------------------------------------------------------------------------
+_VALID_ACCOUNTS = ("futures", "spot", "dual")
+
+
+def _build_data_clients(
+    account: str,
+    universe: list[str],
+    symbol_map: dict,
+    api_key: str | None,
+    api_secret: str | None,
+    environment,
+) -> dict:
+    """Build BinanceDataClientConfig dict keyed by venue string.
+
+    When universe is non-empty, only those instruments are loaded (faster startup).
+    When universe is empty, load_all=True for dynamic discovery at runtime.
+    """
+    from nautilus_trader.adapters.binance.config import BinanceDataClientConfig
+    from nautilus_trader.adapters.binance.common.enums import BinanceAccountType
+    from nautilus_trader.adapters.binance.common.enums import BinanceEnvironment
+    from nautilus_trader.config import InstrumentProviderConfig
+    from nautilus_trader.model.identifiers import InstrumentId
+    from nautilus_trader.model.venues import Venue
+
+    clients: dict = {}
+
+    # Pin HTTP to canonical demo-fapi host on DEMO; leave WS at NT defaults
+    # (stream.binancefuture.com works for demo listen-key + market streams).
+    fut_http = None
+    if environment == BinanceEnvironment.DEMO:
+        from strategies.shared.environment_loader import binance_futures_http
+        fut_http = binance_futures_http("demo")
+
+    if account == "futures":
+        if universe:
+            ids = frozenset(
+                InstrumentId.from_str(
+                    f"{symbol_map.get(s, s)}USDT-PERP.BINANCE"
+                )
+                for s in universe
+            )
+            provider = InstrumentProviderConfig(load_ids=ids)
+        else:
+            provider = InstrumentProviderConfig(load_all=True)
+
+        clients["BINANCE"] = BinanceDataClientConfig(
+            api_key=api_key,
+            api_secret=api_secret,
+            account_type=BinanceAccountType.USDT_FUTURES,
+            instrument_provider=provider,
+            environment=environment,
+            base_url_http=fut_http,
+        )
+
+    elif account == "spot":
+        if universe:
+            ids = frozenset(
+                InstrumentId.from_str(f"{symbol_map.get(s, s)}USDT.BINANCE")
+                for s in universe
+            )
+            provider = InstrumentProviderConfig(load_ids=ids)
+        else:
+            provider = InstrumentProviderConfig(load_all=True)
+
+        clients["BINANCE"] = BinanceDataClientConfig(
+            api_key=api_key,
+            api_secret=api_secret,
+            account_type=BinanceAccountType.SPOT,
+            instrument_provider=provider,
+            environment=environment,
+        )
+
+    elif account == "dual":
+        # Spot venue
+        if universe:
+            spot_ids = frozenset(
+                InstrumentId.from_str(f"{s}USDT.BINANCE_SPOT")
+                for s in universe
+            )
+            spot_provider = InstrumentProviderConfig(load_ids=spot_ids)
+        else:
+            spot_provider = InstrumentProviderConfig(load_all=True)
+
+        clients["BINANCE_SPOT"] = BinanceDataClientConfig(
+            api_key=api_key,
+            api_secret=api_secret,
+            account_type=BinanceAccountType.SPOT,
+            venue=Venue("BINANCE_SPOT"),
+            instrument_provider=spot_provider,
+            environment=environment,
+        )
+
+        # Futures venue
+        if universe:
+            fut_ids = frozenset(
+                InstrumentId.from_str(f"{s}USDT-PERP.BINANCE_FUTURES")
+                for s in universe
+            )
+            fut_provider = InstrumentProviderConfig(load_ids=fut_ids)
+        else:
+            fut_provider = InstrumentProviderConfig(load_all=True)
+
+        clients["BINANCE_FUTURES"] = BinanceDataClientConfig(
+            api_key=api_key,
+            api_secret=api_secret,
+            account_type=BinanceAccountType.USDT_FUTURES,
+            venue=Venue("BINANCE_FUTURES"),
+            instrument_provider=fut_provider,
+            environment=environment,
+            base_url_http=fut_http,
+        )
+
+    return clients
+
+
+# Binance Futures Demo HTTP host now lives in
+# strategies/shared/environment_loader.BINANCE_ENVS["demo"]["futures_http"].
+# WebSocket host is intentionally NOT pinned here — NT's default
+# stream.binancefuture.com handles listen-key + market streams for demo.
+# The demo-fapi.binance.com/ws-fapi/v1 endpoint is the signed-WS API
+# (different contract) and rejects NT's listen-key handshake with HTTP 403.
+# See 2026-04-14 futures leverage fix audit.
+
+
+def _build_exec_clients(
+    account: str,
+    api_key: str,
+    api_secret: str,
+    environment,
+    *,
+    futures_leverages: dict | None = None,
+    futures_margin_types: dict | None = None,
+    adapter_overrides: dict | None = None,
+) -> dict:
+    """Build BinanceExecClientConfig dict keyed by venue string.
+
+    RR-W0-006: futures_leverages and futures_margin_types are passed through
+    to BinanceExecClientConfig for explicit leverage/margin control.
+    NT types: dict[BinanceSymbol, PositiveInt] and
+    dict[BinanceSymbol, BinanceFuturesMarginType] (adapters/binance/config.py:220-221).
+
+    AL-P1-ADPT-001..002: adapter_overrides are validated keys from nt.adapter
+    YAML section, passed through to BinanceExecClientConfig constructor
+    (e.g. treat_expired_as_canceled, use_position_ids).
+    """
+    from nautilus_trader.adapters.binance.config import BinanceExecClientConfig
+    from nautilus_trader.adapters.binance.common.enums import BinanceAccountType
+    from nautilus_trader.adapters.binance.common.enums import BinanceEnvironment
+    from nautilus_trader.config import InstrumentProviderConfig
+    from nautilus_trader.model.venues import Venue
+
+    clients: dict = {}
+    adpt_kw: dict = dict(adapter_overrides or {})
+
+    # Pin HTTP only; leave WS at NT defaults (see URL constants above).
+    fut_http = None
+    if environment == BinanceEnvironment.DEMO:
+        from strategies.shared.environment_loader import binance_futures_http
+        fut_http = binance_futures_http("demo")
+
+    # RR-W0-006: Build optional futures kwargs for BinanceExecClientConfig.
+    # Only included for futures accounts. None values are not passed.
+    fut_kwargs: dict = {}
+    if futures_leverages:
+        fut_kwargs["futures_leverages"] = futures_leverages
+    if futures_margin_types:
+        fut_kwargs["futures_margin_types"] = futures_margin_types
+
+    if account == "futures":
+        clients["BINANCE"] = BinanceExecClientConfig(
+            api_key=api_key,
+            api_secret=api_secret,
+            account_type=BinanceAccountType.USDT_FUTURES,
+            instrument_provider=InstrumentProviderConfig(load_all=True),
+            environment=environment,
+            # Binance demo/mainnet account is in Hedge Mode (dualSidePosition=true).
+            # NT's BinanceFuturesExecutionClient._init_dual_side_position() fails
+            # connect if use_reduce_only is True while the account is in hedge mode:
+            # position direction is expressed via positionSide, not reduceOnly.
+            # Without this override every futures strategy fails to connect.
+            use_reduce_only=False,
+            base_url_http=fut_http,
+            **fut_kwargs,
+            **adpt_kw,
+        )
+
+    elif account == "spot":
+        clients["BINANCE"] = BinanceExecClientConfig(
+            api_key=api_key,
+            api_secret=api_secret,
+            account_type=BinanceAccountType.SPOT,
+            instrument_provider=InstrumentProviderConfig(load_all=True),
+            environment=environment,
+            **adpt_kw,
+        )
+
+    elif account == "dual":
+        clients["BINANCE_SPOT"] = BinanceExecClientConfig(
+            api_key=api_key,
+            api_secret=api_secret,
+            account_type=BinanceAccountType.SPOT,
+            venue=Venue("BINANCE_SPOT"),
+            instrument_provider=InstrumentProviderConfig(load_all=True),
+            environment=environment,
+            **adpt_kw,
+        )
+        clients["BINANCE_FUTURES"] = BinanceExecClientConfig(
+            api_key=api_key,
+            api_secret=api_secret,
+            account_type=BinanceAccountType.USDT_FUTURES,
+            venue=Venue("BINANCE_FUTURES"),
+            instrument_provider=InstrumentProviderConfig(load_all=True),
+            environment=environment,
+            # See comment in "futures" branch above — hedge mode requires
+            # use_reduce_only=False.
+            use_reduce_only=False,
+            base_url_http=fut_http,
+            **fut_kwargs,
+            **adpt_kw,
+        )
+
+    return clients
+
+
+# ---------------------------------------------------------------------------
+# TradingNode builder
+# ---------------------------------------------------------------------------
+def build_trading_node(
+    cfg: dict,
+    dry_run: bool,
+    demo: bool,
+    testnet: bool,
+):
+    """Build a NautilusTrader TradingNode from a YAML config dict.
+
+    Parameters
+    ----------
+    cfg : dict
+        Full YAML config (must contain strategy_path, config_path, account).
+    dry_run : bool
+        If True, data clients only — no exec clients, no orders.
+    demo : bool
+        If True, connect to Binance Demo Trading (demo.binance.com).
+    testnet : bool
+        If True, connect to legacy Binance testnet.
+
+    Returns
+    -------
+    TradingNode
+        Fully configured node ready for .build() and .run().
+    """
+    from nautilus_trader.live.node import TradingNode
+    from nautilus_trader.config import (
+        TradingNodeConfig,
+        ImportableStrategyConfig,
+        ImportableActorConfig,
+        LoggingConfig,
+        LiveExecEngineConfig,
+        LiveRiskEngineConfig,
+    )
+    from nautilus_trader.adapters.binance.common.enums import BinanceEnvironment
+
+    # ── Required top-level fields ─────────────────────────────────────────
+    strategy_path = cfg["strategy_path"]
+    config_path = cfg["config_path"]
+    account = cfg["account"]
+
+    strat_cfg = cfg.get("strategy", {})
+    nui_cfg = cfg.get("nui", {})
+
+    # Universe — supports both "universe" (S6/S1/S13) and "assets" (S7) keys
+    universe = strat_cfg.get("universe") or strat_cfg.get("assets") or []
+
+    # Symbol map — optional per-account ticker overrides (e.g. PEPE→1000PEPE)
+    symbol_map = cfg.get("symbol_map", {})
+
+    # ── Environment ───────────────────────────────────────────────────────
+    if demo:
+        environment = BinanceEnvironment.DEMO
+    elif testnet:
+        environment = BinanceEnvironment.TESTNET
+    else:
+        environment = BinanceEnvironment.LIVE
+
+    # Materialize per-mode URLs into os.environ so strategy-level helpers
+    # (shared/environment_loader.read_binance_credentials, each strategy's
+    # _read_binance_credentials fallback) pick up the right REST host
+    # without per-strategy wiring. Without this, on_start re-configures
+    # the FuturesRiskClient against production fapi.binance.com and demo
+    # keys fail with -2015.
+    from strategies.shared.environment_loader import (
+        apply_env_defaults as _apply_loader_env,
+        resolve_mode as _resolve_loader_mode,
+    )
+    _apply_loader_env(_resolve_loader_mode(demo=demo, testnet=testnet))
+
+    # ── Credentials ───────────────────────────────────────────────────────
+    api_key = _read_secret("binance_api_key", "BINANCE_API_KEY")
+    api_secret = _read_secret("binance_api_secret", "BINANCE_API_SECRET")
+    data_api_key = api_key if not dry_run else None
+    data_api_secret = api_secret if not dry_run else None
+
+    # ── Strategy config dict ──────────────────────────────────────────────
+    # Start with the full strategy: section from YAML, then add runtime fields.
+    # The StrategyConfig class (specified by config_path) validates and uses
+    # only the fields it declares — extra keys are silently ignored by msgspec.
+    strategy_config_dict = _build_strategy_config_dict(cfg, dry_run, demo, testnet)
+
+    # ── Trader ID ─────────────────────────────────────────────────────────
+    # Derived from NUI strategy_id (e.g. "at_v11_ho_binance_nt" → "AT-V11-HO-BINANCE-NT")
+    raw_id = nui_cfg.get("strategy_id", "NAUTILUS")
+    trader_id = raw_id.upper().replace("_", "-")[:32]  # NT max 32 chars
+
+    # ── Data clients ──────────────────────────────────────────────────────
+    data_clients = _build_data_clients(
+        account=account,
+        universe=universe,
+        symbol_map=symbol_map,
+        api_key=data_api_key,
+        api_secret=data_api_secret,
+        environment=environment,
+    )
+
+    # ── Exec clients (omitted in dry-run) ─────────────────────────────────
+    exec_clients: dict = {}
+    exec_engine_cfg = None
+    risk_engine_cfg = None
+
+    if not dry_run:
+        # RR-W0-006: Read optional leverage/margin overrides from nt: section.
+        # NT types: dict[BinanceSymbol, PositiveInt] and
+        # dict[BinanceSymbol, BinanceFuturesMarginType].
+        nt_cfg = cfg.get("nt", {})
+        # AL-P1-ADPT-001..002: adapter-level overrides validated in
+        # build_nt_platform_contract() — pass through to exec client config.
+        nt_contract = build_nt_platform_contract(
+            cfg, dry_run=dry_run, demo=demo, testnet=testnet,
+        )
+        exec_clients = _build_exec_clients(
+            account=account,
+            api_key=api_key,
+            api_secret=api_secret,
+            environment=environment,
+            futures_leverages=nt_cfg.get("futures_leverages"),
+            futures_margin_types=nt_cfg.get("futures_margin_types"),
+            adapter_overrides=nt_contract.get("adapter"),
+        )
+        # Wire the shared futures_risk helper so strategies can set per-symbol
+        # leverage and margin type dynamically from within on_start / signal
+        # code via `set_symbol_leverage()`. See shared/futures_risk.py.
+        if account in ("futures", "dual"):
+            try:
+                from strategies.shared.environment_loader import (
+                    binance_futures_http as _loader_futures_http,
+                    resolve_mode as _loader_resolve_mode,
+                )
+                from strategies.shared.futures_risk import configure as _configure_futures_risk
+                fut_base = _loader_futures_http(
+                    _loader_resolve_mode(demo=demo, testnet=testnet),
+                )
+                _configure_futures_risk(api_key, api_secret, fut_base)
+            except Exception as exc:
+                logging.warning("Could not configure shared futures_risk: %s", exc)
+        exec_engine_values = build_exec_engine_config_values(
+            cfg, dry_run=dry_run, demo=demo, testnet=testnet,
+        )
+        risk_engine_values = build_risk_engine_config_values(
+            cfg, dry_run=dry_run, demo=demo, testnet=testnet,
+        )
+        if exec_engine_values is not None:
+            exec_engine_cfg = LiveExecEngineConfig(**exec_engine_values)
+        if risk_engine_values is not None:
+            risk_engine_cfg = LiveRiskEngineConfig(**risk_engine_values)
+
+    # ── Node config ───────────────────────────────────────────────────────
+    # RR-W0-007: Config hardening — expose log_level, kernel timeouts,
+    # save_state/load_state from YAML nt: section.
+    # NT core refs:
+    #   LoggingConfig.log_level:        common/config.py:607  str = "INFO"
+    #   TradingNodeConfig.timeout_connection:    system/config.py:127  PositiveFloat = 120.0
+    #   TradingNodeConfig.timeout_reconciliation: system/config.py:128 PositiveFloat = 30.0
+    #   TradingNodeConfig.timeout_portfolio:     system/config.py:129  PositiveFloat = 10.0
+    #   TradingNodeConfig.save_state:   system/config.py:123  bool = False
+    #   TradingNodeConfig.load_state:   system/config.py:122  bool = False
+    nt_cfg = cfg.get("nt", {})
+    log_level = str(nt_cfg.get("log_level", "INFO")).upper()
+
+    node_config_kwargs = dict(
+        trader_id=trader_id,
+        data_clients=data_clients,
+        exec_clients=exec_clients,
+        strategies=[
+            ImportableStrategyConfig(
+                strategy_path=strategy_path,
+                config_path=config_path,
+                config=strategy_config_dict,
+            )
+        ],
+        data_engine=_build_data_engine_config(nt_cfg),
+        logging=LoggingConfig(log_level=log_level),
+    )
+
+    # AL-P0-ARCH-001: NUIBridgeActor — event-driven bridge to PG + NOTIFY.
+    # Only enabled when nui.strategy_id is configured (all production strategies).
+    nui_bridge_strategy_id = str((cfg.get("nui", {}) or {}).get("strategy_id", "") or "")
+    if nui_bridge_strategy_id:
+        # Thread the YAML's top-level account ('spot' or 'futures') into the
+        # bridge so it can write config_account metadata at startup. Without
+        # this, the SDK's _resolve_account_type auto-probes both Binance
+        # endpoints and mis-classifies spot strategies whose API key also has
+        # futures access (futures probe runs first and wins).
+        nui_bridge_account_type = str(cfg.get("account", "") or "").lower()
+        node_config_kwargs["actors"] = [
+            ImportableActorConfig(
+                actor_path="strategies.shared.nui_bridge_actor:NUIBridgeActor",
+                config_path="strategies.shared.nui_bridge_actor:NUIBridgeConfig",
+                config={
+                    "strategy_id": nui_bridge_strategy_id,
+                    "account_type": nui_bridge_account_type,
+                },
+            )
+        ]
+
+    # Kernel timeouts — optional overrides from nt: section.
+    for timeout_key in (
+        "timeout_connection",
+        "timeout_reconciliation",
+        "timeout_portfolio",
+        "timeout_disconnection",
+        "timeout_post_stop",
+    ):
+        val = nt_cfg.get(timeout_key)
+        if val is not None:
+            node_config_kwargs[timeout_key] = float(val)
+
+    # State persistence — save_state/load_state for NT kernel.
+    if nt_cfg.get("save_state"):
+        node_config_kwargs["save_state"] = True
+    if nt_cfg.get("load_state"):
+        node_config_kwargs["load_state"] = True
+
+    if exec_engine_cfg is not None:
+        node_config_kwargs["exec_engine"] = exec_engine_cfg
+    if risk_engine_cfg is not None:
+        node_config_kwargs["risk_engine"] = risk_engine_cfg
+
+    # AL-P2-DENG-004: MessageBus config — heartbeat, buffering from nt.message_bus YAML.
+    msg_bus_cfg = _build_message_bus_config(nt_cfg)
+    if msg_bus_cfg is not None:
+        node_config_kwargs["message_bus"] = msg_bus_cfg
+
+    # AL-P1-CFG-002: Portfolio config — use_mark_prices for futures uPnL accuracy
+    raw_portfolio = nt_cfg.get("portfolio") or {}
+    if isinstance(raw_portfolio, dict) and raw_portfolio:
+        from nautilus_trader.portfolio.config import PortfolioConfig
+        node_config_kwargs["portfolio"] = PortfolioConfig(**raw_portfolio)
+
+    # AL-P2-ARCH-003: Streaming config for live event persistence to Feather files.
+    # Enable via nt.streaming.catalog_path in YAML. Creates StreamingConfig that
+    # wires the kernel to write live events to Parquet/Feather catalog.
+    raw_streaming = nt_cfg.get("streaming") or {}
+    if isinstance(raw_streaming, dict) and raw_streaming.get("catalog_path"):
+        try:
+            from nautilus_trader.config import StreamingConfig
+            streaming_kwargs = {
+                "catalog_path": str(raw_streaming["catalog_path"]),
+            }
+            if raw_streaming.get("fs_protocol"):
+                streaming_kwargs["fs_protocol"] = str(raw_streaming["fs_protocol"])
+            if raw_streaming.get("flush_interval_ms"):
+                streaming_kwargs["flush_interval_ms"] = int(raw_streaming["flush_interval_ms"])
+            node_config_kwargs["streaming"] = StreamingConfig(**streaming_kwargs)
+            log.info(f"[runner] StreamingConfig: catalog_path={streaming_kwargs['catalog_path']}")
+        except ImportError:
+            log.warning("[runner] StreamingConfig import failed — streaming disabled")
+
+    # AL-P2-ARCH-003: Per-component log levels from nt.log_component_levels YAML dict.
+    # E.g. nt.log_component_levels: { DataEngine: WARNING, RiskEngine: INFO }
+    raw_log_levels = nt_cfg.get("log_component_levels") or {}
+    if isinstance(raw_log_levels, dict) and raw_log_levels:
+        # Validate all values are valid log level strings
+        _valid_levels = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+        validated = {}
+        for comp, level in raw_log_levels.items():
+            level_upper = str(level).upper()
+            if level_upper in _valid_levels:
+                validated[str(comp)] = level_upper
+            else:
+                log.warning(f"[runner] Invalid log level '{level}' for component '{comp}', skipping")
+        if validated:
+            node_config_kwargs["logging"] = LoggingConfig(
+                log_level=log_level,
+                log_component_levels=validated,
+            )
+            log.info(f"[runner] log_component_levels: {validated}")
+
+    node_config = TradingNodeConfig(**node_config_kwargs)
+
+    # ── Build node + register Binance factories ───────────────────────────
+    from nautilus_trader.adapters.binance.factories import (
+        BinanceLiveDataClientFactory,
+        BinanceLiveExecClientFactory,
+    )
+
+    node = TradingNode(config=node_config)
+    for venue_key in data_clients:
+        node.add_data_client_factory(venue_key, BinanceLiveDataClientFactory)
+    if not dry_run:
+        for venue_key in exec_clients:
+            node.add_exec_client_factory(venue_key, BinanceLiveExecClientFactory)
+
+    return node
+
+
+# ---------------------------------------------------------------------------
+# DBV3 Startup Gates (PG-canonical, fail-closed)
+# ---------------------------------------------------------------------------
+
+def _read_dsn_from_file_env(env_var: str, fallback_secret: str) -> tuple[str, str]:
+    """Return (dsn, source_label). Never returns the DSN in logs."""
+    p = os.environ.get(env_var, "").strip()
+    if p:
+        fp = Path(p)
+        if fp.exists():
+            dsn = fp.read_text().strip()
+            if dsn:
+                return dsn, f"file:{env_var}"
+    secret_path = Path(f"/run/secrets/{fallback_secret}")
+    if secret_path.exists():
+        dsn = secret_path.read_text().strip()
+        if dsn:
+            return dsn, f"secret:{fallback_secret}"
+    return "", "missing"
+
+
+def _pg_connect(dsn: str):
+    import psycopg2  # noqa: PLC0415
+
+    return psycopg2.connect(dsn, connect_timeout=5)
+
+
+def _pg_table_exists(conn, table_name: str) -> bool:
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass(%s)", (f"public.{table_name}",))
+        return cur.fetchone()[0] is not None
+
+
+def _pg_max_ts(conn, query: str, params: tuple) -> Any:
+    from datetime import timezone  # noqa: PLC0415
+
+    with conn.cursor() as cur:
+        cur.execute(query, params)
+        row = cur.fetchone()
+    if not row or row[0] is None:
+        return None
+    ts = row[0]
+    if ts.tzinfo is None:
+        return ts.replace(tzinfo=timezone.utc)
+    return ts
+
+
+def _format_ts(ts) -> str:
+    from datetime import timezone  # noqa: PLC0415
+
+    if ts is None:
+        return "none"
+    return ts.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def run_dbv3_startup_gates(*, mode: str) -> None:
+    """Fail-closed DB gates for live execution.
+
+    Blocks startup when:
+      - PG is unreachable
+      - Required tables are missing
+      - Marketdata freshness is outside the required windows
+
+    Notes:
+      - For --dry-run we still enforce gates (safe-by-default).
+      - Never logs DSN values.
+    """
+    from datetime import datetime, timedelta, timezone  # noqa: PLC0415
+
+    marketdata_dsn, marketdata_src = _read_dsn_from_file_env("POSTGRES_DSN_FILE", "pg_strategy_dsn")
+    trading_ops_dsn, trading_ops_src = _read_dsn_from_file_env("TRADING_OPS_DSN_FILE", "trading_ops_dsn")
+
+    log.info("[DBV3] DB STARTUP SAFETY REPORT")
+    log.info("[DBV3] mode=%s", mode)
+    log.info("[DBV3] marketdata_dsn_source=%s", marketdata_src)
+    log.info("[DBV3] trading_ops_dsn_source=%s", trading_ops_src)
+
+    if not marketdata_dsn:
+        log.error("[DBV3] Missing marketdata DSN (POSTGRES_DSN_FILE or /run/secrets/pg_strategy_dsn)")
+        raise SystemExit(2)
+    if not trading_ops_dsn:
+        log.error("[DBV3] Missing trading ops DSN (TRADING_OPS_DSN_FILE or /run/secrets/trading_ops_dsn)")
+        raise SystemExit(2)
+
+    now = datetime.now(timezone.utc)
+    issues: list[str] = []
+
+    # ── Marketdata DB checks ─────────────────────────────────────────────
+    try:
+        md_conn = _pg_connect(marketdata_dsn)
+    except Exception as exc:
+        log.error("[DBV3] marketdata_db reachable=no err=%s", exc)
+        raise SystemExit(2) from exc
+
+    try:
+        required_md_tables = ("candles", "candles_5m", "funding_rates", "market_caps")
+        for table in required_md_tables:
+            exists = _pg_table_exists(md_conn, table)
+            log.info("[DBV3] marketdata_table %s exists=%s", table, exists)
+            if not exists:
+                issues.append(f"missing marketdata table: {table}")
+
+        max_6h = _pg_max_ts(
+            md_conn,
+            "SELECT MAX(ts) FROM candles WHERE venue=%s AND timeframe='6h'",
+            ("BINANCE",),
+        )
+        max_1h = _pg_max_ts(
+            md_conn,
+            "SELECT MAX(ts) FROM candles WHERE venue=%s AND timeframe='1h'",
+            ("BINANCE",),
+        )
+        max_5m = _pg_max_ts(
+            md_conn,
+            "SELECT MAX(ts) FROM candles_5m WHERE venue=%s",
+            ("BINANCE",),
+        )
+
+        log.info("[DBV3] candles timeframe=6h max_ts=%s", _format_ts(max_6h))
+        log.info("[DBV3] candles timeframe=1h max_ts=%s", _format_ts(max_1h))
+        log.info("[DBV3] candles_5m max_ts=%s", _format_ts(max_5m))
+
+        if max_6h is None:
+            issues.append("no 6h candles present in PG (candles timeframe='6h')")
+        if max_1h is None:
+            issues.append("no 1h candles present in PG (candles timeframe='1h')")
+        if max_5m is None:
+            issues.append("no 5m candles present in PG (candles_5m)")
+
+        # Freshness policy:
+        #   - 6h: boundary-based with a 2h grace window.
+        #   - 1h: max lag 4h.
+        #   - 5m: max lag 4h.
+        if max_6h is not None:
+            tf_seconds = 6 * 3600
+            current_open = datetime.fromtimestamp(
+                int(now.timestamp() // tf_seconds) * tf_seconds,
+                tz=timezone.utc,
+            )
+            grace_deadline = current_open + timedelta(hours=2)
+            required_open = (
+                current_open - timedelta(hours=12)
+                if now < grace_deadline
+                else current_open - timedelta(hours=6)
+            )
+            ok_6h = max_6h >= required_open
+            log.info(
+                "[DBV3] freshness 6h required_open>=%s pass=%s",
+                _format_ts(required_open),
+                ok_6h,
+            )
+            if not ok_6h:
+                issues.append("6h candles stale beyond grace window")
+
+        if max_1h is not None:
+            age_1h = now - max_1h.astimezone(timezone.utc)
+            ok_1h = age_1h <= timedelta(hours=4)
+            log.info(
+                "[DBV3] freshness 1h max_age<=4h actual_age=%s pass=%s",
+                str(age_1h).split(".")[0],
+                ok_1h,
+            )
+            if not ok_1h:
+                issues.append("1h candles stale (older than 4h)")
+
+        if max_5m is not None:
+            age_5m = now - max_5m.astimezone(timezone.utc)
+            ok_5m = age_5m <= timedelta(hours=4)
+            log.info(
+                "[DBV3] freshness 5m max_age<=4h actual_age=%s pass=%s",
+                str(age_5m).split(".")[0],
+                ok_5m,
+            )
+            if not ok_5m:
+                issues.append("5m candles stale (older than 4h)")
+
+    finally:
+        try:
+            md_conn.close()
+        except Exception:
+            pass
+
+    # ── Trading ops DB checks ─────────────────────────────────────────────
+    try:
+        ops_conn = _pg_connect(trading_ops_dsn)
+    except Exception as exc:
+        log.error("[DBV3] trading_ops_db reachable=no err=%s", exc)
+        raise SystemExit(2) from exc
+
+    try:
+        required_ops_tables = (
+            "commands",
+            "order_attempts",
+            "fills",
+            "position_snapshots",
+            "strategy_state",
+            "audit_log",
+            "health_events",
+        )
+        for table in required_ops_tables:
+            exists = _pg_table_exists(ops_conn, table)
+            log.info("[DBV3] trading_ops_table %s exists=%s", table, exists)
+            if not exists:
+                issues.append(f"missing trading ops table: {table}")
+    finally:
+        try:
+            ops_conn.close()
+        except Exception:
+            pass
+
+    if issues:
+        log.error("[DBV3] DECISION=BLOCK_START issues=%s", "; ".join(issues))
+        raise SystemExit(2)
+
+    log.info("[DBV3] DECISION=ALLOW_START")
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="NautilusTrader Universal Strategy Runner",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  python run.py --config strategies/S6/.../config.yaml --dry-run\n"
+            "  python run.py --config strategies/S7/.../config.yaml --demo\n"
+            "  python run.py --config strategies/S1/.../config.yaml --live\n"
+        ),
+    )
+    parser.add_argument(
+        "--config", required=True,
+        help="Path to strategy YAML config file (required).",
+    )
+
+    mode_group = parser.add_mutually_exclusive_group(required=True)
+    mode_group.add_argument(
+        "--dry-run", action="store_true",
+        help="Log-only: live Binance data, zero orders (no API key needed)",
+    )
+    mode_group.add_argument(
+        "--demo", action="store_true",
+        help="Demo trading: paper orders on Binance Demo (demo.binance.com)",
+    )
+    mode_group.add_argument(
+        "--testnet", action="store_true",
+        help="Legacy testnet: paper orders on testnet.binancefuture.com",
+    )
+    mode_group.add_argument(
+        "--live", action="store_true",
+        help="LIVE TRADING: real Binance accounts (REAL MONEY)",
+    )
+
+    args = parser.parse_args()
+
+    # ── Load config ───────────────────────────────────────────────────────
+    config_path = Path(args.config)
+    if not config_path.exists():
+        log.error(f"Config file not found: {config_path}")
+        sys.exit(1)
+
+    with open(config_path) as f:
+        cfg = yaml.safe_load(f) or {}
+    log.info(f"Config loaded: {config_path}")
+
+    # ── Add strategy directory to sys.path ────────────────────────────────
+    # NautilusTrader's ImportableStrategyConfig uses importlib to load the
+    # strategy module. The module file must be importable, so we add its
+    # directory to sys.path. This is the same pattern used by all existing
+    # per-strategy run files.
+    strategy_dir = str(config_path.resolve().parent)
+    if strategy_dir not in sys.path:
+        sys.path.insert(0, strategy_dir)
+    log.info(f"Strategy dir added to sys.path: {strategy_dir}")
+
+    # ── Validate required top-level fields ────────────────────────────────
+    required_fields = ("strategy_path", "config_path", "account")
+    missing_fields = [f for f in required_fields if f not in cfg]
+    if missing_fields:
+        log.error(
+            f"Missing required fields in {config_path}: {', '.join(missing_fields)}\n"
+            f"  Required: strategy_path, config_path, account\n"
+            f"  See: user_data/strategies/template/ for examples."
+        )
+        sys.exit(1)
+
+    account = cfg["account"]
+    if account not in _VALID_ACCOUNTS:
+        log.error(
+            f"Invalid account type: {account!r}. "
+            f"Must be one of: {', '.join(_VALID_ACCOUNTS)}"
+        )
+        sys.exit(1)
+
+    # ── Resolve mode ──────────────────────────────────────────────────────
+    dry_run = args.dry_run
+    demo = args.demo
+    testnet = getattr(args, "testnet", False)
+
+    # ── API key check (skip for dry-run — uses public endpoints) ──────────
+    if not dry_run:
+        missing = []
+        if not _read_secret("binance_api_key", "BINANCE_API_KEY"):
+            missing.append("binance_api_key")
+        if not _read_secret("binance_api_secret", "BINANCE_API_SECRET"):
+            missing.append("binance_api_secret")
+        if missing:
+            log.error(f"Missing API credentials: {', '.join(missing)}")
+            log.error("  Docker: ensure secrets are configured in compose file")
+            log.error("  Local:  export BINANCE_API_KEY=... BINANCE_API_SECRET=...")
+            sys.exit(1)
+
+    # ── LIVE secrets discipline ───────────────────────────────────────────
+    # In live mode, refuse env-var credentials: require Docker secrets.
+    if args.live:
+        for secret_name in ("binance_api_key", "binance_api_secret"):
+            p = Path(f"/run/secrets/{secret_name}")
+            if not (p.exists() and p.read_text().strip()):
+                log.error(f"LIVE requires Docker secret /run/secrets/{secret_name} (env vars are not allowed)")
+                sys.exit(1)
+
+    # ── Mode summary ──────────────────────────────────────────────────────
+    strat_cfg = cfg.get("strategy", {})
+    nui_cfg = cfg.get("nui", {})
+    universe = strat_cfg.get("universe") or strat_cfg.get("assets") or []
+    display_name = nui_cfg.get("display_name", cfg["strategy_path"].split(":")[0])
+
+    account_label = {
+        "futures": "Binance USDT-M Futures",
+        "spot": "Binance Spot",
+        "dual": "Binance Spot + USDT-M Futures",
+    }[account]
+    mode_label = {
+        True: "DRY RUN (no orders)",
+    }.get(dry_run) or (
+        "DEMO (Binance Demo Trading)" if demo else
+        "TESTNET (legacy Binance testnet)" if testnet else
+        "MAINNET — LIVE TRADING"
+    )
+
+    log.info("=" * 70)
+    log.info(f"{display_name} — {mode_label}")
+    log.info("Engine:   NautilusTrader TradingNode")
+    log.info(f"Account:  {account_label}")
+    log.info(f"Universe: {len(universe)} symbols" + (" (dynamic)" if not universe else ""))
+    if strat_cfg.get("timeframe"):
+        log.info(f"Timeframe: {strat_cfg['timeframe']}")
+    log.info(f"Config:   {config_path}")
+    log.info("=" * 70)
+
+    # ── DBV3 startup gates (fail-closed) ─────────────────────────────────
+    # Blocks strategy start if PG is unreachable/stale or required tables are missing.
+    run_dbv3_startup_gates(mode=_resolve_mode_str(dry_run, demo, testnet))
+
+    # ── UPL-1 preflight (fail-closed) ────────────────────────────────────
+    # Blocks start when nui.upnl_stream_enabled=true but the strategy source
+    # contains no subscribe_mark_prices() or subscribe_quote_ticks() call
+    # sites. Prevents the UPNL_TICK stream from silently backfilling to
+    # stale data when the live-mark wiring was dropped. See
+    # strategies/shared/upnl_preflight.py.
+    try:
+        from strategies.shared.upnl_preflight import (
+            assert_upnl_wiring,
+            resolve_strategy_file,
+        )
+        upnl_enabled = bool(nui_cfg.get("upnl_stream_enabled", True))
+        strategy_file = resolve_strategy_file(cfg, strategy_dir)
+        assert_upnl_wiring(strategy_file, enabled=upnl_enabled)
+    except Exception as exc:
+        log.error(f"[UPL-1 preflight] {exc}")
+        sys.exit(2)
+
+    # ── RR-W0-004: Lifecycle handler preflight (warn-only) ─────────────────
+    # Checks strategy source for required NT event handlers. Warns but does
+    # not block — strategies are live. Missing handlers cause silent event
+    # drops. See strategies/shared/lifecycle_preflight.py.
+    try:
+        from strategies.shared.lifecycle_preflight import assert_lifecycle_handlers
+        lifecycle_warnings = assert_lifecycle_handlers(strategy_file)
+        if lifecycle_warnings:
+            log.warning(
+                "[lifecycle preflight] %d warning(s) — review before production",
+                len(lifecycle_warnings),
+            )
+    except Exception as exc:
+        log.warning(f"[lifecycle preflight] skipped: {exc}")
+
+    # ── Live trading safety gate ──────────────────────────────────────────
+    if args.live:
+        log.warning("LIVE TRADING — real orders will be placed (REAL MONEY)")
+        log.warning("Press Ctrl+C within 10 seconds to abort...")
+        time.sleep(10)
+
+    # ── Build and run TradingNode ─────────────────────────────────────────
+    node = build_trading_node(cfg, dry_run, demo, testnet)
+
+    try:
+        node.build()
+        # Item 51-A: bind shared circuit-breaker helpers to the live NT
+        # RiskEngine and seed risk_trading_state metadata so the Health
+        # page's risk envelopes table populates immediately. Restored from
+        # V2 run.py (was dropped during V3 cutover; circuit_breaker module
+        # was kept but never wired up).
+        try:
+            from strategies.shared.circuit_breaker import (
+                bind_nui_metadata,
+                bind_risk_engine,
+                publish_risk_state,
+            )
+            bind_risk_engine(node.kernel.risk_engine)
+            sid = ""
+            if isinstance(nui_cfg, dict):
+                sid = str(nui_cfg.get("strategy_id", "") or "").strip()
+            if sid:
+                # db_path is unused on PG-backed deploys (publish_risk_state
+                # uses POSTGRES_DSN(_FILE) directly) but kept for the
+                # legacy SQLite fallback so older deploys still work.
+                bind_nui_metadata(db_path=str(nui_cfg.get("db_path", "") or "").strip(), strategy_id=sid)
+            publish_risk_state()
+        except Exception as exc:
+            log.warning(f"Circuit breaker runtime binding skipped: {exc}")
+        try:
+            if publish_nui_runtime_metadata(cfg, dry_run, demo, testnet):
+                log.info("Published runtime config metadata to NautilusUI DB.")
+        except Exception as exc:
+            log.warning(f"Failed to publish runtime config metadata: {exc}")
+        node.run()
+    except KeyboardInterrupt:
+        log.info("Interrupt received — stopping gracefully...")
+        node.stop()
+    finally:
+        node.dispose()
+        log.info("TradingNode disposed.")
+
+
+if __name__ == "__main__":
+    main()

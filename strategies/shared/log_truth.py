@@ -96,9 +96,11 @@ def position_sym_dir(
     sym_obj = getattr(iid, "symbol", None)
     sym_value = getattr(sym_obj, "value", None) or sym_obj or str(iid or "")
     raw = str(sym_value or "").upper().strip()
+    normalized_ok = False
     if normalize_symbol is not None:
         try:
             raw = str(normalize_symbol(raw) or raw).upper().strip()
+            normalized_ok = True
         except Exception as exc:  # noqa: BLE001 — best-effort normaliser
             # The strategy's normalize_symbol callable is best-effort -- a
             # malformed venue symbol or buggy normaliser must not crash the
@@ -110,7 +112,25 @@ def position_sym_dir(
                 "using raw upper/strip fallback. normalize_symbol=%r",
                 raw, type(exc).__name__, exc, normalize_symbol,
             )
-    if raw.endswith("USDT"):
+            # Reset to the unnormalised form so the manual fallback can
+            # canonicalise without inheriting partial normaliser output.
+            raw = str(sym_value or "").upper().strip()
+    # WS-2.1 hardening (2026-05-01): always apply the manual canonicaliser.
+    # When normalize_symbol is None or has failed we still need to strip
+    # NT-style suffixes like "BTCUSDT-PERP.BINANCE" -> "BTC". When
+    # normalize_symbol succeeded the strip is a no-op on a clean base
+    # symbol, so it's safe to run unconditionally.
+    if not normalized_ok:
+        for sep in ("-", "."):
+            if sep in raw:
+                raw = raw.split(sep, 1)[0]
+        for quote in ("USDT", "USDC", "BUSD", "FDUSD", "TUSD", "USDP", "USD", "BTC"):
+            if raw.endswith(quote) and len(raw) > len(quote):
+                raw = raw[: -len(quote)]
+                break
+    elif raw.endswith("USDT"):
+        # Preserve legacy behaviour for the normalize_symbol-success path:
+        # the historical contract was a single USDT-suffix strip.
         raw = raw[:-4]
     side_raw = str(getattr(position, "side", "") or "").lower()
     direction = "short" if "short" in side_raw or "sell" in side_raw else "long"

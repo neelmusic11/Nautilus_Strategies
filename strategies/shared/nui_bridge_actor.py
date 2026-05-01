@@ -253,6 +253,14 @@ _STABLECOIN_LOGICAL_SYMBOLS: frozenset[str] = frozenset({
     "USDC", "USDT", "BUSD", "FDUSD", "DAI", "TUSD", "USDTUSD",
 })
 
+# WS-2.1 hardening (2026-05-01): when multiple cached instruments resolve to
+# the same logical symbol, pick the operationally preferred quote currency
+# rather than relying on lexical sort (BTCUSDC < BTCUSDT lexically, but USDT
+# is the canonical perp/spot quote on Binance).
+_QUOTE_PRIORITY: tuple[str, ...] = (
+    "USDT", "USDC", "BUSD", "FDUSD", "TUSD", "USDP", "USD", "BTC", "ETH", "BNB",
+)
+
 
 # AL-P2-ARCH-002: ComponentState → display color/severity mapping
 _COMPONENT_STATE_SEVERITY: dict[str, str] = {
@@ -2350,11 +2358,20 @@ class NUIBridgeActor(Actor):
                 return False
             trader_id = trader_id_raw if isinstance(trader_id_raw, TraderId) else TraderId(str(trader_id_raw))
             topics = list(self._msgbus.topics()) if hasattr(self._msgbus, "topics") else []
-            client_ids = sorted({
-                topic.split(".", 2)[2]
-                for topic in topics
-                if str(topic).startswith("commands.trading.") and len(str(topic).split(".", 2)) == 3
-            })
+            # WS-2.1 hardening (2026-05-01): split with no maxsplit so a
+            # client_id containing dots cannot smuggle extra segments past
+            # the prefix check (split(".", 2) on "commands.trading.a.b"
+            # leaves "a.b" as parts[2]). Require exactly 3 parts.
+            collected: set[str] = set()
+            for topic in topics:
+                topic_str = str(topic)
+                parts = topic_str.split(".")
+                if len(parts) != 3 or parts[0] != "commands" or parts[1] != "trading":
+                    continue
+                if not parts[2]:
+                    continue
+                collected.add(parts[2])
+            client_ids = sorted(collected)
             if not client_ids:
                 try:
                     first_instrument = next(iter(self.cache.instruments()), None)
@@ -3212,9 +3229,17 @@ class NUIBridgeActor(Actor):
         proven_keys = self._fetch_proven_managed_keys(self._strategy_id)
         try:
             with self._pg_conn.cursor() as cur:
+                # WS-2.1 hardening (2026-05-01): include proof columns in the
+                # SELECT. _update_live_trade_from_native_row INSERTs rows with
+                # reason='reconciliation_inserted' but populates entry_price /
+                # qty / nt_position_id; those rows are LEGITIMATELY recovered
+                # and must NOT be pruned. Skip a row when ANY proof column is
+                # set (truly unproven rows have all proof columns NULL/empty).
                 cur.execute(
                     """
-                    SELECT id, symbol, COALESCE(pos_dir, 1), reason
+                    SELECT id, symbol, COALESCE(pos_dir, 1), reason,
+                           entry_price, qty, nt_position_id,
+                           opening_order_id, trade_id, venue_order_id, entry_tag
                     FROM live_trades
                     WHERE strategy_id = %s
                       AND status = 'open'
@@ -3224,11 +3249,36 @@ class NUIBridgeActor(Actor):
                 )
                 rows = cur.fetchall() or []
                 pruned = 0
-                for row_id, symbol, pos_dir, reason in rows:
+                for (row_id, symbol, pos_dir, reason,
+                     entry_price, qty, nt_position_id,
+                     opening_order_id, trade_id, venue_order_id, entry_tag) in rows:
                     key = (str(symbol or "").upper(), "long" if int(pos_dir or 1) >= 1 else "short")
                     if key in proven_keys:
                         continue
                     if str(reason or "") != "reconciliation_inserted":
+                        continue
+                    # Recovered/legitimate rows have at least one proof column
+                    # populated. Only prune rows where every proof column is
+                    # null/empty (i.e. genuinely unproven leftovers).
+                    def _has_value(v: Any) -> bool:
+                        if v is None:
+                            return False
+                        try:
+                            if isinstance(v, str):
+                                return v.strip() != ""
+                            return float(v) != 0.0
+                        except Exception:
+                            return bool(v)
+
+                    if (
+                        _has_value(entry_price)
+                        or _has_value(qty)
+                        or _has_value(nt_position_id)
+                        or _has_value(opening_order_id)
+                        or _has_value(trade_id)
+                        or _has_value(venue_order_id)
+                        or _has_value(entry_tag)
+                    ):
                         continue
                     cur.execute(
                         """
@@ -4559,6 +4609,17 @@ class NUIBridgeActor(Actor):
         if len(candidates) == 1:
             return candidates[0]
         if len(candidates) > 1:
+            # WS-2.1 hardening (2026-05-01): prefer canonical quote currency
+            # (USDT > USDC > ...) before falling back to lexical tie-break.
+            for quote in _QUOTE_PRIORITY:
+                for cand in candidates:
+                    cand_id = str(getattr(cand, "id", cand))
+                    if (
+                        cand_id.endswith(quote)
+                        or f"{quote}-PERP" in cand_id
+                        or f"{quote}.BINANCE" in cand_id
+                    ):
+                        return cand
             candidates.sort(key=lambda i: i.id.value)
             return candidates[0]
         return None

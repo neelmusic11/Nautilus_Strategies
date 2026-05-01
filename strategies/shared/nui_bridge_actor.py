@@ -507,7 +507,10 @@ class NUIBridgeActor(Actor):
         self._last_recon_trigger_ns: int = 0
         self._last_native_recon_request_ns: int = 0
         self._native_recon_waiting: bool = False
-        self._native_position_reports: dict[str, dict[str, Any]] = {}
+        # Keyed by (instrument_id, direction) — hedge mode allows a venue
+        # to carry simultaneous LONG and SHORT legs on the same instrument,
+        # so an instrument-id-only key would clobber one of them.
+        self._native_position_reports: dict[tuple[str, str], dict[str, Any]] = {}
         self._native_position_reports_ts_ns: int = 0
         self._native_mass_status_ts_ns: int = 0
         self._recon_empty_snapshot_count: int = 0
@@ -810,6 +813,15 @@ class NUIBridgeActor(Actor):
             topic="events.reconciliation.*",
             handler=self._on_reconciliation_event,
         )
+        # AL-P2-EXEC-003: unsubscribe execution reports (mirror on_start)
+        self._msgbus.unsubscribe(
+            topic="reports.execution.*",
+            handler=self._on_execution_report,
+        )
+        self._msgbus.unsubscribe(
+            topic="reports.execution.*.*",
+            handler=self._on_execution_report,
+        )
         # AL-P2-DENG-004: unsubscribe heartbeat
         self._msgbus.unsubscribe(
             topic="health.heartbeat",
@@ -820,10 +832,22 @@ class NUIBridgeActor(Actor):
             topic=f"commands.nui_bridge.{self._strategy_id}",
             handler=self._on_nui_command,
         )
-        try:
-            self.clock.cancel_timer("nui_bridge_reconciliation")
-        except Exception:
-            pass
+        # Cancel all timers started in on_start (mirror set_timer calls).
+        # Each cancel is wrapped because the timer may not exist if on_start
+        # short-circuited or the timer self-cancelled (e.g. seed_mark_subs).
+        for _timer_name in (
+            "nui_bridge_reconciliation",
+            "nui_bridge_purge_account_events",
+            "nui_bridge_calc_stats",
+            "nui_bridge_heartbeat_check",
+            "nui_bridge_queue_monitor",
+            "nui_bridge_seed_mark_subs",
+            "nui_bridge_recon_adopt_poll",
+        ):
+            try:
+                self.clock.cancel_timer(_timer_name)
+            except Exception:
+                pass
         # AL-P2-DATA-004: unsubscribe instrument status
         for iid in list(self._status_subscribed):
             try:
@@ -2446,10 +2470,16 @@ class NUIBridgeActor(Actor):
         if str(row.get("logical_symbol", "")).upper() in _STABLECOIN_LOGICAL_SYMBOLS:
             return  # quote-currency cash, not a position; see _STABLECOIN_LOGICAL_SYMBOLS
         instrument_id = str(row["instrument_id"])
+        # Composite (instrument_id, direction) key so hedge-mode venues that
+        # carry simultaneous LONG and SHORT positions on the same instrument
+        # don't clobber each other. `direction` is normalised to long/short/
+        # flat by `_position_status_report_to_row`.
+        direction = str(row.get("direction") or "").lower() or "long"
+        key = (instrument_id, direction)
         if Decimal(str(row["quantity"])) == 0:
-            self._native_position_reports.pop(instrument_id, None)
+            self._native_position_reports.pop(key, None)
         else:
-            self._native_position_reports[instrument_id] = row
+            self._native_position_reports[key] = row
         self._native_position_reports_ts_ns = self.clock.timestamp_ns()
 
     def _capture_native_mass_status(self, report: ExecutionMassStatus) -> None:
@@ -2758,7 +2788,10 @@ class NUIBridgeActor(Actor):
         # log truth. Key shape `(symbol_upper, direction)` matches the
         # `(logical, direction)` shape used by cache_index (both upper, USDT-
         # stripped via _norm and via PG's already-logical `symbol` column).
-        pg_index: dict[tuple[str, str], dict[str, Any]] = {}
+        # pg_index is dict-of-list so duplicate (symbol, direction) PG rows
+        # (e.g. orphans not yet closed) are all preserved for the orphan-close
+        # pass below. INSERT/UPDATE branches use the first row defensively.
+        pg_index: dict[tuple[str, str], list[dict[str, Any]]] = {}
         pg_open_keys: set[tuple[str, str]] = set()
         for row in pg_open:
             try:
@@ -2767,7 +2800,7 @@ class NUIBridgeActor(Actor):
                 direction = "long" if pos_dir >= 1 else "short"
                 if not symbol:
                     continue
-                pg_index[(symbol, direction)] = row
+                pg_index.setdefault((symbol, direction), []).append(row)
                 pg_open_keys.add((symbol, direction))
             except Exception as exc:
                 self.log.warning(f"[NUIBridge] pg row key build failed: {exc}")
@@ -2869,8 +2902,11 @@ class NUIBridgeActor(Actor):
                         if cur.rowcount > 0:
                             summary["inserted"] += 1
                     else:
-                        # UPDATE qty if drift > tolerance
-                        pg_row = pg_index[key]
+                        # UPDATE qty if drift > tolerance.
+                        # pg_index[key] is a list (CodeRabbit fix for duplicate
+                        # (symbol, direction) rows). Take the first; duplicates
+                        # are handled by the orphan-close pass below.
+                        pg_row = pg_index[key][0]
                         try:
                             pg_qty = abs(Decimal(str(pg_row.get("qty") or "0")))
                             cache_qty = payload["qty"]
@@ -2948,62 +2984,66 @@ class NUIBridgeActor(Actor):
                     )
                     self._pg_conn.commit() if hasattr(self._pg_conn, "commit") else None
                     return summary
-                for key, pg_row in pg_index.items():
+                for key, pg_rows in pg_index.items():
                     if key in cache_index:
                         continue
-                    pg_nt_pos_id = str(pg_row.get("nt_position_id") or "")
-                    pg_symbol = str(pg_row.get("symbol") or "").upper().strip()
-                    is_cross_strategy_orphan = False
-                    if pg_nt_pos_id:
-                        # NETTING-default: `<INSTRUMENT_ID_VALUE>-<SIDE>`.
-                        # We don't know the full instrument_id here (only the
-                        # logical symbol from the PG row), so accept any
-                        # `<NON_PREFIXED>-LONG` / `-SHORT` whose head matches
-                        # the symbol string; conservative match avoids false
-                        # positives on legitimately-prefixed PositionIds.
-                        # Strategy-owned ids are recognised via the same
-                        # _STRATEGY_PREFIX_TOKENS set used by the cache
-                        # log-truth filter above, ensuring both sides agree
-                        # on what "strategy-owned" means.
-                        upper_id = pg_nt_pos_id.upper()
-                        if (
-                            (upper_id.endswith("-LONG") or upper_id.endswith("-SHORT"))
-                            and pg_symbol
-                            and pg_symbol in upper_id
-                            and not _has_strategy_prefix(pg_nt_pos_id)
-                        ):
-                            is_cross_strategy_orphan = True
+                    # Iterate every PG row matching this (symbol, direction)
+                    # so duplicate orphans (CodeRabbit fix) all get closed,
+                    # not just the first one.
+                    for pg_row in pg_rows:
+                        pg_nt_pos_id = str(pg_row.get("nt_position_id") or "")
+                        pg_symbol = str(pg_row.get("symbol") or "").upper().strip()
+                        is_cross_strategy_orphan = False
+                        if pg_nt_pos_id:
+                            # NETTING-default: `<INSTRUMENT_ID_VALUE>-<SIDE>`.
+                            # We don't know the full instrument_id here (only the
+                            # logical symbol from the PG row), so accept any
+                            # `<NON_PREFIXED>-LONG` / `-SHORT` whose head matches
+                            # the symbol string; conservative match avoids false
+                            # positives on legitimately-prefixed PositionIds.
+                            # Strategy-owned ids are recognised via the same
+                            # _STRATEGY_PREFIX_TOKENS set used by the cache
+                            # log-truth filter above, ensuring both sides agree
+                            # on what "strategy-owned" means.
+                            upper_id = pg_nt_pos_id.upper()
+                            if (
+                                (upper_id.endswith("-LONG") or upper_id.endswith("-SHORT"))
+                                and pg_symbol
+                                and pg_symbol in upper_id
+                                and not _has_strategy_prefix(pg_nt_pos_id)
+                            ):
+                                is_cross_strategy_orphan = True
 
-                    if is_cross_strategy_orphan:
-                        cur.execute(
-                            """
-                            UPDATE live_trades
-                            SET status = 'closed',
-                                recon_status = 'cross_strategy_orphan',
-                                recon_ts = now(),
-                                exit_ts = now(),
-                                exit_ts_ns = (extract(epoch from now())*1000000000)::bigint,
-                                reason = 'cross-strategy pollution: NETTING-default PositionId, foreign to this strategy'
-                            WHERE id = %s AND status = 'open'
-                            """,
-                            (pg_row.get("id"),),
-                        )
-                    else:
-                        cur.execute(
-                            """
-                            UPDATE live_trades
-                            SET status = 'closed',
-                                recon_status = 'cache_says_closed',
-                                recon_ts = now(),
-                                exit_ts = now(),
-                                exit_ts_ns = (extract(epoch from now())*1000000000)::bigint,
-                                reason = 'WS-2 Stage 3b: cache says flat; closing PG row'
-                            WHERE id = %s AND status = 'open'
-                            """,
-                            (pg_row.get("id"),),
-                        )
-                    if cur.rowcount > 0:
-                        summary["closed"] += 1
+                        if is_cross_strategy_orphan:
+                            cur.execute(
+                                """
+                                UPDATE live_trades
+                                SET status = 'closed',
+                                    recon_status = 'cross_strategy_orphan',
+                                    recon_ts = now(),
+                                    exit_ts = now(),
+                                    exit_ts_ns = (extract(epoch from now())*1000000000)::bigint,
+                                    reason = 'cross-strategy pollution: NETTING-default PositionId, foreign to this strategy'
+                                WHERE id = %s AND status = 'open'
+                                """,
+                                (pg_row.get("id"),),
+                            )
+                        else:
+                            cur.execute(
+                                """
+                                UPDATE live_trades
+                                SET status = 'closed',
+                                    recon_status = 'cache_says_closed',
+                                    recon_ts = now(),
+                                    exit_ts = now(),
+                                    exit_ts_ns = (extract(epoch from now())*1000000000)::bigint,
+                                    reason = 'WS-2 Stage 3b: cache says flat; closing PG row'
+                                WHERE id = %s AND status = 'open'
+                                """,
+                                (pg_row.get("id"),),
+                            )
+                        if cur.rowcount > 0:
+                            summary["closed"] += 1
 
             self._pg_conn.commit() if hasattr(self._pg_conn, "commit") else None
         except Exception as exc:
@@ -3095,7 +3135,7 @@ class NUIBridgeActor(Actor):
                 if not hint_row:
                     continue
 
-                native_row = self._native_position_reports.get(iid_str)
+                native_row = self._native_position_reports.get((iid_str, direction))
                 if native_row is None:
                     qty = abs(Decimal(str(getattr(pos, "quantity", "0") or "0")))
                     entry_price = Decimal(str(getattr(pos, "avg_px_open", "0") or "0"))

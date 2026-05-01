@@ -29,6 +29,16 @@ logger = logging.getLogger(__name__)
 # substring match. NETTING-default phantom ids of the form
 # ``<INSTRUMENT_ID>-LONG`` / ``-SHORT`` cannot contain any of these tokens
 # by construction, so the substring match is sound (zero false-positives).
+#
+# WARNING (multi-strategy environments): this is the FLEET-WIDE union of
+# every strategy's ownership prefixes. Using it as the default in
+# ``is_strategy_owned_position`` / ``admit_cache_position`` will admit
+# any sibling strategy's position as "owned" by this strategy. Callers
+# running on a venue account shared with other strategies MUST pass an
+# explicit per-strategy ``prefix_tokens`` subset (e.g. AT-V11 should pass
+# ``{"ATV11-", "ADAPTIVE"}``). The fleet-wide default exists only for
+# single-strategy deployments, tests, and the bridge L3 projector
+# (which is fleet-scoped by design).
 STRATEGY_PREFIX_TOKENS: frozenset[str] = frozenset({
     "ATV11-",
     "S1-",
@@ -52,6 +62,14 @@ def is_strategy_owned_position(
     the marker-id layer (rule a). False return is NOT proof of foreignness
     -- own positions just rediscovered from venue may briefly carry
     NETTING-default ids; use ``fetch_log_truth_keys`` (rule b) for that.
+
+    WARNING: ``prefix_tokens`` defaults to the FLEET-WIDE
+    ``STRATEGY_PREFIX_TOKENS`` union. In multi-strategy deployments
+    (multiple strategies sharing one venue account) the default will
+    falsely admit a sibling strategy's position as own. Pass an explicit
+    per-strategy subset whenever this risk applies. The default is safe
+    only for single-strategy deployments, tests, and the bridge L3
+    projector (which is fleet-scoped by design).
     """
     pid_obj = getattr(position, "id", None)
     if pid_obj is None:
@@ -165,6 +183,11 @@ def fetch_log_truth_keys(
                 if symbol:
                     keys.add((symbol, direction))
     except Exception:
+        try:
+            if conn is not None:
+                conn.rollback()
+        except Exception:
+            pass
         return set()
     return keys
 
@@ -184,6 +207,15 @@ def admit_cache_position(
     Strategy-side call sites should ``continue`` past positions where this
     returns False, with a warning-level log so phantom-encounters surface
     in production.
+
+    WARNING: ``prefix_tokens`` defaults to the FLEET-WIDE
+    ``STRATEGY_PREFIX_TOKENS`` union, which makes rule (a) admit ANY
+    sibling strategy's position when multiple strategies share one venue
+    account. Callers in multi-strategy deployments MUST pass an explicit
+    per-strategy subset (e.g. AT-V11 -> ``{"ATV11-", "ADAPTIVE"}``). The
+    default is safe only for single-strategy deployments, tests, and the
+    bridge L3 projector (which is fleet-scoped by design). Rule (b) is
+    already strategy-scoped via ``log_truth_keys`` and is unaffected.
     """
     if is_strategy_owned_position(position, prefix_tokens):
         return True

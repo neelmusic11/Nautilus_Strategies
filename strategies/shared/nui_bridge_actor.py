@@ -2630,6 +2630,13 @@ class NUIBridgeActor(Actor):
                     if cur.rowcount:
                         return
 
+                # Backfill nt_position_id when matching by (strategy, symbol,
+                # pos_dir): NULLIF('') coerces an empty incoming id back to
+                # NULL, then COALESCE keeps any existing non-empty value
+                # rather than overwriting a known-good ownership key with a
+                # missing one. See WS-2.1 audit finding (UPSERT was leaving
+                # nt_position_id untouched, causing operator-retry rows to
+                # never re-anchor against the venue PositionStatusReport).
                 cur.execute(
                     """
                     WITH target AS (
@@ -2650,11 +2657,12 @@ class NUIBridgeActor(Actor):
                         direction = %(direction)s,
                         side = %(side)s,
                         pos_dir = %(pos_dir)s,
+                        nt_position_id = COALESCE(nt_position_id, NULLIF(%(nt_position_id)s, '')),
                         recon_status = 'confirmed',
                         recon_ts = now()
                     WHERE id IN (SELECT id FROM target)
                     """,
-                    params,
+                    {**params, "nt_position_id": nt_position_id},
                 )
                 if cur.rowcount:
                     return
@@ -2774,7 +2782,18 @@ class NUIBridgeActor(Actor):
             self.log.warning(f"[NUIBridge] cache.positions_open() failed: {exc}")
             return summary
 
-        # 2. PG-side current state for this strategy
+        # 2. PG-side current state for this strategy.
+        # Run the dedupe sweep first so any stale duplicate (symbol, pos_dir)
+        # rows from earlier reconciliation inserts are collapsed to a single
+        # canonical row BEFORE we build pg_index. Without this step pg_index
+        # values are lists and the rest of the function silently picks
+        # `pg_index[key][0]`, masking duplicates that should themselves be
+        # closed.
+        try:
+            self._prepare_reconciliation_open_rows(self._strategy_id)
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] prepare_reconciliation_open_rows failed: {exc}")
+
         try:
             pg_open = list(self._fetch_pg_open_trades(self._strategy_id))
         except Exception as exc:
@@ -2997,13 +3016,18 @@ class NUIBridgeActor(Actor):
                             pg_qty = abs(Decimal(str(pg_row.get("qty") or "0")))
                             cache_qty = payload["qty"]
                             if (pg_qty - cache_qty).copy_abs() > Decimal("0.00000001"):
+                                # NULLIF('') prevents an empty-string cache
+                                # payload from clobbering an existing
+                                # nt_position_id (and from inserting '' as a
+                                # sentinel value into rows that legitimately
+                                # had NULL).
                                 cur.execute(
                                     """
                                     UPDATE live_trades
                                     SET qty = %s, qty_num = %s,
                                         recon_status = 'cache_qty_synced',
                                         recon_ts = now(),
-                                        nt_position_id = COALESCE(nt_position_id, %s)
+                                        nt_position_id = COALESCE(nt_position_id, NULLIF(%s, ''))
                                     WHERE id = %s AND status = 'open'
                                     """,
                                     (

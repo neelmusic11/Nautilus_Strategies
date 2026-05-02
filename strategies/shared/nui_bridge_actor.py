@@ -2300,8 +2300,25 @@ class NUIBridgeActor(Actor):
         """
         if self._recon_running or not self._reconciliation_runtime_enabled():
             return
+        # F-13 (2026-05-02): if a prior PG outage left `_pg_available=False`
+        # and the only reconnect attempt (`_reconnect_pg` called from inside
+        # NOTIFY/insert failure paths) hit a still-down PG (e.g. PG in
+        # recovery mode after rapid back-to-back restarts), `_pg_available`
+        # stays False forever. The timer fires every 60s but exits here
+        # silently, never retrying. Symptoms: bridge looks alive (heartbeats
+        # fire) but cache→PG projection has been silently dead since the
+        # outage. Pre-fix this killed all 4 strategy bridges for ~12 h after
+        # the Stage 3 PG-restart-followed-by-compose-update sequence.
+        # Fix: attempt reconnect on every timer tick if pg is unavailable;
+        # skip the cycle only if reconnect also fails (genuinely down).
         if not self._pg_available:
-            return
+            self.log.info(
+                "[NUIBridge] pg_available=False at cycle start — attempting reconnect (F-13)"
+            )
+            self._reconnect_pg()
+            if not self._pg_available:
+                # PG genuinely down; skip this cycle. Next timer fires in 60s.
+                return
 
         self._recon_running = True
         cycle_id = str(uuid.uuid4())
@@ -2738,9 +2755,18 @@ class NUIBridgeActor(Actor):
             return summary
 
         # 1. Cache-side truth — filter to this strategy via NT-internal id.
-        nt_strategy_id = str(getattr(self, "_last_seen_nt_strategy_id", "") or "")
+        # F-7 (2026-05-02): _last_seen_nt_strategy_id is typed as
+        # Optional[StrategyId]. NT-core's Cache.positions_open(strategy_id=...)
+        # requires a StrategyId instance, not a string. The previous
+        # `str(...)` coercion produced silent failures every minute on
+        # AT-V11 (the only strategy whose code path actually populates
+        # _last_seen_nt_strategy_id) — every cache.positions_open() raised
+        # `Argument 'strategy_id' has incorrect type (expected
+        # nautilus_trader.model.identifiers.StrategyId, got str)`. Pass the
+        # StrategyId object directly.
+        nt_strategy_id: Optional[StrategyId] = getattr(self, "_last_seen_nt_strategy_id", None)
         try:
-            if nt_strategy_id:
+            if nt_strategy_id is not None:
                 cache_positions = list(self.cache.positions_open(strategy_id=nt_strategy_id))
             else:
                 cache_positions = list(self.cache.positions_open())
@@ -2888,7 +2914,21 @@ class NUIBridgeActor(Actor):
                 # enforcement of the log-truth principle.
                 nt_pos_id = str(payload.get("nt_position_id") or "")
                 log_truth_key = (logical.upper(), direction)
-                rule_a_pass = _has_strategy_prefix(nt_pos_id)
+                # F-14 (2026-05-02): exclude `-EXTERNAL` from rule (a). The
+                # `-EXTERNAL` suffix is a marker for operator-imported wallet
+                # holdings AND NT-core's inferred-fill reconciliation
+                # artifacts. It is NOT a per-strategy ownership marker.
+                # Including it in `_has_strategy_prefix` (via
+                # STRATEGY_PREFIX_TOKENS) caused cross-strategy `-EXTERNAL`
+                # phantoms (created when NT-core's inferred-fill closes a
+                # cross-strategy cached position) to be admitted into ANY
+                # strategy's PG via rule (a). Legitimate operator-imported
+                # `-EXTERNAL` positions still pass via rule (b) since their
+                # PG row pre-exists for the owning strategy.
+                rule_a_pass = (
+                    _has_strategy_prefix(nt_pos_id)
+                    and not nt_pos_id.upper().endswith("-EXTERNAL")
+                )
                 rule_b_pass = log_truth_key in pg_open_keys
                 if not (rule_a_pass or rule_b_pass):
                     self.log.warning(

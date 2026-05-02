@@ -2104,7 +2104,15 @@ class NUIBridgeActor(Actor):
                     (strategy_id,),
                 )
         except Exception as exc:
+            # CodeRabbit (cb2e1ee → round 5): callers in
+            # `_project_cache_to_pg` invoke this INSIDE a manual
+            # autocommit=False transaction and rely on the exception
+            # propagating to the outer try/except so the projection's
+            # INSERT/UPDATE/CLOSE loop never runs on top of a half-de-
+            # duped table. Log with traceback then re-raise — do NOT
+            # swallow.
             self.log.exception("[NUIBridge] prepare reconciliation rows failed: %s", exc)
+            raise
 
     def _fetch_other_strategy_symbols(self, strategy_id: str) -> set[tuple[str, str]]:
         if not self._pg_available:

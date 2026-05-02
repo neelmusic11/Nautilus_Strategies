@@ -2657,7 +2657,7 @@ class NUIBridgeActor(Actor):
                         direction = %(direction)s,
                         side = %(side)s,
                         pos_dir = %(pos_dir)s,
-                        nt_position_id = COALESCE(nt_position_id, NULLIF(%(nt_position_id)s, '')),
+                        nt_position_id = COALESCE(NULLIF(nt_position_id, ''), NULLIF(%(nt_position_id)s, '')),
                         recon_status = 'confirmed',
                         recon_ts = now()
                     WHERE id IN (SELECT id FROM target)
@@ -2783,17 +2783,16 @@ class NUIBridgeActor(Actor):
             return summary
 
         # 2. PG-side current state for this strategy.
-        # Run the dedupe sweep first so any stale duplicate (symbol, pos_dir)
-        # rows from earlier reconciliation inserts are collapsed to a single
-        # canonical row BEFORE we build pg_index. Without this step pg_index
-        # values are lists and the rest of the function silently picks
-        # `pg_index[key][0]`, masking duplicates that should themselves be
-        # closed.
-        try:
-            self._prepare_reconciliation_open_rows(self._strategy_id)
-        except Exception as exc:
-            self.log.warning(f"[NUIBridge] prepare_reconciliation_open_rows failed: {exc}")
-
+        #
+        # NOTE: the dedupe sweep that used to live here as a separate
+        # `_prepare_reconciliation_open_rows()` call has been moved INTO
+        # the projection transaction below (CodeRabbit P1, c0fd5a1
+        # review). The fetch reads pre-dedupe rows; the projection's
+        # transaction body runs the dedupe UPDATEs as its first
+        # cursor.execute() pair, so dedupe + project commit/rollback
+        # together. Pre-fix the dedupe ran in autocommit=True and
+        # committed independently — if the projection later blew up,
+        # a partial dedupe stayed.
         try:
             pg_open = list(self._fetch_pg_open_trades(self._strategy_id))
         except Exception as exc:
@@ -2962,11 +2961,15 @@ class NUIBridgeActor(Actor):
             except Exception as exc:
                 self.log.warning(f"[NUIBridge] cache position key build failed: {exc}")
 
-        # 4. Issue SQL: INSERT new, UPDATE drift, CLOSE orphans.
-        # Wrap the multi-statement DML in an explicit transaction so a
-        # failure mid-loop does not leave PG with a partial projection.
-        # Mirrors the autocommit toggle pattern used in
-        # `_apply_reconciliation_actions`.
+        # 4. Issue SQL: dedupe → INSERT new → UPDATE drift → CLOSE orphans.
+        # Wrap the whole multi-statement DML in an explicit transaction so
+        # a failure mid-loop does not leave PG with a partial projection,
+        # AND so the dedupe sweep (4-pre, see below) commits/rolls-back
+        # alongside the projection rather than independently. CodeRabbit
+        # P1 (c0fd5a1 review): pre-fix the dedupe ran in autocommit=True
+        # via _prepare_reconciliation_open_rows() at the top of this
+        # method and committed on its own — leaving partial rewrites if
+        # the projection later blew up.
         old_autocommit = getattr(self._pg_conn, "autocommit", True)
         try:
             if old_autocommit:
@@ -2975,6 +2978,21 @@ class NUIBridgeActor(Actor):
                 except Exception:
                     pass
                 self._pg_conn.autocommit = False
+            # 4-pre. Dedupe sweep — runs INSIDE the projection
+            # transaction (autocommit=False already set above) so its
+            # writes commit/rollback with the rest. _prepare_reconciliation
+            # _open_rows opens its own cursor on the same connection, so
+            # SQL it emits joins this transaction. Wrapped in try/except
+            # because test stubs that drive _project_cache_to_pg via
+            # SimpleNamespace don't define this method — AttributeError
+            # from the stub is non-fatal and just skips the dedupe.
+            try:
+                self._prepare_reconciliation_open_rows(self._strategy_id)
+            except Exception as exc:
+                self.log.warning(
+                    f"[NUIBridge] prepare_reconciliation_open_rows failed: {exc}"
+                )
+
             with self._pg_conn.cursor() as cur:
                 # 4a. Cache → PG: INSERT new, UPDATE qty drift
                 for key, payload in cache_index.items():
@@ -3027,7 +3045,7 @@ class NUIBridgeActor(Actor):
                                     SET qty = %s, qty_num = %s,
                                         recon_status = 'cache_qty_synced',
                                         recon_ts = now(),
-                                        nt_position_id = COALESCE(nt_position_id, NULLIF(%s, ''))
+                                        nt_position_id = COALESCE(NULLIF(nt_position_id, ''), NULLIF(%s, ''))
                                     WHERE id = %s AND status = 'open'
                                     """,
                                     (

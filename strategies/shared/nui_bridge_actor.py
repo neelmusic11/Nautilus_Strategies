@@ -2982,16 +2982,16 @@ class NUIBridgeActor(Actor):
             # transaction (autocommit=False already set above) so its
             # writes commit/rollback with the rest. _prepare_reconciliation
             # _open_rows opens its own cursor on the same connection, so
-            # SQL it emits joins this transaction. Wrapped in try/except
-            # because test stubs that drive _project_cache_to_pg via
-            # SimpleNamespace don't define this method — AttributeError
-            # from the stub is non-fatal and just skips the dedupe.
-            try:
-                self._prepare_reconciliation_open_rows(self._strategy_id)
-            except Exception as exc:
-                self.log.warning(
-                    f"[NUIBridge] prepare_reconciliation_open_rows failed: {exc}"
-                )
+            # SQL it emits joins this transaction.
+            #
+            # If the dedupe fails we MUST NOT proceed to the projection
+            # writes: a half-de-duped table is exactly the state the
+            # dedupe is meant to clean up, and committing projection
+            # rows on top of it would compound the inconsistency. Log
+            # the full exception (with traceback) and re-raise so the
+            # outer except below rolls the transaction back, calls
+            # _reconnect_pg, and returns summary unchanged.
+            self._prepare_reconciliation_open_rows(self._strategy_id)
 
             with self._pg_conn.cursor() as cur:
                 # 4a. Cache → PG: INSERT new, UPDATE qty drift

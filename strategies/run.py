@@ -608,6 +608,47 @@ def _build_message_bus_config(nt_cfg: dict):
         return None
 
 
+def _build_cache_config(nt_cfg: dict):
+    """Build CacheConfig from nt.cache YAML section.
+
+    WS-3 Phase 1: enables NT-core's CachePostgresAdapter when
+    `nt.cache.database.type: postgres` is set in YAML. Without this
+    helper the runner ignores the YAML stanza and TradingNode boots
+    with `cache_db = None` — kernel.py's dispatch (with NT-V3 patch
+    05 applied) never sees the postgres branch.
+
+    Connection plumbing is via env vars (see runbook §E and
+    crates/infrastructure/src/sql/pg.rs:148-170). The DatabaseConfig
+    `host`/`port`/`username`/`password` fields are intentionally left
+    None here — NT-core falls back to env vars.
+
+    Returns None if no cache section is configured (NT uses default
+    in-memory cache, equivalent to pre-Phase-1 behaviour).
+    """
+    raw = nt_cfg.get("cache") or {}
+    if not isinstance(raw, dict) or not raw:
+        return None
+    db_raw = raw.get("database") or {}
+    if not isinstance(db_raw, dict) or not db_raw:
+        return None
+    db_type = str(db_raw.get("type", "")).lower()
+    if db_type not in {"redis", "postgres"}:
+        log.warning(
+            f"[runner] nt.cache.database.type='{db_type}' is not supported "
+            f"(want 'redis' or 'postgres'); ignoring."
+        )
+        return None
+    try:
+        from nautilus_trader.cache.config import CacheConfig
+        from nautilus_trader.common.config import DatabaseConfig
+        cache_cfg = CacheConfig(database=DatabaseConfig(type=db_type))
+        log.info(f"[runner] CacheConfig: database.type={db_type} (env-var connection)")
+        return cache_cfg
+    except ImportError as exc:
+        log.warning(f"[runner] CacheConfig import failed ({exc}) — using in-memory cache")
+        return None
+
+
 def build_nui_runtime_metadata(
     cfg: dict,
     dry_run: bool,
@@ -1236,6 +1277,13 @@ def build_trading_node(
     msg_bus_cfg = _build_message_bus_config(nt_cfg)
     if msg_bus_cfg is not None:
         node_config_kwargs["message_bus"] = msg_bus_cfg
+
+    # WS-3 Phase 1: Cache config — wires NT-core's CachePostgresAdapter
+    # when `nt.cache.database.type: postgres`. Requires NT-V3 patch 05
+    # (kernel.py dispatch). See nautilus_core/PATCHES.md §05.
+    cache_cfg = _build_cache_config(nt_cfg)
+    if cache_cfg is not None:
+        node_config_kwargs["cache"] = cache_cfg
 
     # AL-P1-CFG-002: Portfolio config — use_mark_prices for futures uPnL accuracy
     raw_portfolio = nt_cfg.get("portfolio") or {}

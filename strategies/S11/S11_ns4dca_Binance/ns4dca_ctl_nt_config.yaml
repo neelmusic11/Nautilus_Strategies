@@ -40,6 +40,28 @@ nt:
   data_engine:
     time_bars_skip_first_non_full_bar: true
 
+  # WS-3 Phase 1 canary (audit-1 F-WS3-A1): enable NT-core's
+  # CachePostgresAdapter so cache state writes through to canonical PG
+  # tables (order, position, trade, account, instrument, currency, ...).
+  # The bridge actor's _project_cache_to_pg → live_trades projection
+  # continues to run during Phase 1-3 in parallel; Phase 4 cuts reads
+  # over to the canonical tables.
+  #
+  # Connection plumbing: NT-core reads POSTGRES_{HOST,PORT,USERNAME,
+  # PASSWORD,DATABASE} env vars at PostgresCacheDatabase.connect() time
+  # (see nautilus_core/crates/infrastructure/src/sql/pg.rs:148-170).
+  # Env vars are set on the docker-compose service so this YAML never
+  # carries secrets. POSTGRES_PASSWORD is sourced into env from
+  # /run/secrets/pg_password by the strategies.d/ns4dca-ctl.yml command
+  # shim before the python runner exec's.
+  #
+  # This stanza requires NT-V3 patch 05 (kernel.py dispatch for
+  # type=postgres) — see nautilus_core/PATCHES.md. Without patch 05,
+  # the kernel raises ValueError at boot.
+  cache:
+    database:
+      type: postgres
+
 strategy:
   venue: binance
   timeframe: 5m

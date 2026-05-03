@@ -63,9 +63,30 @@ nt:
     time_bars_build_with_no_updates: true
     # AL-P2-DENG-001: reject out-of-order data in live mode (log & discard)
     validate_data_sequence: true
-  # AL-P2-DENG-004: MessageBus heartbeat for liveness monitoring
+  # AL-P2-DENG-004: MessageBus heartbeat for liveness monitoring.
+  # WS-3 Option E (2026-05-03): publish all NT-core MessageBus events to
+  # Redis streams so the out-of-process CDC translator service
+  # (nt-v3-cdc-translator) can consume them and project to the canonical
+  # NT-core PG schema. NT-core's Rust-side RedisMessageBusDatabase is the
+  # publisher; kernel.py:290 dispatches `type: redis` natively.
+  # See docs/WS3_OPTION_E_PLAN.md for architecture; HANDOVER_2026-05-03.md
+  # for the Phase 2 rollout procedure.
+  # Connection plumbing: REDIS_HOST/PORT env vars set in
+  # strategies.d/s1-vd-v12-bidir.yml.
   message_bus:
     heartbeat_interval_secs: 30
+    database:
+      type: redis
+      host: nt-v3-redis
+      port: 6379
+    encoding: msgpack
+    autotrim_mins: 60
+    use_trader_prefix: true
+    use_instance_id: false
+    streams_prefix: nautilus_msgbus
+    # NOTE: v1.224.0 publishes per-topic streams regardless of this
+    # flag; CDC translator handles either model (see canary).
+    stream_per_topic: false
   # AL-P2-ARCH-001: crash-only startup — NT kernel saves/loads strategy state
   save_state: true
   load_state: true

@@ -40,23 +40,55 @@ nt:
   data_engine:
     time_bars_skip_first_non_full_bar: true
 
-  # WS-3 Phase 1 canary stanza DEPLOYMENT BLOCKED (2026-05-02 19:09 UTC):
-  # pristine v1.224.0 `CachePostgresAdapter` is a partial implementation —
-  # `Cache.cache_instruments()` calls `load_instruments` (plural) on the
-  # adapter, which is unimplemented and raises NotImplementedError every
-  # boot, restart-looping the strategy. NT-V3 patch 05 wired the kernel
-  # dispatch correctly (CachePostgresAdapter is constructed and READY),
-  # and the runner change in this commit reads the YAML stanza properly,
-  # but the adapter itself needs a follow-up patch (06+) to implement
-  # the missing CacheDatabaseFacade methods. Phase 1 canary is gated on
-  # that patch.
+  # WS-3 Phase 1 canary (Option E, 2026-05-03): publish all NT-core
+  # MessageBus events to a Redis stream so the out-of-process CDC translator
+  # service (`nt-v3-cdc-translator`) can consume them and project to the
+  # canonical NT-core PG schema. NT-core's Rust-side `RedisMessageBusDatabase`
+  # is the publisher; kernel.py:290 dispatches `type: redis` to it natively
+  # (no NT-core patch needed — see docs/WS3_OPTION_E_PLAN.md).
   #
-  # Re-enable by removing this comment block, uncommenting `cache:` and
-  # `database:` and `type: postgres` below, AND landing patch 06.
+  # The in-process NUIBridgeActor's existing in-memory MessageBus subscription
+  # is unaffected: NT-core publishes every event to BOTH the in-memory bus
+  # (where the bridge listens) and the Redis stream (where the translator
+  # listens). Two consumers, disjoint PG table sets:
+  #   - bridge writes WS-2 schema (live_trades, order_events)
+  #   - translator writes WS-3 canonical schema ("order", "position", ...)
   #
-  # cache:
+  # Connection plumbing: NT-core reads REDIS_HOST / REDIS_PORT env vars at
+  # boot. Set them on the docker-compose service (strategies.d/ns4dca-ctl.yml).
+  # No password — Redis is on the internal nautilus-net only.
+  #
+  # autotrim_mins: 60 caps stream length so disk growth is bounded.
+  # encoding: msgpack matches the upstream default (translator decodes msgpack).
+  # use_trader_prefix: true scopes streams per trader (one stream per strategy).
+  # WS-3 Option E (2026-05-03): Redis MessageBus stanza VERIFIED working at
+  # 01:23 UTC — NT-core publishes events to Redis streams, translator
+  # discovers + consumes them, decoder works. Disabled here (block commented
+  # out) pending Phase B handler-schema-alignment work (translator handler
+  # column names don't fully match the canonical NT-core PG schema —
+  # e.g. handler uses "order_id" but order_event table has "client_order_id"
+  # + many NOT NULL fields the synthetic payloads don't carry). Re-enable by
+  # uncommenting this block once handlers are aligned. See
+  # docs/WS3_OPTION_E_PLAN.md §4 Phase B.
+  #
+  # message_bus:
   #   database:
-  #     type: postgres
+  #     type: redis
+  #     host: nt-v3-redis
+  #     port: 6379
+  #   encoding: msgpack
+  #   autotrim_mins: 60
+  #   use_trader_prefix: true
+  #   use_instance_id: false
+  #   streams_prefix: nautilus_msgbus
+  #   stream_per_topic: false   # NOTE: v1.224.0 quirk — appears to publish
+  #                             # per-topic regardless; investigation deferred
+
+  # WS-3 cache backing stays in-memory for Phase 1 canary. Phase 5 (optional,
+  # deferred — see WS3_OPTION_E_PLAN.md) adds `nt.cache.database.type: redis`
+  # for cache persistence across container restarts. Don't add `cache.database`
+  # here until Phase 5 is greenlighted — pristine v1.224.0 NT-core's
+  # CachePostgresAdapter is partial and will crash boot.
 
 strategy:
   venue: binance

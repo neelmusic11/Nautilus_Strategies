@@ -126,6 +126,17 @@ _ALLOWED_MESSAGE_BUS_KEYS = frozenset({
     "buffer_interval_ms",                  # MessageBusConfig: buffer events before publishing
     "autotrim_mins",                       # MessageBusConfig: auto-trim stream length
     "timestamps_as_iso8601",               # MessageBusConfig: ISO 8601 timestamp encoding
+    # WS-3 Option E (2026-05-03): wire MessageBus to a Redis backend so
+    # NT-core's RedisMessageBusDatabase publishes every domain event to a
+    # stream the CDC translator can consume. See docs/WS3_OPTION_E_PLAN.md.
+    "database",                            # MessageBusConfig.database: DatabaseConfig | None
+    "encoding",                            # MessageBusConfig.encoding: 'msgpack' | 'json'
+    "use_trader_prefix",                   # MessageBusConfig: trader-<id> stream key prefix
+    "use_instance_id",                     # MessageBusConfig: append instance_id to stream key
+    "use_trader_id",                       # MessageBusConfig: include trader_id in stream key
+    "streams_prefix",                      # MessageBusConfig: top-level stream prefix
+    "types_filter",                        # MessageBusConfig: optional event-type allowlist
+    "stream_per_topic",                    # MessageBusConfig: one stream per topic vs one shared
 })
 _SINGLE_ACCOUNT_OMS_TYPES = {
     "futures": "HEDGING",
@@ -599,7 +610,15 @@ def _build_message_bus_config(nt_cfg: dict):
     if not filtered:
         return None
     try:
-        from nautilus_trader.common.config import MessageBusConfig
+        from nautilus_trader.common.config import DatabaseConfig, MessageBusConfig
+        # WS-3 Option E (2026-05-03): coerce nested `database:` dict (from YAML)
+        # to a `DatabaseConfig` object so MessageBusConfig accepts it. Without
+        # this coercion, msgspec's struct decoding would either reject the
+        # dict or pass it through as-is and the kernel's pyo3 dispatch at
+        # kernel.py:290 would raise. NT-core uses this exact constructor
+        # pattern in its own example configs.
+        if "database" in filtered and isinstance(filtered["database"], dict):
+            filtered["database"] = DatabaseConfig(**filtered["database"])
         msg_bus_cfg = MessageBusConfig(**filtered)
         log.info(f"[runner] MessageBusConfig: {filtered}")
         return msg_bus_cfg
@@ -611,19 +630,30 @@ def _build_message_bus_config(nt_cfg: dict):
 def _build_cache_config(nt_cfg: dict):
     """Build CacheConfig from nt.cache YAML section.
 
-    WS-3 Phase 1: enables NT-core's CachePostgresAdapter when
-    `nt.cache.database.type: postgres` is set in YAML. Without this
-    helper the runner ignores the YAML stanza and TradingNode boots
-    with `cache_db = None` — kernel.py's dispatch (with NT-V3 patch
-    05 applied) never sees the postgres branch.
+    Reads `nt.cache.database.type` and constructs the corresponding
+    NT-core CacheConfig. Currently supported by upstream NT-core kernel:
 
-    Connection plumbing is via env vars (see runbook §E and
-    crates/infrastructure/src/sql/pg.rs:148-170). The DatabaseConfig
-    `host`/`port`/`username`/`password` fields are intentionally left
-    None here — NT-core falls back to env vars.
+      - "redis" — fully implemented in nautilus_trader/cache/database.pyx
+                  + redis/cache.rs. This is the recommended cache
+                  backing under WS-3 (see docs/WS3_OPTION_E_PLAN.md
+                  Phase 5 — optional cache persistence).
 
-    Returns None if no cache section is configured (NT uses default
-    in-memory cache, equivalent to pre-Phase-1 behaviour).
+      - "postgres" — NT-core kernel raises ValueError for this type at
+                  v1.224.0..v1.226.0. CachePostgresAdapter exists in
+                  the codebase but is partial (15 of 41 abstract
+                  methods overridden). Attempted on canary 2026-05-02
+                  via NT-V3 Patch 05 + Patch 06-stub strategy and
+                  reverted same day — see PATCHES.md §05 for the
+                  forensic trace. Don't set type=postgres unless a
+                  future Patch 06 lands.
+
+    Connection plumbing for redis: NT-core reads REDIS_HOST / REDIS_PORT
+    env vars at boot (set on the docker-compose service env). The
+    DatabaseConfig host/port fields are intentionally left None here so
+    NT-core falls back to env vars.
+
+    Returns None if no cache section is configured (NT-core boots with
+    in-memory cache only — fast, no persistence across restart).
     """
     raw = nt_cfg.get("cache") or {}
     if not isinstance(raw, dict) or not raw:
@@ -635,7 +665,15 @@ def _build_cache_config(nt_cfg: dict):
     if db_type not in {"redis", "postgres"}:
         log.warning(
             f"[runner] nt.cache.database.type='{db_type}' is not supported "
-            f"(want 'redis' or 'postgres'); ignoring."
+            f"(want 'redis'); ignoring."
+        )
+        return None
+    if db_type == "postgres":
+        log.warning(
+            "[runner] nt.cache.database.type='postgres' is NOT supported by "
+            "pristine NT-core v1.224.0+; CachePostgresAdapter is partial. "
+            "Strategy will crash at boot. See nautilus_core/PATCHES.md §05 "
+            "for context. Falling back to in-memory cache."
         )
         return None
     try:

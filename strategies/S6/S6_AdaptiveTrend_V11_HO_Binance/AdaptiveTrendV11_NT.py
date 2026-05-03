@@ -3283,26 +3283,28 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
             if raw_qty <= 0.0:
                 return False
 
-            qty = instrument.make_qty(raw_qty)
+            # Floor to size_increment + min_quantity / min_notional gates.
+            # See strategies/shared/order_sizing.py — entry path landed
+            # 2026-05-03 (commit 63c2d49); extended to exit path 2026-05-04
+            # after BABYUSDT stoploss-exit LOT_SIZE rejections (qty=4186.809,
+            # step=1.0). The previous defensive iterative loop only fired
+            # when make_qty ROUNDED UP past raw_qty — it didn't catch
+            # the case where size_precision != size_increment. Helper
+            # always rounds DOWN — never sells more than NT thinks we own.
+            ref_price = 0.0
+            try:
+                if entry_price is not None:
+                    ref_price = float(entry_price)
+            except Exception:
+                ref_price = 0.0
+            qty = quantize_qty_to_step(raw_qty, instrument, price=ref_price)
+            if qty is None:
+                log.warning(
+                    f"[EXIT] {symbol} skipped — raw_qty={raw_qty:.8f} doesn't "
+                    f"satisfy LOT_SIZE/min_quantity/min_notional"
+                )
+                return False
             qty_value = float(qty.as_double()) if hasattr(qty, "as_double") else float(qty or 0.0)
-            if qty_value > raw_qty:
-                # Precision rounding edge case: make_qty rounded UP past
-                # raw_qty (would over-reduce). Walk the rounding down by
-                # widening epsilons until we land at or below raw_qty.
-                eps = max(raw_qty * 1e-9, 1e-12)
-                for _ in range(8):
-                    candidate_target = max(raw_qty - eps, 0.0)
-                    candidate = instrument.make_qty(candidate_target)
-                    candidate_value = (
-                        float(candidate.as_double())
-                        if hasattr(candidate, "as_double")
-                        else float(candidate or 0.0)
-                    )
-                    if candidate_value <= raw_qty:
-                        qty = candidate
-                        qty_value = candidate_value
-                        break
-                    eps *= 10.0
             if qty_value <= 0.0:
                 return False
 

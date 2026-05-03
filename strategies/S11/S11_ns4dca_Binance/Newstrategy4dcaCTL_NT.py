@@ -110,6 +110,7 @@ from strategies.shared.log_truth import (
 # an AT-V11 or S1 cache position that happens to carry a generic prefix).
 _STRATEGY_PREFIX_TOKENS = frozenset({"NS4DCA-", "NEWSTRATEGY", "-EXTERNAL"})
 
+from strategies.shared.order_sizing import quantize_qty_to_step
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.risk_state import load_peak, save_peak
 from strategies.shared.trade_logging import record_open
@@ -990,10 +991,14 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
                 log.warning(f"[ENTRY] {sym}: instrument not found in cache")
                 return
 
-            qty = STAKE_AMOUNT / price
-            # Round to instrument's size precision
-            qty = instrument.make_qty(qty)
-            if qty <= 0:
+            # 2026-05-03: BABYUSDT (size_increment=1.0, size_precision=8)
+            # exposed that NT-core's make_qty only enforces size_precision
+            # (decimal places), not Binance's LOT_SIZE step. Strategy was
+            # submitting 3976.14314115 BABY which Binance rejects with
+            # -1013 LOT_SIZE. quantize_qty_to_step floors to size_increment,
+            # then enforces min_quantity + min_notional, then make_qty.
+            qty = quantize_qty_to_step(STAKE_AMOUNT / price, instrument, price=price)
+            if qty is None or qty <= 0:
                 return
 
             order = self.order_factory.market(

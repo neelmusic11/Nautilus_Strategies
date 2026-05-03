@@ -267,6 +267,7 @@ from strategies.shared.log_truth import (
 # AT-V11 or ns4dca cache position that happens to carry a generic prefix).
 _STRATEGY_PREFIX_TOKENS = frozenset({"S1-", "S1V12-", "VISION", "-EXTERNAL"})
 
+from strategies.shared.order_sizing import quantize_qty_to_step
 from strategies.shared.futures_risk import (
     FuturesRiskError,
     configure as _fr_configure,
@@ -1449,6 +1450,17 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             if qty_base <= 0 or qty_base < float(instrument.size_increment):
                 return
 
+            # Floor qty_base to size_increment + min_quantity / min_notional.
+            # See strategies/shared/order_sizing.py — landed 2026-05-03 after
+            # ns4dca-ctl LOT_SIZE rejections on BABYUSDT. Always rounds DOWN.
+            qty = quantize_qty_to_step(qty_base, instrument, price=price)
+            if qty is None or qty <= 0:
+                log.warning(
+                    f"[V12.LONG] Entry skipped: {sym} qty_base={qty_base:.6f} "
+                    f"doesn't satisfy LOT_SIZE/min_quantity/min_notional"
+                )
+                return
+
             # NTI-F1: HEDGING PositionId — suffix MUST end with LONG/SHORT,
             # not with a numeric sequence. The previous format
             # "V12-{sym}-LONG-{seq}" ended with a number -> Binance adapter
@@ -1472,7 +1484,7 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
                 instrument_id=iid,
                 client_order_id=order_id,
                 order_side=OrderSide.BUY,
-                quantity=instrument.make_qty(qty_base),
+                quantity=qty,
                 time_in_force=TimeInForce.IOC,
                 init_id=UUID4(),
                 ts_init=self.clock.timestamp_ns(),
@@ -1550,6 +1562,17 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             if qty_base <= 0 or qty_base < float(instrument.size_increment):
                 return
 
+            # Floor to size_increment + min_quantity / min_notional gate.
+            # See strategies/shared/order_sizing.py — landed 2026-05-03.
+            # Always rounds DOWN; never crosses size_usdt budget.
+            qty = quantize_qty_to_step(qty_base, instrument, price=price)
+            if qty is None or qty <= 0:
+                log.warning(
+                    f"[V12.SHORT] Entry skipped: {sym} qty_base={qty_base:.6f} "
+                    f"doesn't satisfy LOT_SIZE/min_quantity/min_notional"
+                )
+                return
+
             # NTI-F1: HEDGING PositionId — suffix MUST end with LONG/SHORT,
             # not a numeric sequence. Prior "V12-{sym}-SHORT-{seq}" ended
             # with a number and mis-routed HEDGING reduces.
@@ -1572,7 +1595,7 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
                 instrument_id=iid,
                 client_order_id=order_id,
                 order_side=OrderSide.SELL,
-                quantity=instrument.make_qty(qty_base),
+                quantity=qty,
                 time_in_force=TimeInForce.IOC,
                 init_id=UUID4(),
                 ts_init=self.clock.timestamp_ns(),

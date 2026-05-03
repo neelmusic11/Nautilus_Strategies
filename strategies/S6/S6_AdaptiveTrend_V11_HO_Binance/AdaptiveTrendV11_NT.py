@@ -195,6 +195,7 @@ from strategies.shared.log_truth import (
 # S1 or S11 cache position that happens to carry a generic prefix).
 _STRATEGY_PREFIX_TOKENS = frozenset({"ATV11-", "ADAPTIVE", "-EXTERNAL"})
 
+from strategies.shared.order_sizing import quantize_qty_to_step
 from strategies.shared.position_id import build_hedging_position_id
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.risk_state import (
@@ -3019,9 +3020,12 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
         notional = trading_pool * weight
         if entry_price <= 0:
             return
-        qty = instrument.make_qty(notional / entry_price)
-
-        if float(qty) <= 0:
+        # Floor notional/price to size_increment + min_quantity / min_notional.
+        # See strategies/shared/order_sizing.py — landed 2026-05-03 after
+        # ns4dca-ctl LOT_SIZE rejections on BABYUSDT. Always rounds DOWN —
+        # never crosses notional budget.
+        qty = quantize_qty_to_step(notional / entry_price, instrument, price=entry_price)
+        if qty is None or float(qty) <= 0:
             return
 
         side = OrderSide.BUY if direction == "long" else OrderSide.SELL

@@ -61,28 +61,24 @@ nt:
   # autotrim_mins: 60 caps stream length so disk growth is bounded.
   # encoding: msgpack matches the upstream default (translator decodes msgpack).
   # use_trader_prefix: true scopes streams per trader (one stream per strategy).
-  # WS-3 Option E (2026-05-03): Redis MessageBus stanza VERIFIED working at
-  # 01:23 UTC — NT-core publishes events to Redis streams, translator
-  # discovers + consumes them, decoder works. Disabled here (block commented
-  # out) pending Phase B handler-schema-alignment work (translator handler
-  # column names don't fully match the canonical NT-core PG schema —
-  # e.g. handler uses "order_id" but order_event table has "client_order_id"
-  # + many NOT NULL fields the synthetic payloads don't carry). Re-enable by
-  # uncommenting this block once handlers are aligned. See
-  # docs/WS3_OPTION_E_PLAN.md §4 Phase B.
-  #
-  # message_bus:
-  #   database:
-  #     type: redis
-  #     host: nt-v3-redis
-  #     port: 6379
-  #   encoding: msgpack
-  #   autotrim_mins: 60
-  #   use_trader_prefix: true
-  #   use_instance_id: false
-  #   streams_prefix: nautilus_msgbus
-  #   stream_per_topic: false   # NOTE: v1.224.0 quirk — appears to publish
-  #                             # per-topic regardless; investigation deferred
+  # WS-3 Option E (2026-05-03): publish all NT-core MessageBus events
+  # to Redis streams so the out-of-process CDC translator service
+  # (nt-v3-cdc-translator) can consume them and project to the canonical
+  # NT-core PG schema. NT-core's Rust-side RedisMessageBusDatabase is the
+  # publisher (kernel.py:290 dispatches type=redis natively).
+  message_bus:
+    database:
+      type: redis
+      host: nt-v3-redis
+      port: 6379
+    encoding: msgpack
+    autotrim_mins: 60
+    use_trader_prefix: true
+    use_instance_id: false
+    streams_prefix: nautilus_msgbus
+    # NOTE: v1.224.0 publishes per-topic streams regardless of this
+    # flag; CDC translator handles either model. Tracked as a follow-up.
+    stream_per_topic: false
 
   # WS-3 cache backing stays in-memory for Phase 1 canary. Phase 5 (optional,
   # deferred — see WS3_OPTION_E_PLAN.md) adds `nt.cache.database.type: redis`

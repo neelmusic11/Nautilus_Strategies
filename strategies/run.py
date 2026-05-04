@@ -373,6 +373,33 @@ def build_exec_engine_config_values(
     values.setdefault("position_check_interval_secs", 30.0)
     values.setdefault("reconciliation_lookback_mins", 120)
 
+    # Scope NT-core's continuous position-check loop to instruments this
+    # strategy actually trades or holds. Without this, NT-core's Path B
+    # (_process_venue_reported_positions, live/execution_engine.py:1091)
+    # walks every venue position every position_check_interval_secs and
+    # synthesizes inferred fills for cross-strategy holdings, producing
+    # "Position discrepancy unresolved", "Order overfill rejected", and
+    # "rounded to zero" error storms on multi-strategy single-account
+    # setups. Path B skips the is_within_single_unit_tolerance check
+    # (live/reconciliation.py:51) so dust deltas trip it indefinitely.
+    # See NT-core docs: live/config.py:91 — "include list of instrument
+    # IDs for execution reconciliation; if None or empty all are
+    # reconciled".
+    #
+    # Universal fix: every strategy gets either scoped continuous checks
+    # or none. When the include-list is non-empty, use it. When it's
+    # empty (dynamic-universe strategies with no current positions, or
+    # cold-boot before any fills), disable the continuous loop entirely
+    # — there are no managed positions for it to protect anyway, and any
+    # holdings it might see are by definition cross-strategy noise. The
+    # other safety nets remain active: startup reconciliation, in-flight
+    # checks (open_check_interval_secs), and own-books audits.
+    recon_ids = _build_reconciliation_instrument_ids(cfg)
+    if recon_ids:
+        values["reconciliation_instrument_ids"] = recon_ids
+    else:
+        values["position_check_interval_secs"] = None
+
     return values
 
 
@@ -560,6 +587,35 @@ def _pg_claim_symbols_for_strategy(strategy_id: str) -> list[str]:
         except Exception:
             pass
     return [str(r[0]) for r in rows if r and r[0]]
+
+
+def _build_reconciliation_instrument_ids(cfg: dict) -> list:
+    """Derive NT ``reconciliation_instrument_ids`` for the exec engine.
+
+    Reuses ``_build_external_order_claims`` to produce the include-list
+    of InstrumentIds that NT-core should reconcile in its continuous
+    position-check loop (``LiveExecutionEngine._check_positions_consistency``).
+
+    The set is exactly: strategy YAML universe (∪ symbol_map) ∪ live PG
+    claims for this strategy_id — i.e. everything we'd want NT-core to
+    attribute to this strategy. Anything outside this set belongs to a
+    sibling strategy on the same account; reconciling it from this
+    process produces noise and cannot resolve to a meaningful action
+    here.
+
+    Returns ``[]`` when neither source yields a symbol — callers must
+    omit the field rather than pass an empty list, since NT-core treats
+    empty as "reconcile all" (live/config.py:91).
+    """
+    claim_strings = _build_external_order_claims(cfg)
+    if not claim_strings:
+        return []
+    # Lazy import — only fired when there are actual instruments to
+    # convert. Lets test environments without nautilus_trader exercise
+    # the empty-cfg path without importing the heavyweight wheel.
+    from nautilus_trader.model.identifiers import InstrumentId
+
+    return [InstrumentId.from_str(s) for s in claim_strings]
 
 
 def _build_strategy_config_dict(

@@ -3,6 +3,8 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER_PATH = ROOT / "strategies" / "run.py"
@@ -49,25 +51,30 @@ def test_vendor_core_build_disables_reconciliation_defaults(monkeypatch):
 
 
 def test_local_core_build_keeps_reconciliation_defaults(monkeypatch):
+    """Local build with empty universe and no PG claims: reconciliation
+    is on, lookback is set, but the continuous position-check is disabled
+    by the universal fallback (no managed instruments to scope to)."""
     monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "local")
     runner = _load_runner()
 
     values = runner.build_exec_engine_config_values(_base_cfg(), dry_run=False, demo=True, testnet=False)
 
     assert values["reconciliation"] is True
-    assert values["position_check_interval_secs"] == 30.0
     assert values["reconciliation_lookback_mins"] == 120
+    # Universal fallback: empty include-list → continuous loop off.
+    assert values["position_check_interval_secs"] is None
 
 
 def test_release_wheel_build_keeps_reconciliation_defaults(monkeypatch):
+    """Release-wheel build follows the same universal fallback as local."""
     monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "release-wheel")
     runner = _load_runner()
 
     values = runner.build_exec_engine_config_values(_base_cfg(), dry_run=False, demo=True, testnet=False)
 
     assert values["reconciliation"] is True
-    assert values["position_check_interval_secs"] == 30.0
     assert values["reconciliation_lookback_mins"] == 120
+    assert values["position_check_interval_secs"] is None
 
 
 def test_runtime_metadata_surfaces_core_build_checkpoint(monkeypatch):
@@ -229,3 +236,89 @@ def test_build_external_order_claims_merges_pg_reclaim_symbols(monkeypatch):
         "AAVEUSDT.BINANCE",
         "STRKUSDT.BINANCE",
     ]
+
+
+def _spot_cfg(universe=None, claims=None):
+    """Helper for the reconciliation_instrument_ids tests."""
+    return {
+        "account": "spot",
+        "symbol_map": {},
+        "strategy_path": "S11.Strategy:Impl",
+        "config_path": "S11.Strategy:Config",
+        "strategy": {
+            "venue": "BINANCE",
+            "universe": list(universe or []),
+        },
+        "nui": {
+            "strategy_id": "ns4dca_ctl_binance_nt",
+            "db_path": "",
+        },
+        "nt": {
+            "oms_type": "NETTING",
+            "exec_engine": {},
+            "risk_engine": {},
+        },
+    }
+
+
+def test_reconciliation_instrument_ids_combines_universe_and_claims(monkeypatch):
+    """Universe symbols and PG-claim symbols both feed the include-list."""
+    pytest.importorskip("nautilus_trader.model.identifiers")
+    monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "local")
+    runner = _load_runner()
+    monkeypatch.setattr(runner, "_pg_claim_symbols_for_strategy", lambda _sid: ["AAVE", "STRK"])
+
+    values = runner.build_exec_engine_config_values(
+        _spot_cfg(universe=["BNB"]), dry_run=False, demo=True, testnet=False,
+    )
+
+    assert "reconciliation_instrument_ids" in values
+    ids = [str(iid) for iid in values["reconciliation_instrument_ids"]]
+    assert ids == ["AAVEUSDT.BINANCE", "BNBUSDT.BINANCE", "STRKUSDT.BINANCE"]
+
+
+def test_reconciliation_instrument_ids_dedupes_overlap(monkeypatch):
+    """A symbol present in both universe and claims appears once."""
+    pytest.importorskip("nautilus_trader.model.identifiers")
+    monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "local")
+    runner = _load_runner()
+    monkeypatch.setattr(runner, "_pg_claim_symbols_for_strategy", lambda _sid: ["AAVE", "STRK"])
+
+    values = runner.build_exec_engine_config_values(
+        _spot_cfg(universe=["AAVE"]), dry_run=False, demo=True, testnet=False,
+    )
+
+    ids = [str(iid) for iid in values["reconciliation_instrument_ids"]]
+    assert ids == ["AAVEUSDT.BINANCE", "STRKUSDT.BINANCE"]
+
+
+def test_reconciliation_instrument_ids_omitted_when_empty(monkeypatch):
+    """Empty universe + no claims: the include-list is omitted AND the
+    continuous position-check loop is disabled (universal fallback so
+    dynamic-universe strategies with no current positions don't expose
+    cross-strategy holdings to NT-core's Path B)."""
+    monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "local")
+    runner = _load_runner()
+    monkeypatch.setattr(runner, "_pg_claim_symbols_for_strategy", lambda _sid: [])
+
+    values = runner.build_exec_engine_config_values(
+        _spot_cfg(universe=[]), dry_run=False, demo=True, testnet=False,
+    )
+
+    assert "reconciliation_instrument_ids" not in values
+    assert values["position_check_interval_secs"] is None
+
+
+def test_reconciliation_instrument_ids_skipped_in_vendor_build(monkeypatch):
+    """Vendor build path returns early before the include-list is set —
+    reconciliation is disabled entirely so the field is moot."""
+    monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "vendor")
+    runner = _load_runner()
+    monkeypatch.setattr(runner, "_pg_claim_symbols_for_strategy", lambda _sid: ["AAVE"])
+
+    values = runner.build_exec_engine_config_values(
+        _spot_cfg(universe=["BNB"]), dry_run=False, demo=True, testnet=False,
+    )
+
+    assert values["reconciliation"] is False
+    assert "reconciliation_instrument_ids" not in values

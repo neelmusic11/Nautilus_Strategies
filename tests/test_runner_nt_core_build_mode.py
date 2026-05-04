@@ -92,54 +92,120 @@ def test_runtime_metadata_treats_release_wheel_as_trusted(monkeypatch):
     assert metadata["exec_reconciliation"] is True
 
 
-def test_pg_claim_symbols_include_recent_reconciled_closed(monkeypatch):
-    runner = _load_runner()
+class _MockCursor:
+    """Cursor that records execute() calls and returns a configured fetchall."""
 
-    class _Cursor:
-        def __init__(self):
-            self.calls = []
+    def __init__(self, rows=None):
+        self.calls = []
+        self._rows = list(rows or [])
 
-        def __enter__(self):
-            return self
+    def __enter__(self):
+        return self
 
-        def __exit__(self, exc_type, exc, tb):
-            return False
+    def __exit__(self, exc_type, exc, tb):
+        return False
 
-        def execute(self, sql, params):
-            self.calls.append((sql, params))
+    def execute(self, sql, params):
+        self.calls.append((sql, params))
 
-        def fetchall(self):
-            return [("AAVE",), ("AXL",)]
+    def fetchall(self):
+        return self._rows
 
-    class _Conn:
-        def __init__(self):
-            self.cursor_obj = _Cursor()
-            self.closed = False
 
-        def cursor(self):
-            return self.cursor_obj
+class _MockConn:
+    def __init__(self, cursor):
+        self.cursor_obj = cursor
+        self.closed = False
 
-        def close(self):
-            self.closed = True
+    def cursor(self):
+        return self.cursor_obj
 
-    conn = _Conn()
+    def close(self):
+        self.closed = True
+
+
+def _wire_pg(monkeypatch, runner, rows):
+    cursor = _MockCursor(rows)
+    conn = _MockConn(cursor)
     monkeypatch.setattr(runner, "_read_dsn_from_file_env", lambda *_args: ("postgresql://example", "env"))
     monkeypatch.setattr(runner, "_pg_connect", lambda _dsn: conn)
+    return cursor, conn
+
+
+def test_pg_claim_symbols_query_structure(monkeypatch):
+    """SQL still pulls from live_trades, filters EXTERNAL suffixes, and
+    keeps the 24h reconciled_closed lookback with audit-trail proof.
+    """
+    runner = _load_runner()
+    cursor, conn = _wire_pg(monkeypatch, runner, [("AAVE",), ("AXL",)])
 
     symbols = runner._pg_claim_symbols_for_strategy("ns4dca_ctl_binance_nt")
 
     assert symbols == ["AAVE", "AXL"]
-    sql, params = conn.cursor_obj.calls[0]
+    sql, params = cursor.calls[0]
     sql_l = sql.lower()
+
+    # Required filters: managed (non-EXTERNAL) + non-empty nt_position_id
+    assert "from live_trades" in sql_l
+    assert "strategy_id = %s" in sql_l
+    assert "not like '%%-external'" in sql_l
+    assert "coalesce(nt_position_id, '') <> ''" in sql_l
+
+    # Open-row branch: format-only proof (no audit-trail EXISTS for status='open')
+    assert "(status = 'open' and qty is not null and qty > 0)" in sql_l
+
+    # Reconciled-closed branch: 24h lookback + EXISTS audit-trail proof
     assert "status = 'reconciled_closed'" in sql_l
-    assert "not like" in sql_l
-    assert "external" in sql_l
+    assert "interval '24 hours'" in sql
     assert "coalesce(proven.reason, '') = 'fill'" in sql_l
     assert "proven.entry_tag" in sql_l
     assert "proven.opening_order_id" in sql_l
-    assert "interval '24 hours'" in sql
+
     assert params == ("ns4dca_ctl_binance_nt",)
     assert conn.closed is True
+
+
+def test_pg_claim_symbols_open_managed_row_does_not_require_audit_trail(monkeypatch):
+    """Regression: a currently-open row with managed-format nt_position_id
+    must be claimed even when no audit-trail proof exists in history.
+
+    Bug surfaced 2026-05-04 — BABY/LA positions had managed-format
+    nt_position_id (`…-Newstrategy4dcaCTL_NTStrategy-000`) but the
+    bridge actor's _project_cache_to_pg had overwritten the original
+    entry-fill row's reason/entry_tag/opening_order_id to empty via
+    repeated `WS-2 Stage 3b cache projection` UPSERTs. The pre-fix
+    EXISTS subquery rejected them, NT-core re-tagged the venue
+    PositionStatusReports as EXTERNAL, and the strategy went orphaned.
+    """
+    runner = _load_runner()
+
+    # Two open rows simulating BABY (managed format, no audit history)
+    # AAVE in this fixture has the same lack of audit fields too.
+    cursor, _conn = _wire_pg(
+        monkeypatch, runner, [("AAVE",), ("BABY",), ("LA",)]
+    )
+
+    symbols = runner._pg_claim_symbols_for_strategy("ns4dca_ctl_binance_nt")
+
+    # All three are returned — the SQL no longer requires audit-trail
+    # proof for currently-open managed positions.
+    assert set(symbols) == {"AAVE", "BABY", "LA"}
+
+    sql_l = cursor.calls[0][0].lower()
+
+    # Critical: the open-row branch does NOT have an EXISTS proof
+    # subquery wrapped around it. Find the open clause and assert no
+    # EXISTS appears before the OR for the closed branch.
+    open_clause_start = sql_l.find("(status = 'open'")
+    closed_clause_start = sql_l.find("status = 'reconciled_closed'")
+    assert open_clause_start != -1
+    assert closed_clause_start != -1
+    assert open_clause_start < closed_clause_start
+    open_window = sql_l[open_clause_start:closed_clause_start]
+    assert "exists" not in open_window, (
+        "open-row branch should not require an EXISTS audit-trail check; "
+        "found EXISTS inside the open clause: " + open_window
+    )
 
 
 def test_build_external_order_claims_merges_pg_reclaim_symbols(monkeypatch):

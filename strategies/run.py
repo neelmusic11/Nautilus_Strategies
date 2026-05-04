@@ -451,9 +451,53 @@ def _build_external_order_claims(cfg: dict) -> list[str]:
 def _pg_claim_symbols_for_strategy(strategy_id: str) -> list[str]:
     """Return symbols that should be boot-time-claimed for ``strategy_id``.
 
-    Sources:
-    - open ``live_trades`` rows with positive quantity
-    - recent ``reconciled_closed`` rows (24h lookback)
+    Sources (each row must have a managed-format ``nt_position_id`` —
+    i.e. NOT ending in ``-EXTERNAL`` and NOT empty):
+
+    - **status='open'** with ``qty > 0``: the managed-format
+      ``nt_position_id`` is itself sufficient proof of ownership.
+      NT-core constructs ``PositionId`` as ``f"{instrument_id}-{strategy_id}"``
+      and the bridge actor cannot fabricate that string — it can only
+      copy what NT-core created from a real fill event. So a row with
+      ``…-Newstrategy4dcaCTL_NTStrategy-000`` (or any non-EXTERNAL
+      suffix) and an open positive qty represents a position the
+      strategy should manage.
+
+    - **status='reconciled_closed'** within a 24h lookback: requires
+      additional audit-trail evidence (``reason='fill'`` OR
+      ``entry_tag<>''`` OR ``opening_order_id<>''`` OR
+      ``trade_id<>''`` OR ``venue_order_id<>''``) in the row's history.
+      This defends against re-claiming a row that was conservatively
+      closed by reconciliation but never had real ownership (e.g. an
+      EXTERNAL row that was upgraded to managed format briefly, then
+      closed). For closed rows we cannot trust nt_position_id format
+      alone since they no longer have a venue side to verify against.
+
+    History
+    -------
+    The 24h ``reconciled_closed`` lookback was added in 89746a7
+    (2026-04-30, "Heal startup ownership drift") to fix Failure
+    Mode 3 — bridge conservatively closes rows post-reconciliation
+    while the venue position survives.
+
+    The same commit added an ``EXISTS`` audit-trail requirement to
+    BOTH branches as protection against re-claiming "unproven managed
+    rows the venue has cleared" (Failure Mode 2). That requirement was
+    too strict for the open-row branch: the bridge's
+    ``_project_cache_to_pg`` UPSERTs overwrite the original entry-fill
+    row's ``reason``/``entry_tag``/``opening_order_id`` fields with
+    ``reason='WS-2 Stage 3b cache projection'`` and empty audit
+    fields. After enough projection cycles, no proof rows remain in
+    history, and the strategy can never re-claim the position on
+    next boot — the position falls into permanent EXTERNAL
+    classification (BABY/LA case, surfaced 2026-05-04).
+
+    The fix preserves the ``EXISTS`` requirement for the
+    ``reconciled_closed`` branch (where format alone isn't trustworthy
+    because there's no live venue side to verify against) and uses
+    format-based proof for the ``open`` branch (where the position
+    physically exists right now and the managed nt_position_id encodes
+    NT-core's own ownership decision).
 
     Best-effort: returns [] on any failure (missing DSN, table absent,
     connection error). Callers must be resilient to an empty result.
@@ -472,28 +516,36 @@ def _pg_claim_symbols_for_strategy(strategy_id: str) -> list[str]:
                 SELECT DISTINCT symbol
                 FROM live_trades
                 WHERE strategy_id = %s
+                  AND COALESCE(nt_position_id, '') <> ''
                   AND COALESCE(nt_position_id, '') NOT LIKE '%%-EXTERNAL'
-                  AND EXISTS (
-                    SELECT 1
-                    FROM live_trades AS proven
-                    WHERE proven.strategy_id = live_trades.strategy_id
-                      AND proven.symbol = live_trades.symbol
-                      AND COALESCE(proven.pos_dir, 1) = COALESCE(live_trades.pos_dir, 1)
-                      AND COALESCE(proven.nt_position_id, '') NOT LIKE '%%-EXTERNAL'
-                      AND (
-                        COALESCE(proven.reason, '') = 'fill'
-                        OR COALESCE(proven.entry_tag, '') <> ''
-                        OR COALESCE(proven.opening_order_id, '') <> ''
-                        OR COALESCE(proven.trade_id, '') <> ''
-                        OR COALESCE(proven.venue_order_id, '') <> ''
-                      )
-                  )
                   AND (
+                    -- Currently-open managed position: format is sufficient proof.
+                    -- NT-core's PositionId construction (f"{instrument_id}-{strategy_id}")
+                    -- means a non-EXTERNAL suffix is by definition NT-core's own
+                    -- ownership claim from a real fill event.
                     (status = 'open' AND qty IS NOT NULL AND qty > 0)
                     OR (
+                        -- Recently-closed managed position: need audit-trail
+                        -- evidence to defend against reclaiming a row that was
+                        -- conservatively closed but never had real ownership.
                         status = 'reconciled_closed'
                         AND recon_status = 'reconciled_closed'
                         AND COALESCE(exit_ts, recon_ts, created_ts) >= now() - interval '24 hours'
+                        AND EXISTS (
+                          SELECT 1
+                          FROM live_trades AS proven
+                          WHERE proven.strategy_id = live_trades.strategy_id
+                            AND proven.symbol = live_trades.symbol
+                            AND COALESCE(proven.pos_dir, 1) = COALESCE(live_trades.pos_dir, 1)
+                            AND COALESCE(proven.nt_position_id, '') NOT LIKE '%%-EXTERNAL'
+                            AND (
+                              COALESCE(proven.reason, '') = 'fill'
+                              OR COALESCE(proven.entry_tag, '') <> ''
+                              OR COALESCE(proven.opening_order_id, '') <> ''
+                              OR COALESCE(proven.trade_id, '') <> ''
+                              OR COALESCE(proven.venue_order_id, '') <> ''
+                            )
+                        )
                     )
                   )
                 """,

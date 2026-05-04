@@ -48,7 +48,12 @@ __all__ = [
     "is_ed25519_private_key",
 ]
 
-_DEFAULT_RECV_WINDOW_MS = 5000
+_DEFAULT_RECV_WINDOW_MS = 10000  # Doubled 2026-05-04 from 5000ms after observing
+                                  # production -1021 (timestamp outside recvWindow) at
+                                  # 04:45 UTC under transient API gateway latency. 10s
+                                  # is still well below Binance's 60s upper limit and
+                                  # gives headroom for normal demo+prod tail latency
+                                  # without compromising replay-attack mitigation.
 
 # Ed25519 PKCS#8 OID (1.3.101.112) — present in any DER-encoded Ed25519
 # private key. Matches NT-core's detection in

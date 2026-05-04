@@ -122,7 +122,7 @@ def query_binance_open_futures_symbols(
     base_url: str,
     *,
     timeout: float = 5.0,
-    recv_window_ms: int = 5000,
+    recv_window_ms: int = 10000,
 ) -> list[str]:
     """Return the list of Binance futures symbols with a non-zero position.
 

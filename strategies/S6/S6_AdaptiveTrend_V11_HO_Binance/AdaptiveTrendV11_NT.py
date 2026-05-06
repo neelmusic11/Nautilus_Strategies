@@ -379,6 +379,7 @@ class _S6EntryMetadata:
     OpenPosition for duck-type compat with signal delegate (compute_new_stop,
     should_exit).
     """
+    symbol:         str = ""
     direction:      str = "long"     # "long" | "short"
     theta:          float = 0.0
     alpha:          float = 0.0
@@ -2664,6 +2665,14 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
             except Exception:
                 pass
 
+        # RR-W1-001 v2: load mixin metadata (live mode). This must not
+        # depend on the legacy open_positions payload, because current live
+        # state persists position metadata under position_metadata.
+        if version >= 2:
+            meta_count = self._load_metadata_state(state)
+            if meta_count:
+                log.info(f"[NT] Restored {meta_count} position metadata entries from v2 state")
+
         # Restore open positions
         positions_raw = state.get("open_positions")
         if not positions_raw:
@@ -2708,13 +2717,6 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
 
         if restored:
             log.info(f"[NT] on_load restored {restored} open position(s) from persisted state")
-
-        # RR-W1-001 v2: load mixin metadata (live mode)
-        if version >= 2:
-            meta_count = self._load_metadata_state(state)
-            if meta_count:
-                log.info(f"[NT] Restored {meta_count} position metadata entries from v2 state")
-
     # ── on_stop ────────────────────────────────────────────────────────────
 
     def on_stop(self) -> None:
@@ -2981,6 +2983,19 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
         carry_mult = self._signal.get_carry_mult(sym) if self._signal else 1.0
         return base_weight * regime_mult * carry_mult
 
+    def _next_hedging_position_id(self, sym: str, direction: str) -> PositionId:
+        """Mint a restart-safe HEDGING PositionId for a new AT-V11 entry."""
+        time_sequence = int(_time.time_ns() // 1_000_000)
+        sequence = max(int(getattr(self, "_pid_sequence", 0) or 0) + 1, time_sequence)
+        self._pid_sequence = sequence
+        position_side = PositionSide.LONG if direction == "long" else PositionSide.SHORT
+        return build_hedging_position_id(
+            prefix="ATV11",
+            symbol=sym,
+            sequence=sequence,
+            side=position_side,
+        )
+
     def _submit_entry(
         self, sym: str, direction: str, entry_price: float,
         initial_stop: float, weight: float, plan_entry: tuple,
@@ -3032,19 +3047,10 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
 
         _, theta, alpha, L, is_sharpe = plan_entry[:5]
 
-        # Mint HEDGING-mode PositionId. Binance futures HEDGING OMS
-        # REQUIRES the suffix to end in LONG or SHORT; see adapter
-        # contract at binance/common/enums.py:666-675. Sequence is
-        # per-process monotonic, reset on restart (symbol+side+seq is
-        # the uniqueness tuple so collisions are impossible).
-        self._pid_sequence += 1
-        position_side = PositionSide.LONG if direction == "long" else PositionSide.SHORT
-        pid = build_hedging_position_id(
-            prefix="ATV11",
-            symbol=sym,
-            sequence=self._pid_sequence,
-            side=position_side,
-        )
+        # Mint HEDGING-mode PositionId. Binance futures HEDGING OMS requires
+        # a LONG/SHORT suffix; the sequence is persisted and time-backed so
+        # restarts cannot reuse the low per-process counter range.
+        pid = self._next_hedging_position_id(sym, direction)
 
         if self._cfg.dry_run:
             # Simulate fill for dry-run (same as production StrategyRuntime)
@@ -3631,7 +3637,7 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
         )
         try:
             cache_positions = list(
-                self.cache.positions_open(instrument_id=instrument_id)
+                self.cache.positions_open(strategy_id=self.id, instrument_id=instrument_id)
             )
             for cp in cache_positions:
                 pid_obj = cp.id
@@ -3652,6 +3658,21 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
         except Exception as exc:
             log.warning(f"[NT] _resolve_position_id_from_cache failed: {exc}")
         return ""
+
+    @staticmethod
+    def _sequence_from_position_id(position_id: str) -> int:
+        """Extract the ATV11 sequence component from a HEDGING PositionId."""
+        raw = str(position_id or "")
+        try:
+            prefix_symbol, sequence, side = raw.rsplit("-", 2)
+        except ValueError:
+            return 0
+        if not prefix_symbol.startswith("ATV11-") or side not in {"LONG", "SHORT"}:
+            return 0
+        try:
+            return int(sequence)
+        except ValueError:
+            return 0
 
     def _estimate_recovery_stop(
         self,
@@ -3768,6 +3789,7 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
             return
 
         recovered = 0
+        recovered_pid_sequence = 0
         for cache_pos in cache_positions:
             sym = AdaptiveTrendV11_NTStrategy._sym_from_position(self, cache_pos)
             if not sym:
@@ -3847,6 +3869,10 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
                 )
                 if recovered_pid:
                     log.info(f"[NT] Resolved position_id from cache for {sym}: {recovered_pid}")
+            recovered_pid_sequence = max(
+                recovered_pid_sequence,
+                self._sequence_from_position_id(recovered_pid),
+            )
 
             if self._cfg.dry_run:
                 pos = OpenPosition(
@@ -3870,6 +3896,7 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
             else:
                 # RR-W1-001: live recovery uses mixin metadata
                 meta = _S6EntryMetadata(
+                    symbol=sym,
                     direction=direction,
                     theta=float(theta or 0.0),
                     alpha=float(alpha or ALPHA_FLOOR),
@@ -3902,7 +3929,7 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
         if recovered:
             # Advance _pid_sequence past any recovered positions so new
             # entries don't collide with existing HEDGING PositionIds.
-            self._pid_sequence = max(self._pid_sequence, recovered)
+            self._pid_sequence = max(self._pid_sequence, recovered_pid_sequence)
             log.info(
                 f"[NT] Restart recovery restored {recovered} open position(s) "
                 f"from Nautilus cache (pid_sequence={self._pid_sequence})"

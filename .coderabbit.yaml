@@ -1,0 +1,15 @@
+language: "en-US"
+
+reviews:
+  profile: "chill"
+
+  path_filters:
+    # Strategy Python files contain proprietary trading logic — out of scope.
+    # Everything else (YAML configs, tests, shared modules, runner) is reviewable.
+    - "!strategies/S1/**/*.py"
+    - "!strategies/S6/**/*.py"
+    - "!strategies/S11/**/*.py"
+    - "!strategies/strategy_league/**/*.py"
+    - "!strategies/archived/**/*.py"
+    - "!strategies/_template/**/*.py"
+    - "!**/__pycache__/**"

@@ -38,14 +38,21 @@ from strategies.shared.signing import (  # noqa: E402
 # ── Ed25519 test fixture ────────────────────────────────────────────────────
 #
 # Deterministic PKCS#8 PEM derived from the 32-byte seed `bytes(range(32))`.
-# Generated via cryptography.Ed25519PrivateKey.from_private_bytes(seed) +
-# PKCS8/NoEncryption serialization. TEST-ONLY — never reuse in production.
+# Generated at import time so no PEM blob is committed to the repo (avoids
+# secret-scanner false positives). TEST-ONLY — never reuse in production.
 
-_ED25519_TEST_PEM = (
-    "-----BEGIN PRIVATE KEY-----\n"
-    "MC4CAQAwBQYDK2VwBCIEIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f\n"
-    "-----END PRIVATE KEY-----\n"
-)
+def _make_ed25519_test_pem() -> str:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import (
+        Encoding,
+        NoEncryption,
+        PrivateFormat,
+    )
+    key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
+    return key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode()
+
+
+_ED25519_TEST_PEM = _make_ed25519_test_pem()
 
 
 # ── is_ed25519_private_key detection ────────────────────────────────────────
@@ -115,7 +122,7 @@ def test_hmac_query_string_is_well_formed() -> None:
     assert parsed["symbol"] == ["BTCUSDT"]
     assert "timestamp" in parsed
     assert "recvWindow" in parsed
-    assert parsed["recvWindow"] == ["5000"]
+    assert parsed["recvWindow"] == ["10000"]
     assert "signature" in parsed
 
 

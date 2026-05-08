@@ -728,7 +728,8 @@ def _build_message_bus_config(nt_cfg: dict):
         if "database" in filtered and isinstance(filtered["database"], dict):
             filtered["database"] = DatabaseConfig(**filtered["database"])
         msg_bus_cfg = MessageBusConfig(**filtered)
-        log.info(f"[runner] MessageBusConfig: {filtered}")
+        _safe = {k: ("[redacted]" if k == "database" else v) for k, v in filtered.items()}
+        log.info("[runner] MessageBusConfig: %s", _safe)
         return msg_bus_cfg
     except ImportError:
         log.warning("[runner] MessageBusConfig import failed — using defaults")

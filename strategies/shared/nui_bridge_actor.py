@@ -2833,10 +2833,18 @@ class NUIBridgeActor(Actor):
             return summary
 
         # 1. Cache-side truth — filter to this strategy via NT-internal id.
-        nt_strategy_id = str(getattr(self, "_last_seen_nt_strategy_id", "") or "")
+        # cache.positions_open(strategy_id=...) requires a StrategyId object,
+        # not a str — passing a str raises TypeError on every call when
+        # _last_seen_nt_strategy_id is populated, silently masking the
+        # filtered branch and causing the bridge to misclassify positions.
+        nt_strategy_id_obj: Optional[StrategyId] = getattr(
+            self, "_last_seen_nt_strategy_id", None
+        )
         try:
-            if nt_strategy_id:
-                cache_positions = list(self.cache.positions_open(strategy_id=nt_strategy_id))
+            if nt_strategy_id_obj is not None:
+                cache_positions = list(
+                    self.cache.positions_open(strategy_id=nt_strategy_id_obj)
+                )
             else:
                 cache_positions = list(self.cache.positions_open())
         except Exception as exc:

@@ -5064,6 +5064,8 @@ class NUIBridgeActor(Actor):
 
         Extracts peak_qty, duration_ns, avg_px_close, realized_return from the
         PositionClosed event. Commissions come from the Position object in cache.
+        pnl_usdt is written from event.realized_pnl (NT core fee-netted value).
+        fee_usdt is extracted from the commissions JSONB (USDT sum).
         """
         if not self._pg_available:
             return
@@ -5081,6 +5083,23 @@ class NUIBridgeActor(Actor):
             except Exception:
                 pass
 
+        # fee_usdt: USDT commission sum from commissions JSONB (covers USDT and USDT.P)
+        fee_usdt_val = None
+        if commissions_json:
+            comm_dict = json.loads(commissions_json)
+            fee_usdt_val = (
+                comm_dict.get("USDT")
+                or comm_dict.get("USDT.P")
+                or next(iter(comm_dict.values()), None)
+            )
+
+        # pnl_usdt: NT core Position.realized_pnl — fee-netted (commission deducted per fill)
+        pnl_usdt_val = (
+            float(event.realized_pnl.as_double())
+            if event.realized_pnl is not None
+            else None
+        )
+
         try:
             with self._pg_conn.cursor() as cur:
                 closing_oid = str(event.closing_order_id) if event.closing_order_id else None
@@ -5093,7 +5112,9 @@ class NUIBridgeActor(Actor):
                         realized_return  = %(realized_return)s,
                         commissions      = %(commissions)s::jsonb,
                         pnl_currency     = %(pnl_currency)s,
-                        closing_order_id = %(closing_order_id)s
+                        closing_order_id = %(closing_order_id)s,
+                        pnl_usdt         = %(pnl_usdt)s,
+                        fee_usdt         = %(fee_usdt)s
                     WHERE nt_position_id = %(nt_position_id)s
                       AND status = 'open'
                     """,
@@ -5106,6 +5127,8 @@ class NUIBridgeActor(Actor):
                         "commissions": commissions_json,
                         "pnl_currency": str(event.currency) if event.currency else "USDT",
                         "closing_order_id": closing_oid,
+                        "pnl_usdt": pnl_usdt_val,
+                        "fee_usdt": fee_usdt_val,
                     },
                 )
         except Exception as exc:

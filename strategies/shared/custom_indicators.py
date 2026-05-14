@@ -11,7 +11,7 @@ from nautilus_trader.indicators.averages import (
     SimpleMovingAverage,
 )
 from nautilus_trader.indicators.trend import MovingAverageConvergenceDivergence
-from nautilus_trader.indicators.volatility import AverageTrueRange
+from nautilus_trader.indicators.volatility import AverageTrueRange, BollingerBands
 
 
 class EWO:
@@ -352,3 +352,89 @@ class TargetClosePercent:
             return None
         self.value = (max(self._opens) - close) / close if close > 0 else 0.0
         return self.value
+
+
+class DeadfishState:
+    """Per-position deadfish state machine for SL-06 ZvwapStrategy.
+
+    Reproduces ZvwapStrategy_NT.py:27-31 + the 4-bar lag deque (line 262):
+
+        deadfish_t = (close < EMA200)
+                     AND ((upper - lower)/middle < bb_width_thresh)
+                     AND (close > middle * bb_factor_thresh)
+                     AND (CMF < 0)
+                     AND (ha_open > ha_close)
+
+        all_lags_clean = all(not deadfish for t in last `lag_window` bars)
+
+    Wraps NT-core BollingerBands(typical_price, period, std) and our CMF; the
+    caller supplies the externally maintained EMA200 + Heikin-Ashi candle
+    values (the strategy uses these elsewhere too).
+
+    Serialisation via `to_dict` / `from_dict` is supported so the per-position
+    lag deque survives container restarts (NT `on_save` / `on_load`).
+    """
+
+    def __init__(
+        self,
+        bb_period: int = 20,
+        bb_std: float = 2.0,
+        cmf_period: int = 20,
+        bb_width_thresh: float = 0.031,
+        bb_factor_thresh: float = 1.002,
+        lag_window: int = 4,
+    ):
+        self._bb = BollingerBands(bb_period, bb_std)
+        self._cmf = CMF(period=cmf_period)
+        self._bb_width_thresh = bb_width_thresh
+        self._bb_factor_thresh = bb_factor_thresh
+        self._lags: deque[bool] = deque(maxlen=lag_window)
+        self._lag_window = lag_window
+        self.current_deadfish: bool | None = None
+
+    @property
+    def initialized(self) -> bool:
+        return self._bb.initialized and self._cmf.initialized
+
+    @property
+    def all_lags_clean(self) -> bool:
+        """True iff every observed lag is non-deadfish AND deque is full."""
+        return len(self._lags) == self._lag_window and not any(self._lags)
+
+    def update(
+        self,
+        high: float,
+        low: float,
+        close: float,
+        volume: float,
+        ema200: float,
+        ha_open: float,
+        ha_close: float,
+    ) -> bool | None:
+        self._bb.update_raw(high, low, close)
+        self._cmf.update(high=high, low=low, close=close, volume=volume)
+        if not self.initialized:
+            self.current_deadfish = None
+            return None
+        bb_mid = self._bb.middle
+        bb_width = (self._bb.upper - self._bb.lower) / bb_mid if bb_mid else 0.0
+        deadfish = bool(
+            close < ema200
+            and bb_width < self._bb_width_thresh
+            and close > bb_mid * self._bb_factor_thresh
+            and self._cmf.value < 0
+            and ha_open > ha_close
+        )
+        self.current_deadfish = deadfish
+        self._lags.append(deadfish)
+        return deadfish
+
+    def to_dict(self) -> dict:
+        return {
+            "lags": list(self._lags),
+            "current_deadfish": self.current_deadfish,
+        }
+
+    def from_dict(self, d: dict) -> None:
+        self._lags = deque(d.get("lags", []), maxlen=self._lag_window)
+        self.current_deadfish = d.get("current_deadfish")

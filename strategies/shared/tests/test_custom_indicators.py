@@ -769,3 +769,108 @@ def test_tcp_returns_none_until_window_full():
         assert not tcp.initialized
     tcp.update(open_=103.0, close=102.5)
     assert tcp.initialized
+
+
+# ─── DeadfishState ────────────────────────────────────────────────────────────
+
+
+def _feed_dip_warmup(df, period=20, *, ema200=95.0):
+    """Warm BB + CMF with `period` bars: typical price (h+l+c)/3 averages ~88.05
+    (so bb_mid settles there) and closes pinned near the low to drive CMF
+    negative. Width stays well below 0.031."""
+    for _ in range(period):
+        df.update(
+            high=88.5, low=87.8, close=87.85, volume=1000.0,
+            ema200=ema200, ha_open=88.45, ha_close=87.85,
+        )
+
+
+def _trigger_deadfish_bar(df, *, ema200=95.0, ha_open=88.35, ha_close=87.95):
+    """Trigger bar with close=88.30, just above bb_mid * 1.002 (~88.23).
+    Narrow trigger range keeps BB width below 0.031. Bearish HA."""
+    return df.update(
+        high=88.6, low=88.0, close=88.30, volume=1000.0,
+        ema200=ema200, ha_open=ha_open, ha_close=ha_close,
+    )
+
+
+def test_deadfish_true_when_all_five_conditions_hold():
+    from strategies.shared.custom_indicators import DeadfishState
+
+    df = DeadfishState(bb_period=20, bb_std=2.0, cmf_period=20)
+    _feed_dip_warmup(df)
+    assert df.initialized
+    result = _trigger_deadfish_bar(df)
+    assert result is True
+    assert df.current_deadfish is True
+
+
+def test_deadfish_false_when_close_above_ema200():
+    from strategies.shared.custom_indicators import DeadfishState
+
+    df = DeadfishState(bb_period=20, cmf_period=20)
+    _feed_dip_warmup(df, ema200=50.0)
+    result = _trigger_deadfish_bar(df, ema200=50.0)
+    assert result is False
+
+
+def test_deadfish_false_when_ha_open_below_ha_close():
+    from strategies.shared.custom_indicators import DeadfishState
+
+    df = DeadfishState(bb_period=20, cmf_period=20)
+    _feed_dip_warmup(df)
+    # Bullish HA candle -> condition (ha_open > ha_close) fails.
+    result = _trigger_deadfish_bar(df, ha_open=87.0, ha_close=88.0)
+    assert result is False
+
+
+def test_deadfish_all_lags_clean_when_no_recent_deadfish():
+    """Entry rule requires deadfish == 0 for ALL `lag_window` bars; the
+    wrapper exposes this as `all_lags_clean`."""
+    from strategies.shared.custom_indicators import DeadfishState
+
+    df = DeadfishState(bb_period=20, cmf_period=20, lag_window=4)
+    _feed_dip_warmup(df)
+    # Four non-deadfish bars (bullish HA cancels the condition).
+    for _ in range(4):
+        df.update(high=89, low=87, close=88.0, volume=1000.0,
+                  ema200=100.0, ha_open=87.0, ha_close=88.5)
+    assert df.all_lags_clean is True
+
+
+def test_deadfish_all_lags_clean_false_after_one_deadfish_bar():
+    from strategies.shared.custom_indicators import DeadfishState
+
+    df = DeadfishState(bb_period=20, cmf_period=20, lag_window=4)
+    _feed_dip_warmup(df)
+    for _ in range(4):
+        df.update(high=89, low=87, close=88.0, volume=1000.0,
+                  ema200=100.0, ha_open=87.0, ha_close=88.5)
+    _trigger_deadfish_bar(df)  # one deadfish bar
+    assert df.all_lags_clean is False
+
+
+def test_deadfish_to_dict_from_dict_round_trip_preserves_lag_state():
+    """Critical for container restart: per-position state survives NT
+    on_save/on_load."""
+    from strategies.shared.custom_indicators import DeadfishState
+
+    df1 = DeadfishState(bb_period=20, cmf_period=20, lag_window=4)
+    _feed_dip_warmup(df1)
+    _trigger_deadfish_bar(df1)
+    snapshot = df1.to_dict()
+    df2 = DeadfishState(bb_period=20, cmf_period=20, lag_window=4)
+    df2.from_dict(snapshot)
+    assert df2.all_lags_clean == df1.all_lags_clean
+    assert df2.current_deadfish == df1.current_deadfish
+
+
+def test_deadfish_returns_none_until_bb_and_cmf_initialized():
+    from strategies.shared.custom_indicators import DeadfishState
+
+    df = DeadfishState(bb_period=20, cmf_period=20)
+    for i in range(19):
+        df.update(high=101, low=99, close=100, volume=1000.0,
+                  ema200=99.0, ha_open=101.0, ha_close=99.0)
+        assert df.current_deadfish is None
+        assert not df.initialized

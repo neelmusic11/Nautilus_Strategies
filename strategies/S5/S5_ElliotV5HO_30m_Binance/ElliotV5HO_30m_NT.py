@@ -105,6 +105,7 @@ class ElliotV5HO_30m_NTStrategy(
         self._states: dict[str, _SymState] = {}        # canon -> state
         self._btc_inds: dict = {}
         self._btc_bar_type_1h: Optional[BarType] = None
+        self._preloading: bool = False    # suppresses entries/exits during cold-start replay
 
         # ROI table sorted descending by bar threshold
         self._roi_table: list[tuple[int, float]] = sorted(
@@ -169,8 +170,69 @@ class ElliotV5HO_30m_NTStrategy(
             len(self._states), sum(1 for _ in self._registry.items()),
         )
 
+        # Cold-start preload — replay historical candles to warm indicators.
+        if self._cfg.db_path:
+            self._run_cold_start_preload()
+
     def on_stop(self) -> None:
         super().on_stop()
+
+    # ── Cold-start preload (C0.4 + C0.3 health gate) ──────────────────────
+
+    def _required_preload_bar_specs(self) -> dict[tuple[str, str], int]:
+        """Per-port plan §C1: 5m=2400, 1h=250 per pair; 1h=4800 for BTC."""
+        specs: dict[tuple[str, str], int] = {("BTC", "1h"): self._cfg.btc_sma_bars}
+        for canon in self._states:
+            specs[(canon, "1h")] = 250
+            specs[(canon, "5m")] = 2400
+        return specs
+
+    def _preload_bar_callback(self, sym: str, tf: str, bar: dict) -> None:
+        """Per-bar replay during cold-start. Dispatches by (sym, tf) the same
+        way on_bar does, but uses primitives from bar dict and runs with
+        _preloading=True so _process_30m_bar skips entry/exit logic."""
+        if sym == "BTC" and tf == "1h":
+            self._update_btc_1h(close=float(bar["close"]),
+                                high=float(bar["high"]),
+                                low=float(bar["low"]))
+            return
+        st = self._states.get(sym)
+        if st is None:
+            return
+        if tf == "1h":
+            self._update_pair_1h(st, close=float(bar["close"]))
+        elif tf == "5m":
+            self._update_pair_5m(
+                sym, st,
+                o=float(bar["open"]), h=float(bar["high"]),
+                l=float(bar["low"]), c=float(bar["close"]),
+                v=float(bar["volume"]),
+            )
+
+    def _run_cold_start_preload(self) -> None:
+        from strategies.shared.cold_start_preload import (
+            preload_indicators_from_sqlite,
+        )
+        from strategies.shared.indicator_health import verify_all_initialized
+
+        self._preloading = True
+        try:
+            specs = self._required_preload_bar_specs()
+            counts = preload_indicators_from_sqlite(
+                db_path=self._cfg.db_path,
+                bar_specs=specs,
+                bar_callback=self._preload_bar_callback,
+                end_ts_ns=self._cfg.preload_end_ts_ns or None,
+                timeout_sec=600,
+            )
+            log.info("[SL-11] preload counts: %s", counts)
+        finally:
+            self._preloading = False
+
+        # Fail-fast: every registered indicator must be initialised.
+        verify_all_initialized(self._registry)
+        log.info("[SL-11] preload complete; %d indicators verified initialised",
+                 sum(1 for _ in self._registry.items()))
 
     # ── Bar dispatch ──────────────────────────────────────────────────────
 
@@ -202,30 +264,37 @@ class ElliotV5HO_30m_NTStrategy(
     # ── Bar handlers ──────────────────────────────────────────────────────
 
     def _on_btc_1h(self, bar: Bar) -> None:
-        """Update BTC informative EMAs + SLGate observation hook."""
-        cl = float(bar.close)
-        self._btc_inds["ema_50_1h_btc"].update_raw(cl)
-        self._btc_inds["ema_200_1h_btc"].update_raw(cl)
-        # Feed SLGateMixin (G1 BTC SMA observer)
-        self._sl_on_btc_bar(high=float(bar.high), low=float(bar.low))
+        self._update_btc_1h(close=float(bar.close),
+                            high=float(bar.high), low=float(bar.low))
 
     def _on_pair_1h(self, canon: str, st: _SymState, bar: Bar) -> None:
-        """Update informative per-pair 1h EMAs."""
-        cl = float(bar.close)
-        st.indicators["ema_50_1h"].update_raw(cl)
-        st.indicators["ema_200_1h"].update_raw(cl)
+        self._update_pair_1h(st, close=float(bar.close))
 
     def _on_pair_5m(self, canon: str, st: _SymState, bar: Bar) -> None:
-        """Push the 5m bar into the aggregator; on 30m completion, run signals."""
-        o = float(bar.open)
-        h = float(bar.high)
-        l = float(bar.low)
-        c = float(bar.close)
-        v = float(bar.volume)
+        self._update_pair_5m(
+            canon, st,
+            o=float(bar.open), h=float(bar.high), l=float(bar.low),
+            c=float(bar.close), v=float(bar.volume),
+        )
+
+    # ── Primitive update helpers (shared by live + preload) ───────────────
+
+    def _update_btc_1h(self, *, close: float, high: float, low: float) -> None:
+        self._btc_inds["ema_50_1h_btc"].update_raw(close)
+        self._btc_inds["ema_200_1h_btc"].update_raw(close)
+        self._sl_on_btc_bar(high=high, low=low)
+
+    def _update_pair_1h(self, st: _SymState, *, close: float) -> None:
+        st.indicators["ema_50_1h"].update_raw(close)
+        st.indicators["ema_200_1h"].update_raw(close)
+
+    def _update_pair_5m(
+        self, canon: str, st: _SymState,
+        *, o: float, h: float, l: float, c: float, v: float,
+    ) -> None:
         complete = st.agg.push(o=o, h=h, l=l, c=c, v=v)
         if not complete:
             return
-        # Snapshot the completed 30m bar then reset for the next window.
         bar_o, bar_h, bar_l, bar_c, bar_v = (
             st.agg.open, st.agg.high, st.agg.low, st.agg.close, st.agg.volume,
         )
@@ -256,6 +325,10 @@ class ElliotV5HO_30m_NTStrategy(
             st.atr_pct_buf.append(atr_pct)
         st.atr_prev_close = c
         st.quote_vol_buf.append(c * v)
+
+        # During cold-start preload, only update indicator/buffer state.
+        if self._preloading:
+            return
 
         # Step 3: position management (exits + peak tracking).
         if st.entry_price is not None:

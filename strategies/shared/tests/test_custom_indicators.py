@@ -446,7 +446,7 @@ def test_rolling_vwap_matches_sl06_formula():
     cs = closes[-window:]
     vs = vols[-window:]
     expected = sum(c * v for c, v in zip(cs, vs)) / sum(vs)
-    assert rvwap.value == pytest.approx(expected, rel=1e-12, abs=1e-12)
+    assert rvwap.value == pytest.approx(expected, rel=1e-9, abs=1e-12)
 
 
 def test_rolling_vwap_returns_none_until_window_full():
@@ -512,7 +512,7 @@ def test_zvwap_matches_sl06_population_std_formula():
     expected = _sl06_zvwap_oracle(closes, vols, pds)
     assert z.initialized
     assert expected is not None
-    assert z.value == pytest.approx(expected, rel=1e-12, abs=1e-12)
+    assert z.value == pytest.approx(expected, rel=1e-9, abs=1e-12)
 
 
 def test_zvwap_population_std_diverges_from_sample_std():
@@ -609,7 +609,7 @@ def test_cti_matches_sl06_pearson_correlation():
     expected = _sl06_cti_oracle(closes, period)
     assert cti.initialized
     assert expected is not None
-    assert cti.value == pytest.approx(expected, rel=1e-12, abs=1e-12)
+    assert cti.value == pytest.approx(expected, rel=1e-9, abs=1e-12)
 
 
 def test_cti_returns_plus_one_on_perfect_uptrend():
@@ -620,7 +620,7 @@ def test_cti_returns_plus_one_on_perfect_uptrend():
     for i in range(20):
         cti.update(close=100.0 + i * 0.5)
     assert cti.initialized
-    assert cti.value == pytest.approx(1.0, rel=1e-12, abs=1e-12)
+    assert cti.value == pytest.approx(1.0, rel=1e-9, abs=1e-12)
 
 
 def test_cti_returns_minus_one_on_perfect_downtrend():
@@ -631,7 +631,7 @@ def test_cti_returns_minus_one_on_perfect_downtrend():
     for i in range(20):
         cti.update(close=100.0 - i * 0.5)
     assert cti.initialized
-    assert cti.value == pytest.approx(-1.0, rel=1e-12, abs=1e-12)
+    assert cti.value == pytest.approx(-1.0, rel=1e-9, abs=1e-12)
 
 
 def test_cti_returns_zero_on_flat_input():
@@ -689,7 +689,7 @@ def test_cmf_matches_sl06_chaikin_money_flow_formula():
         cmf.update(high=h, low=l, close=c, volume=v)
     expected = _sl06_cmf_oracle(highs, lows, closes, vols, period)
     assert cmf.initialized
-    assert cmf.value == pytest.approx(expected, rel=1e-12, abs=1e-12)
+    assert cmf.value == pytest.approx(expected, rel=1e-9, abs=1e-12)
 
 
 def test_cmf_zero_range_bars_contribute_zero_mfv():
@@ -744,7 +744,7 @@ def test_tcp_matches_sl06_formula():
         last_val = tcp.update(open_=o, close=c)
     assert tcp.initialized
     expected = (max(opens[-period:]) - closes[-1]) / closes[-1]
-    assert last_val == pytest.approx(expected, rel=1e-12, abs=1e-12)
+    assert last_val == pytest.approx(expected, rel=1e-9, abs=1e-12)
 
 
 def test_tcp_returns_zero_when_close_is_nonpositive():

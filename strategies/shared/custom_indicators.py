@@ -7,6 +7,7 @@ from nautilus_trader.indicators.averages import (
     MovingAverageType,
     SimpleMovingAverage,
 )
+from nautilus_trader.indicators.trend import MovingAverageConvergenceDivergence
 from nautilus_trader.indicators.volatility import AverageTrueRange
 
 
@@ -141,3 +142,37 @@ class SSLChannel:
             self.ssl_up = sma_low
             self.ssl_dn = sma_high
         return self.ssl_up, self.ssl_dn
+
+
+class MACDWithSignal:
+    """MACD with signal line + histogram.
+
+    NT-core MACD exposes only the MACD line (Round 1 A-BLK-1). This wrapper
+    adds the signal EMA(signal_period) on the MACD-line stream and computes
+    histogram = line - signal.
+
+    SL-05 MacheteV8b uses fast=12, slow=26, signal=9; see
+    MacheteV8b_NT.py:486-498.
+    """
+
+    def __init__(self, fast: int = 12, slow: int = 26, signal: int = 9):
+        self._macd = MovingAverageConvergenceDivergence(fast, slow)
+        self._signal = ExponentialMovingAverage(signal)
+        self.line: float | None = None
+        self.signal_value: float | None = None
+        self.histogram: float | None = None
+
+    @property
+    def initialized(self) -> bool:
+        return self._macd.initialized and self._signal.initialized
+
+    def update(self, close: float) -> tuple[float | None, float | None, float | None]:
+        self._macd.update_raw(close)
+        if self._macd.initialized:
+            self._signal.update_raw(self._macd.value)
+        if not self.initialized:
+            return None, None, None
+        self.line = self._macd.value
+        self.signal_value = self._signal.value
+        self.histogram = self.line - self.signal_value
+        return self.line, self.signal_value, self.histogram

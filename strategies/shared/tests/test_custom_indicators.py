@@ -368,3 +368,59 @@ def test_ssl_channel_returns_none_until_sma_and_atr_initialized():
         assert ssl.ssl_up is None
         assert ssl.ssl_dn is None
         assert not ssl.initialized
+
+
+def test_macd_with_signal_line_signal_histogram_match_oracle():
+    """MACDWithSignal extends NT-core MACD (line only — Round 1 A-BLK-1) by
+    adding the signal line (EMA(signal_period) of the MACD line) and
+    histogram (line - signal). Used by SL-05 MacheteV8b (fast=12, slow=26,
+    signal=9; see MacheteV8b_NT.py:486-498).
+    """
+    from nautilus_trader.indicators.averages import ExponentialMovingAverage
+    from nautilus_trader.indicators.trend import MovingAverageConvergenceDivergence
+
+    from strategies.shared.custom_indicators import MACDWithSignal
+
+    o_macd = MovingAverageConvergenceDivergence(12, 26)
+    o_sig = ExponentialMovingAverage(9)
+    macd = MACDWithSignal(fast=12, slow=26, signal=9)
+
+    closes = [100.0 + i * 0.4 - 5.0 * (i % 7) * 0.1 for i in range(80)]
+    for c in closes:
+        o_macd.update_raw(c)
+        if o_macd.initialized:
+            o_sig.update_raw(o_macd.value)
+        macd.update(close=c)
+
+    assert macd.initialized
+    expected_line = o_macd.value
+    expected_signal = o_sig.value
+    expected_hist = expected_line - expected_signal
+    assert macd.line == pytest.approx(expected_line, rel=1e-9, abs=1e-12)
+    assert macd.signal_value == pytest.approx(expected_signal, rel=1e-9, abs=1e-12)
+    assert macd.histogram == pytest.approx(expected_hist, rel=1e-9, abs=1e-12)
+
+
+def test_macd_histogram_equals_line_minus_signal_exactly():
+    """Algebraic identity: histogram = line - signal. Always."""
+    from strategies.shared.custom_indicators import MACDWithSignal
+
+    macd = MACDWithSignal(fast=12, slow=26, signal=9)
+    for i in range(80):
+        macd.update(close=100.0 + i * 0.3)
+    assert macd.initialized
+    assert macd.histogram == pytest.approx(macd.line - macd.signal_value, rel=0, abs=0)
+
+
+def test_macd_with_signal_returns_none_until_signal_ema_initialized():
+    """Contract: all three readouts are None until the signal EMA on the MACD
+    line has accumulated its period. NT-core MACD initializes after slow_period
+    closes; signal EMA then needs signal_period more MACD-line samples."""
+    from strategies.shared.custom_indicators import MACDWithSignal
+
+    macd = MACDWithSignal(fast=12, slow=26, signal=9)
+    # 25 closes: not enough for slow EMA(26) to initialize.
+    for _ in range(25):
+        macd.update(close=100.0)
+        assert macd.line is None and macd.signal_value is None and macd.histogram is None
+        assert not macd.initialized

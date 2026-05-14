@@ -152,6 +152,15 @@ These are documented now and revisited at Gate 3 or post-live:
 - **SLGate funding state**: requires PG `funding_rates` table populated. Strategy currently runs with `g2_enabled: false`; flip after operator confirms funding data is fresh.
 - **Sample-size caveat**: SL-11 W3=1 in OOS distribution — single-window outlier. Aggregated W1-W9 result is the metric; document any single-window anomaly per Rule 5.
 
+### Deferred items from independent code review (Gate-3 blockers)
+
+- **I-1 Daily-PnL kill reads `cfg.initial_equity` (constant), not live equity.** Drawdown formula always evaluates to 0 → kill never trips. Needs to source equity from `self.portfolio.account_balance(...)` or equivalent NT API. Fix before live promotion. Wire concurrently with order-routing TODO.
+- **I-2 G1 / G9 / RC1 cfg flags orphaned.** Declared in `core/config.py:62-67` but no consumer in the port — `SLGateMixin._sl_entry_blocked` only covers G2/S13/S14/G9-LIQ/GAMMA/size-scalers. Either wire the missing gates (matching SLBT lines 505-507) or remove the cfg flags. Default `False` so silent today.
+- **I-3 `startup_bars` gate missing.** SLBT enforces `bar_count >= cfg.startup_bars` (400) before evaluating entries. Port relies on `_all_30m_indicators_ready` (EMA(200) initialised at ~200 bars). With `db_path` preload set, parity restored. Add the redundant gate for live mode without DB.
+- **I-5 `_count_open_positions` reads shadow state, not NT cache.** After container restart with order-routing wired, `entry_price` is None even when NT cache has open positions → `max_open_trades` cap is bypassed. Combine with `self.cache.positions_open(strategy_id=self.id)` at promotion time.
+- **I-7 Asymmetric position lifecycle clear** in `_close_position`: clears `entry_price`/`peak_price`/`entry_bar_count` but not `bar_count_30m`. Currently correct because next `_open_position` sets `entry_bar_count = bar_count_30m`. Fragile; add an explicit invariant comment.
+- **M-1 Exit attribution drift** between `custom_sl` and SLBT's `hard_stop` label when conditions overlap. Action is identical; telemetry only.
+
 ---
 
 ## 8. Pre-live gates (Gate 3 checklist)
@@ -187,6 +196,6 @@ If post-live behaviour degrades (3 consecutive losing days OR NAV drift > 10% fr
 
 | Date | Phase | Outcome |
 |---|---|---|
-| 2026-05-15 | C1 port | Phase C1 T1-T11 complete; 59 unit tests green |
+| 2026-05-15 | C1 port | Phase C1 T1-T11 complete; 63 unit tests green |
 | _TBD_ | C1 T12 smoke | trade count vs SLBT W9 |
 | _TBD_ | Gate 3 promotion | operator sign-off |

@@ -75,10 +75,6 @@ _FM: dict[str, str] = {
 _FR: dict[str, str] = {v: k for k, v in _FM.items()}
 _BL = frozenset(["LUNA", "LUNC", "USTC", "BNB"])
 
-_ROI_TABLE_KEY: list[tuple[str, str]] = [
-    ("roi_201", 201),  # bar_thresh
-]  # placeholder; real table built in __init__ from cfg
-
 
 @dataclass
 class _SymState:
@@ -148,6 +144,10 @@ class ElliotV5HO_30m_NTStrategy(
 
     def on_start(self) -> None:
         super().on_start()
+        # PositionMetadataMixin: build _position_metadata / _pending_*_ctx
+        # dicts; without this on_save/on_load would AttributeError on
+        # container restart.
+        self._init_metadata_mixin()
         # SLGate per-strategy state (funding rates, BTC SMA buffer, etc.).
         self._sl_gates_init()
         # Seed the daily-kill baseline with the configured initial equity. The
@@ -333,11 +333,13 @@ class ElliotV5HO_30m_NTStrategy(
         inds["ewo_30m"].update(close=c, low=l)   # low arg ignored (close-divisor)
         st.bar_count_30m += 1
 
-        # Step 2: update rolling ATR% + quote-volume buffers.
+        # Step 2: update rolling ATR% + quote-volume buffers. SLBT uses
+        # CURRENT close as the ATR% denominator (ElliotV5HO_30m_NT.py:649);
+        # `atr_prev_close` is the strategy's tracker for the NEXT bar's TR
+        # calculation, not this bar's ATR%.
         atr = inds["atr_30m"]
-        if atr.initialized and st.atr_prev_close and st.atr_prev_close > 0:
-            atr_pct = atr.value / st.atr_prev_close
-            st.atr_pct_buf.append(atr_pct)
+        if atr.initialized and c > 0:
+            st.atr_pct_buf.append(atr.value / c)
         st.atr_prev_close = c
         st.quote_vol_buf.append(c * v)
 

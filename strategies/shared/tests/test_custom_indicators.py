@@ -191,3 +191,43 @@ def test_nt_core_stochastics_reproduces_sl05_stochf_formula():
     assert nt.value_d == pytest.approx(last_oracle_fd, rel=1e-9, abs=1e-9), (
         f"NT-core value_d={nt.value_d} != SLBT fastD={last_oracle_fd}"
     )
+
+
+def test_awesome_oscillator_matches_parallel_sma_difference():
+    """AwesomeOscillator = SMA(short, midpoint) - SMA(long, midpoint). Wrapper
+    is midpoint-agnostic; caller decides (H+L)/2, (O+C)/2, etc. SL-05 uses
+    (open+close)/2 per MacheteV8b_NT.py:467, deviating from the standard AO.
+    Oracle: parallel NT-core SMAs on the same midpoint stream.
+    """
+    from nautilus_trader.indicators.averages import SimpleMovingAverage
+
+    from strategies.shared.custom_indicators import AwesomeOscillator
+
+    o_short = SimpleMovingAverage(5)
+    o_long = SimpleMovingAverage(34)
+    ao = AwesomeOscillator(short_period=5, long_period=34)
+
+    midpoints = [100.0 + i * 0.2 + (i % 5) * 0.05 for i in range(80)]
+    for m in midpoints:
+        o_short.update_raw(m)
+        o_long.update_raw(m)
+        ao.update(midpoint=m)
+
+    assert ao.initialized
+    expected = o_short.value - o_long.value
+    assert ao.value == pytest.approx(expected, rel=1e-9, abs=1e-12)
+
+
+def test_awesome_oscillator_returns_none_until_long_sma_initialized():
+    """Contract: AO value is None until both SMAs are initialized. NT-core SMA
+    returns 0.0 pre-init so without the guard AO would surface 0.0 (a finite
+    value that strategies could compare against zero-crossing conditions)."""
+    from strategies.shared.custom_indicators import AwesomeOscillator
+
+    ao = AwesomeOscillator(short_period=5, long_period=34)
+    for _ in range(33):
+        assert ao.update(midpoint=100.0) is None
+        assert not ao.initialized
+    ao.update(midpoint=100.0)
+    assert ao.initialized
+    assert ao.value is not None

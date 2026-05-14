@@ -2,7 +2,10 @@
 
 SLBT production port — Phase C0.1.
 """
-from nautilus_trader.indicators.averages import ExponentialMovingAverage
+from nautilus_trader.indicators.averages import (
+    ExponentialMovingAverage,
+    SimpleMovingAverage,
+)
 
 
 class EWO:
@@ -56,4 +59,31 @@ class TEMA:
         if not self.initialized:
             return None
         self.value = 3.0 * self._ema1.value - 3.0 * self._ema2.value + self._ema3.value
+        return self.value
+
+
+class AwesomeOscillator:
+    """SMA(short, midpoint) - SMA(long, midpoint).
+
+    The standard Bill Williams AO uses midpoint = (high + low) / 2 with
+    (short=5, long=34). SL-05 MacheteV8b feeds (open + close) / 2 instead
+    (MacheteV8b_NT.py:467). The wrapper is midpoint-agnostic so both
+    conventions share the same code.
+    """
+
+    def __init__(self, short_period: int = 5, long_period: int = 34):
+        self._sma_short = SimpleMovingAverage(short_period)
+        self._sma_long = SimpleMovingAverage(long_period)
+        self.value: float | None = None
+
+    @property
+    def initialized(self) -> bool:
+        return self._sma_short.initialized and self._sma_long.initialized
+
+    def update(self, midpoint: float) -> float | None:
+        self._sma_short.update_raw(midpoint)
+        self._sma_long.update_raw(midpoint)
+        if not self.initialized:
+            return None
+        self.value = self._sma_short.value - self._sma_long.value
         return self.value

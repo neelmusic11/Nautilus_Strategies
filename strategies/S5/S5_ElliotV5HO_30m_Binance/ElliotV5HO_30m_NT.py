@@ -23,9 +23,17 @@ from pathlib import Path as _Path
 from typing import Optional
 
 from nautilus_trader.model.data import Bar, BarSpecification, BarType
-from nautilus_trader.model.enums import BarAggregation, OrderSide, PriceType, TimeInForce
-from nautilus_trader.model.identifiers import InstrumentId
+from nautilus_trader.model.enums import (
+    BarAggregation,
+    OrderSide,
+    PositionSide,
+    PriceType,
+    TimeInForce,
+)
+from nautilus_trader.model.identifiers import InstrumentId, PositionId
 from nautilus_trader.trading.strategy import Strategy
+
+from strategies.shared.position_id import build_hedging_position_id
 
 from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
 from strategies.shared.futures_risk import get_strategy_equity
@@ -93,6 +101,8 @@ class _SymState:
     entry_price: Optional[float] = None
     peak_price: Optional[float] = None
     entry_bar_count: int = 0
+    position_id: Optional[PositionId] = None     # G3.T5 hedge slot tracking
+    entry_sequence: int = 0                       # increments per entry for unique pid
 
 
 class ElliotV5HO_30m_NTStrategy(
@@ -527,18 +537,51 @@ class ElliotV5HO_30m_NTStrategy(
     def _open_position(
         self, canon: str, st: _SymState, *, entry_tag: str, entry_price: float,
     ) -> None:
-        """Open a long position. In paper_mode or dry_run, only tracks state
-        without routing orders; T7 will wire the real NT order submission."""
+        """Open a long position. Always updates shadow state for telemetry.
+        In paper_mode or dry_run, returns without routing real orders. In
+        live mode, mints a HEDGING PositionId and submits a market BUY."""
         st.entry_price = entry_price
         st.peak_price = entry_price
         st.entry_bar_count = st.bar_count_30m
+        st.entry_sequence += 1
         log.info(
             "[SL-11] %s OPEN tag=%s close=%.6f bar_count=%d (paper=%s dry_run=%s)",
             canon, entry_tag, entry_price, st.bar_count_30m,
             self.cfg.paper_mode, self.cfg.dry_run,
         )
-        # TODO(T7+): submit real order via self.submit_order(...) when not
-        # paper_mode and not dry_run.
+        if self.cfg.paper_mode or self.cfg.dry_run:
+            return
+        # G3.T5 real-order path. SL-11 is long-only HEDGING.
+        if st.instrument_id is None:
+            log.error("[SL-11] %s OPEN aborted: instrument_id unset", canon)
+            return
+        instrument = self.cache.instrument(st.instrument_id)
+        if instrument is None:
+            log.error("[SL-11] %s OPEN aborted: instrument missing from cache", canon)
+            return
+        qty_usdt = (
+            self.cfg.initial_equity / max(self.cfg.max_open_trades, 1)
+            * (1.0 - self.cfg.fee)
+        )
+        qty_raw = qty_usdt / entry_price
+        try:
+            qty = instrument.make_qty(qty_raw)
+        except Exception as exc:
+            log.error("[SL-11] %s OPEN qty conversion failed: %s", canon, exc)
+            return
+        # PositionId: "S5-E5HO30-<symbol>-<seq>-LONG" via shared helper.
+        prefix = self.cfg.position_id_prefix.rstrip("-")
+        symbol = st.instrument_id.symbol.value
+        pid = build_hedging_position_id(prefix, symbol, st.entry_sequence,
+                                        PositionSide.LONG)
+        st.position_id = pid
+        order = self.order_factory.market(
+            instrument_id=st.instrument_id,
+            order_side=OrderSide.BUY,
+            quantity=qty,
+            time_in_force=TimeInForce.IOC,
+        )
+        self.submit_order(order, position_id=pid)
 
     def _close_position(
         self, canon: str, st: _SymState, *, reason: str, exit_price: float,
@@ -557,6 +600,15 @@ class ElliotV5HO_30m_NTStrategy(
             canon, reason, st.entry_price, exit_price, pnl_pct * 100,
             st.bar_count_30m - st.entry_bar_count,
         )
+        # G3.T5 real-order path: close via NT cache lookup. Paper / dry_run
+        # paths only touch shadow state.
+        if not self.cfg.paper_mode and not self.cfg.dry_run and st.position_id is not None:
+            try:
+                position = self.cache.position(st.position_id)
+            except Exception:
+                position = None
+            if position is not None and not position.is_closed:
+                self.close_position(position)
         # I-7 invariant: clearing entry_price/peak_price/entry_bar_count is
         # sufficient because the next _open_position will re-set
         # entry_bar_count = bar_count_30m at that moment, so bars_held is
@@ -565,4 +617,5 @@ class ElliotV5HO_30m_NTStrategy(
         st.entry_price = None
         st.peak_price = None
         st.entry_bar_count = 0
-        # TODO(G3.T5): submit real close order via self.close_position(...).
+        st.position_id = None
+

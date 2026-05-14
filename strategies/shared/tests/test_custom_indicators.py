@@ -575,3 +575,82 @@ def test_zvwap_returns_none_until_window_full():
     z.update(close=120.0, volume=1000.0)
     assert z.initialized
     assert z.value is not None
+
+
+def _sl06_cti_oracle(closes: list[float], n: int) -> float | None:
+    """Reproduces SL-06 ZvwapStrategy_NT.py:81-90 line-for-line."""
+    import math as _m
+
+    data = closes[-n:]
+    if len(data) < n:
+        return None
+    xs = list(range(n))
+    xm = (n - 1) / 2
+    ym = sum(data) / n
+    cov = sum((xs[i] - xm) * (data[i] - ym) for i in range(n))
+    sx = _m.sqrt(sum((xs[i] - xm) ** 2 for i in range(n)))
+    sy = _m.sqrt(sum((v - ym) ** 2 for v in data))
+    if sx < 1e-10 or sy < 1e-10:
+        return 0.0
+    return cov / (sx * sy)
+
+
+def test_cti_matches_sl06_pearson_correlation():
+    """CTI = Pearson correlation between the last `period` closes and a
+    linear sequence [0..period-1]. Reproduces SL-06 ZvwapStrategy_NT.py:81-90.
+    """
+    from strategies.shared.custom_indicators import CTI
+
+    period = 20
+    cti = CTI(period=period)
+    closes = [100.0 + i * 0.4 - 3.0 * ((i // 5) % 2) for i in range(50)]
+    for c in closes:
+        cti.update(close=c)
+    expected = _sl06_cti_oracle(closes, period)
+    assert cti.initialized
+    assert expected is not None
+    assert cti.value == pytest.approx(expected, rel=1e-12, abs=1e-12)
+
+
+def test_cti_returns_plus_one_on_perfect_uptrend():
+    """Sanity: a perfectly linear uptrend should yield CTI = +1.0 exactly."""
+    from strategies.shared.custom_indicators import CTI
+
+    cti = CTI(period=20)
+    for i in range(20):
+        cti.update(close=100.0 + i * 0.5)
+    assert cti.initialized
+    assert cti.value == pytest.approx(1.0, rel=1e-12, abs=1e-12)
+
+
+def test_cti_returns_minus_one_on_perfect_downtrend():
+    """Sanity: a perfectly linear downtrend should yield CTI = -1.0 exactly."""
+    from strategies.shared.custom_indicators import CTI
+
+    cti = CTI(period=20)
+    for i in range(20):
+        cti.update(close=100.0 - i * 0.5)
+    assert cti.initialized
+    assert cti.value == pytest.approx(-1.0, rel=1e-12, abs=1e-12)
+
+
+def test_cti_returns_zero_on_flat_input():
+    """Flat closes -> sy == 0 -> CTI returns 0.0 (per source line 89)."""
+    from strategies.shared.custom_indicators import CTI
+
+    cti = CTI(period=20)
+    for _ in range(20):
+        cti.update(close=100.0)
+    assert cti.initialized
+    assert cti.value == 0.0
+
+
+def test_cti_returns_none_until_window_full():
+    from strategies.shared.custom_indicators import CTI
+
+    cti = CTI(period=20)
+    for i in range(19):
+        assert cti.update(close=100.0 + i) is None
+        assert not cti.initialized
+    cti.update(close=120.0)
+    assert cti.initialized

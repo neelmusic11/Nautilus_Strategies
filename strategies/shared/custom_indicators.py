@@ -253,3 +253,41 @@ class ZVWAP:
         std = math.sqrt(var)
         self.value = 0.0 if std < 1e-10 else (mean_c - vwap) / std
         return self.value
+
+
+class CTI:
+    """Ehlers Correlation Trend Indicator.
+
+    Pearson correlation between the last `period` close values and a linear
+    sequence [0, 1, ..., period-1]. Range [-1, +1]: +1 = perfect uptrend,
+    -1 = perfect downtrend, 0 = no correlation.
+
+    Reproduces SL-06 ZvwapStrategy_NT.py:81-90.
+    """
+
+    def __init__(self, period: int = 20):
+        self._period = period
+        self._closes: deque[float] = deque(maxlen=period)
+        # Pre-compute the x-axis terms (constant across all updates).
+        self._xm = (period - 1) / 2.0
+        self._x_centered = [i - self._xm for i in range(period)]
+        self._sx = math.sqrt(sum(xc * xc for xc in self._x_centered))
+        self.value: float | None = None
+
+    @property
+    def initialized(self) -> bool:
+        return len(self._closes) == self._period
+
+    def update(self, close: float) -> float | None:
+        self._closes.append(close)
+        if not self.initialized:
+            return None
+        n = self._period
+        ym = sum(self._closes) / n
+        cov = sum(self._x_centered[i] * (self._closes[i] - ym) for i in range(n))
+        sy = math.sqrt(sum((v - ym) ** 2 for v in self._closes))
+        if self._sx < 1e-10 or sy < 1e-10:
+            self.value = 0.0
+        else:
+            self.value = cov / (self._sx * sy)
+        return self.value

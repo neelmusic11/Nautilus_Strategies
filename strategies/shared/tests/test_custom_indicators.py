@@ -725,3 +725,47 @@ def test_cmf_returns_none_until_window_full():
         assert not cmf.initialized
     cmf.update(high=101.0, low=99.0, close=100.0, volume=1000.0)
     assert cmf.initialized
+
+
+def test_tcp_matches_sl06_formula():
+    """TCP(period) = (rolling_max_open[-period:] - close) / close.
+
+    Reproduces SL-06 ZvwapStrategy_NT.py:414-417 (tcp_percent_4) and 419-+
+    (tcp_percent_72). Used by ZVWAP entry signals 'zvwap', 'zvwap_pricedown'.
+    """
+    from strategies.shared.custom_indicators import TargetClosePercent
+
+    period = 4
+    tcp = TargetClosePercent(period=period)
+    opens = [100.0 + i * 0.7 + ((i % 3) * 0.3) for i in range(15)]
+    closes = [o - 0.4 for o in opens]
+    last_val = None
+    for o, c in zip(opens, closes):
+        last_val = tcp.update(open_=o, close=c)
+    assert tcp.initialized
+    expected = (max(opens[-period:]) - closes[-1]) / closes[-1]
+    assert last_val == pytest.approx(expected, rel=1e-12, abs=1e-12)
+
+
+def test_tcp_returns_zero_when_close_is_nonpositive():
+    """SL-06 line 417 guard: when close <= 0, fall back to 0.0 to avoid
+    division-by-zero. Real OHLC never hits this on traded crypto, but the
+    contract is in the source."""
+    from strategies.shared.custom_indicators import TargetClosePercent
+
+    tcp = TargetClosePercent(period=3)
+    for _ in range(3):
+        tcp.update(open_=100.0, close=0.0)
+    assert tcp.initialized
+    assert tcp.value == 0.0
+
+
+def test_tcp_returns_none_until_window_full():
+    from strategies.shared.custom_indicators import TargetClosePercent
+
+    tcp = TargetClosePercent(period=4)
+    for i in range(3):
+        assert tcp.update(open_=100.0 + i, close=99.0 + i) is None
+        assert not tcp.initialized
+    tcp.update(open_=103.0, close=102.5)
+    assert tcp.initialized

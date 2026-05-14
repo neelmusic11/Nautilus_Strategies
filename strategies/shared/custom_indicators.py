@@ -327,3 +327,28 @@ class CMF:
         sv = sum(self._vols)
         self.value = sum(self._mfv) / sv if sv > 0 else 0.0
         return self.value
+
+
+class TargetClosePercent:
+    """`(max(open) over last `period` bars - close) / close`.
+
+    Reproduces SL-06 ZvwapStrategy_NT.py:414-417: a "dip from recent peak"
+    measure used by the ZVWAP entry signals. SL-06 uses period=4 and
+    period=72. Returns 0.0 when `close <= 0` (matches source guard).
+    """
+
+    def __init__(self, period: int):
+        self._period = period
+        self._opens: deque[float] = deque(maxlen=period)
+        self.value: float | None = None
+
+    @property
+    def initialized(self) -> bool:
+        return len(self._opens) == self._period
+
+    def update(self, open_: float, close: float) -> float | None:
+        self._opens.append(open_)
+        if not self.initialized:
+            return None
+        self.value = (max(self._opens) - close) / close if close > 0 else 0.0
+        return self.value

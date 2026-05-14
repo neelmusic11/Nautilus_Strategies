@@ -424,3 +424,53 @@ def test_macd_with_signal_returns_none_until_signal_ema_initialized():
         macd.update(close=100.0)
         assert macd.line is None and macd.signal_value is None and macd.histogram is None
         assert not macd.initialized
+
+
+def test_rolling_vwap_matches_sl06_formula():
+    """RollingVWAP = sum(close_i * vol_i) / sum(vol_i) over last `window` bars.
+
+    Reproduces SL-06 ZvwapStrategy_NT.py:111-115. Note SL-06 uses CLOSE as
+    the price stream (NOT typical price (H+L+C)/3), so the wrapper accepts
+    a `price` arg and lets the caller decide.
+    """
+    from strategies.shared.custom_indicators import RollingVWAP
+
+    window = 20
+    rvwap = RollingVWAP(window=window)
+    closes = [100.0 + (i % 11) * 0.5 + i * 0.05 for i in range(60)]
+    vols = [1000.0 + (i % 7) * 50 for i in range(60)]
+    for c, v in zip(closes, vols):
+        rvwap.update(price=c, volume=v)
+
+    assert rvwap.initialized
+    cs = closes[-window:]
+    vs = vols[-window:]
+    expected = sum(c * v for c, v in zip(cs, vs)) / sum(vs)
+    assert rvwap.value == pytest.approx(expected, rel=1e-12, abs=1e-12)
+
+
+def test_rolling_vwap_returns_none_until_window_full():
+    """Contract: .value is None until the deque holds `window` bars."""
+    from strategies.shared.custom_indicators import RollingVWAP
+
+    rvwap = RollingVWAP(window=20)
+    for i in range(19):
+        rvwap.update(price=100.0 + i, volume=1000.0)
+        assert rvwap.value is None
+        assert not rvwap.initialized
+    rvwap.update(price=120.0, volume=1000.0)
+    assert rvwap.initialized
+    assert rvwap.value is not None
+
+
+def test_rolling_vwap_zero_volume_falls_back_to_last_price():
+    """Edge case from ZvwapStrategy_NT.py:103: when sum(vol) == 0 over the
+    window, fall back to the most recent price (avoids division-by-zero)."""
+    from strategies.shared.custom_indicators import RollingVWAP
+
+    rvwap = RollingVWAP(window=5)
+    # All zero volumes.
+    for c in [100.0, 101.0, 102.0, 103.0, 104.0]:
+        rvwap.update(price=c, volume=0.0)
+    assert rvwap.initialized
+    assert rvwap.value == 104.0

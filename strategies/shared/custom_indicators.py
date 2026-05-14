@@ -2,6 +2,8 @@
 
 SLBT production port — Phase C0.1.
 """
+from collections import deque
+
 from nautilus_trader.indicators.averages import (
     ExponentialMovingAverage,
     MovingAverageType,
@@ -176,3 +178,35 @@ class MACDWithSignal:
         self.signal_value = self._signal.value
         self.histogram = self.line - self.signal_value
         return self.line, self.signal_value, self.histogram
+
+
+class RollingVWAP:
+    """Rolling VWAP over `window` bars.
+
+    `value = sum(price_i * volume_i) / sum(volume_i)` over the last `window`
+    bars. Falls back to the most recent price when sum of volumes is 0 (per
+    SL-06 ZvwapStrategy_NT.py:103). The caller provides `price`; SL-06 uses
+    close, not typical price.
+    """
+
+    def __init__(self, window: int):
+        self._window = window
+        self._prices: deque[float] = deque(maxlen=window)
+        self._vols: deque[float] = deque(maxlen=window)
+        self.value: float | None = None
+
+    @property
+    def initialized(self) -> bool:
+        return len(self._prices) == self._window
+
+    def update(self, price: float, volume: float) -> float | None:
+        self._prices.append(price)
+        self._vols.append(volume)
+        if not self.initialized:
+            return None
+        total_vol = sum(self._vols)
+        if total_vol > 0:
+            self.value = sum(p * v for p, v in zip(self._prices, self._vols)) / total_vol
+        else:
+            self.value = self._prices[-1]
+        return self.value

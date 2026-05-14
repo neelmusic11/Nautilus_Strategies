@@ -126,3 +126,68 @@ def test_tema_returns_none_until_all_three_emas_initialized():
         tema.update(close=100.0)
     assert tema.initialized
     assert tema.value is not None
+
+
+def test_nt_core_stochastics_reproduces_sl05_stochf_formula():
+    """C0.1.3 — plan calls this STOCHRSI but SL-05 actually uses Stochastic FAST
+    of price (MacheteV8b_NT.py:539-544). Verifies that NT-core Stochastics with
+    (period_k=5, period_d=3, slowing=1, d_method='moving_average', ma_type=SIMPLE)
+    reproduces the SLBT formula to floating-point precision; if so, no custom
+    indicator is required for SL-05's STOCHF.
+
+    SLBT formula (lines 539-544):
+        hh = max(highs in last 5 bars); ll = min(lows in last 5 bars)
+        fk = (close - ll) / (hh - ll) * 100  (50.0 when hh == ll)
+        fd = SMA(last 3 fk values, divisor=3)
+    """
+    from collections import deque
+
+    from nautilus_trader.indicators.averages import MovingAverageType
+    from nautilus_trader.indicators.momentum import Stochastics
+
+    nt = Stochastics(
+        period_k=5,
+        period_d=3,
+        slowing=1,
+        d_method="moving_average",
+        ma_type=MovingAverageType.SIMPLE,
+    )
+
+    # Synthetic OHLC stream — deterministic, no NaNs.
+    import math
+    bars = []
+    for i in range(40):
+        c = 100.0 + 5.0 * math.sin(i * 0.4) + 0.05 * i
+        h = c + 0.6
+        l = c - 0.6
+        bars.append((h, l, c))
+
+    # SLBT oracle (lines 539-544)
+    st_h: deque = deque(maxlen=5)
+    st_l: deque = deque(maxlen=5)
+    fk_buf: deque = deque(maxlen=3)
+    last_oracle_fk: float | None = None
+    last_oracle_fd: float | None = None
+
+    for h, l, c in bars:
+        st_h.append(h)
+        st_l.append(l)
+        nt.update_raw(h, l, c)
+        if len(st_h) == 5:
+            hh = max(st_h)
+            ll = min(st_l)
+            fk = 50.0 if hh == ll else (c - ll) / (hh - ll) * 100.0
+            fk_buf.append(fk)
+            last_oracle_fk = fk
+        if len(fk_buf) == 3:
+            last_oracle_fd = sum(fk_buf) / 3.0
+
+    assert nt.initialized
+    assert last_oracle_fk is not None and last_oracle_fd is not None
+    # Both %K and %D must match within tight tolerance.
+    assert nt.value_k == pytest.approx(last_oracle_fk, rel=1e-9, abs=1e-9), (
+        f"NT-core value_k={nt.value_k} != SLBT fastK={last_oracle_fk}"
+    )
+    assert nt.value_d == pytest.approx(last_oracle_fd, rel=1e-9, abs=1e-9), (
+        f"NT-core value_d={nt.value_d} != SLBT fastD={last_oracle_fd}"
+    )

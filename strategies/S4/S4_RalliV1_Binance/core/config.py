@@ -1,0 +1,110 @@
+"""Config + entry metadata for SL-08 RalliV1 (slot S4)."""
+from dataclasses import asdict, dataclass
+
+from nautilus_trader.config import StrategyConfig
+
+
+class RalliV1_NTConfig(StrategyConfig, frozen=True):
+    """SL-08 strategy configuration.
+
+    Defaults match SLBT RalliV1_NT.py:100-152 verbatim. Port-time additions
+    (daily_kill_threshold, hard_floor_pct, position_id_prefix, paper_mode)
+    follow the SL-11 pattern.
+    """
+
+    # --- Universe / venue / runtime ---
+    universe: tuple[str, ...] = ()
+    venue: str = "BINANCE"
+    db_path: str = ""
+    preload_end_ts_ns: int = 0
+    initial_equity: float = 1_000.0     # placeholder; user fills at Gate 3
+    dry_run: bool = True
+    max_open_trades: int = 10
+    fee: float = 0.0005
+
+    # --- 5m signal params (SLBT verbatim) ---
+    startup_bars: int = 200
+    base_nb_candles_buy: int = 14
+    base_nb_candles_sell: int = 24
+    low_offset: float = 0.975
+    low_offset_2: float = 0.955
+    high_offset: float = 0.991
+    high_offset_2: float = 0.997
+    ewo_high: float = 2.327
+    ewo_high_2: float = -2.327
+    ewo_low: float = -20.988
+    rsi_buy: int = 60        # Group B threshold
+    rsi_buy_2: int = 45      # Group A threshold
+    stoploss: float = 0.30
+
+    # --- ROI table (FIX-SL08-A, SLBT lines 326-346) ---
+    roi_0: float = 0.04
+    roi_40: float = 0.032
+    roi_87: float = 0.018
+    roi_201: float = 0.0
+
+    # --- Custom-SL tighten (FIX-SL08-B, SLBT lines 309-313) ---
+    custom_sl_bars: int = 28           # 140min / 5min
+    custom_sl_profit: float = 0.001
+    custom_sl_value: float = 0.005
+
+    # --- SLGate / shared gate configs ---
+    g1_enabled: bool = False
+    btc_sma_bars: int = 4800
+    g9_enabled: bool = False
+    min_daily_notional_usdt: float = 1_000_000.0
+    rc1_enabled: bool = False
+    min_history_months: int = 6
+    g2_enabled: bool = False
+    g9_liq_enabled: bool = False
+    reg_v11_enabled: bool = False
+    g2_ho_enabled: bool = False
+    s13_enabled: bool = False
+    s14_enabled: bool = False
+    vscore_enabled: bool = False
+    gamma_enabled: bool = False
+
+    # --- G-VWAP regime gates (2026-05-10 W3 bear-grind fix) ---
+    gvwap_macro_enabled: bool = False
+    gvwap_dev_enabled: bool = False
+    gvwap_width_enabled: bool = False
+    vwap_roll_bars: int = 288               # 288 = 1 day of 5m bars
+    vwap_dev_min_sigma: float = 0.35
+    vwap_width_min_pct: float = 0.005
+    vwap_macro_declining_sessions: int = 3
+
+    # --- Port-time runtime / observability ---
+    daily_kill_threshold: float = 0.08
+    hard_floor_pct: float = 0.12
+    position_id_prefix: str = "S4-RALLI-"
+    nui_db_path: str = ""
+    nui_strategy_id: str = "s4_ralli_v1_binance_nt"
+    nui_mode: str = "live"
+    paper_mode: bool = False
+
+
+@dataclass
+class S4EntryMetadata:
+    """Per-position state for SL-08.
+
+    NT Position already tracks instrument_id, avg_px_open, qty, ts_opened.
+    `entry_tag` records which of A1/A2/A3/B1/B2/B3 fired so post-mortem
+    can attribute returns by sub-signal.
+    """
+
+    entry_tag: str = ""
+    entry_price: float = 0.0
+    size_usdt: float = 0.0
+    entry_bar_count: int = 0
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "S4EntryMetadata":
+        return cls(
+            entry_tag=str(d.get("entry_tag", "")),
+            entry_price=float(d.get("entry_price", 0.0)),
+            size_usdt=float(d.get("size_usdt", 0.0)),
+            entry_bar_count=int(d.get("entry_bar_count", 0)),
+        )

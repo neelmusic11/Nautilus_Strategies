@@ -44,9 +44,11 @@ STRATEGY_PREFIX_TOKENS: frozenset[str] = frozenset({
     "S1-",
     "S1V12-",
     "NS4DCA-",
+    "S5-E5HO30-",    # SL-11 ElliotV5HO_30m port (slot S5)
     "NEWSTRATEGY",   # ns4dca NT-internal id (Newstrategy4dcaCTL_NTStrategy-...)
     "VISION",        # S1 V1 / V1.2 NT-internal id (VisionDonchianV1...)
     "ADAPTIVE",      # AT-V11 NT-internal id (AdaptiveTrendV11...)
+    "ELLIOTV5HO",    # SL-11 NT-internal id (ElliotV5HO_30m_NTStrategy-...)
     "-EXTERNAL",     # user-imported wallet holdings (position_recovery.py)
 })
 

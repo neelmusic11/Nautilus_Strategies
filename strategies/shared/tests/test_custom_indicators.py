@@ -1,0 +1,76 @@
+"""Tests for strategies.shared.custom_indicators."""
+import pytest
+
+
+def test_ewo_close_divisor_matches_parallel_nt_emas():
+    """SL-11 variant: EWO = (EMA(50) - EMA(200)) / close * 100.
+
+    Oracle: a parallel pair of NT-core EMAs run bar-for-bar against the wrapper.
+    We test the wrapper composition, not the EMA math (which is NT-core's job).
+    """
+    from nautilus_trader.indicators.averages import ExponentialMovingAverage
+
+    from strategies.shared.custom_indicators import EWO
+
+    oracle_short = ExponentialMovingAverage(50)
+    oracle_long = ExponentialMovingAverage(200)
+    ewo = EWO(short_period=50, long_period=200, divisor="close")
+
+    closes = [100.0 + i * 0.5 for i in range(300)]
+    for c in closes:
+        oracle_short.update_raw(c)
+        oracle_long.update_raw(c)
+        ewo.update(close=c, low=c)
+
+    assert ewo.initialized
+    expected = (oracle_short.value - oracle_long.value) / closes[-1] * 100
+    assert ewo.value == pytest.approx(expected, rel=1e-9)
+
+
+def test_ewo_low_divisor_uses_low_not_close():
+    """SL-08 RalliV1 variant — CRITICAL preservation per RalliV1_NT.py:392.
+
+    EWO = (EMA(50) - EMA(200)) / low * 100. Verifies:
+      (1) the low-divisor matches a parallel NT-core EMA oracle divided by low.
+      (2) the low-divisor result differs measurably from the close-divisor result
+          when low < close (catches a future regression that silently uses close).
+    """
+    from nautilus_trader.indicators.averages import ExponentialMovingAverage
+
+    from strategies.shared.custom_indicators import EWO
+
+    oracle_short = ExponentialMovingAverage(50)
+    oracle_long = ExponentialMovingAverage(200)
+    ewo_low = EWO(short_period=50, long_period=200, divisor="low")
+    ewo_close = EWO(short_period=50, long_period=200, divisor="close")
+
+    # Make lows materially below closes so the divisor choice is observable.
+    closes = [100.0 + i * 0.5 for i in range(300)]
+    lows = [c - 1.0 for c in closes]
+    for c, lo in zip(closes, lows):
+        oracle_short.update_raw(c)
+        oracle_long.update_raw(c)
+        ewo_low.update(close=c, low=lo)
+        ewo_close.update(close=c, low=lo)
+
+    expected_low = (oracle_short.value - oracle_long.value) / lows[-1] * 100
+    assert ewo_low.value == pytest.approx(expected_low, rel=1e-9)
+    assert abs(ewo_low.value - ewo_close.value) > 1e-6, (
+        "low- and close-divisor variants must produce different values when low != close"
+    )
+
+
+def test_ewo_returns_none_until_long_ema_initialized():
+    """Contract: update() returns None and .value stays None until the LONG EMA
+    has accumulated its period. Strategies gate signal logic on this."""
+    from strategies.shared.custom_indicators import EWO
+
+    ewo = EWO(short_period=5, long_period=20, divisor="close")
+    for _ in range(19):
+        assert ewo.update(close=100.0, low=100.0) is None
+        assert ewo.value is None
+        assert not ewo.initialized
+    # The 20th bar completes EMA(20) initialization.
+    assert ewo.update(close=100.0, low=100.0) is not None
+    assert ewo.value is not None
+    assert ewo.initialized

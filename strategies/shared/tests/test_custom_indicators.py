@@ -654,3 +654,74 @@ def test_cti_returns_none_until_window_full():
         assert not cti.initialized
     cti.update(close=120.0)
     assert cti.initialized
+
+
+def _sl06_cmf_oracle(highs, lows, closes, vols, n):
+    """SL-06 ZvwapStrategy_NT.py:119-132 line-for-line."""
+    if len(closes) < n:
+        return None
+    cs = closes[-n:]
+    hs = highs[-n:]
+    ls = lows[-n:]
+    vs = vols[-n:]
+    mfv = []
+    for c, h, l, v in zip(cs, hs, ls, vs):
+        rng = h - l
+        if rng > 0:
+            mfv.append(((c - l) - (h - c)) / rng * v)
+        else:
+            mfv.append(0.0)
+    sv = sum(vs)
+    return sum(mfv) / sv if sv > 0 else 0.0
+
+
+def test_cmf_matches_sl06_chaikin_money_flow_formula():
+    """CMF(20) reproduces SL-06 ZvwapStrategy_NT.py:119-132 exactly."""
+    from strategies.shared.custom_indicators import CMF
+
+    period = 20
+    cmf = CMF(period=period)
+    closes = [100.0 + i * 0.3 for i in range(40)]
+    highs = [c + 0.5 + 0.1 * (i % 3) for i, c in enumerate(closes)]
+    lows = [c - 0.5 - 0.1 * (i % 4) for i, c in enumerate(closes)]
+    vols = [1000.0 + (i % 5) * 80 for i in range(40)]
+    for h, l, c, v in zip(highs, lows, closes, vols):
+        cmf.update(high=h, low=l, close=c, volume=v)
+    expected = _sl06_cmf_oracle(highs, lows, closes, vols, period)
+    assert cmf.initialized
+    assert cmf.value == pytest.approx(expected, rel=1e-12, abs=1e-12)
+
+
+def test_cmf_zero_range_bars_contribute_zero_mfv():
+    """When high == low for a bar, that bar's MFV is 0 (avoids div-by-zero
+    per source line 130)."""
+    from strategies.shared.custom_indicators import CMF
+
+    cmf = CMF(period=5)
+    # All bars: high == low == close (a halted market). MFV must be 0 for each.
+    for _ in range(5):
+        cmf.update(high=100.0, low=100.0, close=100.0, volume=1000.0)
+    assert cmf.initialized
+    assert cmf.value == 0.0
+
+
+def test_cmf_zero_total_volume_returns_zero():
+    """When sum(volume) == 0 over the window, return 0.0 (per source line 132)."""
+    from strategies.shared.custom_indicators import CMF
+
+    cmf = CMF(period=5)
+    for _ in range(5):
+        cmf.update(high=101.0, low=99.0, close=100.0, volume=0.0)
+    assert cmf.initialized
+    assert cmf.value == 0.0
+
+
+def test_cmf_returns_none_until_window_full():
+    from strategies.shared.custom_indicators import CMF
+
+    cmf = CMF(period=20)
+    for i in range(19):
+        assert cmf.update(high=101.0, low=99.0, close=100.0, volume=1000.0) is None
+        assert not cmf.initialized
+    cmf.update(high=101.0, low=99.0, close=100.0, volume=1000.0)
+    assert cmf.initialized

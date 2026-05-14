@@ -291,3 +291,39 @@ class CTI:
         else:
             self.value = cov / (self._sx * sy)
         return self.value
+
+
+class CMF:
+    """Chaikin Money Flow over `period` bars.
+
+      MFM_i = ((close - low) - (high - close)) / (high - low)   when range > 0
+            = 0                                                  when range == 0
+      MFV_i = MFM_i * volume_i
+      CMF   = sum(MFV) / sum(volume)                            (0.0 when sum(vol)==0)
+
+    Reproduces SL-06 ZvwapStrategy_NT.py:119-132. SL-06 uses CMF(20).
+    """
+
+    def __init__(self, period: int = 20):
+        self._period = period
+        self._mfv: deque[float] = deque(maxlen=period)
+        self._vols: deque[float] = deque(maxlen=period)
+        self.value: float | None = None
+
+    @property
+    def initialized(self) -> bool:
+        return len(self._mfv) == self._period
+
+    def update(self, high: float, low: float, close: float, volume: float) -> float | None:
+        rng = high - low
+        if rng > 0:
+            mfm = ((close - low) - (high - close)) / rng
+            self._mfv.append(mfm * volume)
+        else:
+            self._mfv.append(0.0)
+        self._vols.append(volume)
+        if not self.initialized:
+            return None
+        sv = sum(self._vols)
+        self.value = sum(self._mfv) / sv if sv > 0 else 0.0
+        return self.value

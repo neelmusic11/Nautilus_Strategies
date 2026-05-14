@@ -86,7 +86,7 @@ candle_range_pct <= 12%
 | Indicator | Source | Notes |
 |---|---|---|
 | `EMA(buy/sell/50/200)` | NT-core `ExponentialMovingAverage` | seeding differs from SLBT (SMA-of-first-N vs first-close); converges after ~3×period bars — preload covers it |
-| `RSI(14)` | NT-core `RelativeStrengthIndex(ma_type=WILDER)` | Wilder smoothing matches SLBT |
+| `RSI(14)` | NT-core `RelativeStrengthIndex(ma_type=WILDER)` | Wilder smoothing matches SLBT. **Note**: NT-core RSI returns the `[0, 1]` range (not the canonical `[0, 100]`). The strategy multiplies by 100 at the read site before evaluating against `cfg.rsi_buy = 60`. Confirmed via T12 smoke. |
 | `ATR(14)` | NT-core `AverageTrueRange(ma_type=WILDER)` | small Wilder seeding drift documented; within 95% backtest tolerance |
 | `EWO` | `strategies.shared.custom_indicators.EWO` (C0.1.1) | wraps NT-core EMA × 2; close-divisor variant |
 
@@ -146,6 +146,7 @@ These are documented now and revisited at Gate 3 or post-live:
 
 - **SLBT EMA seeding divergence**: NT-core EMA uses SMA-of-first-N seeding while SLBT seeds with first close. Convergence after ~3×period bars; preload window covers EMA(200) ≈ 600 bars. Acceptable per backtest-before-swap rule (within 95% trade-count tolerance).
 - **NT-core ATR Wilder seeding**: ~1.5e-5 relative drift from SL-08 hand-rolled equivalent. Within the same 95% tolerance band. If T12 smoke shows >5% trade-count drift, swap to hand-rolled ATR.
+- **NT-core RSI returns `[0, 1]` (not canonical `[0, 100]`)**: discovered during T12 smoke. The strategy compensates by multiplying RSI by 100 at the read site so `cfg.rsi_buy = 60` keeps its canonical-scale semantics. SL-08 (RalliV1) and SL-05 (MacheteV8b) ports will need the same compensation when they wire RSI gates.
 - **Hard-floor stop not yet wired**: `cfg.hard_floor_pct = 0.12` is configured but not enforced by a separate stop submission. Pre-live gate (§7 of plan) requires this.
 - **Order routing TODOs**: `_open_position` / `_close_position` currently log-and-mutate `_SymState` only. Real NT order submission lands before live promotion.
 - **SLGate funding state**: requires PG `funding_rates` table populated. Strategy currently runs with `g2_enabled: false`; flip after operator confirms funding data is fresh.

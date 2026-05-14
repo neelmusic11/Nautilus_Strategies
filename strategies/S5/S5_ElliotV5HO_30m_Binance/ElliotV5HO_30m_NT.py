@@ -113,7 +113,7 @@ class ElliotV5HO_30m_NTStrategy(
 
     def __init__(self, config: ElliotV5HO_30m_NTConfig) -> None:
         super().__init__(config)
-        self._cfg = config
+        self.cfg = config
 
         self._registry = IndicatorRegistry()
         self._states: dict[str, _SymState] = {}        # canon -> state
@@ -152,17 +152,17 @@ class ElliotV5HO_30m_NTStrategy(
         self._sl_gates_init()
         # Seed the daily-kill baseline with the configured initial equity. The
         # mixin handles auto-rollover at 00:00 UTC thereafter.
-        self._daily_pnl_kill_reset_baseline(self._cfg.initial_equity)
+        self._daily_pnl_kill_reset_baseline(self.cfg.initial_equity)
 
-        venue = self._cfg.venue
-        syms = [s for s in self._cfg.universe if s not in _BL]
+        venue = self.cfg.venue
+        syms = [s for s in self.cfg.universe if s not in _BL]
 
         # BTC 1h subscription (macro Entry-2 filter + SLGate observation)
         bar_spec_1h = BarSpecification(1, BarAggregation.HOUR, PriceType.LAST)
         btc_iid = InstrumentId.from_str(f"BTCUSDT-PERP.{venue}")
         self._btc_bar_type_1h = BarType(btc_iid, bar_spec_1h)
         self.subscribe_bars(self._btc_bar_type_1h)
-        self._btc_inds = register_btc_with_registry(self._registry, self._cfg)
+        self._btc_inds = register_btc_with_registry(self._registry, self.cfg)
 
         # Per-pair subscriptions: 5m signal + 1h informative
         bar_spec_5m = BarSpecification(5, BarAggregation.MINUTE, PriceType.LAST)
@@ -173,7 +173,7 @@ class ElliotV5HO_30m_NTStrategy(
             st.instrument_id = iid
             st.bar_type_5m = BarType(iid, bar_spec_5m)
             st.bar_type_1h = BarType(iid, bar_spec_1h)
-            st.indicators = register_pair_with_registry(self._registry, canon, self._cfg)
+            st.indicators = register_pair_with_registry(self._registry, canon, self.cfg)
             self._states[canon] = st
             self.subscribe_bars(st.bar_type_5m)
             self.subscribe_bars(st.bar_type_1h)
@@ -185,7 +185,7 @@ class ElliotV5HO_30m_NTStrategy(
         )
 
         # Cold-start preload — replay historical candles to warm indicators.
-        if self._cfg.db_path:
+        if self.cfg.db_path:
             self._run_cold_start_preload()
 
     def on_stop(self) -> None:
@@ -195,7 +195,7 @@ class ElliotV5HO_30m_NTStrategy(
 
     def _required_preload_bar_specs(self) -> dict[tuple[str, str], int]:
         """Per-port plan §C1: 5m=2400, 1h=250 per pair; 1h=4800 for BTC."""
-        specs: dict[tuple[str, str], int] = {("BTC", "1h"): self._cfg.btc_sma_bars}
+        specs: dict[tuple[str, str], int] = {("BTC", "1h"): self.cfg.btc_sma_bars}
         for canon in self._states:
             specs[(canon, "1h")] = 250
             specs[(canon, "5m")] = 2400
@@ -233,10 +233,10 @@ class ElliotV5HO_30m_NTStrategy(
         try:
             specs = self._required_preload_bar_specs()
             counts = preload_indicators_from_sqlite(
-                db_path=self._cfg.db_path,
+                db_path=self.cfg.db_path,
                 bar_specs=specs,
                 bar_callback=self._preload_bar_callback,
-                end_ts_ns=self._cfg.preload_end_ts_ns or None,
+                end_ts_ns=self.cfg.preload_end_ts_ns or None,
                 timeout_sec=600,
             )
             log.info("[SL-11] preload counts: %s", counts)
@@ -255,7 +255,7 @@ class ElliotV5HO_30m_NTStrategy(
         # SLGate funding/G2 lookups anchor on this bar's timestamp.
         self._sl_current_bar_ts_ns = bar.ts_event
         # Daily-kill rollover check
-        self._daily_pnl_kill_check_reset(current_equity=self._cfg.initial_equity)
+        self._daily_pnl_kill_check_reset(current_equity=self.cfg.initial_equity)
 
         bt = bar.bar_type
         # BTC 1h?
@@ -352,19 +352,19 @@ class ElliotV5HO_30m_NTStrategy(
             exit_reason = evaluate_exit(
                 close=c,
                 ema_sell=inds["ema_sell_30m"].value if inds["ema_sell_30m"].initialized else c,
-                high_offset=self._cfg.high_offset,
+                high_offset=self.cfg.high_offset,
                 entry_price=st.entry_price,
                 peak_price=st.peak_price,
                 bars_held=bars_held,
-                stoploss=self._cfg.stoploss,
-                custom_sl_bars=self._cfg.custom_sl_bars,
-                custom_sl_profit=self._cfg.custom_sl_profit,
-                custom_sl_value=self._cfg.custom_sl_value,
-                trailing_offset=self._cfg.trailing_offset,
-                trailing_positive=self._cfg.trailing_positive,
+                stoploss=self.cfg.stoploss,
+                custom_sl_bars=self.cfg.custom_sl_bars,
+                custom_sl_profit=self.cfg.custom_sl_profit,
+                custom_sl_value=self.cfg.custom_sl_value,
+                trailing_offset=self.cfg.trailing_offset,
+                trailing_positive=self.cfg.trailing_positive,
                 roi_table=self._roi_table,
-                time_exit_bars=self._cfg.time_exit_bars,
-                time_exit_profit=self._cfg.time_exit_profit,
+                time_exit_bars=self.cfg.time_exit_bars,
+                time_exit_profit=self.cfg.time_exit_profit,
             )
             if exit_reason is not None:
                 self._close_position(canon, st, reason=exit_reason, exit_price=c)
@@ -383,11 +383,11 @@ class ElliotV5HO_30m_NTStrategy(
         if blocked:
             log.debug("[SL-11] %s entry blocked: %s", canon, reason)
             return
-        if self._daily_pnl_kill_blocks_entry(self._cfg.initial_equity):
+        if self._daily_pnl_kill_blocks_entry(self.cfg.initial_equity):
             return
 
         # Open-trades cap
-        if self._count_open_positions() >= self._cfg.max_open_trades:
+        if self._count_open_positions() >= self.cfg.max_open_trades:
             return
 
         # Build the snapshot.
@@ -395,17 +395,17 @@ class ElliotV5HO_30m_NTStrategy(
             atr_val=atr.value if atr.initialized else 0.0,
             atr_prev_close=st.atr_prev_close,
             atr_pct_buf=st.atr_pct_buf,
-            low_offset=self._cfg.low_offset,
-            vol_k=self._cfg.vol_k,
+            low_offset=self.cfg.low_offset,
+            vol_k=self.cfg.vol_k,
         )
         qv_mean = sum(st.quote_vol_buf) / len(st.quote_vol_buf)
         atr_pct = atr.value / c if atr.initialized and c > 0 else None
         candle_range = (h - l) / c if c > 0 else None
         hok = health_ok(
             qv_mean_24h=qv_mean, atr_pct=atr_pct, candle_range=candle_range,
-            min_quote_vol_24h=self._cfg.min_quote_vol_24h,
-            max_atr_pct=self._cfg.max_atr_pct,
-            max_candle_range_pct=self._cfg.max_candle_range_pct,
+            min_quote_vol_24h=self.cfg.min_quote_vol_24h,
+            max_atr_pct=self.cfg.max_atr_pct,
+            max_candle_range_pct=self.cfg.max_candle_range_pct,
         )
 
         ema50_1h = inds["ema_50_1h"].value if inds["ema_50_1h"].initialized else 0.0
@@ -413,18 +413,23 @@ class ElliotV5HO_30m_NTStrategy(
         btc50 = self._btc_inds["ema_50_1h_btc"].value if self._btc_inds["ema_50_1h_btc"].initialized else 0.0
         btc200 = self._btc_inds["ema_200_1h_btc"].value if self._btc_inds["ema_200_1h_btc"].initialized else 0.0
 
+        # NT-core RSI returns [0, 1] range (not canonical [0, 100]). SLBT's
+        # rsi_buy threshold (60) is canonical-scale; rescale at the read site
+        # so evaluate_entry can compare against canonical thresholds.
+        rsi_canonical = inds["rsi_30m"].value * 100.0
+
         tag = evaluate_entry(
             close=c,
             ema_buy=inds["ema_buy_30m"].value,
             dyn_offset_val=dyn,
             ewo=inds["ewo_30m"].value,
-            rsi=inds["rsi_30m"].value,
+            rsi=rsi_canonical,
             health_ok_flag=hok,
             ema50_1h=ema50_1h, ema200_1h=ema200_1h,
             btc_ema50_1h=btc50, btc_ema200_1h=btc200,
-            ewo_high=self._cfg.ewo_high,
-            ewo_low=self._cfg.ewo_low,
-            rsi_buy=self._cfg.rsi_buy,
+            ewo_high=self.cfg.ewo_high,
+            ewo_low=self.cfg.ewo_low,
+            rsi_buy=self.cfg.rsi_buy,
         )
         if tag is not None:
             self._open_position(canon, st, entry_tag=tag, entry_price=c)
@@ -456,7 +461,7 @@ class ElliotV5HO_30m_NTStrategy(
         log.info(
             "[SL-11] %s OPEN tag=%s close=%.6f bar_count=%d (paper=%s dry_run=%s)",
             canon, entry_tag, entry_price, st.bar_count_30m,
-            self._cfg.paper_mode, self._cfg.dry_run,
+            self.cfg.paper_mode, self.cfg.dry_run,
         )
         # TODO(T7+): submit real order via self.submit_order(...) when not
         # paper_mode and not dry_run.

@@ -46,9 +46,6 @@ class IndicatorRegistry:
     def __contains__(self, sym: str) -> bool:
         return sym in self._inds
 
-    def __len__(self) -> int:
-        return sum(len(m) for m in self._inds.values())
-
 
 def verify_all_initialized(registry: IndicatorRegistry) -> None:
     """Verify every registered indicator is initialized and meets min_bar_count.

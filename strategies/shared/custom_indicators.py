@@ -11,7 +11,11 @@ from nautilus_trader.indicators.averages import (
     SimpleMovingAverage,
 )
 from nautilus_trader.indicators.trend import MovingAverageConvergenceDivergence
-from nautilus_trader.indicators.volatility import AverageTrueRange, BollingerBands
+from nautilus_trader.indicators.volatility import (
+    AverageTrueRange,
+    BollingerBands,
+    DonchianChannel,
+)
 
 
 class EWO:
@@ -438,3 +442,55 @@ class DeadfishState:
     def from_dict(self, d: dict) -> None:
         self._lags = deque(d.get("lags", []), maxlen=self._lag_window)
         self.current_deadfish = d.get("current_deadfish")
+
+
+class ChandelierStop:
+    """Chandelier exit stop for SL-16 V1.2.
+
+    Short variant (default):
+        stop = rolling_low(low_period) + ATR(atr_period, Wilder) * atr_mult
+        Short position exits when close >= stop.
+
+    Long variant:
+        stop = rolling_high(low_period) - ATR(atr_period, Wilder) * atr_mult
+        Long position exits when close <= stop.
+
+    SOURCE-VERIFIED: rolling-low window INCLUDES the current bar
+    (VisionDonchianV12BidirChand_SLBT.py:807-809 appends current bar BEFORE
+    line 1786 reads min). NT-core DonchianChannel matches this convention
+    (.lower is min of last `period` bars including the just-updated one).
+
+    Defaults match SL-16: low_period=22 (Tushar Chande original lookback),
+    atr_period=72, atr_mult=3.0.
+    """
+
+    def __init__(
+        self,
+        low_period: int = 22,
+        atr_period: int = 72,
+        atr_mult: float = 3.0,
+        direction: str = "short",
+    ):
+        if direction not in ("short", "long"):
+            raise ValueError(f"direction must be 'short' or 'long', got {direction!r}")
+        self._dc = DonchianChannel(low_period)
+        self._atr = AverageTrueRange(atr_period, ma_type=MovingAverageType.WILDER)
+        self._atr_mult = atr_mult
+        self._direction = direction
+        self.value: float | None = None
+
+    @property
+    def initialized(self) -> bool:
+        return self._dc.initialized and self._atr.initialized
+
+    def update(self, high: float, low: float, close: float) -> float | None:
+        self._dc.update_raw(high, low)
+        self._atr.update_raw(high, low, close)
+        if not self.initialized:
+            return None
+        cushion = self._atr.value * self._atr_mult
+        if self._direction == "short":
+            self.value = self._dc.lower + cushion
+        else:
+            self.value = self._dc.upper - cushion
+        return self.value

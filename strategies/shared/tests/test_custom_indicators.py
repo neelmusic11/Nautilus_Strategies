@@ -874,3 +874,97 @@ def test_deadfish_returns_none_until_bb_and_cmf_initialized():
                   ema200=99.0, ha_open=101.0, ha_close=99.0)
         assert df.current_deadfish is None
         assert not df.initialized
+
+
+# ─── ChandelierStop (source-verified rolling-low INCLUDES current bar) ───────
+
+
+def test_chandelier_short_stop_matches_parallel_nt_core_oracle():
+    """Short Chandelier stop = rolling_low(low_period) + ATR(Wilder) * atr_mult.
+
+    Verifies wrapper composition against parallel NT-core
+    DonchianChannel + AverageTrueRange oracle to floating-point precision.
+    """
+    import math
+
+    from nautilus_trader.indicators.averages import MovingAverageType
+    from nautilus_trader.indicators.volatility import (
+        AverageTrueRange,
+        DonchianChannel,
+    )
+
+    from strategies.shared.custom_indicators import ChandelierStop
+
+    bars = []
+    for i in range(120):
+        c = 100.0 + 4.0 * math.sin(i * 0.2) - 0.1 * i  # downtrend with cycle
+        h = c + 0.7
+        l = c - 0.7
+        bars.append((h, l, c))
+
+    o_dc = DonchianChannel(22)
+    o_atr = AverageTrueRange(72, ma_type=MovingAverageType.WILDER)
+    cs = ChandelierStop(low_period=22, atr_period=72, atr_mult=3.0,
+                       direction="short")
+    for h, l, c in bars:
+        o_dc.update_raw(h, l)
+        o_atr.update_raw(h, l, c)
+        cs.update(high=h, low=l, close=c)
+    assert cs.initialized
+    expected = o_dc.lower + o_atr.value * 3.0
+    assert cs.value == pytest.approx(expected, rel=1e-9, abs=1e-12)
+
+
+def test_chandelier_rolling_low_includes_current_bar():
+    """SOURCE-VERIFY ITEM #4 (Round 1 C-MED-6): SL-16 V1.2 Chandelier rolling
+    low INCLUDES the current bar (VisionDonchianV12BidirChand_SLBT.py:807-809
+    appends BEFORE line 1786 reads min). Test: feed a bar whose low is the
+    new minimum and confirm it is reflected in the same-bar stop level.
+    """
+    from strategies.shared.custom_indicators import ChandelierStop
+
+    cs = ChandelierStop(low_period=22, atr_period=14, atr_mult=3.0,
+                       direction="short")
+    # Warmup with stable bars (low ~99).
+    for _ in range(80):
+        cs.update(high=100.5, low=99.0, close=100.0)
+    stop_before = cs.value
+    assert stop_before is not None
+
+    # New bar with a much lower low (95.0). If the wrapper uses last `period`
+    # bars INCLUDING this one, rolling_low drops to 95.0 in this same call.
+    cs.update(high=100.5, low=95.0, close=99.5)
+    # Expected: rolling_low became 95.0 on this bar; stop = 95.0 + atr*3
+    assert cs.value < stop_before, (
+        "rolling_low must include the current bar; stop level should drop "
+        "the same bar a new minimum low is observed."
+    )
+
+
+def test_chandelier_returns_none_until_dc_and_atr_initialized():
+    """Contract: stop is None until both Donchian and ATR initialize."""
+    from strategies.shared.custom_indicators import ChandelierStop
+
+    cs = ChandelierStop(low_period=22, atr_period=72)
+    for i in range(20):
+        cs.update(high=101.0, low=99.0, close=100.0)
+        assert cs.value is None
+        assert not cs.initialized
+
+
+def test_chandelier_long_variant_uses_rolling_high_minus_atr():
+    """The long variant computes rolling_high(high_period) - ATR*mult and is
+    used as a trailing stop for longs. SL-16 only uses 'short' but the
+    wrapper supports both for general reuse."""
+    from strategies.shared.custom_indicators import ChandelierStop
+
+    cs_short = ChandelierStop(low_period=22, atr_period=14, direction="short")
+    cs_long = ChandelierStop(low_period=22, atr_period=14, direction="long")
+    for i in range(60):
+        c = 100.0 + i * 0.1
+        cs_short.update(high=c + 0.5, low=c - 0.5, close=c)
+        cs_long.update(high=c + 0.5, low=c - 0.5, close=c)
+    assert cs_short.value is not None
+    assert cs_long.value is not None
+    # Short stop is above current price; long stop is below.
+    assert cs_short.value > cs_long.value

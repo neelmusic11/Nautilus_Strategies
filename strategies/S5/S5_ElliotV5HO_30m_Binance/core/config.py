@@ -1,0 +1,115 @@
+"""Config + entry metadata for SL-11 ElliotV5HO_30m (slot S5)."""
+from dataclasses import asdict, dataclass
+
+from nautilus_trader.config import StrategyConfig
+
+
+class ElliotV5HO_30m_NTConfig(StrategyConfig, frozen=True):
+    """SL-11 strategy configuration.
+
+    Defaults match SLBT ElliotV5HO_30m_NT.py:95-165 verbatim. Port-time
+    additions (daily_kill_threshold, hard_floor_pct, position_id_prefix,
+    paper_mode) are documented at the bottom.
+    """
+
+    # --- Universe / venue / runtime ---
+    universe: tuple[str, ...] = ()
+    venue: str = "BINANCE"
+    db_path: str = ""
+    preload_end_ts_ns: int = 0
+    initial_equity: float = 1_000.0     # placeholder; user sets at Gate 3 (§13.2)
+    dry_run: bool = True
+    max_open_trades: int = 10
+    fee: float = 0.0005
+
+    # --- 30m signal params (SLBT verbatim) ---
+    startup_bars: int = 400
+    base_nb_candles_buy: int = 17
+    base_nb_candles_sell: int = 39
+    low_offset: float = 0.978
+    vol_k: float = 0.02
+    high_offset: float = 1.011
+    ewo_high: float = 3.34
+    ewo_low: float = -17.457
+    rsi_buy: int = 60
+    stoploss: float = 0.189
+
+    # --- Trailing ---
+    trailing_positive: float = 0.005
+    trailing_offset: float = 0.03
+
+    # --- ROI table ---
+    roi_0: float = 0.215
+    roi_40: float = 0.132
+    roi_87: float = 0.086
+    roi_201: float = 0.03
+
+    # --- Time-based exit ---
+    time_exit_bars: int = 24
+    time_exit_profit: float = -0.01
+
+    # --- Custom SL tighten ---
+    custom_sl_bars: int = 5
+    custom_sl_profit: float = 0.001
+    custom_sl_value: float = 0.005
+
+    # --- Health filters ---
+    min_quote_vol_24h: float = 200_000.0
+    max_atr_pct: float = 0.10
+    max_candle_range_pct: float = 0.12
+
+    # --- SLGate / shared gate configs ---
+    g1_enabled: bool = False
+    btc_sma_bars: int = 4800
+    g9_enabled: bool = False
+    min_daily_notional_usdt: float = 1_000_000.0
+    rc1_enabled: bool = False
+    min_history_months: int = 6
+    g2_enabled: bool = False
+    g9_liq_enabled: bool = False
+    reg_v11_enabled: bool = False
+    g2_ho_enabled: bool = False
+    s13_enabled: bool = False
+    s14_enabled: bool = False
+    vscore_enabled: bool = False
+    gamma_enabled: bool = False
+    vscore_lookback_bars: int = 30
+    vscore_bars_per_year: int = 17_520
+    vscore_score_floor: float = 0.5
+
+    # --- Port-time runtime / observability ---
+    daily_kill_threshold: float = 0.08
+    hard_floor_pct: float = 0.12
+    position_id_prefix: str = "S5-E5HO30-"
+    nui_db_path: str = ""
+    nui_strategy_id: str = "s5_elliotv5ho_30m_binance_nt"
+    nui_mode: str = "live"
+    paper_mode: bool = False    # set True to suppress live order routing
+
+
+@dataclass
+class S5EntryMetadata:
+    """Per-position state for SL-11.
+
+    NT Position already tracks instrument_id, avg_px_open, qty, ts_opened.
+    This stores only what NT does NOT: the entry tag (which entry signal
+    triggered) and the peak price (for the trailing-stop computation), plus
+    the entry bar count for ROI/time/custom-SL elapsed-bars calculations.
+    """
+
+    entry_tag: str = ""
+    peak_price: float = 0.0
+    size_usdt: float = 0.0
+    entry_bar_count: int = 0
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "S5EntryMetadata":
+        return cls(
+            entry_tag=str(d.get("entry_tag", "")),
+            peak_price=float(d.get("peak_price", 0.0)),
+            size_usdt=float(d.get("size_usdt", 0.0)),
+            entry_bar_count=int(d.get("entry_bar_count", 0)),
+        )

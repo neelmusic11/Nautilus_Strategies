@@ -16,8 +16,10 @@ Decision flow (per completed 30m bar for a pair):
      daily-kill not blocking, evaluate_entry -> open on hit.
 """
 import logging
+import time as _time
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path as _Path
 from typing import Optional
 
 from nautilus_trader.model.data import Bar, BarSpecification, BarType
@@ -49,6 +51,18 @@ from strategies.S5.S5_ElliotV5HO_30m_Binance.core.signals import (
 )
 
 log = logging.getLogger(__name__)
+
+
+# Container healthcheck heartbeat — strategies.d/s5-elliot-v5ho-30m.yml reads
+# this file to confirm liveness. Touched on every on_bar.
+_HEALTH_FILE = _Path("/tmp/elliotv5ho_30m_health")
+
+
+def _heartbeat() -> None:
+    try:
+        _HEALTH_FILE.write_text(str(_time.time()))
+    except OSError:
+        pass   # tmpfs not mounted (e.g., unit test); don't crash on_bar.
 
 
 # Symbol mapping for 1000* prefixed pairs (FM == "futures mapping",
@@ -237,6 +251,7 @@ class ElliotV5HO_30m_NTStrategy(
     # ── Bar dispatch ──────────────────────────────────────────────────────
 
     def on_bar(self, bar: Bar) -> None:
+        _heartbeat()
         # SLGate funding/G2 lookups anchor on this bar's timestamp.
         self._sl_current_bar_ts_ns = bar.ts_event
         # Daily-kill rollover check

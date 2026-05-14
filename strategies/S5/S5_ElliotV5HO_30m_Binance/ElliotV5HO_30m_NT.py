@@ -37,6 +37,10 @@ from strategies.shared.position_id import build_hedging_position_id
 
 from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
 from strategies.shared.futures_risk import get_strategy_equity
+from strategies.shared.hard_floor_stop import (
+    cancel_hard_floor_stop,
+    submit_hard_floor_stop,
+)
 from strategies.shared.indicator_health import IndicatorRegistry
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.sl_gate_mixin import SLGateMixin
@@ -582,6 +586,20 @@ class ElliotV5HO_30m_NTStrategy(
             time_in_force=TimeInForce.IOC,
         )
         self.submit_order(order, position_id=pid)
+        # G3.T6: exchange-side catastrophic hard floor. Uses bar close as
+        # the entry-price proxy (no fill handler yet); a 1-2% fill drift
+        # is irrelevant against a 12% floor. Cancelled on _close_position.
+        submit_hard_floor_stop(
+            strategy=self,
+            instrument_id=st.instrument_id,
+            direction="long",
+            entry_price=entry_price,
+            quantity=float(qty),
+            position_id=pid,
+            position_key=canon,
+            floor_pct=self.cfg.hard_floor_pct,
+            reduce_only=True,
+        )
 
     def _close_position(
         self, canon: str, st: _SymState, *, reason: str, exit_price: float,
@@ -600,9 +618,10 @@ class ElliotV5HO_30m_NTStrategy(
             canon, reason, st.entry_price, exit_price, pnl_pct * 100,
             st.bar_count_30m - st.entry_bar_count,
         )
-        # G3.T5 real-order path: close via NT cache lookup. Paper / dry_run
-        # paths only touch shadow state.
+        # G3.T5/T6 real-order path: cancel hard-floor stop then close via NT
+        # cache lookup. Paper / dry_run paths only touch shadow state.
         if not self.cfg.paper_mode and not self.cfg.dry_run and st.position_id is not None:
+            cancel_hard_floor_stop(strategy=self, position_key=canon)
             try:
                 position = self.cache.position(st.position_id)
             except Exception:

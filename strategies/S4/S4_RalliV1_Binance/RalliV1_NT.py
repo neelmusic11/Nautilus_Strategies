@@ -1,16 +1,46 @@
-"""RalliV1_NT — NautilusTrader port of SL-08 for slot S4.
+"""RalliV1_NT — NautilusTrader port of SL-08 RalliV1 for slot S4.
 
 Inheritance order (MRO left-to-right):
   PositionMetadataMixin -> SLGateMixin -> DailyPnLKillMixin -> Strategy
 
-Phase C2 status: T3 strategy class shell. on_bar logic + indicator wiring
-arrive in T4/T6; cold-start preload + health gate in T7.
+Pure 5m signal (no aggregation needed). BTC 1h subscribed only for SLGate
+G1 / S13/S14. Per-pair 1h declared in SLBT source but unused — not
+subscribed.
+
+Gate-3 patterns from Phase G3 (SL-11) inherited:
+  - Live equity via get_strategy_equity (I-1)
+  - NT-cache-backed open-position count (I-5)
+  - startup_bars gate enforced (I-3)
+  - G1 / G9 / RC1 private methods (I-2)
+  - Order routing via order_factory.market + submit_order (HEDGING pid)
+  - Hard-floor stop via shared/hard_floor_stop on entry; cancel on exit
 """
 import logging
+import time as _time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path as _Path
+from typing import Optional
 
+from nautilus_trader.model.data import Bar, BarSpecification, BarType
+from nautilus_trader.model.enums import (
+    BarAggregation,
+    OrderSide,
+    PositionSide,
+    PriceType,
+    TimeInForce,
+)
+from nautilus_trader.model.identifiers import InstrumentId, PositionId
 from nautilus_trader.trading.strategy import Strategy
 
 from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
+from strategies.shared.futures_risk import get_strategy_equity
+from strategies.shared.hard_floor_stop import (
+    cancel_hard_floor_stop,
+    submit_hard_floor_stop,
+)
+from strategies.shared.indicator_health import IndicatorRegistry
+from strategies.shared.position_id import build_hedging_position_id
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.sl_gate_mixin import SLGateMixin
 
@@ -18,8 +48,53 @@ from strategies.S4.S4_RalliV1_Binance.core.config import (
     RalliV1_NTConfig,
     S4EntryMetadata,
 )
+from strategies.S4.S4_RalliV1_Binance.core.decisions import (
+    evaluate_entry,
+    evaluate_exit,
+)
+from strategies.S4.S4_RalliV1_Binance.core.indicators import (
+    register_pair_with_registry,
+)
 
 log = logging.getLogger(__name__)
+
+
+# Container healthcheck heartbeat.
+_HEALTH_FILE = _Path("/tmp/ralliv1_5m_health")
+
+
+def _heartbeat() -> None:
+    try:
+        _HEALTH_FILE.write_text(str(_time.time()))
+    except OSError:
+        pass
+
+
+# Symbol mapping (same convention as SL-11) — 1000* prefixed pairs.
+_FM: dict[str, str] = {
+    "PEPE": "1000PEPE", "BONK": "1000BONK", "SHIB": "1000SHIB",
+    "FLOKI": "1000FLOKI", "SATS": "1000SATS", "XEC": "1000XEC",
+}
+_FR: dict[str, str] = {v: k for k, v in _FM.items()}
+_BL = frozenset(["LUNA", "LUNC", "USTC", "BNB"])
+
+
+@dataclass
+class _SymState:
+    indicators: dict = field(default_factory=dict)
+    # SL-08 G9 uses 30-day window of 5m c*v notional (8640 bars), projected
+    # daily via /288. Critical: NOT 48 like SL-11 — SL-08 is 5m signal
+    # with monthly liquidity check.
+    quote_vol_buf: deque = field(default_factory=lambda: deque(maxlen=8640))
+    instrument_id: Optional[InstrumentId] = None
+    bar_type_5m: Optional[BarType] = None
+    bar_count_5m: int = 0
+    # Position state
+    entry_price: Optional[float] = None
+    entry_tag: str = ""
+    entry_bar_count: int = 0
+    position_id: Optional[PositionId] = None
+    entry_sequence: int = 0
 
 
 class RalliV1_NTStrategy(
@@ -28,7 +103,7 @@ class RalliV1_NTStrategy(
     DailyPnLKillMixin,
     Strategy,
 ):
-    """SL-08 RalliV1 strategy (long-only 5m, futures HEDGING)."""
+    """SL-08 RalliV1 — long-only 5m EWO dip-buy with HMA50-based exit."""
 
     _STATE_SCHEMA_VERSION: int = 1
 
@@ -38,20 +113,403 @@ class RalliV1_NTStrategy(
     def __init__(self, config: RalliV1_NTConfig) -> None:
         super().__init__(config)
         self.cfg = config
+
+        self._registry = IndicatorRegistry()
+        self._states: dict[str, _SymState] = {}
+        self._btc_bar_type_1h: Optional[BarType] = None
+        self._preloading: bool = False
+
+        # Strategy-local equity state (G3 pattern).
+        self._realized_pnl_tally: float = 0.0
+        self._latest_mark: dict = {}
+
+        # G1 / G9 / RC1 state.
+        self._btc_sma_buf: deque = deque(maxlen=config.btc_sma_bars)
+        self._btc_sma: Optional[float] = None
+        self._first_bar_ts: dict[str, int] = {}
+
+        # ROI table sorted descending by bar threshold.
+        self._roi_table: list[tuple[int, float]] = sorted(
+            [
+                (0, config.roi_0),
+                (40, config.roi_40),
+                (87, config.roi_87),
+                (201, config.roi_201),
+            ],
+            key=lambda x: x[0],
+            reverse=True,
+        )
+
+        self.daily_kill_threshold = config.daily_kill_threshold
+
         log.info(
             "[SL-08] init: %d symbols, startup=%d bars(5m), stop=%.1f%%, "
             "ewo_hi=%.3f ewo_lo=%.3f rsi_buy=%d daily_kill=%.1f%%",
-            len(config.universe),
-            config.startup_bars,
-            config.stoploss * 100,
-            config.ewo_high,
-            config.ewo_low,
-            config.rsi_buy,
-            config.daily_kill_threshold * 100,
+            len(config.universe), config.startup_bars,
+            config.stoploss * 100, config.ewo_high, config.ewo_low,
+            config.rsi_buy, config.daily_kill_threshold * 100,
         )
+
+    # ── Lifecycle ─────────────────────────────────────────────────────────
 
     def on_start(self) -> None:
         super().on_start()
+        self._init_metadata_mixin()
+        self._sl_gates_init()
+        self._daily_pnl_kill_reset_baseline(self.cfg.initial_equity)
+
+        venue = self.cfg.venue
+        syms = [s for s in self.cfg.universe if s not in _BL]
+
+        # BTC 1h for SLGate (G1, S13/S14)
+        bar_spec_1h = BarSpecification(1, BarAggregation.HOUR, PriceType.LAST)
+        btc_iid = InstrumentId.from_str(f"BTCUSDT-PERP.{venue}")
+        self._btc_bar_type_1h = BarType(btc_iid, bar_spec_1h)
+        self.subscribe_bars(self._btc_bar_type_1h)
+
+        # Per-pair 5m subscriptions
+        bar_spec_5m = BarSpecification(5, BarAggregation.MINUTE, PriceType.LAST)
+        for canon in syms:
+            raw = _FM.get(canon, canon)
+            iid = InstrumentId.from_str(f"{raw}USDT-PERP.{venue}")
+            st = _SymState()
+            st.instrument_id = iid
+            st.bar_type_5m = BarType(iid, bar_spec_5m)
+            st.indicators = register_pair_with_registry(self._registry, canon, self.cfg)
+            self._states[canon] = st
+            self.subscribe_bars(st.bar_type_5m)
+
+        log.info(
+            "[SL-08] on_start: %d pairs (5m only); %d indicators registered",
+            len(self._states), sum(1 for _ in self._registry.items()),
+        )
+
+        if self.cfg.db_path:
+            self._run_cold_start_preload()
 
     def on_stop(self) -> None:
         super().on_stop()
+
+    # ── Cold-start preload ────────────────────────────────────────────────
+
+    def _required_preload_bar_specs(self) -> dict[tuple[str, str], int]:
+        """SL-08 preload: BTC 1h=4800 bars (G1 SMA) + per-pair 5m=200 bars."""
+        specs: dict[tuple[str, str], int] = {("BTC", "1h"): self.cfg.btc_sma_bars}
+        for canon in self._states:
+            specs[(canon, "5m")] = 200
+        return specs
+
+    def _preload_bar_callback(self, sym: str, tf: str, bar: dict) -> None:
+        if sym == "BTC" and tf == "1h":
+            self._update_btc_1h(close=float(bar["close"]),
+                                high=float(bar["high"]),
+                                low=float(bar["low"]))
+            return
+        st = self._states.get(sym)
+        if st is None or tf != "5m":
+            return
+        self._update_pair_5m(
+            sym, st,
+            o=float(bar["open"]), h=float(bar["high"]),
+            l=float(bar["low"]), c=float(bar["close"]),
+            v=float(bar["volume"]), bar_ts_ns=int(bar.get("ts_ns", 0)),
+        )
+
+    def _run_cold_start_preload(self) -> None:
+        from strategies.shared.cold_start_preload import (
+            preload_indicators_from_sqlite,
+        )
+        from strategies.shared.indicator_health import verify_all_initialized
+
+        self._preloading = True
+        try:
+            specs = self._required_preload_bar_specs()
+            counts = preload_indicators_from_sqlite(
+                db_path=self.cfg.db_path,
+                bar_specs=specs,
+                bar_callback=self._preload_bar_callback,
+                end_ts_ns=self.cfg.preload_end_ts_ns or None,
+                timeout_sec=600,
+            )
+            log.info("[SL-08] preload counts: %s", counts)
+        finally:
+            self._preloading = False
+        verify_all_initialized(self._registry)
+        log.info("[SL-08] preload complete; %d indicators verified",
+                 sum(1 for _ in self._registry.items()))
+
+    # ── Bar dispatch ──────────────────────────────────────────────────────
+
+    def on_bar(self, bar: Bar) -> None:
+        _heartbeat()
+        self._sl_current_bar_ts_ns = bar.ts_event
+        self._daily_pnl_kill_check_reset(current_equity=get_strategy_equity(self))
+
+        bt = bar.bar_type
+        if self._btc_bar_type_1h is not None and bt == self._btc_bar_type_1h:
+            self._on_btc_1h(bar)
+            return
+        raw = bt.instrument_id.symbol.value.replace("-PERP", "")
+        if not raw.endswith("USDT"):
+            return
+        base = raw[:-4]
+        canon = _FR.get(base, base)
+        st = self._states.get(canon)
+        if st is None:
+            return
+        if bt == st.bar_type_5m:
+            self._on_pair_5m(canon, st, bar)
+
+    def _on_btc_1h(self, bar: Bar) -> None:
+        self._update_btc_1h(close=float(bar.close),
+                            high=float(bar.high), low=float(bar.low))
+
+    def _on_pair_5m(self, canon: str, st: _SymState, bar: Bar) -> None:
+        if canon not in self._first_bar_ts:
+            self._first_bar_ts[canon] = int(bar.ts_event)
+        self._update_pair_5m(
+            canon, st,
+            o=float(bar.open), h=float(bar.high), l=float(bar.low),
+            c=float(bar.close), v=float(bar.volume),
+            bar_ts_ns=int(bar.ts_event),
+        )
+
+    # ── Update primitives (shared by live + preload) ──────────────────────
+
+    def _update_btc_1h(self, *, close: float, high: float, low: float) -> None:
+        self._sl_on_btc_bar(high=high, low=low)
+        self._btc_sma_buf.append(close)
+        if len(self._btc_sma_buf) >= self.cfg.btc_sma_bars:
+            self._btc_sma = sum(self._btc_sma_buf) / self.cfg.btc_sma_bars
+
+    def _update_pair_5m(
+        self, canon: str, st: _SymState,
+        *, o: float, h: float, l: float, c: float, v: float,
+        bar_ts_ns: int = 0,
+    ) -> None:
+        self._process_5m_bar(canon, st, o, h, l, c, v, bar_ts_ns=bar_ts_ns)
+
+    # ── 5m signal logic ──────────────────────────────────────────────────
+
+    def _process_5m_bar(
+        self, canon: str, st: _SymState,
+        o: float, h: float, l: float, c: float, v: float,
+        *, bar_ts_ns: int = 0,
+    ) -> None:
+        inds = st.indicators
+        # Update indicators. NT-core EMA/SMA/HMA take close; RSI takes close;
+        # EWO takes (close, low) — low-divisor variant.
+        inds["ema_buy_5m"].update_raw(c)
+        inds["ema_sell_5m"].update_raw(c)
+        inds["ema_50_5m"].update_raw(c)
+        inds["ema_100_5m"].update_raw(c)
+        inds["ema_200_5m"].update_raw(c)
+        inds["hma_50_5m"].update_raw(c)
+        inds["sma_9_5m"].update_raw(c)
+        inds["rsi_14_5m"].update_raw(c)
+        inds["rsi_4_5m"].update_raw(c)
+        inds["rsi_20_5m"].update_raw(c)
+        inds["ewo_5m"].update(close=c, low=l)
+        st.bar_count_5m += 1
+        st.quote_vol_buf.append(c * v)
+
+        if self._preloading:
+            return
+
+        # Exit checks
+        if st.entry_price is not None:
+            bars_held = st.bar_count_5m - st.entry_bar_count
+            # NT-core RSI returns [0,1]; SLBT thresholds are canonical [0,100].
+            exit_reason = evaluate_exit(
+                close=c,
+                entry_price=st.entry_price,
+                bars_held=bars_held,
+                ema_sell=inds["ema_sell_5m"].value if inds["ema_sell_5m"].initialized else c,
+                ema_100=inds["ema_100_5m"].value if inds["ema_100_5m"].initialized else c,
+                hma_50=inds["hma_50_5m"].value if inds["hma_50_5m"].initialized else c,
+                sma_9=inds["sma_9_5m"].value if inds["sma_9_5m"].initialized else c,
+                rsi_14=inds["rsi_14_5m"].value * 100.0,
+                rsi_4=inds["rsi_4_5m"].value * 100.0,
+                rsi_20=inds["rsi_20_5m"].value * 100.0,
+                high_offset=self.cfg.high_offset,
+                high_offset_2=self.cfg.high_offset_2,
+                stoploss=self.cfg.stoploss,
+                custom_sl_bars=self.cfg.custom_sl_bars,
+                custom_sl_profit=self.cfg.custom_sl_profit,
+                custom_sl_value=self.cfg.custom_sl_value,
+                roi_table=self._roi_table,
+            )
+            if exit_reason is not None:
+                self._close_position(canon, st, reason=exit_reason, exit_price=c)
+                return
+
+        # Entry checks
+        if st.entry_price is not None:
+            return
+        if st.bar_count_5m < self.cfg.startup_bars:
+            return
+        if not self._all_5m_indicators_ready(inds):
+            return
+
+        # G1 / G9 / RC1
+        if self.cfg.g1_enabled and not self._g1_ok():
+            return
+        if self.cfg.g9_enabled and not self._g9_ok(st):
+            return
+        if self.cfg.rc1_enabled and not self._rc1_ok(canon, bar_ts_ns):
+            return
+
+        blocked, reason = self._sl_entry_blocked(canon)
+        if blocked:
+            log.debug("[SL-08] %s entry blocked: %s", canon, reason)
+            return
+        if self._daily_pnl_kill_blocks_entry(get_strategy_equity(self)):
+            return
+        if self._count_open_positions() >= self.cfg.max_open_trades:
+            return
+
+        tag = evaluate_entry(
+            close=c,
+            ema_buy=inds["ema_buy_5m"].value,
+            ema_sell=inds["ema_sell_5m"].value,
+            ema_100=inds["ema_100_5m"].value,
+            sma_9=inds["sma_9_5m"].value,
+            ewo=inds["ewo_5m"].value,
+            rsi_14=inds["rsi_14_5m"].value * 100.0,
+            rsi_4=inds["rsi_4_5m"].value * 100.0,
+            low_offset=self.cfg.low_offset,
+            low_offset_2=self.cfg.low_offset_2,
+            high_offset=self.cfg.high_offset,
+            ewo_high=self.cfg.ewo_high,
+            ewo_high_2=self.cfg.ewo_high_2,
+            ewo_low=self.cfg.ewo_low,
+            rsi_buy=self.cfg.rsi_buy,
+            rsi_buy_2=self.cfg.rsi_buy_2,
+        )
+        if tag is not None:
+            self._open_position(canon, st, entry_tag=tag, entry_price=c)
+
+    # ── Gates (port-level, mirror SL-11 pattern) ─────────────────────────
+
+    def _g1_ok(self) -> bool:
+        if self._btc_sma is None or not self._btc_sma_buf:
+            return True
+        return self._btc_sma_buf[-1] > self._btc_sma
+
+    def _g9_ok(self, st: _SymState) -> bool:
+        """SL-08 G9: 30-day buffer (8640 5m bars) projected to 1-day notional
+        via /288. Requires >= 288 samples (1 day) before evaluating."""
+        buf = st.quote_vol_buf
+        if len(buf) < 288:
+            return True
+        projection = sum(buf) / (len(buf) / 288.0)
+        return projection >= self.cfg.min_daily_notional_usdt
+
+    def _rc1_ok(self, canon: str, ts_event_ns: int) -> bool:
+        first = self._first_bar_ts.get(canon)
+        if first is None or ts_event_ns == 0:
+            return True
+        min_age_ns = self.cfg.min_history_months * 30 * 86400 * 1_000_000_000
+        return ts_event_ns >= first + min_age_ns
+
+    def _all_5m_indicators_ready(self, inds: dict) -> bool:
+        return all(
+            inds[k].initialized
+            for k in (
+                "ema_buy_5m", "ema_sell_5m", "ema_50_5m", "ema_100_5m",
+                "ema_200_5m", "hma_50_5m", "sma_9_5m",
+                "rsi_14_5m", "rsi_4_5m", "rsi_20_5m", "ewo_5m",
+            )
+        )
+
+    def _count_open_positions(self) -> int:
+        try:
+            return len(self.cache.positions_open(strategy_id=self.id))
+        except Exception:
+            return sum(
+                1 for st in self._states.values() if st.entry_price is not None
+            )
+
+    # ── Order routing ────────────────────────────────────────────────────
+
+    def _open_position(
+        self, canon: str, st: _SymState, *, entry_tag: str, entry_price: float,
+    ) -> None:
+        st.entry_price = entry_price
+        st.entry_tag = entry_tag
+        st.entry_bar_count = st.bar_count_5m
+        st.entry_sequence += 1
+        log.info(
+            "[SL-08] %s OPEN tag=%s close=%.6f bar_count=%d (paper=%s dry_run=%s)",
+            canon, entry_tag, entry_price, st.bar_count_5m,
+            self.cfg.paper_mode, self.cfg.dry_run,
+        )
+        if self.cfg.paper_mode or self.cfg.dry_run:
+            return
+        if st.instrument_id is None:
+            log.error("[SL-08] %s OPEN aborted: instrument_id unset", canon)
+            return
+        instrument = self.cache.instrument(st.instrument_id)
+        if instrument is None:
+            log.error("[SL-08] %s OPEN aborted: instrument missing", canon)
+            return
+        qty_usdt = (
+            self.cfg.initial_equity / max(self.cfg.max_open_trades, 1)
+            * (1.0 - self.cfg.fee)
+        )
+        qty_raw = qty_usdt / entry_price
+        try:
+            qty = instrument.make_qty(qty_raw)
+        except Exception as exc:
+            log.error("[SL-08] %s OPEN qty conversion failed: %s", canon, exc)
+            return
+        prefix = self.cfg.position_id_prefix.rstrip("-")
+        symbol = st.instrument_id.symbol.value
+        pid = build_hedging_position_id(prefix, symbol, st.entry_sequence,
+                                        PositionSide.LONG)
+        st.position_id = pid
+        order = self.order_factory.market(
+            instrument_id=st.instrument_id,
+            order_side=OrderSide.BUY,
+            quantity=qty,
+            time_in_force=TimeInForce.IOC,
+        )
+        self.submit_order(order, position_id=pid)
+        submit_hard_floor_stop(
+            strategy=self,
+            instrument_id=st.instrument_id,
+            direction="long",
+            entry_price=entry_price,
+            quantity=float(qty),
+            position_id=pid,
+            position_key=canon,
+            floor_pct=self.cfg.hard_floor_pct,
+            reduce_only=True,
+        )
+
+    def _close_position(
+        self, canon: str, st: _SymState, *, reason: str, exit_price: float,
+    ) -> None:
+        if st.entry_price is None:
+            return
+        pnl_pct = (exit_price - st.entry_price) / st.entry_price
+        notional = self.cfg.initial_equity / max(self.cfg.max_open_trades, 1)
+        self._realized_pnl_tally += notional * pnl_pct
+        log.info(
+            "[SL-08] %s CLOSE reason=%s entry=%.6f exit=%.6f pnl=%.3f%% bars=%d",
+            canon, reason, st.entry_price, exit_price, pnl_pct * 100,
+            st.bar_count_5m - st.entry_bar_count,
+        )
+        if not self.cfg.paper_mode and not self.cfg.dry_run and st.position_id is not None:
+            cancel_hard_floor_stop(strategy=self, position_key=canon)
+            try:
+                position = self.cache.position(st.position_id)
+            except Exception:
+                position = None
+            if position is not None and not position.is_closed:
+                self.close_position(position)
+        # I-7 invariant: keep bar_count_5m monotonic.
+        st.entry_price = None
+        st.entry_tag = ""
+        st.entry_bar_count = 0
+        st.position_id = None

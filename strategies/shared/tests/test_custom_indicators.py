@@ -474,3 +474,104 @@ def test_rolling_vwap_zero_volume_falls_back_to_last_price():
         rvwap.update(price=c, volume=0.0)
     assert rvwap.initialized
     assert rvwap.value == 104.0
+
+
+def _sl06_zvwap_oracle(closes: list[float], vols: list[float], pds: int) -> float | None:
+    """Reproduces SL-06 ZvwapStrategy_NT.py:93-108 exactly."""
+    import math
+
+    cs = closes[-pds:]
+    vs = vols[-pds:]
+    if len(cs) < pds:
+        return None
+    total_vol = sum(vs)
+    vwap = sum(c * v for c, v in zip(cs, vs)) / total_vol if total_vol > 0 else cs[-1]
+    mean_c = sum(cs) / pds
+    var = sum((c - vwap) ** 2 for c in cs) / pds   # POPULATION std (/N)
+    std = math.sqrt(var)
+    if std < 1e-10:
+        return 0.0
+    return (mean_c - vwap) / std
+
+
+def test_zvwap_matches_sl06_population_std_formula():
+    """ZVWAP z-score reproduces SL-06 ZvwapStrategy_NT.py:93-108 exactly.
+
+    Resolves SOURCE-VERIFY ITEM: ZVWAP variance uses population divisor
+    (sum / N), NOT sample (sum / (N-1)). Confirmed at ZvwapStrategy_NT.py:105.
+    """
+    from strategies.shared.custom_indicators import ZVWAP
+
+    pds = 14
+    z = ZVWAP(window=pds)
+    closes = [100.0 + (i % 13) * 0.4 + i * 0.07 for i in range(40)]
+    vols = [800.0 + (i % 5) * 75.0 for i in range(40)]
+    for c, v in zip(closes, vols):
+        z.update(close=c, volume=v)
+
+    expected = _sl06_zvwap_oracle(closes, vols, pds)
+    assert z.initialized
+    assert expected is not None
+    assert z.value == pytest.approx(expected, rel=1e-12, abs=1e-12)
+
+
+def test_zvwap_population_std_diverges_from_sample_std():
+    """Anti-regression: explicit check that /N differs from /(N-1) so a
+    future refactor that 'fixes' the divisor would fail this test."""
+    import math
+
+    from strategies.shared.custom_indicators import ZVWAP
+
+    pds = 14
+    # Trending closes + non-uniform volumes so mean(close) != vwap (the z
+    # numerator is non-trivial) and the /N vs /(N-1) divisor leaves a
+    # measurable mark on the z value.
+    closes = [100.0 + i * 0.5 for i in range(pds)]
+    vols = [1000.0 + (i * 200.0) for i in range(pds)]   # volume rises with i
+
+    z = ZVWAP(window=pds)
+    for c, v in zip(closes, vols):
+        z.update(close=c, volume=v)
+
+    # Reference using SAMPLE std (/(N-1)) — what the test rejects.
+    total_vol = sum(vols)
+    vwap = sum(c * v for c, v in zip(closes, vols)) / total_vol
+    mean_c = sum(closes) / pds
+    var_sample = sum((c - vwap) ** 2 for c in closes) / (pds - 1)
+    std_sample = math.sqrt(var_sample)
+    z_sample = (mean_c - vwap) / std_sample
+
+    assert z.value is not None
+    # Ratio of population vs sample stds is sqrt(N/(N-1)); for N=14 that is
+    # ~1.038, so z_population should be ~3.8% larger in magnitude than z_sample.
+    ratio = z.value / z_sample
+    expected_ratio = math.sqrt(pds / (pds - 1))
+    assert ratio == pytest.approx(expected_ratio, rel=1e-9), (
+        f"ZVWAP /N vs /(N-1) ratio={ratio} expected={expected_ratio}; the wrapper "
+        f"must use population std per ZvwapStrategy_NT.py:105."
+    )
+
+
+def test_zvwap_returns_zero_when_std_below_floor():
+    """SL-06 line 107: when computed std < 1e-10, return 0.0 (avoids div-by-zero
+    on perfectly flat windows)."""
+    from strategies.shared.custom_indicators import ZVWAP
+
+    z = ZVWAP(window=14)
+    for _ in range(14):
+        z.update(close=100.0, volume=1000.0)   # flat closes -> zero std
+    assert z.initialized
+    assert z.value == 0.0
+
+
+def test_zvwap_returns_none_until_window_full():
+    """Contract: returns None for first `window - 1` bars."""
+    from strategies.shared.custom_indicators import ZVWAP
+
+    z = ZVWAP(window=14)
+    for i in range(13):
+        assert z.update(close=100.0 + i, volume=1000.0) is None
+        assert not z.initialized
+    z.update(close=120.0, volume=1000.0)
+    assert z.initialized
+    assert z.value is not None

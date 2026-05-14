@@ -2,6 +2,7 @@
 
 SLBT production port — Phase C0.1.
 """
+import math
 from collections import deque
 
 from nautilus_trader.indicators.averages import (
@@ -209,4 +210,46 @@ class RollingVWAP:
             self.value = sum(p * v for p, v in zip(self._prices, self._vols)) / total_vol
         else:
             self.value = self._prices[-1]
+        return self.value
+
+
+class ZVWAP:
+    """ZVWAP z-score over `window` bars (default 14).
+
+    Reproduces SL-06 ZvwapStrategy_NT.py:93-108:
+        vwap   = sum(close_i * vol_i) / sum(vol_i)       (close fallback when sum=0)
+        mean_c = sum(close_i) / N
+        var    = sum((close_i - vwap)^2) / N              POPULATION std (/N)
+        std    = sqrt(var)
+        z      = (mean_c - vwap) / std                    (0.0 when std < 1e-10)
+
+    The /N (not /(N-1)) divisor is source-verified.
+    """
+
+    def __init__(self, window: int = 14):
+        self._window = window
+        self._closes: deque[float] = deque(maxlen=window)
+        self._vols: deque[float] = deque(maxlen=window)
+        self.value: float | None = None
+
+    @property
+    def initialized(self) -> bool:
+        return len(self._closes) == self._window
+
+    def update(self, close: float, volume: float) -> float | None:
+        self._closes.append(close)
+        self._vols.append(volume)
+        if not self.initialized:
+            return None
+        n = self._window
+        total_vol = sum(self._vols)
+        vwap = (
+            sum(c * v for c, v in zip(self._closes, self._vols)) / total_vol
+            if total_vol > 0
+            else self._closes[-1]
+        )
+        mean_c = sum(self._closes) / n
+        var = sum((c - vwap) ** 2 for c in self._closes) / n
+        std = math.sqrt(var)
+        self.value = 0.0 if std < 1e-10 else (mean_c - vwap) / std
         return self.value

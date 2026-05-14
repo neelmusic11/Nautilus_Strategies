@@ -1,25 +1,87 @@
 """ElliotV5HO_30m_NT — NautilusTrader port of SL-11 for slot S5.
 
-Inheritance order matters (MRO is left-to-right):
+Inheritance order (MRO left-to-right):
   PositionMetadataMixin -> SLGateMixin -> DailyPnLKillMixin -> Strategy
 
-Phase C1 status: T3 strategy class shell. on_bar logic + indicator wiring
-arrive in T4/T6; cold-start preload + health gate in T7.
+Bar streams:
+  - BTC 1h           -> macro trend EMAs (Entry 2) + SLGateMixin observe
+  - per-pair 1h      -> informative pair trend EMAs (Entry 2)
+  - per-pair 5m      -> push to Agg5to30; on 30m completion run signals
+
+Decision flow (per completed 30m bar for a pair):
+  1. Update 30m indicators (EMA buy/sell/50/200, RSI, ATR, EWO).
+  2. Update ATR%/quote-vol rolling buffers.
+  3. If a position is open: peak tracking + evaluate_exit -> close on hit.
+  4. If no position: SLGate entry-block check; if open trades < cap and
+     daily-kill not blocking, evaluate_entry -> open on hit.
 """
 import logging
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Optional
 
+from nautilus_trader.model.data import Bar, BarSpecification, BarType
+from nautilus_trader.model.enums import BarAggregation, OrderSide, PriceType, TimeInForce
+from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.trading.strategy import Strategy
 
 from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
+from strategies.shared.indicator_health import IndicatorRegistry
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.sl_gate_mixin import SLGateMixin
 
+from strategies.S5.S5_ElliotV5HO_30m_Binance.core.aggregation import Agg5to30
 from strategies.S5.S5_ElliotV5HO_30m_Binance.core.config import (
     ElliotV5HO_30m_NTConfig,
     S5EntryMetadata,
 )
+from strategies.S5.S5_ElliotV5HO_30m_Binance.core.decisions import (
+    evaluate_entry,
+    evaluate_exit,
+)
+from strategies.S5.S5_ElliotV5HO_30m_Binance.core.indicators import (
+    register_btc_with_registry,
+    register_pair_with_registry,
+)
+from strategies.S5.S5_ElliotV5HO_30m_Binance.core.signals import (
+    dynamic_offset,
+    health_ok,
+)
 
 log = logging.getLogger(__name__)
+
+
+# Symbol mapping for 1000* prefixed pairs (FM == "futures mapping",
+# FR == reverse). Identical to SLBT source.
+_FM: dict[str, str] = {
+    "PEPE": "1000PEPE", "BONK": "1000BONK", "SHIB": "1000SHIB",
+    "FLOKI": "1000FLOKI", "SATS": "1000SATS", "XEC": "1000XEC",
+    "RATS": "1000RATS", "CAT": "1000CAT",
+}
+_FR: dict[str, str] = {v: k for k, v in _FM.items()}
+_BL = frozenset(["LUNA", "LUNC", "USTC", "BNB"])
+
+_ROI_TABLE_KEY: list[tuple[str, str]] = [
+    ("roi_201", 201),  # bar_thresh
+]  # placeholder; real table built in __init__ from cfg
+
+
+@dataclass
+class _SymState:
+    """Per-canonical-symbol live state. Created lazily on first bar."""
+    indicators: dict = field(default_factory=dict)
+    agg: Agg5to30 = field(default_factory=Agg5to30)
+    atr_pct_buf: deque = field(default_factory=lambda: deque(maxlen=50))
+    atr_prev_close: Optional[float] = None
+    quote_vol_buf: deque = field(default_factory=lambda: deque(maxlen=48))
+    bar_count_30m: int = 0
+    instrument_id: Optional[InstrumentId] = None
+    bar_type_5m: Optional[BarType] = None
+    bar_type_1h: Optional[BarType] = None
+    # Position tracking (in addition to NT cache + PositionMetadataMixin)
+    entry_price: Optional[float] = None
+    peak_price: Optional[float] = None
+    entry_bar_count: int = 0
 
 
 class ElliotV5HO_30m_NTStrategy(
@@ -38,21 +100,291 @@ class ElliotV5HO_30m_NTStrategy(
     def __init__(self, config: ElliotV5HO_30m_NTConfig) -> None:
         super().__init__(config)
         self._cfg = config
+
+        self._registry = IndicatorRegistry()
+        self._states: dict[str, _SymState] = {}        # canon -> state
+        self._btc_inds: dict = {}
+        self._btc_bar_type_1h: Optional[BarType] = None
+
+        # ROI table sorted descending by bar threshold
+        self._roi_table: list[tuple[int, float]] = sorted(
+            [
+                (0, config.roi_0),
+                (40, config.roi_40),
+                (87, config.roi_87),
+                (201, config.roi_201),
+            ],
+            key=lambda x: x[0],
+            reverse=True,
+        )
+
+        # daily_kill_threshold pulled from config via mixin attribute slot
+        self.daily_kill_threshold = config.daily_kill_threshold
+
         log.info(
             "[SL-11] init: %d symbols, startup=%d bars(30m), stop=%.1f%%, "
             "ewo_hi=%.3f ewo_lo=%.3f rsi_buy=%d daily_kill=%.1f%%",
-            len(config.universe),
-            config.startup_bars,
-            config.stoploss * 100,
-            config.ewo_high,
-            config.ewo_low,
-            config.rsi_buy,
-            config.daily_kill_threshold * 100,
+            len(config.universe), config.startup_bars,
+            config.stoploss * 100, config.ewo_high, config.ewo_low,
+            config.rsi_buy, config.daily_kill_threshold * 100,
         )
 
-    # Lifecycle stubs — implemented in T4/T6/T7.
+    # ── Lifecycle ─────────────────────────────────────────────────────────
+
     def on_start(self) -> None:
         super().on_start()
+        # SLGate per-strategy state (funding rates, BTC SMA buffer, etc.).
+        self._sl_gates_init()
+        # Seed the daily-kill baseline with the configured initial equity. The
+        # mixin handles auto-rollover at 00:00 UTC thereafter.
+        self._daily_pnl_kill_reset_baseline(self._cfg.initial_equity)
+
+        venue = self._cfg.venue
+        syms = [s for s in self._cfg.universe if s not in _BL]
+
+        # BTC 1h subscription (macro Entry-2 filter + SLGate observation)
+        bar_spec_1h = BarSpecification(1, BarAggregation.HOUR, PriceType.LAST)
+        btc_iid = InstrumentId.from_str(f"BTCUSDT-PERP.{venue}")
+        self._btc_bar_type_1h = BarType(btc_iid, bar_spec_1h)
+        self.subscribe_bars(self._btc_bar_type_1h)
+        self._btc_inds = register_btc_with_registry(self._registry, self._cfg)
+
+        # Per-pair subscriptions: 5m signal + 1h informative
+        bar_spec_5m = BarSpecification(5, BarAggregation.MINUTE, PriceType.LAST)
+        for canon in syms:
+            raw = _FM.get(canon, canon)
+            iid = InstrumentId.from_str(f"{raw}USDT-PERP.{venue}")
+            st = _SymState()
+            st.instrument_id = iid
+            st.bar_type_5m = BarType(iid, bar_spec_5m)
+            st.bar_type_1h = BarType(iid, bar_spec_1h)
+            st.indicators = register_pair_with_registry(self._registry, canon, self._cfg)
+            self._states[canon] = st
+            self.subscribe_bars(st.bar_type_5m)
+            self.subscribe_bars(st.bar_type_1h)
+
+        log.info(
+            "[SL-11] on_start: %d pairs subscribed (5m signal + 1h informative); "
+            "BTC 1h bar subscribed; %d indicators registered",
+            len(self._states), sum(1 for _ in self._registry.items()),
+        )
 
     def on_stop(self) -> None:
         super().on_stop()
+
+    # ── Bar dispatch ──────────────────────────────────────────────────────
+
+    def on_bar(self, bar: Bar) -> None:
+        # SLGate funding/G2 lookups anchor on this bar's timestamp.
+        self._sl_current_bar_ts_ns = bar.ts_event
+        # Daily-kill rollover check
+        self._daily_pnl_kill_check_reset(current_equity=self._cfg.initial_equity)
+
+        bt = bar.bar_type
+        # BTC 1h?
+        if self._btc_bar_type_1h is not None and bt == self._btc_bar_type_1h:
+            self._on_btc_1h(bar)
+            return
+        # Per-pair lookup
+        raw = bt.instrument_id.symbol.value.replace("-PERP", "")
+        if not raw.endswith("USDT"):
+            return
+        base = raw[:-4]
+        canon = _FR.get(base, base)
+        st = self._states.get(canon)
+        if st is None:
+            return
+        if bt == st.bar_type_1h:
+            self._on_pair_1h(canon, st, bar)
+        elif bt == st.bar_type_5m:
+            self._on_pair_5m(canon, st, bar)
+
+    # ── Bar handlers ──────────────────────────────────────────────────────
+
+    def _on_btc_1h(self, bar: Bar) -> None:
+        """Update BTC informative EMAs + SLGate observation hook."""
+        cl = float(bar.close)
+        self._btc_inds["ema_50_1h_btc"].update_raw(cl)
+        self._btc_inds["ema_200_1h_btc"].update_raw(cl)
+        # Feed SLGateMixin (G1 BTC SMA observer)
+        self._sl_on_btc_bar(high=float(bar.high), low=float(bar.low))
+
+    def _on_pair_1h(self, canon: str, st: _SymState, bar: Bar) -> None:
+        """Update informative per-pair 1h EMAs."""
+        cl = float(bar.close)
+        st.indicators["ema_50_1h"].update_raw(cl)
+        st.indicators["ema_200_1h"].update_raw(cl)
+
+    def _on_pair_5m(self, canon: str, st: _SymState, bar: Bar) -> None:
+        """Push the 5m bar into the aggregator; on 30m completion, run signals."""
+        o = float(bar.open)
+        h = float(bar.high)
+        l = float(bar.low)
+        c = float(bar.close)
+        v = float(bar.volume)
+        complete = st.agg.push(o=o, h=h, l=l, c=c, v=v)
+        if not complete:
+            return
+        # Snapshot the completed 30m bar then reset for the next window.
+        bar_o, bar_h, bar_l, bar_c, bar_v = (
+            st.agg.open, st.agg.high, st.agg.low, st.agg.close, st.agg.volume,
+        )
+        st.agg.reset()
+        self._process_30m_bar(canon, st, bar_o, bar_h, bar_l, bar_c, bar_v)
+
+    # ── 30m signal logic ──────────────────────────────────────────────────
+
+    def _process_30m_bar(
+        self, canon: str, st: _SymState,
+        o: float, h: float, l: float, c: float, v: float,
+    ) -> None:
+        # Step 1: update indicators.
+        inds = st.indicators
+        inds["ema_buy_30m"].update_raw(c)
+        inds["ema_sell_30m"].update_raw(c)
+        inds["ema_50_30m"].update_raw(c)
+        inds["ema_200_30m"].update_raw(c)
+        inds["rsi_30m"].update_raw(c)
+        inds["atr_30m"].update_raw(h, l, c)
+        inds["ewo_30m"].update(close=c, low=l)   # low arg ignored (close-divisor)
+        st.bar_count_30m += 1
+
+        # Step 2: update rolling ATR% + quote-volume buffers.
+        atr = inds["atr_30m"]
+        if atr.initialized and st.atr_prev_close and st.atr_prev_close > 0:
+            atr_pct = atr.value / st.atr_prev_close
+            st.atr_pct_buf.append(atr_pct)
+        st.atr_prev_close = c
+        st.quote_vol_buf.append(c * v)
+
+        # Step 3: position management (exits + peak tracking).
+        if st.entry_price is not None:
+            st.peak_price = max(st.peak_price or c, c)
+            bars_held = st.bar_count_30m - st.entry_bar_count
+            exit_reason = evaluate_exit(
+                close=c,
+                ema_sell=inds["ema_sell_30m"].value if inds["ema_sell_30m"].initialized else c,
+                high_offset=self._cfg.high_offset,
+                entry_price=st.entry_price,
+                peak_price=st.peak_price,
+                bars_held=bars_held,
+                stoploss=self._cfg.stoploss,
+                custom_sl_bars=self._cfg.custom_sl_bars,
+                custom_sl_profit=self._cfg.custom_sl_profit,
+                custom_sl_value=self._cfg.custom_sl_value,
+                trailing_offset=self._cfg.trailing_offset,
+                trailing_positive=self._cfg.trailing_positive,
+                roi_table=self._roi_table,
+                time_exit_bars=self._cfg.time_exit_bars,
+                time_exit_profit=self._cfg.time_exit_profit,
+            )
+            if exit_reason is not None:
+                self._close_position(canon, st, reason=exit_reason, exit_price=c)
+                return
+
+        # Step 4: entry checks (skip if position open or indicators not warm).
+        if st.entry_price is not None:
+            return
+        if not self._all_30m_indicators_ready(inds):
+            return
+        if len(self._states[canon].quote_vol_buf) < 10:
+            return
+
+        # SLGate entry-block + daily-kill
+        blocked, reason = self._sl_entry_blocked(canon)
+        if blocked:
+            log.debug("[SL-11] %s entry blocked: %s", canon, reason)
+            return
+        if self._daily_pnl_kill_blocks_entry(self._cfg.initial_equity):
+            return
+
+        # Open-trades cap
+        if self._count_open_positions() >= self._cfg.max_open_trades:
+            return
+
+        # Build the snapshot.
+        dyn = dynamic_offset(
+            atr_val=atr.value if atr.initialized else 0.0,
+            atr_prev_close=st.atr_prev_close,
+            atr_pct_buf=st.atr_pct_buf,
+            low_offset=self._cfg.low_offset,
+            vol_k=self._cfg.vol_k,
+        )
+        qv_mean = sum(st.quote_vol_buf) / len(st.quote_vol_buf)
+        atr_pct = atr.value / c if atr.initialized and c > 0 else None
+        candle_range = (h - l) / c if c > 0 else None
+        hok = health_ok(
+            qv_mean_24h=qv_mean, atr_pct=atr_pct, candle_range=candle_range,
+            min_quote_vol_24h=self._cfg.min_quote_vol_24h,
+            max_atr_pct=self._cfg.max_atr_pct,
+            max_candle_range_pct=self._cfg.max_candle_range_pct,
+        )
+
+        ema50_1h = inds["ema_50_1h"].value if inds["ema_50_1h"].initialized else 0.0
+        ema200_1h = inds["ema_200_1h"].value if inds["ema_200_1h"].initialized else 0.0
+        btc50 = self._btc_inds["ema_50_1h_btc"].value if self._btc_inds["ema_50_1h_btc"].initialized else 0.0
+        btc200 = self._btc_inds["ema_200_1h_btc"].value if self._btc_inds["ema_200_1h_btc"].initialized else 0.0
+
+        tag = evaluate_entry(
+            close=c,
+            ema_buy=inds["ema_buy_30m"].value,
+            dyn_offset_val=dyn,
+            ewo=inds["ewo_30m"].value,
+            rsi=inds["rsi_30m"].value,
+            health_ok_flag=hok,
+            ema50_1h=ema50_1h, ema200_1h=ema200_1h,
+            btc_ema50_1h=btc50, btc_ema200_1h=btc200,
+            ewo_high=self._cfg.ewo_high,
+            ewo_low=self._cfg.ewo_low,
+            rsi_buy=self._cfg.rsi_buy,
+        )
+        if tag is not None:
+            self._open_position(canon, st, entry_tag=tag, entry_price=c)
+
+    # ── Readiness ─────────────────────────────────────────────────────────
+
+    def _all_30m_indicators_ready(self, inds: dict) -> bool:
+        return all(
+            inds[k].initialized
+            for k in (
+                "ema_buy_30m", "ema_sell_30m", "ema_50_30m", "ema_200_30m",
+                "rsi_30m", "atr_30m", "ewo_30m",
+            )
+        )
+
+    # ── Order routing (paper-mode aware) ──────────────────────────────────
+
+    def _count_open_positions(self) -> int:
+        return sum(1 for st in self._states.values() if st.entry_price is not None)
+
+    def _open_position(
+        self, canon: str, st: _SymState, *, entry_tag: str, entry_price: float,
+    ) -> None:
+        """Open a long position. In paper_mode or dry_run, only tracks state
+        without routing orders; T7 will wire the real NT order submission."""
+        st.entry_price = entry_price
+        st.peak_price = entry_price
+        st.entry_bar_count = st.bar_count_30m
+        log.info(
+            "[SL-11] %s OPEN tag=%s close=%.6f bar_count=%d (paper=%s dry_run=%s)",
+            canon, entry_tag, entry_price, st.bar_count_30m,
+            self._cfg.paper_mode, self._cfg.dry_run,
+        )
+        # TODO(T7+): submit real order via self.submit_order(...) when not
+        # paper_mode and not dry_run.
+
+    def _close_position(
+        self, canon: str, st: _SymState, *, reason: str, exit_price: float,
+    ) -> None:
+        if st.entry_price is None:
+            return
+        pnl_pct = (exit_price - st.entry_price) / st.entry_price
+        log.info(
+            "[SL-11] %s CLOSE reason=%s entry=%.6f exit=%.6f pnl=%.3f%% bars=%d",
+            canon, reason, st.entry_price, exit_price, pnl_pct * 100,
+            st.bar_count_30m - st.entry_bar_count,
+        )
+        st.entry_price = None
+        st.peak_price = None
+        st.entry_bar_count = 0
+        # TODO(T7+): submit real close order via self.close_position(...).

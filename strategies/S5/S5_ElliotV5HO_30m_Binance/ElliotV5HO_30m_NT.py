@@ -28,6 +28,7 @@ from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.trading.strategy import Strategy
 
 from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
+from strategies.shared.futures_risk import get_strategy_equity
 from strategies.shared.indicator_health import IndicatorRegistry
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.sl_gate_mixin import SLGateMixin
@@ -116,6 +117,10 @@ class ElliotV5HO_30m_NTStrategy(
         self._btc_inds: dict = {}
         self._btc_bar_type_1h: Optional[BarType] = None
         self._preloading: bool = False    # suppresses entries/exits during cold-start replay
+        # Strategy-local equity state for get_strategy_equity (G3.T1, fixes I-1).
+        # _realized_pnl_tally is added per close; _latest_mark caches push marks.
+        self._realized_pnl_tally: float = 0.0
+        self._latest_mark: dict = {}
 
         # ROI table sorted descending by bar threshold
         self._roi_table: list[tuple[int, float]] = sorted(
@@ -254,8 +259,10 @@ class ElliotV5HO_30m_NTStrategy(
         _heartbeat()
         # SLGate funding/G2 lookups anchor on this bar's timestamp.
         self._sl_current_bar_ts_ns = bar.ts_event
-        # Daily-kill rollover check
-        self._daily_pnl_kill_check_reset(current_equity=self.cfg.initial_equity)
+        # Daily-kill rollover check uses live mark-to-market equity (G3.T1).
+        self._daily_pnl_kill_check_reset(
+            current_equity=get_strategy_equity(self),
+        )
 
         bt = bar.bar_type
         # BTC 1h?
@@ -375,17 +382,22 @@ class ElliotV5HO_30m_NTStrategy(
         # Step 4: entry checks (skip if position open or indicators not warm).
         if st.entry_price is not None:
             return
+        # G3.T3: startup_bars gate (SLBT ElliotV5HO_30m_NT.py:434). Redundant
+        # with _all_30m_indicators_ready when DB preload is active, but
+        # required for live mode without preload.
+        if st.bar_count_30m < self.cfg.startup_bars:
+            return
         if not self._all_30m_indicators_ready(inds):
             return
         if len(self._states[canon].quote_vol_buf) < 10:
             return
 
-        # SLGate entry-block + daily-kill
+        # SLGate entry-block + daily-kill (live equity per G3.T1)
         blocked, reason = self._sl_entry_blocked(canon)
         if blocked:
             log.debug("[SL-11] %s entry blocked: %s", canon, reason)
             return
-        if self._daily_pnl_kill_blocks_entry(self.cfg.initial_equity):
+        if self._daily_pnl_kill_blocks_entry(get_strategy_equity(self)):
             return
 
         # Open-trades cap
@@ -450,7 +462,15 @@ class ElliotV5HO_30m_NTStrategy(
     # ── Order routing (paper-mode aware) ──────────────────────────────────
 
     def _count_open_positions(self) -> int:
-        return sum(1 for st in self._states.values() if st.entry_price is not None)
+        """G3.T2 (fixes I-5): prefer NT cache (survives container restart)
+        and fall back to shadow `_SymState.entry_price` only when the cache
+        is unavailable (unit tests, preload mode before engine wiring)."""
+        try:
+            return len(self.cache.positions_open(strategy_id=self.id))
+        except Exception:
+            return sum(
+                1 for st in self._states.values() if st.entry_price is not None
+            )
 
     def _open_position(
         self, canon: str, st: _SymState, *, entry_tag: str, entry_price: float,
@@ -474,12 +494,23 @@ class ElliotV5HO_30m_NTStrategy(
         if st.entry_price is None:
             return
         pnl_pct = (exit_price - st.entry_price) / st.entry_price
+        # G3.T1: feed realised PnL tally so get_strategy_equity reflects it
+        # post-close. Notional is initial_equity / max_open_trades (matches
+        # the SLBT sizing assumption); precise per-position size lands with
+        # the order-routing wiring (G3.T5).
+        notional = self.cfg.initial_equity / max(self.cfg.max_open_trades, 1)
+        self._realized_pnl_tally += notional * pnl_pct
         log.info(
             "[SL-11] %s CLOSE reason=%s entry=%.6f exit=%.6f pnl=%.3f%% bars=%d",
             canon, reason, st.entry_price, exit_price, pnl_pct * 100,
             st.bar_count_30m - st.entry_bar_count,
         )
+        # I-7 invariant: clearing entry_price/peak_price/entry_bar_count is
+        # sufficient because the next _open_position will re-set
+        # entry_bar_count = bar_count_30m at that moment, so bars_held is
+        # always (current bar_count_30m - entry_bar_count_at_open).
+        # Do NOT also reset bar_count_30m — it's the monotonic 30m clock.
         st.entry_price = None
         st.peak_price = None
         st.entry_bar_count = 0
-        # TODO(T7+): submit real close order via self.close_position(...).
+        # TODO(G3.T5): submit real close order via self.close_position(...).

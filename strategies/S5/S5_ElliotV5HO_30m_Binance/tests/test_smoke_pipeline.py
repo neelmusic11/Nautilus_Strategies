@@ -40,14 +40,21 @@ def _build_smoke_strategy(**cfg_overrides):
     )
     s = ElliotV5HO_30m_NTStrategy.__new__(ElliotV5HO_30m_NTStrategy)
     s.cfg = cfg
+    # NT Strategy's `self.config` is a read-only Cython property; in __new__
+    # bypass it stays unset and get_strategy_equity falls back to 0.0. To
+    # keep the daily-kill check from blocking every entry in tests, leave
+    # baseline=None so the mixin's defensive default returns False (allow).
+    # Daily-kill behaviour is tested directly in test_daily_pnl_kill_mixin.py.
     s._registry = IndicatorRegistry()
     s._states = {}
     s._btc_inds = build_btc_indicators(cfg)
     s._btc_bar_type_1h = None
     s._preloading = False
+    s._realized_pnl_tally = 0.0
+    s._latest_mark = {}
     s.daily_kill_threshold = cfg.daily_kill_threshold
-    s._today_baseline_equity = cfg.initial_equity
-    s._today_baseline_date = "2026-05-15"
+    s._today_baseline_equity = None
+    s._today_baseline_date = None
     s._roi_table = sorted(
         [(0, cfg.roi_0), (40, cfg.roi_40), (87, cfg.roi_87), (201, cfg.roi_201)],
         key=lambda x: x[0], reverse=True,

@@ -121,6 +121,10 @@ class ElliotV5HO_30m_NTStrategy(
         # _realized_pnl_tally is added per close; _latest_mark caches push marks.
         self._realized_pnl_tally: float = 0.0
         self._latest_mark: dict = {}
+        # G3.T4: G1 (BTC regime) + G9 (notional) + RC1 (history age) state.
+        self._btc_sma_buf: deque = deque(maxlen=config.btc_sma_bars)
+        self._btc_sma: Optional[float] = None
+        self._first_bar_ts: dict[str, int] = {}    # canon -> first observed ts_ns
 
         # ROI table sorted descending by bar threshold
         self._roi_table: list[tuple[int, float]] = sorted(
@@ -293,10 +297,14 @@ class ElliotV5HO_30m_NTStrategy(
         self._update_pair_1h(st, close=float(bar.close))
 
     def _on_pair_5m(self, canon: str, st: _SymState, bar: Bar) -> None:
+        # G3.T4: track first observed bar ts per canon for RC1 history gate.
+        if canon not in self._first_bar_ts:
+            self._first_bar_ts[canon] = int(bar.ts_event)
         self._update_pair_5m(
             canon, st,
             o=float(bar.open), h=float(bar.high), l=float(bar.low),
             c=float(bar.close), v=float(bar.volume),
+            bar_ts_ns=int(bar.ts_event),
         )
 
     # ── Primitive update helpers (shared by live + preload) ───────────────
@@ -305,6 +313,10 @@ class ElliotV5HO_30m_NTStrategy(
         self._btc_inds["ema_50_1h_btc"].update_raw(close)
         self._btc_inds["ema_200_1h_btc"].update_raw(close)
         self._sl_on_btc_bar(high=high, low=low)
+        # G1 regime rolling SMA of BTC 1h closes (SLBT:371-377).
+        self._btc_sma_buf.append(close)
+        if len(self._btc_sma_buf) >= self.cfg.btc_sma_bars:
+            self._btc_sma = sum(self._btc_sma_buf) / self.cfg.btc_sma_bars
 
     def _update_pair_1h(self, st: _SymState, *, close: float) -> None:
         st.indicators["ema_50_1h"].update_raw(close)
@@ -313,6 +325,7 @@ class ElliotV5HO_30m_NTStrategy(
     def _update_pair_5m(
         self, canon: str, st: _SymState,
         *, o: float, h: float, l: float, c: float, v: float,
+        bar_ts_ns: int = 0,
     ) -> None:
         complete = st.agg.push(o=o, h=h, l=l, c=c, v=v)
         if not complete:
@@ -321,13 +334,15 @@ class ElliotV5HO_30m_NTStrategy(
             st.agg.open, st.agg.high, st.agg.low, st.agg.close, st.agg.volume,
         )
         st.agg.reset()
-        self._process_30m_bar(canon, st, bar_o, bar_h, bar_l, bar_c, bar_v)
+        self._process_30m_bar(canon, st, bar_o, bar_h, bar_l, bar_c, bar_v,
+                              bar_ts_ns=bar_ts_ns)
 
     # ── 30m signal logic ──────────────────────────────────────────────────
 
     def _process_30m_bar(
         self, canon: str, st: _SymState,
         o: float, h: float, l: float, c: float, v: float,
+        *, bar_ts_ns: int = 0,
     ) -> None:
         # Step 1: update indicators.
         inds = st.indicators
@@ -392,6 +407,14 @@ class ElliotV5HO_30m_NTStrategy(
         if len(self._states[canon].quote_vol_buf) < 10:
             return
 
+        # G3.T4: G1 / G9 / RC1 port-level gates (SLBT lines 505-507).
+        if self.cfg.g1_enabled and not self._g1_ok():
+            return
+        if self.cfg.g9_enabled and not self._g9_ok(st):
+            return
+        if self.cfg.rc1_enabled and not self._rc1_ok(canon, bar_ts_ns):
+            return
+
         # SLGate entry-block + daily-kill (live equity per G3.T1)
         blocked, reason = self._sl_entry_blocked(canon)
         if blocked:
@@ -449,6 +472,35 @@ class ElliotV5HO_30m_NTStrategy(
             self._open_position(canon, st, entry_tag=tag, entry_price=c)
 
     # ── Readiness ─────────────────────────────────────────────────────────
+
+    # ── G1 / G9 / RC1 gates (port-level, mirror SLBT lines 696-710) ──────
+
+    def _g1_ok(self) -> bool:
+        """BTC bullish regime: last 1h BTC close > rolling SMA(btc_sma_bars).
+        Defaults to True (don't block) until the SMA buffer fills."""
+        if self._btc_sma is None or not self._btc_sma_buf:
+            return True
+        return self._btc_sma_buf[-1] > self._btc_sma
+
+    def _g9_ok(self, st: _SymState) -> bool:
+        """Pair has enough notional volume. Scales sub-48-sample buckets
+        up to a 48-bar (24h) projection before comparing against
+        cfg.min_daily_notional_usdt. Matches SLBT:701-704 — using
+        quote_vol_buf which is identical to SLBT's vol_not (c*v, maxlen=48)."""
+        buf = st.quote_vol_buf
+        if len(buf) < 48:
+            return True
+        projection = sum(buf) / (len(buf) / 48.0)
+        return projection >= self.cfg.min_daily_notional_usdt
+
+    def _rc1_ok(self, canon: str, ts_event_ns: int) -> bool:
+        """Pair has enough listing history. Returns True once
+        cfg.min_history_months has elapsed since the first observed bar."""
+        first = self._first_bar_ts.get(canon)
+        if first is None or ts_event_ns == 0:
+            return True
+        min_age_ns = self.cfg.min_history_months * 30 * 86400 * 1_000_000_000
+        return ts_event_ns >= first + min_age_ns
 
     def _all_30m_indicators_ready(self, inds: dict) -> bool:
         return all(

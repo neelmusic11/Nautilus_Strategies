@@ -26,3 +26,34 @@ class EWO:
         denom = low if self._divisor == "low" else close
         self.value = (self._ema_short.value - self._ema_long.value) / denom * 100.0
         return self.value
+
+
+class TEMA:
+    """Triple Exponential Moving Average: 3*EMA1 - 3*EMA2 + EMA3.
+
+    EMA1 = EMA(close, period); EMA2 = EMA(EMA1, period); EMA3 = EMA(EMA2, period).
+    SL-05 MacheteV8b uses TEMA(9); see MacheteV8b_NT.py:511-514.
+
+    Note: SLBT source seeds each stage with the first close; NT-core EMA uses
+    its own seeding. Values diverge from SLBT pre-warmup but converge after
+    ~3*period bars. The cold-start preload window must cover this.
+    """
+
+    def __init__(self, period: int):
+        self._ema1 = ExponentialMovingAverage(period)
+        self._ema2 = ExponentialMovingAverage(period)
+        self._ema3 = ExponentialMovingAverage(period)
+        self.value: float | None = None
+
+    @property
+    def initialized(self) -> bool:
+        return self._ema1.initialized and self._ema2.initialized and self._ema3.initialized
+
+    def update(self, close: float) -> float | None:
+        self._ema1.update_raw(close)
+        self._ema2.update_raw(self._ema1.value)
+        self._ema3.update_raw(self._ema2.value)
+        if not self.initialized:
+            return None
+        self.value = 3.0 * self._ema1.value - 3.0 * self._ema2.value + self._ema3.value
+        return self.value

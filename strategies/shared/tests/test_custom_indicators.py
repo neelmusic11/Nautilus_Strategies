@@ -231,3 +231,140 @@ def test_awesome_oscillator_returns_none_until_long_sma_initialized():
     ao.update(midpoint=100.0)
     assert ao.initialized
     assert ao.value is not None
+
+
+def _sl05_ssl_oracle(bars):
+    """Reproduces MacheteV8b_NT.py:391-420 exactly. Returns the final
+    (ssl_up, ssl_dn) given a list of (high, low, close) bars."""
+    highs: list[float] = []
+    lows: list[float] = []
+    s_pc: float | None = None
+    s_atr = 0.0
+    s_n = 0
+    s_hlv = 1
+    ssl_up: float | None = None
+    ssl_dn: float | None = None
+    _W14 = 1.0 / 14.0
+    for h, l, c in bars:
+        highs.append(h)
+        lows.append(l)
+        if s_pc is not None:
+            tr = max(h - l, abs(h - s_pc), abs(l - s_pc))
+            if s_n < 14:
+                s_n += 1
+                s_atr += tr / 14.0
+            else:
+                s_atr = s_atr * (1 - _W14) + tr * _W14
+            if s_n == 14 and len(highs) >= 10:
+                sma_hi = sum(highs[-10:]) / 10.0
+                sma_lo = sum(lows[-10:]) / 10.0
+                sma_high = sma_hi + s_atr
+                sma_low = sma_lo - s_atr
+                if c > sma_high:
+                    s_hlv = 1
+                elif c < sma_low:
+                    s_hlv = -1
+                if s_hlv < 0:
+                    ssl_up, ssl_dn = sma_low, sma_high
+                else:
+                    ssl_up, ssl_dn = sma_high, sma_low
+        s_pc = c
+    return ssl_up, ssl_dn
+
+
+def test_ssl_channel_matches_parallel_nt_core_oracle():
+    """SSLChannel wrapper composition: matches a parallel oracle built from
+    NT-core SMA(high)/SMA(low)/ATR(Wilder) + SL-05 HLV state machine, to
+    floating-point precision (1e-9). Pins wrapper composition only.
+    """
+    import math
+
+    from nautilus_trader.indicators.averages import (
+        MovingAverageType,
+        SimpleMovingAverage,
+    )
+    from nautilus_trader.indicators.volatility import AverageTrueRange
+
+    from strategies.shared.custom_indicators import SSLChannel
+
+    bars = []
+    for i in range(80):
+        c = 100.0 + 3.0 * math.sin(i * 0.35) + 0.1 * i
+        h = c + 0.6 + 0.2 * (i % 3)
+        l = c - 0.6 - 0.2 * (i % 4)
+        bars.append((h, l, c))
+
+    # Parallel oracle wired identically to the wrapper.
+    o_hi = SimpleMovingAverage(10)
+    o_lo = SimpleMovingAverage(10)
+    o_atr = AverageTrueRange(14, ma_type=MovingAverageType.WILDER)
+    hlv = 1
+    exp_up = exp_dn = None
+    for h, l, c in bars:
+        o_hi.update_raw(h)
+        o_lo.update_raw(l)
+        o_atr.update_raw(h, l, c)
+        if o_hi.initialized and o_lo.initialized and o_atr.initialized:
+            sma_high = o_hi.value + o_atr.value
+            sma_low = o_lo.value - o_atr.value
+            if c > sma_high:
+                hlv = 1
+            elif c < sma_low:
+                hlv = -1
+            if hlv > 0:
+                exp_up, exp_dn = sma_high, sma_low
+            else:
+                exp_up, exp_dn = sma_low, sma_high
+
+    ssl = SSLChannel(length=10, atr_period=14)
+    for h, l, c in bars:
+        ssl.update(high=h, low=l, close=c)
+
+    assert ssl.initialized
+    assert ssl.ssl_up == pytest.approx(exp_up, rel=1e-9, abs=1e-12)
+    assert ssl.ssl_dn == pytest.approx(exp_dn, rel=1e-9, abs=1e-12)
+
+
+def test_ssl_channel_within_5pct_of_sl05_hand_rolled_oracle():
+    """SSLChannel must stay within 0.1% relative of SL-05's hand-rolled
+    SMA(10) + Wilder-ATR(14) SSL formula (MacheteV8b_NT.py:391-420), even
+    though NT-core ATR uses slightly different seeding than SL-05.
+
+    Resolves SOURCE-VERIFY ITEM #1 (Round 1 C-MED-5): SL-05 uses SMA basis,
+    NOT HMA. Tolerance is 1e-3 relative — far inside the user's 95% feedback
+    threshold for "indicator drift before swap". If this test starts failing,
+    NT-core ATR has drifted further from Wilder canonical and the SL-05 port
+    must switch to a hand-rolled ATR.
+    """
+    import math
+
+    from strategies.shared.custom_indicators import SSLChannel
+
+    bars = []
+    for i in range(80):
+        c = 100.0 + 3.0 * math.sin(i * 0.35) + 0.1 * i
+        h = c + 0.6 + 0.2 * (i % 3)
+        l = c - 0.6 - 0.2 * (i % 4)
+        bars.append((h, l, c))
+
+    expected_up, expected_dn = _sl05_ssl_oracle(bars)
+
+    ssl = SSLChannel(length=10, atr_period=14)
+    for h, l, c in bars:
+        ssl.update(high=h, low=l, close=c)
+
+    assert ssl.ssl_up == pytest.approx(expected_up, rel=1e-3)
+    assert ssl.ssl_dn == pytest.approx(expected_dn, rel=1e-3)
+
+
+def test_ssl_channel_returns_none_until_sma_and_atr_initialized():
+    """Contract: ssl_up/ssl_dn stay None until SMA(10) and ATR(14) initialize."""
+    from strategies.shared.custom_indicators import SSLChannel
+
+    ssl = SSLChannel(length=10, atr_period=14)
+    # 13 bars: insufficient for either.
+    for i in range(13):
+        ssl.update(high=101.0 + i * 0.1, low=99.0 + i * 0.1, close=100.0 + i * 0.1)
+        assert ssl.ssl_up is None
+        assert ssl.ssl_dn is None
+        assert not ssl.initialized

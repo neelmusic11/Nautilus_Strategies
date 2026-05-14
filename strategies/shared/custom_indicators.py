@@ -4,8 +4,10 @@ SLBT production port — Phase C0.1.
 """
 from nautilus_trader.indicators.averages import (
     ExponentialMovingAverage,
+    MovingAverageType,
     SimpleMovingAverage,
 )
+from nautilus_trader.indicators.volatility import AverageTrueRange
 
 
 class EWO:
@@ -87,3 +89,55 @@ class AwesomeOscillator:
             return None
         self.value = self._sma_short.value - self._sma_long.value
         return self.value
+
+
+class SSLChannel:
+    """SSL ATR Channel with HLV state machine — SMA basis variant.
+
+    Reproduces SL-05 MacheteV8b_NT.py:391-420:
+        sma_hi = SMA(high, length); sma_lo = SMA(low, length)
+        sma_high = sma_hi + ATR(atr_period, Wilder)
+        sma_low  = sma_lo - ATR
+        hlv = +1 if close > sma_high, -1 if close < sma_low, else carry forward
+        ssl_up = sma_high if hlv > 0 else sma_low
+        ssl_dn = sma_low  if hlv > 0 else sma_high
+
+    Source-verified: SMA basis, NOT HMA. Initial hlv = +1 per
+    MacheteV8b_NT.py:228.
+    """
+
+    def __init__(self, length: int = 10, atr_period: int = 14):
+        self._sma_high = SimpleMovingAverage(length)
+        self._sma_low = SimpleMovingAverage(length)
+        self._atr = AverageTrueRange(atr_period, ma_type=MovingAverageType.WILDER)
+        self._hlv = 1
+        self.ssl_up: float | None = None
+        self.ssl_dn: float | None = None
+
+    @property
+    def initialized(self) -> bool:
+        return (
+            self._sma_high.initialized
+            and self._sma_low.initialized
+            and self._atr.initialized
+        )
+
+    def update(self, high: float, low: float, close: float) -> tuple[float | None, float | None]:
+        self._sma_high.update_raw(high)
+        self._sma_low.update_raw(low)
+        self._atr.update_raw(high, low, close)
+        if not self.initialized:
+            return None, None
+        sma_high = self._sma_high.value + self._atr.value
+        sma_low = self._sma_low.value - self._atr.value
+        if close > sma_high:
+            self._hlv = 1
+        elif close < sma_low:
+            self._hlv = -1
+        if self._hlv > 0:
+            self.ssl_up = sma_high
+            self.ssl_dn = sma_low
+        else:
+            self.ssl_up = sma_low
+            self.ssl_dn = sma_high
+        return self.ssl_up, self.ssl_dn

@@ -5,6 +5,8 @@ SLBT production port — Phase C0.1.
 import math
 from collections import deque
 
+import numpy as np
+
 from nautilus_trader.indicators.averages import (
     ExponentialMovingAverage,
     MovingAverageType,
@@ -494,3 +496,49 @@ class ChandelierStop:
         else:
             self.value = self._dc.upper - cushion
         return self.value
+
+
+class FundingPercentile:
+    """Rolling-window funding-rate percentile helper for SL-16 G2 gating.
+
+    Holds the last `window_bars` funding rates in a deque and exposes:
+      - update(rate)            push a new rate
+      - percentile(q)           np.percentile-equivalent on the window
+      - median()                shortcut for percentile(50)
+      - current                 most recent rate
+      - initialized             True once `min_samples` rates observed
+
+    The strategy is responsible for populating this from PG `funding_rates`
+    on startup and pushing each newly published rate at runtime. Mirrors
+    SL-16 VisionDonchianV12BidirChand_SLBT.py:1340-1370 and 1372-1400 — they
+    invoke `np.percentile` and `np.median` directly on a rolling rates list.
+    """
+
+    def __init__(self, window_bars: int, min_samples: int = 10):
+        self._rates: deque[float] = deque(maxlen=window_bars)
+        self._min_samples = min_samples
+
+    @property
+    def initialized(self) -> bool:
+        return len(self._rates) >= self._min_samples
+
+    @property
+    def current(self) -> float | None:
+        return self._rates[-1] if self._rates else None
+
+    @property
+    def count(self) -> int:
+        return len(self._rates)
+
+    def update(self, rate: float) -> None:
+        self._rates.append(rate)
+
+    def percentile(self, q: float) -> float | None:
+        if not self.initialized:
+            return None
+        return float(np.percentile(list(self._rates), q))
+
+    def median(self) -> float | None:
+        if not self.initialized:
+            return None
+        return float(np.median(list(self._rates)))

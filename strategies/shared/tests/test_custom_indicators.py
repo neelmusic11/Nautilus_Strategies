@@ -968,3 +968,70 @@ def test_chandelier_long_variant_uses_rolling_high_minus_atr():
     assert cs_long.value is not None
     # Short stop is above current price; long stop is below.
     assert cs_short.value > cs_long.value
+
+
+# ─── FundingPercentile ────────────────────────────────────────────────────────
+
+
+def test_funding_percentile_matches_numpy_percentile():
+    """`percentile(q)` over the rolling window matches numpy.percentile with
+    default linear interpolation. Mirrors SL-16
+    VisionDonchianV12BidirChand_SLBT.py:1357,1387 which use np.percentile."""
+    import numpy as np
+
+    from strategies.shared.custom_indicators import FundingPercentile
+
+    fp = FundingPercentile(window_bars=100, min_samples=10)
+    rates = [-0.0008 + 0.00001 * i for i in range(50)]   # spread of 50 rates
+    for r in rates:
+        fp.update(rate=r)
+    expected_p99 = float(np.percentile(rates, 99))
+    expected_p1 = float(np.percentile(rates, 1))
+    expected_med = float(np.median(rates))
+    assert fp.percentile(99) == pytest.approx(expected_p99, rel=1e-12, abs=1e-15)
+    assert fp.percentile(1) == pytest.approx(expected_p1, rel=1e-12, abs=1e-15)
+    assert fp.median() == pytest.approx(expected_med, rel=1e-12, abs=1e-15)
+
+
+def test_funding_percentile_window_drops_old_rates():
+    """Deque drops oldest when window fills. Verifies the rolling behaviour."""
+    from strategies.shared.custom_indicators import FundingPercentile
+
+    fp = FundingPercentile(window_bars=5, min_samples=3)
+    # First 5 values fill the window.
+    for r in [0.001, 0.002, 0.003, 0.004, 0.005]:
+        fp.update(rate=r)
+    assert fp.percentile(100) == pytest.approx(0.005)
+    # Adding 0.010 drops 0.001 -> max should now be 0.010.
+    fp.update(rate=0.010)
+    assert fp.percentile(100) == pytest.approx(0.010)
+    # Adding 0.000 doesn't drop the max yet.
+    fp.update(rate=0.000)
+    assert fp.percentile(100) == pytest.approx(0.010)
+
+
+def test_funding_percentile_returns_none_below_min_samples():
+    """SL-16 line 1346: requires >= min_samples rates before computing
+    percentiles to avoid noisy estimates on tiny windows."""
+    from strategies.shared.custom_indicators import FundingPercentile
+
+    fp = FundingPercentile(window_bars=100, min_samples=10)
+    for i in range(9):
+        fp.update(rate=0.0001 * i)
+        assert fp.percentile(50) is None
+        assert fp.median() is None
+        assert not fp.initialized
+    fp.update(rate=0.001)
+    assert fp.initialized
+    assert fp.median() is not None
+
+
+def test_funding_percentile_current_returns_most_recent_rate():
+    """`.current` exposes the latest rate fed into update()."""
+    from strategies.shared.custom_indicators import FundingPercentile
+
+    fp = FundingPercentile(window_bars=10, min_samples=3)
+    fp.update(rate=0.0001)
+    fp.update(rate=0.0002)
+    fp.update(rate=-0.0003)
+    assert fp.current == -0.0003

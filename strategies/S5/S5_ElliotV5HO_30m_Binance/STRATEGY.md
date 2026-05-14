@@ -152,14 +152,25 @@ These are documented now and revisited at Gate 3 or post-live:
 - **SLGate funding state**: requires PG `funding_rates` table populated. Strategy currently runs with `g2_enabled: false`; flip after operator confirms funding data is fresh.
 - **Sample-size caveat**: SL-11 W3=1 in OOS distribution — single-window outlier. Aggregated W1-W9 result is the metric; document any single-window anomaly per Rule 5.
 
-### Deferred items from independent code review (Gate-3 blockers)
+### Gate-3 review items — Phase G3 wire-ups (RESOLVED 2026-05-15)
 
-- **I-1 Daily-PnL kill reads `cfg.initial_equity` (constant), not live equity.** Drawdown formula always evaluates to 0 → kill never trips. Needs to source equity from `self.portfolio.account_balance(...)` or equivalent NT API. Fix before live promotion. Wire concurrently with order-routing TODO.
-- **I-2 G1 / G9 / RC1 cfg flags orphaned.** Declared in `core/config.py:62-67` but no consumer in the port — `SLGateMixin._sl_entry_blocked` only covers G2/S13/S14/G9-LIQ/GAMMA/size-scalers. Either wire the missing gates (matching SLBT lines 505-507) or remove the cfg flags. Default `False` so silent today.
-- **I-3 `startup_bars` gate missing.** SLBT enforces `bar_count >= cfg.startup_bars` (400) before evaluating entries. Port relies on `_all_30m_indicators_ready` (EMA(200) initialised at ~200 bars). With `db_path` preload set, parity restored. Add the redundant gate for live mode without DB.
-- **I-5 `_count_open_positions` reads shadow state, not NT cache.** After container restart with order-routing wired, `entry_price` is None even when NT cache has open positions → `max_open_trades` cap is bypassed. Combine with `self.cache.positions_open(strategy_id=self.id)` at promotion time.
-- **I-7 Asymmetric position lifecycle clear** in `_close_position`: clears `entry_price`/`peak_price`/`entry_bar_count` but not `bar_count_30m`. Currently correct because next `_open_position` sets `entry_bar_count = bar_count_30m`. Fragile; add an explicit invariant comment.
-- **M-1 Exit attribution drift** between `custom_sl` and SLBT's `hard_stop` label when conditions overlap. Action is identical; telemetry only.
+The C1 independent code review surfaced six wire-ups that have since been completed and tagged `c1-gate3-ready`:
+
+- **I-1 Live equity via `get_strategy_equity` ✓** (`G3.T1` commit `851807d`). Daily-kill rollover + entry block now use `strategies.shared.futures_risk.get_strategy_equity(self)`. `_realized_pnl_tally` updated on every `_close_position`. `_latest_mark` cache reserved for future `on_mark_price` integration.
+- **I-2 G1 / G9 / RC1 wired ✓** (`G3.T4` commit `b387e0f`). Private methods `_g1_ok` / `_g9_ok` / `_rc1_ok` mirror SLBT lines 696-710. State (`_btc_sma_buf`, `_btc_sma`, `_first_bar_ts`) maintained in `_update_btc_1h` / `_on_pair_5m`. 10 unit tests in `test_gates.py` lock in semantics.
+- **I-3 startup_bars gate enforced ✓** (`G3.T3`). `_process_30m_bar` checks `st.bar_count_30m >= cfg.startup_bars` (400) before entry evaluation.
+- **I-5 NT-cache-backed open-position count ✓** (`G3.T2`). `_count_open_positions` prefers `self.cache.positions_open(strategy_id=self.id)` with shadow-state fallback for unit-test / preload paths.
+- **I-7 Lifecycle invariant comment ✓** (`G3.T3`). `_close_position` carries an explicit comment about why `bar_count_30m` is *not* reset.
+- **Order routing ✓** (`G3.T5` commit `330d0ca`). `_open_position` mints HEDGING `PositionId` via `strategies.shared.position_id` and submits a market BUY (paper_mode/dry_run continues shadow-state-only). `_close_position` cancels and calls NT `close_position(...)`.
+- **Hard-floor stop ✓** (`G3.T6` commit `8675af3`). `submit_hard_floor_stop` on entry, `cancel_hard_floor_stop` on exit, both from `strategies.shared.hard_floor_stop`. Sized at the bar close (1-2% fill drift << 12% floor).
+
+### Still deferred (post-G3, pre-live)
+
+- **Fill-event handlers**: `on_order_filled` should update `_realized_pnl_tally` from actual fills rather than the synchronous notional estimate, and re-issue the hard-floor stop sized at the real fill price.
+- **`on_mark_price` hook**: populate `_latest_mark` for live mark-to-market equity inside `get_strategy_equity`.
+- **Partial-fill recovery + retry-on-error**: minimum-viable order routing has no resubmit logic on REJECTED / EXPIRED.
+- **M-1 telemetry drift**: SLBT's `hard_stop` vs port's `custom_sl` exit-reason attribution when stoploss and custom-SL tighten conditions coincide.
+- **Sample-size caveat**: SL-11 W3=1 in OOS distribution — single-window outlier. Aggregated W1-W9 is the metric.
 
 ---
 

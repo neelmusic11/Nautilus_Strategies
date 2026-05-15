@@ -873,6 +873,126 @@ Need to verify in NT-core source that `position.realized_pnl` is reliably popula
 
 ---
 
-_— End of §10. The doc now covers algorithmic findings (§1-§9) AND production-wiring findings (§10). Total: 22 cross-cutting findings (CX-1..CX-22) + per-strategy specifics for all 9 fleet strategies. —_
+_— End of §10. —_
+
+---
+
+## 11. NT-core Deep Audit Findings + §10.7 Resolution
+
+_Added 2026-05-15. Read-only Explore-agent audit of `/home/neelesh/NT-V3/nautilus_core/` (the authoritative vendored source built into `nt-v3-nautilus-runner:latest` per `runner/Dockerfile`). Goal: ground L1+L2+L3 design in NT-core primitives, resolve the §10.7 PnL-source question, and dismiss any unfounded concerns from §10._
+
+### 11.1 Verified NT-core primitives (file:line)
+
+| # | Primitive | Verdict | Citation |
+|---|---|---|---|
+| 1 | `Position.realized_pnl` (HEDGING close) | Reliable; computed in `_handle_buy/sell_order_fill` when position flips to FLAT | `nautilus_core/nautilus_trader/model/position.pyx:889-957` |
+| 2 | `Position.avg_px_open` / `avg_px_close` | Reliable; `avg_px_open` set on first fill, `avg_px_close` weighted-avg on closing fills | `position.pyx:95-96, 568-569, 907-913, 942-948, 962-966` |
+| 3 | `OrderFilled` event shape (`last_qty`, `last_px`, `position_id`, `commission`, `trade_id`, `client_order_id`) | All non-None at `on_order_filled` time (engine assigns `position_id` before strategy sees it) | `model/events/order.pyx:4570-4619`; engine assigns at `execution/engine.pyx:1427-1463` |
+| 4 | `self.cache.position(event.position_id)` lookup | Canonical; reliable post-first-fill | `execution/engine.pyx:1650-1664` (cache add); `model/position.pyx:532-590` (apply) |
+| 5 | `Cache.positions_open(strategy_id=...)` filter | **Works** — filter is honored via `position_open_ids(strategy_id=...)` | `cache/cache.pyx:5362-5395` |
+| 6 | `Portfolio.realized_pnl(...)` / `realized_pnls(...)` strategy filter | **MISSING** — neither accepts `strategy_id`; both aggregate across all strategies on the account | `portfolio/portfolio.pyx:866-895, 1110-1139` |
+| 7 | `on_order_filled/rejected/canceled/expired/denied` Strategy hooks | All `cpdef void` no-op defaults; safe to override | `trading/strategy.pyx:723, 563, 595, 611, 499` |
+| 8 | `on_position_opened/changed/closed` Strategy hooks | Same — no-op defaults | `trading/strategy.pyx:755, 771, 787` |
+| 9 | `on_mark_price` hook | Lives on **Actor base** (not Strategy); Strategy inherits it. S6 uses correctly via `subscribe_mark_prices()` + override | `common/actor.pyx:490, 1730, 4359-4379` |
+| 10 | MessageBus topics | **Already strategy-scoped**: `events.order.{strategy_id}`, `events.position.{strategy_id}`, `events.fills.{instrument_id}`, `events.cancels.{instrument_id}` | `execution/engine.pyx:859-886` |
+| 11 | HEDGING PositionId scheme | NT-core's native generator emits `P-YYYYMMDD-TRADER-STRAT-N{F}` which is **one-way only**. The `-LONG`/`-SHORT` suffix is a **mandatory Binance adapter contract** parsed at `nautilus_trader/adapters/binance/common/enums.py:666-671` and `binance/execution.py:734`. `strategies/shared/position_id.py:35` is the canonical builder | confirmed |
+| 12 | `Position.opening_order_id` / `closing_order_id` | Populated and reliable for first-open / last-close (`client_order_id`) | `position.pyx:81-82, 561-562, 623` |
+
+### 11.2 Dismissed §10 concerns (false alarms)
+
+| §10 concern | Status | Reason |
+|---|---|---|
+| "Strategy base has no `on_mark_price`" | **Dismissed** | Lives on Actor base (`actor.pyx:490`); Strategy inherits. S6 implementation at line 2405 is correct. |
+| "Our `S4-RALLI-<sym>-<seq>-<LONG\|SHORT>` PositionId may conflict with NT-core's internal scheme" | **Dismissed** | The `-LONG`/`-SHORT` suffix is a **hard Binance adapter contract**, not a convention. NT-core's native `PositionIdGenerator` only works in one-way mode. Our `strategies/shared/position_id.py:35` helper is the correct path. |
+
+### 11.3 Confirmed §10 concerns (new caveats added)
+
+| Concern | New caveat | Mitigation |
+|---|---|---|
+| `Portfolio.realized_pnl*()` aggregates across all strategies on shared account | Confirmed unsafe for per-strategy daily-kill arithmetic | **Use `sum(p.realized_pnl.as_double() for p in self.cache.positions(strategy_id=self.id))`** — NT-core source of truth + correct scoping. Eliminates the need for strategy-local `_realized_pnl_tally`. |
+| `realized_pnl` only deducts commission when `commission.currency == settlement_currency` (`position.pyx:897-900, 932-935`) | Binance USDT-M perp with USDT fills: settlement = USDT, commission = USDT — **OK by default**. If account ever enrolls BNB fee discount, commission would silently NOT deduct | **Boot-time check + runtime divergence shadow** (see §11.4). |
+| `position_id` can be None on the wire for HEDGING fills | Engine assigns before strategy receives the event | Use `event.position_id` directly in `on_order_filled` — safe. |
+
+### 11.4 §10.7 RESOLVED — PnL source for L2 fill_handlers.py
+
+**Decision: HYBRID — NT-core primary, strategy-stored shadow as defensive cross-check.**
+
+```python
+# strategies/shared/fill_handlers.py — _resolve_close_pnl (~15 LoC)
+position = strategy.cache.position(event.position_id)  # finding #4
+nt_pnl = float(position.realized_pnl.as_double()) if position and position.realized_pnl else None
+
+shadow_pnl = None
+if meta and meta.entry_price is not None:
+    direction_sign = 1.0 if meta.direction == "long" else -1.0
+    shadow_pnl = (float(event.last_px) - float(meta.entry_price)) * float(event.last_qty) * direction_sign
+
+if nt_pnl is not None and shadow_pnl is not None:
+    if abs(nt_pnl - shadow_pnl) / max(abs(nt_pnl), abs(shadow_pnl), 1e-9) > 0.005:
+        strategy.log.warning(
+            f"PnL divergence > 0.5% on {symbol} close: nt={nt_pnl:.4f} shadow={shadow_pnl:.4f}. "
+            "Check commission currency (BNB fee discount enrolled?)."
+        )
+
+final_pnl = nt_pnl if nt_pnl is not None else shadow_pnl
+```
+
+**Rationale:**
+- **Primary** is `position.realized_pnl` (NT-core source of truth, audit finding #1) — eliminates strategy-side PnL math duplication.
+- **Shadow** is strategy-stored entry_price * qty arithmetic (S6 verbatim shape) — catches the BNB-commission-currency edge case + any future NT-core regression.
+- **0.5% divergence threshold** is wider than rounding noise (NT-core uses Decimal/Quantity types; strategy uses float) but tight enough to catch real commission misses.
+
+### 11.5 New design notes for L2 + L3
+
+Folding the audit into the §10.4 design:
+
+**L2 `fill_handlers.py`** — extra primitives now confirmed safe:
+- `handle_entry_fill(strategy, event, meta)` reads `position.avg_px_open` (finding #2) to **double-check** the stored `meta.entry_price` matches NT-core's average — log warning on divergence (partial fills, slippage).
+- `handle_exit_fill(strategy, event, meta)` uses the §11.4 hybrid PnL.
+- `handle_rejection(strategy, event)` reuses S6 line 2358's `notify_rejection(event, strategy_id=cfg.nui_strategy_id)` shape verbatim.
+
+**L3 `nui_pg_wiring.py`** — NUIBridgeActor topic subscription:
+- Per finding #10, the actor already subscribes to `events.order.{strategy_id}` (and the equivalent position topics). **No payload-level strategy_id stamping required** — topic filter does it.
+- `init_nui_and_pg(strategy)` wires: `strategy._pg = PgTradeWriter(...)`, `strategy._nui_client = NuiClient(...)`, `strategy._nui_sdk = ...`, and ensures NUIBridgeActor is registered in the run.py `TradingNodeConfig.actors[]` list.
+
+**Per-strategy daily-kill** (new G4 helper):
+```python
+# strategies/shared/daily_kill.py — replaces strategy-local _realized_pnl_tally
+def get_strategy_realized_pnl_today(strategy) -> float:
+    """NT-core source of truth, scoped by strategy_id (audit findings #5+#6)."""
+    return sum(
+        p.realized_pnl.as_double()
+        for p in strategy.cache.positions(strategy_id=strategy.id)
+        if p.realized_pnl is not None and p.ts_closed is not None
+        and _is_today(p.ts_closed, strategy.clock)
+    )
+```
+- Replaces the `_realized_pnl_tally` field in SL-08/SL-11.
+- For existing live strategies (S1/S6/S11): the existing `_realized_pnl_tally` becomes the **shadow**, with a divergence-warning hook (same pattern as §11.4).
+
+### 11.6 Final 3-layer design (post-audit)
+
+| Layer | Files | LoC | Notes |
+|---|---|---|---|
+| **L1** per-port | inline `on_order_filled` / `on_order_rejected` / `on_order_canceled` / `on_order_expired` / `on_mark_price` in each strategy class | ~30 LoC each | Delegates to L2 helpers |
+| **L2 shared** | `strategies/shared/fill_handlers.py` (entry/exit/reject/cancel) | ~120 LoC | §11.4 hybrid PnL; §11.5 avg_px_open cross-check; reuses `record_open` + `log_trade_close` + `notify_rejection` + `submit_hard_floor_stop` + `cancel_hard_floor_stop` |
+| **L2 shared** | `strategies/shared/daily_kill.py` (`get_strategy_realized_pnl_today`) | ~30 LoC | NT-core source of truth per audit #5+#6 |
+| **L3 shared** | `strategies/shared/nui_pg_wiring.py` (`init_nui_and_pg`) | ~50 LoC | Idempotent; safe in on_start |
+| **L3 shared** | compose YAML actors[] registration for NUIBridgeActor (per strategy) | ~10 LoC each | Already done for 4 live strategies; missing on SL-08/SL-11 (CX-15..CX-19) |
+
+### 11.7 Open boot-time check
+
+Add to `on_start()` (or a startup helper): if commission-currency on first order is not USDT, log ERROR and require operator ack. This catches the BNB-fee-discount silent-miss case before it has a chance to corrupt PnL accounting.
+
+```python
+# strategies/shared/boot_checks.py
+def assert_commission_currency_safe(account, settlement_ccy="USDT"):
+    # Read most-recent fill commission currency from cache
+    # If != settlement_ccy: log.error + raise (configurable: warn-only)
+```
+
+---
+
+_— End of §11. NT-core deep audit complete. §10.7 resolved. Design ready for code. —_
 
 

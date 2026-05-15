@@ -1386,6 +1386,163 @@ Lives in `strategies/shared/tests/` alongside existing `test_cold_start_preload.
 
 ---
 
-_— End of §15. Design complete. Sequencing: HI-9 + HI-10/11 → L2 TDD → L3 → SL-11 retrofit → SL-08 retrofit. HI-8 in parallel. —_
+_— End of §15. —_
+
+---
+
+## 16. PG Migration + NT-V3 Tracking/Monitoring Integration
+
+_Added 2026-05-15 at user request: "the warmup and DB etc has to be shifted from sqlite to the nt-v3 PG db. all the tracking functions and monitoring built in into the nt-v3 systems should be coded into these strategies." This section maps the migration surface, updates the per-strategy todo list, and surfaces compatibility risks._
+
+### 16.1 NT-V3 PG infrastructure inventory (read-only — what exists today)
+
+35 init scripts at `/home/neelesh/NT-V3/postgres/init/`. Key tables for strategy integration:
+
+| Table | File | Strategy usage | Writer |
+|---|---|---|---|
+| `candles` (1h/6h) | `10_marketdata_schema.sql:13-46` | Cold-start indicator warmup | `binance-data-updater` (4×/day) |
+| `candles_5m` | `10_marketdata_schema.sql` | 5m bar warmup (SL-08 / SL-11 / live S11) | `binance-data-updater` |
+| `funding_rates` | `18_funding_adjustments.sql:7-58` + `24_funding_rates_sym_ts_index.sql` | Funding cost in PnL accounting | `binance-data-updater` |
+| `funding_adjustments` | `18_funding_adjustments.sql` | Per-position funding events | NUIBridgeActor / strategy |
+| `live_trades` | `11_trading_ops_schema.sql:10-44` + ext via `13` / `19` / `26` | Trade ledger (entry, exit, pnl) | Strategy via `PgTradeWriter` + NUIBridgeActor (reconciliation only) |
+| `order_events` | `17_order_events.sql:8-33` | Full order lifecycle (16 event types) | NUIBridgeActor |
+| `reconciliation_log` | `22_reconciliation_log.sql:10-25` | Position/order drift detection | NUIBridgeActor |
+| `strategies` | `27_manager_tables.sql:19-153` | NUI Manager registry (status, heartbeat, last_data_ts) | NautilusUIClient.poll() |
+| `equity_snapshots` | `27_manager_tables.sql` | Equity time-series for NUI | NautilusUIClient.poll() |
+| `metadata` (k/v) | `27_manager_tables.sql` | Strategy-private state (entry tags, regime) | Strategy (rare) |
+| `nui_commands` | `27_manager_tables.sql` | Operator commands (kill switch, force exit) | NUI Manager — strategies LISTEN |
+| `nui_audit_log` | `27_manager_tables.sql` + `29_nui_audit_log_notify.sql` | Operator command audit trail | NUI Manager + relay |
+
+### 16.2 PG NOTIFY channels (real-time signals)
+
+All triggers publish to a single channel `nautilus_events`. Strategies and the relay both subscribe via PG LISTEN:
+
+| Source | Trigger | Event type emitted |
+|---|---|---|
+| `live_trades` INSERT | `15_event_triggers.sql:69-72` | `TRADE_ENTRY` |
+| `live_trades` UPDATE open→closed | `15_event_triggers.sql:124-127` | `TRADE_EXIT` |
+| `risk_state` set halted=TRUE | `15_event_triggers.sql:173-176` | `CIRCUIT_BREAKER` |
+| `risk_state` set halted=FALSE | `15_event_triggers.sql:219-222` | `CIRCUIT_BREAKER_RECOVERED` |
+| `strategy_events` INSERT | `14_event_system.sql:71-73` | full envelope |
+| `nui_audit_log` `cmd_executed:%` | `29_nui_audit_log_notify.sql:47-50` | `OPERATOR_COMMAND` |
+| `reconciliation_log` INSERT | `22_reconciliation_log.sql:52-55` | `RECONCILIATION_LOG` |
+
+### 16.3 NT-V3 operational services (the monitoring stack)
+
+| Service | Path | Contract for strategies |
+|---|---|---|
+| `binance-data-updater` | `ops/binance-data-updater/` | Writes `candles`, `candles_5m`, `funding_rates`. Cadence: 4×/day (01:30, 06:30, 12:30, 18:30 UTC). Strategy depends on freshness; staleness alerts to health-monitor. |
+| `health-monitor` | `ops/health-monitor/` | Polls Docker API + auto-discovers strategy containers by `nautilus.monitor=true` label. Reads optional `/tmp/{strategy}_health` heartbeat file. Pages on container down + PG marketdata staleness. |
+| `telegram-relay` | `ops/telegram-relay/` | LISTENS on `nautilus_events`, decodes JSON envelope, sends Telegram message. Strategies do NOT dispatch directly — they INSERT into event tables, triggers fire NOTIFY. |
+| `cdc-translator` | `services/cdc-translator/` | Reads Redis MessageBus streams from NT TradingNode, writes canonical NT-core PG schema (`trade`, `order`, `position`). Auto-wired via container; strategies do nothing. |
+| `NUIBridgeActor` | `strategies/shared/nui_bridge_actor.py` | In-process Actor. Auto-registered in `run.py` via `TradingNodeConfig.actors[]`. Subscribes wildcard `events.order.*`, `events.position.*`, etc.; writes `live_trades` (reconciliation only — strategy is primary writer per §14.1), `order_events`, fires NOTIFYs. |
+
+### 16.4 SDK reuse surface — `from sdk.*`
+
+`/home/neelesh/NT-V3/nui/sdk/` is bind-mounted into every strategy container (per `runner/Dockerfile` + `s4-ralli-v1.yml.example:21`). Available modules:
+
+| Module | Use |
+|---|---|
+| `sdk.pg_trade_writer.PgTradeWriter` | Sync trade-log writes — `log_trade_open` / `log_trade_close` / `update_open_upnl` / `ensure_open_row_completeness` / `log_order_event` / `log_regime` (6 public methods at lines 133/251/334/422/567/639). Live S6 ATV11 uses it at line 4023. |
+| `sdk.pg_marketdata` | **Already exists, purpose-built — module docstring: "Replaces SQLite reads in S6, S1, and S11 strategies."** Functions: `load_candles_warmup`, `load_candles_for_calibration`, `load_funding_rates`, `load_market_caps`, `load_candles_s1*`, `load_candles_s11_btc_1h`, `load_candles_s11_1h_pair`, `load_candles_s11_5m_pair`, `has_5m_candles` (13 functions). |
+| `sdk.client.NautilusUIClient` | NUI heartbeat + equity polling. Live S6 ATV11 uses at line 4041-4068 (`_nui_heartbeat`). |
+| `sdk.pg_healer` | Self-healing reconciliation; helps with cache↔PG drift. |
+| `sdk.pg_dual_write` | Transition-period dual-write helper. |
+| `sdk.venue_binance.fetch_position_details` | Direct Binance HTTP fallback for venue truth. |
+| `sdk.liveness` | Heartbeat file primitives. |
+| `sdk.order_sizing` | Position-sizing helper (replaces strategy-local). |
+
+**Implication:** the SQLite→PG migration is mostly a **wiring exercise**, not a build-from-scratch. The SDK already has the readers; strategies just need to call them.
+
+### 16.5 Current state per strategy (status matrix)
+
+| # | Strategy | Mode | SQLite warmup | PG warmup | `PgTradeWriter` | NUI heartbeat | Health file | NUIBridgeActor reg | Risk-state persist | OLM | Hard-floor |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | S1 V1C | live | ✅ multi-SQLite | ⚠ partial (`_pg_s1` custom) | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ G7 | ✅ |
+| 2 | S1 V1.2 | live | ✅ | ⚠ partial | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ G7 | ✅ |
+| 3 | S6 ATV11 | live | ✅ `binance_master_data` | ⚠ partial | ✅ line 4023 | ✅ line 4041 | ✅ | ✅ | ✅ line 97 | ❌ G7 | ✅ line 141 |
+| 4 | S11 NS4DCA | live | ✅ | ⚠ partial | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ G7 | ✅ |
+| 5 | SL-08 (S4 port) | port | ✅ `db_path` | ❌ | ❌ | ❌ | ✅ line 64 | ❌ | ❌ | ✅ §16-fix | ✅ |
+| 6 | SL-11 (S5 port) | port | ✅ `db_path` | ❌ | ❌ | ❌ | ✅ | ❌ | ❌ | ✅ §16-fix | ✅ |
+| 7 | SL-05 (S3 port) | TBD | — | — | — | — | — | — | — | — | — |
+| 8 | SL-06 (S2 port) | TBD | — | — | — | — | — | — | — | — | — |
+| 9 | SL-16 (S7 port) | TBD | — | — | — | — | — | — | — | — | — |
+
+Legend: ✅ done · ❌ missing · ⚠ partial · — not yet started · `G7` deferred to existing-strategies workstream.
+
+**Observation**: live strategies are ALSO mostly SQLite-bound for warmup (only S1 V1C has a partial `_pg_s1` call). The PG-warmup work is **a fleet-wide upgrade**, not just SL-08/SL-11. But it's gate-3 blocking only for the new ports.
+
+### 16.6 Migration tasks per strategy
+
+Each strategy gets its own task block tagged with priority (P0 = gate-3 blocker; P1 = pre-live; P2 = post-go-live polish).
+
+#### SL-08 (`strategies/S4/S4_RalliV1_Binance/`)
+
+- **[P0] PG-1**: Replace `db_path: str = ""` (`core/config.py:18`) → add `pg_dsn: str` (read from `POSTGRES_DSN_FILE` secret or env). Keep `db_path` field as deprecated for one release cycle.
+- **[P0] PG-2**: Swap `cold_start_preload.preload_indicators_from_sqlite()` in `RalliV1_NT.py` for `sdk.pg_marketdata.load_candles_warmup(dsn, bar_specs, ...)`. Reuse existing `bar_callback` pattern — only the source changes. Add an SL-08-specific wrapper in `core/preload.py` if SL-08 needs (BTC 1h + per-pair 5m) bar-spec composition.
+- **[P0] PG-3**: Add `_init_pg(self)` mirroring S6 ATV11 lines 4020-4039 — instantiates `PgTradeWriter` via `from sdk.pg_trade_writer import PgTradeWriter`. Wire into `on_start()` after `_init_order_lifecycle()`.
+- **[P0] PG-4**: Wire `PgTradeWriter` into L2 `fill_handlers.handle_entry_fill` / `handle_exit_fill` (per §10.4 design). `_pg.log_trade_open()` + `_pg.log_trade_close()` calls replace ad-hoc `record_open` (already in trade_logging.py — keep wrapper for compatibility).
+- **[P0] PG-5**: Add `NautilusUIClient` for heartbeat — mirror S6 ATV11 line 4041. Periodic timer fires `self._nui_client.poll(equity=..., open_pnl=..., open_positions=..., drawdown_pct=...)` every N bars or every minute.
+- **[P0] PG-6**: Register `NUIBridgeActor` in compose YAML `s4-ralli-v1.yml.example` via `TradingNodeConfig.actors[]` (per §10.4 L3). Cross-repo edit: `NT-V3/strategies.d/s4-ralli-v1.yml.example`.
+- **[P1] PG-7**: Add `risk_state_persistence_enabled: bool = False` config + wire to `strategies/shared/risk_state.py` (already exists in shared/).
+- **[P1] PG-8**: Funding cost — replace any SQLite funding read with `sdk.pg_marketdata.load_funding_rates(dsn, symbols, lookback_days)`. If SL-08 doesn't use funding today (verify), this becomes a future-proofing item.
+- **[P1] PG-9**: Health-file heartbeat (`/tmp/ralliv1_5m_health`) already wired at `RalliV1_NT.py:64`; verify it's touched on every `on_bar`.
+- **[P2] PG-10**: PG position reconciliation fallback (`_fetch_pg_open_trade_rows` from S6 ATV11 4079-4130) — pure read-side; uses `sdk.pg_marketdata` or direct `live_trades` query.
+
+#### SL-11 (`strategies/S5/S5_ElliotV5HO_30m_Binance/`)
+
+Same task list as SL-08, with two adjustments:
+- **[P0] PG-2**: Specifically use `sdk.pg_marketdata.load_candles_s11_btc_1h` + `load_candles_s11_1h_pair` + `load_candles_s11_5m_pair`. **NOTE**: these `_s11_*` functions in `pg_marketdata.py` were named for LIVE S11 NS4DCA — verify their shapes match SL-11's needs (5m + 1h pair + BTC 1h). If signatures don't match, either add `load_candles_sl11_*` variants or generalize via `load_candles_warmup`.
+- **[P0] PG-9**: Health file path differs — use `/tmp/elliotv5ho_30m_health` per `s5-elliot-v5ho-30m.yml`.
+
+#### SL-05 / SL-06 / SL-16 (S3 / S2 / S7 — not yet started)
+
+When porting, **bake the PG-1..PG-6 stack in from day one**. Do not introduce SQLite warmup. Use `sdk.pg_marketdata` directly. Mirror SL-08's structure since the port-template is identical.
+
+#### Live strategies (G7 workstream — separate, gated by paper-mode verification)
+
+- **[G7-LIVE-1]** S1 V1C / V1.2: replace `db_path` (`VisionDonchianV1C_NT.py:111`), `funding_db_path` (line 112), `trades_db_path` (line 113) with PG equivalents via SDK. The `_pg_s1` custom function (line 1754) is a partial PG read — consolidate into `sdk.pg_marketdata.load_candles_s1*` (already exists).
+- **[G7-LIVE-2]** S6 ATV11: SQLite `binance_master_data.sqlite` warmup currently at `AdaptiveTrendV11_NT.py:310`. Replace with `sdk.pg_marketdata.load_candles_warmup`. `PgTradeWriter` + `NautilusUIClient` already wired (lines 4023 / 4041).
+- **[G7-LIVE-3]** S11 NS4DCA: SQLite warmup; replace with `sdk.pg_marketdata.load_candles_s11_*`. Other PG integrations already in place.
+- **[G7-LIVE-4]** Wire `OrderLifecycleMixin` into live strategies' MRO (per §13.3). Paper-mode verify, then ship.
+
+### 16.7 Compatibility risks
+
+| # | Risk | Mitigation |
+|---|---|---|
+| C-1 | `sdk.pg_marketdata.load_candles_s11_*` were named for live S11 NS4DCA, not SL-11 ElliotV5HO_30m. Function signatures may not align. | Read each `_s11_*` function and check the (symbols, bar_count, return_shape) contract. If mismatch, add `_sl11_*` variants or generalize. |
+| C-2 | `binance-data-updater` writes `candles` and `candles_5m` only — but SL-08 + SL-11 also need 1h bars per pair. Verify `candles_1h` or similar exists, OR the updater handles 1h. | Read `binance-data-updater/Dockerfile` + main entrypoint to confirm. If 1h is missing, schedule needs extension first. |
+| C-3 | PG `funding_rates` retention is 180 days. SL-08 / SL-11 cold-start `btc_sma_bars=4800` (1h × 200 days). Bar warmup may exceed funding retention but not candle retention. | Verify candle retention is 365d+ for hot tier. If shorter, cold-tier query path needed. |
+| C-4 | `PgTradeWriter.log_trade_close` interface may have changed since S6 wired it. The "boundary contract introduced after BUG-CONFIG-VIS-001 / 2026-04-16 qty-required refactor" mentioned in trade_logging.py applies. | Snapshot current PgTradeWriter signatures + write a thin adapter if S6's call shape no longer matches. |
+| C-5 | `NUIBridgeActor` is auto-registered via `run.py`. If SL-08 / SL-11 use a different `run.py` shape than S6, the actor wiring is per-strategy. | Audit `strategies/run.py` (or per-strategy run wrappers) to confirm the registration mechanism is uniform. |
+| C-6 | DSN resolution: live strategies read DSN from `/run/secrets/pg_strategy_dsn`. SL-08 / SL-11 YAML mounts the same path. But code must read it via `sdk.pg_trade_writer._read_dsn()` or equivalent — not hardcoded. | Use `_read_dsn()` helper at PG-3 wire-up; falls back to env var `POSTGRES_DSN_FILE`. |
+| C-7 | `binance-data-updater` cadence (4×/day) means warmup data is fresh to within 6h. For 5m strategies replaying 200 bars (~16h of data), this is fine; for 30m strategies replaying 2400 bars (~50 days), also fine. But the on_start preload must tolerate the last bar being up to 6h stale. | Document the staleness expectation; preload should use `< now()` not `<= now()` cutoff. |
+| C-8 | NUI Manager `strategies` table requires `last_heartbeat` updates. Strategy crash without graceful shutdown → row stays stale → health-monitor pages. | `NautilusUIClient.poll()` writes heartbeat; if poll loop dies, monitor pages within 5 min. This is the intended behavior; no fix needed but document. |
+
+### 16.8 Sequencing impact on the SLBT plan
+
+This work is **substantial** and changes the gate-3 blocker count. Re-ordered todo list:
+
+1. **L2 fill_handlers.py + daily_kill.py + boot_checks.py** (HI-5, ME-12, CR-4) — pending; TDD.
+2. **L3 nui_pg_wiring.py** (§10.4) — pending; needs SDK reuse audit (does `nui_pg_wiring.py` duplicate `sdk.pg_trade_writer._read_dsn`?).
+3. **NEW: shared PG warmup adapter** (`strategies/shared/pg_cold_start_preload.py` thin wrapper around `sdk.pg_marketdata`) — replaces SQLite-bound `cold_start_preload.py` for new ports.
+4. **SL-11 retrofit**: L1+L2+L3 + PG-1..PG-6 + S11-1 (Agg5to30 persistence done in §16-pre).
+5. **SL-08 retrofit**: same as SL-11.
+6. **PG warmup adapter regression tests** — at minimum a smoke test against a real PG fixture or stubbed psycopg2.
+7. **Cross-repo coordination**: NT-V3 compose YAML edits for `actors[]` registration land in a paired commit.
+8. **G7 live-strategy retrofit** (separate workstream): OLM + SQLite→PG warmup for S1 V1C / V1.2 / S6 / S11 NS4DCA. Paper-mode verify each.
+
+### 16.9 Open questions for the user
+
+| # | Question | Why it matters |
+|---|---|---|
+| Q1 | Should SLBT ports retain `cold_start_preload.py` (SQLite) as a fallback during the PG migration, or rip-and-replace? | Affects rollback story if PG marketdata is stale or psycopg2 is unavailable during smoke. |
+| Q2 | Do you want a parallel agent to audit whether `binance-data-updater` writes `candles_1h` or some other table for hourly bars? | Required to know whether 1h preload is unblocked. |
+| Q3 | Is the G7 live-strategy migration scoped under the same SLBT PR series, or as a separate workstream with its own paper-mode gate? | Affects PR ordering + reviewer load. |
+| Q4 | Should we build a single shared `pg_cold_start_preload.py` wrapper, or have each strategy call `sdk.pg_marketdata.*` directly? | Wrapper adds abstraction overhead; direct calls couple strategies to SDK signatures. |
+
+---
+
+_— End of §16. PG migration mapped; tasks added per strategy; SDK reuse identified; 8 compatibility risks documented; 4 open questions for user triage. —_
 
 

@@ -381,4 +381,207 @@ Until 4 of 5 of these have green answers, **the strategies belong in paper mode,
 
 ---
 
-_End of remediation plan._
+_— End of original §1–§6. The extension below was added 2026-05-15 after the user pushed back on the audit covering only 5 of 9 fleet strategies. —_
+
+---
+
+## 7. Audit Extension — Existing 4 Live Strategies
+
+The plan §0 declared the existing 4 live strategies out of scope for migration in this workstream. But cross-cutting findings (CX-*) may still apply. **Critical finding from extension research**: the existing strategies are NOT uniformly mature. S6 AT-V11 HO is the gold standard; S11 NS4DCA CTL is missing core fill-event handlers despite running live capital.
+
+### 7.0 Cross-cutting findings — coverage matrix across all 9 strategies
+
+Cell legend: ✓ = pattern present and complete · ⚠ = present but partial · ❌ = missing · n/a = doesn't apply
+
+| Cross-cut | S1 V1C | S1 V1.2 | S6 AT-V11 | S11 NS4DCA | SL-08 | SL-11 | SL-05 | SL-06 | SL-16 |
+|---|---|---|---|---|---|---|---|---|---|
+| **CX-1** Live-equity sizing | ⚠ | ⚠ | ⚠ | ⚠ | ❌ | ❌ | n/a | n/a | n/a |
+| **CX-2** Stop / hard-floor rationalized | ⚠ | ⚠ | ⚠ | ⚠ | ❌ | ❌ | n/a | n/a | n/a |
+| **CX-3** Realized PnL from fills | ✓ | ✓ | ✓ | ❌ | ❌ | ❌ | n/a | n/a | n/a |
+| **CX-4a** `on_order_filled` | ✓ (1895) | ✓ (1842) | ✓ (2198) | ❌ | ❌ | ❌ | n/a | n/a | n/a |
+| **CX-4b** `on_order_rejected` | ✓ (1904) | ✓ (1851) | ✓ (2352) | ❌ | ❌ | ❌ | n/a | n/a | n/a |
+| **CX-4c** `on_position_opened/closed` | ✓ | ✓ (2450,2504) | ✓ | ❌ | ❌ | ❌ | n/a | n/a | n/a |
+| **CX-4d** `on_mark_price` / `on_quote_tick` | ✓ | ✓ (1898) | ✓ (2415) | ✓ (1552 via QT) | ❌ | ❌ | n/a | n/a | n/a |
+| **CX-5** entry_sequence persisted | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | n/a | n/a | n/a |
+| **CX-6** Hard-floor tracking on restart | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | n/a | n/a | n/a |
+| **CX-7** Funding-cost accounting | ❌ | ❌ | ❌ | n/a (spot) | ❌ | ❌ | n/a | n/a | partial (gate only) |
+| **CX-8** Concentration/correlation cap | ❌ | ❌ | ⚠ (regime-based) | ❌ | ❌ | ❌ | n/a | n/a | n/a |
+| **CX-9** RSI [0,1]→[0,100] | n/a | n/a | n/a | ⚠ | ✓ | ✓ | n/a | n/a | n/a |
+| **CX-10** Specific exception catches | partial | partial | partial | partial | ❌ | ❌ | n/a | n/a | n/a |
+| **CX-11** Daily-kill flatten action | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | n/a | n/a | n/a |
+| **CX-12** Baseline/tally persisted on restart | partial (peak via Redis) | partial | partial | partial | ❌ | ❌ | n/a | n/a | n/a |
+| **CX-13** Universe-empty boot assert | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | n/a | n/a | n/a |
+| **CX-14** Bar staleness / NaN guards | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | n/a | n/a | n/a |
+| `on_save` / `on_load` | ✓ (2024) | ✓ (1965,2015) | ✓ | ✓ (1475) | ⚠ (mixin init only) | ⚠ (mixin init only) | n/a | n/a | n/a |
+| `submit_hard_floor_stop` at fill | ⚠ | ⚠ | ✓ (2290) | ⚠ | ❌ (at bar close) | ❌ (at bar close) | n/a | n/a | n/a |
+
+**Headline reuse insight from the matrix**: the G4 helpers don't need to be designed from scratch. **S6 AT-V11 HO (lines 2198-2327) is the reference implementation** for the `on_order_filled` → `_realized_pnl_tally` → `_peak_equity` → hard-floor-at-fill chain. The right G4 work is "extract S6's pattern into a `strategies/shared/order_lifecycle_mixin.py` and have SL-08 / SL-11 / SL-05 / SL-06 / SL-16 inherit it."
+
+### 7.1 S1 V1C — `VisionDonchianV1C_NT.py` (long-only futures)
+
+| ID | Severity | Finding |
+|---|---|---|
+| V1C-1 | High | CX-1 confirmed — sizing reads `cfg.initial_equity` directly in qty calc (line 2501). `get_strategy_equity` IS imported (line 286) and would degrade gracefully. Easy retrofit. |
+| V1C-2 | High | CX-2 confirmed — `hard_floor_pct=0.20` (line 226) vs strategy stoploss in `_open_position`. Need to verify strategy-side stop value. |
+| V1C-3 | Med | CX-5: `entry_sequence` not persisted. Restart-collision risk per the same logic as SL-08/SL-11. |
+| V1C-4 | Med | CX-6: `_hard_floor_stops` dict in-memory only; restart loses tracking. |
+| V1C-5 | Med | CX-7: no funding cost accounting (long-only but still pays/earns funding on futures). |
+| V1C-6 | Med | CX-8: no intra-strategy concentration cap; max_open_trades + universe is the only limit. |
+| V1C-7 | Med | CX-13: no universe-empty assert. |
+| V1C-8 | Low | CX-14: no bar staleness guards. |
+
+### 7.2 S1 V1.2 Bidir — `VisionDonchianV1_2_NT.py` (long+short HEDGING)
+
+| ID | Severity | Finding |
+|---|---|---|
+| V12-1 | High | CX-1 — `_equity = config.initial_equity` at init (line 491). `_realized_pnl_tally` is fill-driven (line 2521-2525) so live `_equity` updates. **BUT** sizing path still reads cfg.initial_equity at line 2304 ("equity = self._cfg.initial_equity"). Need to verify which equity flows into qty calc. |
+| V12-2 | High | CX-2 same as V1C: hard_floor_pct vs strategy stop need rationalization. |
+| V12-3 | High | **Bidir = HEDGING dual-leg** — same architecture risk class as SL-16. PositionId minting must distinguish LONG/SHORT. Restart-recovery for both legs must work. The fact that this is live + working is a partial assurance, but the brittleness flagged for SL-16 (S16-1) likely applies here too — just under-exposed. |
+| V12-4 | Med | CX-5/CX-6: same restart-state gaps as the rest. |
+| V12-5 | Med | CX-7: no funding cost — particularly painful for short-side positions in positive-funding regimes. |
+| V12-6 | Med | `_realized_pnl_tally` has a 3-way fallback (line 2521-2525): money.as_double, size_usdt * pnl_pct, plain size_usdt * pnl_pct. The fallbacks are not equivalent — `realized_money` from NT is the exchange-truth; the others are estimates. Document which path actually executes in prod. |
+
+### 7.3 S6 AT-V11 HO — `AdaptiveTrendV11_NT.py` (long+short monthly rebalance)
+
+**Reference implementation. Highest maturity of all 9 strategies.**
+
+| ID | Severity | Finding |
+|---|---|---|
+| S6-1 | Med | CX-1 — `use_dynamic_capital_for_sizing` flag at line 109 suggests sizing TOGGLES between static and dynamic equity. Confirm the live setting; if `False`, same CX-1 issue as the new ports. |
+| S6-2 | Med | CX-2 — `hard_floor_pct=0.20` (line 141) + V11 has `ATR trailing stop is the ONLY exit mechanism` per its docstring. The hard-floor at 20% is broader than the ATR-trail in many cases, so they're not dominance-equivalent here. Still worth documenting. |
+| S6-3 | Low | CX-5: entry_sequence not persisted (same as others). |
+| S6-4 | Low | CX-6: hard-floor tracking dict in-memory; restart-loss applies. |
+| S6-5 | Med | CX-7: no funding cost. AT-V11 holds 6h bars over weeks → funding accumulates significantly. |
+| S6-6 | Low | CX-13: no universe-empty assert (universe is dynamic per-month, but a calibration with zero candidates should fail loudly, not silently). |
+| S6-7 | n/a | **Strength**: `on_order_filled` (line 2198) is the textbook pattern. Submits hard-floor AT FILL PRICE (line 2290) using `event.last_px` — NOT bar close. SL-08 and SL-11 should mirror this exactly. |
+
+### 7.4 S11 NS4DCA CTL — `Newstrategy4dcaCTL_NT.py` (long-only spot DCA)
+
+**Significant gaps in fill handling for a strategy running real capital.**
+
+| ID | Severity | Finding |
+|---|---|---|
+| S11-1 | **Critical** | **CX-4a missing — no `on_order_filled` handler at all.** Grep returns 0 hits for `def on_order_filled` in this file. S11 has been live-trading without a fill-event handler. Position entries / exits are tracked via shadow state at submission time (NOT fill time). All the CX-3 PnL-fiction issues apply at maximum severity here. |
+| S11-2 | **Critical** | **CX-3 — `_realized_pnl_tally` does NOT exist in this file.** No fill-driven equity tracking. The `_latest_mark` dict (line 496) is populated by `on_quote_tick` (line 1552) but no realized-PnL counterpart. |
+| S11-3 | High | CX-1 — `cfg.initial_equity=4097.0` (line 212) hardcoded; `get_strategy_equity` is NOT imported. Sizing reads `equity = self._cfg.initial_equity` at line 1440. Same CX-1 issue. |
+| S11-4 | High | `on_order_rejected` / `on_order_denied` also missing. Order rejections are silent in S11. |
+| S11-5 | High | CX-2 — `hard_floor_pct=0.12` (line 226) + `STOPLOSS_FLOOR = -0.12` per docstring. **The 0.12 hard-floor is EQUAL to the strategy stoploss.** Race: whichever fires first wins. Same effective behavior either way (both at -12%), but the redundancy is unintentional. |
+| S11-6 | Med | CX-5/CX-6: same restart-state gaps. |
+| S11-7 | Med | CX-7: **spot account — no funding** (this is the one strategy where CX-7 doesn't apply). |
+| S11-8 | Med | CX-8: 152-pair universe + max 15 open. Concentration risk is real (a market dump trips 15 simultaneous DCA entries on correlated alt-coins). |
+| S11-9 | Low | `on_save` (line 1475) / `on_load` (line 1489) exist via PositionMetadataMixin — but the persistence is for metadata, not for `_realized_pnl_tally` (which doesn't exist) or `_peak_equity` separately. |
+
+**Note**: S11's gaps may have been intentional (spot account, smaller risk profile, original design predates the fill-handler pattern that S6 / S1 V1.2 later adopted). But they're real gaps in a live system handling real $. **Recommend a separate Phase G7 to retrofit S11 to S6's fill-handler pattern.** Not part of the SLBT workstream per plan §0, but listed here so it's not invisible.
+
+---
+
+## 8. Per-Strategy Detailed Correction Scope
+
+This section converts the cross-cutting + per-strategy findings into concrete actionable tasks with **file:line references for the reuse-source** (where the fix pattern already exists in the codebase).
+
+Each task has the form: `<Strategy>.<Phase>.<Sub> — <task> [<reuse-source>]`
+
+### 8.1 SL-11 ElliotV5HO_30m (slot S5) — Code-complete, NOT Gate-3-ready
+
+Inherits all G4 (cross-cutting) tasks. Plus SL-11-specific:
+
+- **SL-11.G4a** — Replace `cfg.initial_equity` constant in `_open_position` sizing with `get_strategy_equity(self)`. Reuse-source: pattern is `cfg.initial_equity` → `_equity` field updated via `on_order_filled` per S6 line 2313, ported via shared mixin (G4.T2).
+- **SL-11.G4b** — Inherit shared `OrderLifecycleMixin` (G4.T2). Implements `on_order_filled` mirroring S6 AT-V11 lines 2198-2327. Maps `coid` → `_pending_entries[coid]`, updates `_realized_pnl_tally` from `event.last_px`, submits hard-floor AT FILL PRICE (not bar close).
+- **SL-11.G4c** — Rationalize stoploss vs hard_floor: per the audit, hard_floor=0.12 strictly dominates stoploss=0.189. **Recommend**: raise `hard_floor_pct` to 0.25 (well above the 18.9% strategy stop) so the strategy-side stop fires first. Document the effective stop in STRATEGY.md.
+- **SL-11.G4d** — Inherit shared restart-state persistence (G4.T3). `_today_baseline_equity`, `_today_baseline_date`, `_realized_pnl_tally`, `_first_bar_ts[canon]`, `entry_sequence[canon]` to PG. Reuse-source: S1 V1.2 `on_save`/`on_load` at lines 1965/2015 + S6's `_peak_equity` Redis persistence (S6 line 2316-2318).
+- **SL-11.S11-1** (port-time finding, deferred from C1): **Wire `Agg5to30.to_dict/from_dict` into NT `on_save`/`on_load`**. The aggregator class has the methods; the strategy doesn't call them. Reuse-source: S1 V1.2 `on_save`/`on_load` pattern.
+- **SL-11.S11-3** — Trailing-stop N-bar persistence (suppress single-wick exits). Config-flag, default 1 (current).
+- **SL-11.S11-4** — Update STRATEGY.md §5 with actual effective stop after G4c.
+
+### 8.2 SL-08 RalliV1 (slot S4) — Code-complete, NOT Gate-3-ready
+
+Identical G4 inheritance to SL-11. Plus SL-08-specific:
+
+- **SL-08.G4a-d** — Same as SL-11.G4a-d (sizing, lifecycle mixin, stop rationalization, restart state).
+- **SL-08.S8-1** (audit): Wire `_metadata_class` properly OR delete `S4EntryMetadata`. Reuse-source: S6 line 2235-2250 (attaches metadata on fill).
+- **SL-08.S8-2** (audit): Delete empty `core/signals.py` stub; document the cross-import from `S5/core/signals.py` in a module docstring.
+- **SL-08.S8-3** (audit): N-bar persistence for `rsi_fast > rsi_slow` exit signal. Config-flag.
+- **SL-08.S8-4** (audit): Anti-regression test asserting EWO low-divisor yields measurably different value from close-divisor at known input.
+
+### 8.3 SL-05 MacheteV8b (slot S2) — Phase C3, NOT STARTED
+
+Inherits all G4 from the START. Plus port-time:
+
+- **SL-05.C3.T1-T14** — full per-port template per execution plan §T1-T14.
+- **SL-05.G4-all** — G4 patterns baked in at port start (NOT retrofitted).
+- **SL-05.S5-1** — Pre-port statistical robustness check: Bonferroni-corrected significance for 6-sub-signal stack across W1-W9. Add to STRATEGY.md §1.
+- **SL-05.S5-2** — Backtest-replay smoke comparing NT-core ATR vs hand-rolled in SSL Channel context. <5% drift required. Reuse-source: hand-rolled `_W14` Wilder ATR pattern in SLBT MacheteV8b lines 397-399.
+- **SL-05.S5-3** — Anti-regression test for AwesomeOscillator (O+C)/2 midpoint at the strategy call-site (not just the class).
+- **SL-05.S5-4** — `startup_bars` minimum 200+ for Ichimoku span_b stability.
+- **SL-05.S5-5** — Persist Ichimoku tenkan_h/kijun_h deques + sub-signal crossover state (prev_tema, prev_macd, prev_ao, prev_fk, prev_fd, prev_rsi10_hl2). Reuse-source: S1 V1.2 deque persistence pattern in `on_save`/`on_load`.
+- **SL-05.S5-13** — Hard-floor vs strategy stoploss rationalization: SL-05 strategy stop is -10%, hard_floor default 12% → **strategy stop FIRES FIRST**. Inverse of SL-08/SL-11. Document the effective stop explicitly.
+
+### 8.4 SL-06 ZvwapStrategy (slot S3) — Phase C5, NOT STARTED (paper-first 14d)
+
+- **SL-06.C5.T1-T14** — full per-port template.
+- **SL-06.G4-all** — G4 patterns baked in.
+- **SL-06.S6-1** **(Critical)** — DeadfishState `to_dict`/`from_dict` wiring into NT `on_save`/`on_load`. Reuse-source: `DeadfishState` class in `strategies/shared/custom_indicators.py` (C0.1.12) already has the methods. Strategy must call them.
+- **SL-06.S6-2** — Anti-regression test on ZVWAP `/N` (population std) at threshold-comparison sites, not just the formula.
+- **SL-06.S6-3** — Heikin-Ashi state persistence (prev_ha_open, prev_ha_close per canon).
+- **SL-06.S6-4** — Tier 2 paper-first 14-day success criterion: 95% Sharpe CI > 0.5 from MC bootstrap, NOT mean PnL > 0.
+- **SL-06.S6-5** — TCP4/TCP72 call-site test (open parameter, not close).
+
+### 8.5 SL-16 V1.2 Chandelier (slot S1 cohabit) — Phase C4, NOT STARTED (paper-first 21d)
+
+- **SL-16.C4.T1-T14** — full per-port template.
+- **SL-16.G4-all** — G4 patterns baked in.
+- **SL-16.S16-1** **(Critical, merge-gate)** — HEDGING dual-leg restart-recovery synthetic test. Reuse-source: S1 V1.2 Bidir is the LIVE dual-leg precedent (`VisionDonchianV1_2_NT.py`). Copy its on_save/on_load shape for the dual-leg case; verify both legs reattach in a kill-mid-trade scenario.
+- **SL-16.S16-2** — Funding-cost accounting during position lifetime (not just G2 entry gating). Reuse-source: `FundingPercentile` class (C0.1.14) already exists; extend with a "cumulative funding cost since position open" method.
+- **SL-16.S16-3** — Paper-first success criterion: MC bootstrap Sharpe CI > 0.5.
+- **SL-16.S16-4** — Daily trade-journal diff vs `s1-vd-v12-bidir`. Implement comparison report.
+- **SL-16.S16-5** — Reverse Donchian short signal: verify include/exclude-current-bar convention matches SLBT.
+
+### 8.6 S1 V1C — Live (V1C-1..V1C-8)
+
+**Out of scope per plan §0 — but the audit found gaps. Listing as Phase G7 (separate workstream).**
+
+- **G7.V1C-1** — Sizing wire-up to `get_strategy_equity` (CX-1).
+- **G7.V1C-2** — Hard-floor vs stop rationalization (CX-2).
+- **G7.V1C-3-8** — restart-state, funding, concentration, bar-guards (per the matrix).
+
+### 8.7 S1 V1.2 Bidir — Live (V12-1..V12-6)
+
+- **G7.V12-1** — Confirm sizing path uses live equity, not cfg.initial_equity at line 2304.
+- **G7.V12-2** — Stop / hard-floor rationalization.
+- **G7.V12-3** — Dual-leg restart-recovery test (same as SL-16.S16-1; this is the live precedent — verify it actually works).
+- **G7.V12-6** — Document which `_realized_pnl_tally` fallback path actually fires in prod (line 2521-2525).
+
+### 8.8 S6 AT-V11 HO — Live (S6-1..S6-6)
+
+**Highest maturity. Use as reference implementation for G4.T2.**
+
+- **G7.S6-1** — Confirm `use_dynamic_capital_for_sizing` flag setting in live config (line 109).
+- **G7.S6-5** — Funding-cost accounting. AT-V11 holds 6h bars over weeks; funding accumulates significantly.
+
+### 8.9 S11 NS4DCA CTL — Live (S11-1..S11-9)
+
+**Highest-risk gaps among existing live strategies. Recommended for an urgent Phase G7 retrofit.**
+
+- **G7.S11-1** **(Critical)** — Add `on_order_filled` handler. Reuse-source: S6 AT-V11 lines 2198-2327. Without this, S11 has been running with fill-blind state.
+- **G7.S11-2** **(Critical)** — Add `_realized_pnl_tally` driven by fills. Same source as G7.S11-1.
+- **G7.S11-3** — Wire `get_strategy_equity` into sizing path.
+- **G7.S11-4** — Add `on_order_rejected` / `on_order_denied`.
+- **G7.S11-5** — Document the redundant hard_floor=stoploss=0.12 OR raise one.
+- **G7.S11-8** — Concentration cap for 152-pair universe.
+
+---
+
+## 9. Sequencing Recommendation (Updated)
+
+The G7 work on existing live strategies is technically outside the SLBT workstream per plan §0, but the audit findings are real. Two paths:
+
+**Path A — Plan-faithful**: Honor §0 boundary. Do G4 (cross-cutting helpers + retrofits to SL-08/SL-11) → C3 → C5 → C4. G7 is a separate workstream tracked but not executed here.
+
+**Path B — Quality-priority**: G7.S11-1, G7.S11-2 (S11 fill handlers) are flagged Critical for a LIVE strategy handling real capital. Detour into G7 first for these urgent items, then resume G4. Risk: deviates from the agreed workstream scope; needs explicit sign-off.
+
+**Recommended: Path A with G7.S11-1/2 escalated to a separate alert.** The audit doc is the deliverable; the user / PM decides whether to fund the G7 workstream.
+
+---
+
+_— End of audit extension. Document now covers all 9 fleet strategies. —_
+

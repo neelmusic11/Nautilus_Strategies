@@ -1543,6 +1543,66 @@ This work is **substantial** and changes the gate-3 blocker count. Re-ordered to
 
 ---
 
-_— End of §16. PG migration mapped; tasks added per strategy; SDK reuse identified; 8 compatibility risks documented; 4 open questions for user triage. —_
+_— End of §16. —_
+
+---
+
+## 17. §16 Architecture Verification (independent second pass)
+
+_Added 2026-05-15 at user request: "check the architecture." Independent Explore-agent audit of the 10 load-bearing claims in §16, then ground-truth re-verification of the agent's own claims (audits-on-audits). One agent finding (Claim 7) was itself a misread; the §16 architecture stands with one cadence correction and two minor caveats._
+
+### 17.1 Claim-by-claim verdict
+
+| # | Claim | Audit verdict | Ground truth | Action |
+|---|---|---|---|---|
+| 1 | SDK bind-mounted at `/app/sdk` via `s4-ralli-v1.yml.example:22` (`./nui/sdk:/app/sdk:ro`) | VERIFIED | confirmed by direct read | none |
+| 2 | NUIBridgeActor auto-registered via `strategies/run.py:1389-1398` `ImportableActorConfig`, gated on `nui_bridge_strategy_id` in YAML | VERIFIED | confirmed | none |
+| 3 | `binance-data-updater` writes `candles` (1h/6h/1d), `candles_5m`, `funding_rates` | **PARTIALLY** — cadence wrong in §16 | actual: **1h candles run HOURLY at HH:10** (per `ops/binance-data-updater/scripts/binance_data_refresh_loop.sh:159`); 6h candles 4×/day; funding 1×/day at 01:00 UTC. **Better than originally claimed.** | §16 C-2 risk DISSOLVED |
+| 4 | `cdc-translator` writes canonical NT-core PG schema (`order`, `position`, `trade`), NOT `live_trades` | VERIFIED | `services/cdc-translator/handlers/order_events.py` writes `order_event`, `order`, `trade`; `position_events.py` writes `position`. No `live_trades` write. | §16 H-6 / triple-write concern DISSOLVED |
+| 5 | `sdk.pg_marketdata` has 13 functions including `load_candles_warmup`, `load_funding_rates`, `load_candles_s11_*` | VERIFIED | function inventory confirmed at `pg_marketdata.py:58, 112, 158, 192, 230, 275, 335, 375, 416, 451, 497, 542` | none |
+| 6 | NUIBridgeActor INSERTs are idempotent against PgTradeWriter rows | PARTIALLY — line 3080 (cache-projection INSERT) lacks SQL-level `WHERE NOT EXISTS` | true: line 3080 uses in-memory `if key not in pg_index` guard. Sufficient when cache-projection runs inside the bridge's own reconciliation cycle (single-threaded). **Race possible** if PgTradeWriter writes between the bridge's pg_index snapshot and its INSERT. | Add caveat to §16 §14.1; add a unit test post-retrofit; consider PG-level unique constraint on `(strategy_id, symbol, pos_dir, status='open')` |
+| 7 | NUIBridgeActor wildcard topics are per-process; no cross-container talk | **REFUTED by agent (incorrect refutation)** | **Re-verified VERIFIED.** `component.pyx:2759-2791` `MessageBus.publish_c`: local subscribers invoked from in-memory `self._patterns` dict synchronously (lines 2772-2777), then SEPARATELY publishes to Redis for external CDC fanout (lines 2780-2791). Redis backend is downstream; in-process subscribers don't traverse it. Per-container isolation intact. | §16 ME-14 claim STANDS; audit miscall recorded |
+| 8 | `NautilusUIClient.poll()` writes `last_heartbeat` + equity data | VERIFIED | `client.py:600-640` poll() signature matches; internally calls `heartbeat()`, `report_data_seen()`, `report_equity()` | none |
+| 9 | `/tmp/{strategy}_health` heartbeat contract; SL-08 uses `/tmp/ralliv1_5m_health` | VERIFIED | `RalliV1_NT.py:64` defines `_HEALTH_FILE`; line 69 writes timestamp; `s4-ralli-v1.yml.example:66` HEALTHCHECK reads it | none |
+| 10 | All triggers publish to single channel `nautilus_events` | VERIFIED | confirmed across `14_event_system.sql`, `21_sprint7_schema.sql`, `22_reconciliation_log.sql`, `29_nui_audit_log_notify.sql` | none |
+
+### 17.2 Updated §16 corrections
+
+**Cadence correction (§16.3)**: `binance-data-updater` writes 1h candles **hourly at HH:10**, not 4×/day. 6h candles run 4×/day; funding rates 1×/day at 01:00 UTC. This is **favorable** for SL-08/SL-11 — 1h BTC bars for SL-gate logic are fresh within 1h, not 6h.
+
+**§14.1 / HI-6 idempotency footnote**: line 3080 of `nui_bridge_actor.py` cache-projection INSERT uses an in-memory `if key not in pg_index` guard rather than a SQL-level `WHERE NOT EXISTS`. Race window exists if PgTradeWriter writes between the bridge's pg_index snapshot and the bridge's INSERT. Mitigation: add a PG unique partial index on `(strategy_id, symbol, pos_dir) WHERE status = 'open'` so a duplicate INSERT errors out and the bridge can retry-as-UPDATE. **NEW item NEW-1.**
+
+**§14.2 / ME-14 confirmation**: the wildcard topic subscription concern was correctly dismissed in §14.2; the Redis-backed MessageBus does NOT compromise per-container subscriber isolation. The Explore agent's REFUTED verdict on this claim was itself wrong because it conflated downstream Redis fanout (which IS shared) with intra-container subscription dispatch (which is NOT shared).
+
+### 17.3 New items surfaced by the verification
+
+| # | Item | Severity | Origin |
+|---|---|---|---|
+| NEW-1 | Add PG unique partial index on `live_trades(strategy_id, symbol, pos_dir) WHERE status = 'open'`; convert NUIBridgeActor line 3080 to an `ON CONFLICT` UPDATE | MEDIUM | Claim 6 partial verdict |
+| NEW-2 | Document the binance-data-updater cadence variance (1h hourly, 6h 4×/day, funding 1×/day) in the strategy ops runbook | LOW | Claim 3 correction |
+| NEW-3 | Add a runtime smoke test that asserts NUIBridgeActor's MessageBus subscriptions only see local-container events (e.g., by publishing a synthetic event from a different trader_id and asserting the bridge's handler does NOT fire) | LOW | Claim 7 re-verification belt-and-braces |
+
+### 17.4 Sequencing — no change
+
+The verification didn't surface any new gate-3 blockers. §16's task lists (PG-1..PG-6, PG-7..PG-10 per strategy) are valid as written. NEW-1 / NEW-2 / NEW-3 fold into the existing G6 process / G7 hardening workstreams.
+
+The next concrete code step remains:
+1. **L2** `fill_handlers.py` + `daily_kill.py` + `boot_checks.py` (TDD)
+2. **NEW: thin PG-warmup adapter** in `strategies/shared/pg_cold_start_preload.py` (wraps `sdk.pg_marketdata.load_candles_warmup`)
+3. **L3** `nui_pg_wiring.py` (TDD)
+4. **SL-11 retrofit** with L1+L2+L3 + PG-1..PG-6
+5. **SL-08 retrofit** same shape
+
+HI-8 (hard-floor backtest replay) remains the external action gating the live-data hard-floor timing change.
+
+### 17.5 Lessons (for future verification rounds)
+
+- Audit findings can be wrong. The two false-positive corrections in §13 + the one false REFUTE here mean **≥3 audit miscalls** in this workstream. Always re-verify load-bearing claims at the source.
+- The Explore agent in this round had the right files but the wrong mental model on Redis MsgBus semantics. The fix was a 30-LoC re-read of `component.pyx:2759-2791`.
+- Pattern: when an audit refutes a previously verified claim, **read the actual code** at the citation before propagating.
+
+---
+
+_— End of §17. §16 architecture stands with cadence correction + 3 follow-up items. —_
 
 

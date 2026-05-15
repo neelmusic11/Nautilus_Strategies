@@ -1265,6 +1265,127 @@ After 14.1-14.3, the blocking-findings list shrinks:
 
 ---
 
-_— End of §14. NUIBridge + cache concerns resolved. 6 design decisions remain before L2 code starts. —_
+_— End of §14. —_
+
+---
+
+## 15. Design Decisions Locked (HI-5, HI-7, ME-12, ME-15)
+
+_Added 2026-05-15 after user sign-off on the four remaining design questions._
+
+### 15.1 HI-7 [VERIFIED SAFE — no guard needed]
+
+`execution/engine.pyx:1310-1340` shows the per-OrderFilled pipeline ordering:
+
+```
+1310  if not self._apply_event_to_order(order, event):    # OrderFilled → order.apply()
+1313  self._handle_order_fill(order, event, oms_type)     # → position.apply() → updates realized_pnl
+1318  to_publish = self._pending_position_events           # queue PositionEvents
+1321  self._msgbus.publish_c(topic=order_topic, msg=event) # fires on_order_filled in strategy
+1337  for pos_event in to_publish: publish_c(...)          # fires on_position_*
+```
+
+By the time `on_order_filled` is dispatched (line 1321), `position.realized_pnl` is fully populated by `_handle_order_fill` (line 1313).
+
+**For dual-leg HEDGING same-bar fills**: NT TradingNode runs a single-threaded event loop. Each OrderFilled is dequeued and run through the entire 1310-1340 pipeline ATOMICALLY before the next event starts. The two legs have different `position_id` values; the two fills update two different Position objects. No interleaving, no race.
+
+**Verdict**: HI-7 dissolves. `_resolve_close_pnl` can read `position.realized_pnl` directly in `on_order_filled` without an explicit `is_closed` guard. (The ME-12 partial-exit guard handles the open-leg case separately.)
+
+### 15.2 ME-12 [LOCKED — partial via quantity check]
+
+`fill_handlers._resolve_close_pnl(strategy, event, meta)`:
+
+```python
+position = strategy.cache.position(event.position_id)
+post_fill_qty = float(position.quantity.as_double()) if position else 0.0
+
+if post_fill_qty > 0:
+    # Partial exit: NT-core's realized_pnl is still 0 until leg FLAT.
+    # Use arithmetic shadow formula.
+    direction_sign = 1.0 if meta and meta.direction == "long" else -1.0
+    pnl_usdt = (float(event.last_px) - float(meta.entry_price)) * float(event.last_qty) * direction_sign
+    source = "arithmetic_partial"
+else:
+    # Full exit: leg is FLAT, NT-core realized_pnl is correct.
+    # Hybrid: primary = NT-core, shadow = arithmetic, warn on divergence.
+    nt_pnl = float(position.realized_pnl.as_double()) if position and position.realized_pnl else None
+    shadow_pnl = None
+    if meta and meta.entry_price is not None:
+        direction_sign = 1.0 if meta.direction == "long" else -1.0
+        shadow_pnl = (float(event.last_px) - float(meta.entry_price)) * float(event.last_qty) * direction_sign
+    if nt_pnl is not None and shadow_pnl is not None:
+        rel_div = abs(nt_pnl - shadow_pnl) / max(abs(nt_pnl), abs(shadow_pnl), 1e-9)
+        if rel_div > 0.005:
+            strategy.log.warning(
+                f"PnL divergence > 0.5% on {meta.symbol} close: "
+                f"nt={nt_pnl:.4f} shadow={shadow_pnl:.4f}. "
+                "Check BNB fee discount enrollment."
+            )
+    pnl_usdt = nt_pnl if nt_pnl is not None else shadow_pnl or 0.0
+    source = "nt_core" if nt_pnl is not None else "arithmetic_fallback"
+return pnl_usdt, source
+```
+
+The `source` tag flows into `log_trade_close(..., reason=...)` for auditability.
+
+### 15.3 HI-5 [LOCKED — preflight + one-shot fallback]
+
+Two complementary checks in `strategies/shared/boot_checks.py`:
+
+**Preflight at on_start()** — `assert_bnb_burn_disabled(api_client) -> None`:
+- Calls Binance `GET /sapi/v1/bnbBurn/status` via shared signing module.
+- If `spotBNBBurn == true` or `interestBNBBurn == true`: `raise BootCheckError("BNB fee discount enrolled — settlement currency mismatch risk")`.
+- Strategy operator can override with `cfg.allow_bnb_discount: bool = False` for explicit acknowledgment.
+
+**One-shot fallback at first fill** — in `fill_handlers.handle_entry_fill`:
+```python
+if not getattr(strategy, "_commission_ccy_checked", False):
+    if event.commission.currency != strategy.cfg.settlement_currency:
+        strategy.log.error(
+            f"COMMISSION CURRENCY MISMATCH: commission={event.commission.currency} "
+            f"settlement={strategy.cfg.settlement_currency} — realized_pnl will silently exclude commission. "
+            f"Check BNB fee discount enrollment."
+        )
+    strategy.cfg = strategy.cfg  # no-op; flag stored on strategy
+    strategy._commission_ccy_checked = True
+```
+
+Defense in depth: preflight catches enrolled accounts at startup; one-shot catches mid-session enrollment via a fill.
+
+### 15.4 ME-15 [LOCKED — strategies/shared/tests/_fixtures.py]
+
+Single shared factory `strategies/shared/tests/_fixtures.py`:
+
+```python
+def make_order_filled(
+    *,
+    symbol: str,
+    qty: float,
+    px: float,
+    position_id: str,
+    side: OrderSide = OrderSide.SELL,  # exit
+    strategy_id: str = "TEST",
+    commission_ccy: str = "USDT",
+    ...
+) -> OrderFilled:
+    """Real NT-core OrderFilled constructor — all 19+ readonly fields populated."""
+```
+
+Lives in `strategies/shared/tests/` alongside existing `test_cold_start_preload.py`, `test_custom_indicators.py`, etc. Reusable by all 9 strategies' tests. No Mock objects; tests against real NT-core types catch shape changes during NT-core upgrades.
+
+### 15.5 Remaining open items (4)
+
+| Finding | Status | Action |
+|---|---|---|
+| HI-8 backtest replay (hard-floor swap) | OPEN — external | Half-day backtest run on SL-08 W3 + SL-11 windows; report drift |
+| HI-9 Agg5to30 persistence | OPEN — code | Lift S11-1 to G4; wire `on_save`/`on_load` |
+| HI-10 + HI-11 MIXIN_ORDER.md + MRO test | OPEN — design+code | Write the order doc; add `tests/test_mixin_mro.py` |
+| (none) | All others resolved | — |
+
+**All design decisions LOCKED. Code can start after HI-9 + HI-10/11 land (parallel to HI-8 backtest).**
+
+---
+
+_— End of §15. Design complete. Sequencing: HI-9 + HI-10/11 → L2 TDD → L3 → SL-11 retrofit → SL-08 retrofit. HI-8 in parallel. —_
 
 

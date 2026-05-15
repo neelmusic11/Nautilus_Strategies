@@ -1112,6 +1112,83 @@ The audit shifts the next step from "build L2 fill_handlers.py" to **"resolve th
 
 ---
 
-_— End of §12. Code is paused; design corrections pending sign-off. —_
+_— End of §12. —_
+
+---
+
+## 13. Audit Corrections — Two of Four CRITICALs Are False Positives
+
+_Added 2026-05-15 after deeper read of S11 NS4DCA + S1 V1C exit flows. Per the operating rule "always verify before destroying" — audits are themselves subject to verification. The user's pre-hotfix request "inspect S11's current exit flow first" was the right call; it surfaced that two findings rest on grep misses, not real defects._
+
+### 13.1 CR-3 [DISMISSED] — S11 NS4DCA is correctly wired
+
+**False alarm.** S11 NS4DCA uses the legacy `on_event(self, event)` dispatch pattern (NT-core hook at `common/actor.pyx:638`, invoked via `handle_event` at `actor.pyx:4628-4648`). The audit's grep for `def on_order_filled` returned zero because the method doesn't exist by that name — but **the fill-handling logic IS there**, with full coverage:
+
+| Event | Handler in `on_event` | Action |
+|---|---|---|
+| `OrderFilled` (entry) | `Newstrategy4dcaCTL_NT.py:1268` | `attach_metadata`, `record_open`, `submit_hard_floor_stop` |
+| `OrderFilled` (exit) | `Newstrategy4dcaCTL_NT.py:1327` | `cancel_hard_floor_stop`, `detach_metadata`, `log_trade_close` |
+| `OrderDenied` / `OrderRejected` | `Newstrategy4dcaCTL_NT.py:1379` | `notify_rejection(event, strategy_id=...)` |
+| `OrderCanceled` / `OrderExpired` | `Newstrategy4dcaCTL_NT.py:1388` | cleanup |
+
+**Verdict**: no production hazard. No double-exit risk. No hotfix needed. The strategy's PG persistence and NUI visibility work today.
+
+**Lesson**: the audit agent generalized from `on_order_filled` to mean "per-event hook" only. NT-core supports BOTH the legacy `on_event` dispatch (one method, isinstance-checked) AND the modern per-event hooks (`on_order_filled`, etc.) — they're equivalent. The plan should document both patterns as valid.
+
+### 13.2 CR-2 [DISMISSED] — Fleet writes at fill time uniformly
+
+**False alarm.** Audit claimed S1 V1C writes to `live_trades` at "decision time" via `record_open` at line 1588. Actual flow:
+
+| Path | File:line | When |
+|---|---|---|
+| Live `record_open` | `VisionDonchianV1C_NT.py:2698` (inside `on_position_opened`) | **At fill time** — NT engine fires `on_position_opened` AFTER the order fills |
+| Dry-run `record_open` | `VisionDonchianV1C_NT.py:1588` (inside the entry branch when `self._cfg.dry_run is True`) | Decision time — but **dry-run only**, no real fill exists |
+
+So all three live patterns (S6 `on_order_filled`, S1 `on_position_opened`, S11 `on_event` → isinstance OrderFilled) write at fill time. The fleet is consistent. The audit's "decision-vs-fill split" doesn't exist.
+
+**Verdict**: no fleet-wide retrofit needed for write-moment alignment.
+
+**Updated CR-2 design implication**: the L2 `fill_handlers.py` can adopt any of the three method shapes; the **moment** is what matters, and that's already canonical. Recommend the per-event hook shape (S6/S1) because it's more discoverable than the on_event isinstance ladder (S11), but S11 doesn't need migration.
+
+### 13.3 CR-1 [CONFIRMED, user approved wire-in]
+
+`OrderLifecycleMixin` exists, has zero consumers. User decision (2026-05-15): wire into canonical MRO `[OrderLifecycleMixin, PositionMetadataMixin, SLGateMixin, DailyPnLKillMixin, Strategy]`. L1 per-port body runs L2 helpers then calls `super().on_order_*` to fall into the mixin's structured-logging chain.
+
+### 13.4 CR-4 [CONFIRMED, user approved hybrid]
+
+Daily-kill durability: **PG `live_trades` PRIMARY + NT-core cache FALLBACK**.
+
+- `daily_kill.get_strategy_realized_pnl_today(strategy, pg)`:
+  1. First read: `SELECT COALESCE(SUM(pnl_usdt), 0) FROM live_trades WHERE strategy_id = ? AND status = 'closed' AND exit_ts >= today_start_utc`. PG is the durable ledger; survives container restart.
+  2. Fallback (PG unavailable or zero rows): `sum(p.realized_pnl.as_double() for p in cache.positions_closed(strategy_id=self.id) if today)`. Cache reflects current process's recent closes.
+  3. Log warning when fallback path is taken (alerts on PG outage).
+- Eliminates strategy-local `_realized_pnl_tally` field. Replaces with this single function call at the daily-kill check site.
+
+### 13.5 Revised severity table (post-corrections)
+
+| Severity | Original | Revised | Notes |
+|---|---|---|---|
+| CRITICAL | 4 (CR-1..CR-4) | **2** (CR-1, CR-4) | CR-2, CR-3 dismissed |
+| HIGH | 7 | 7 | Unchanged (HI-5..HI-11) |
+| MEDIUM | 4 | 4 | Unchanged (ME-12..ME-15) |
+| **Total** | **15** | **13** | 11 blocking → 9 blocking |
+
+### 13.6 Updated sequencing (replaces §12.5)
+
+1. ~~Hotfix S11 on_order_filled~~ — DISMISSED, no hotfix needed.
+2. **Verify NUIBridgeActor INSERT dedup + per-container topic scoping** (HI-6, ME-14) — 2h investigation, no code. Required before any retrofit adds bridge registration.
+3. **Decide partial-exit handling in `_resolve_close_pnl`** (ME-12) — 30 min design.
+4. **Decide commission-currency boot-check trigger** (HI-5) — 30 min design.
+5. **Verify cache rebuild behavior across container restart** (ME-13) — 1h investigation, no code.
+6. **Write `strategies/shared/MIXIN_ORDER.md` + MRO unit test** (HI-10, HI-11) — 1h.
+7. **Backtest hard-floor timing change for SL-08 + SL-11** (HI-8) — half-day backtest replay, no production code.
+8. **Lift Agg5to30 persistence (S11-1) to G4** (HI-9) — track in todos.
+9. **THEN start TDD on L2** `fill_handlers.py`.
+
+The retrofit chain (SL-11 → SL-08 → SL-05/06/16) follows step 9.
+
+---
+
+_— End of §13. CR-2 + CR-3 false-positives dismissed. CR-1 + CR-4 decisions locked. Sequencing reset. —_
 
 

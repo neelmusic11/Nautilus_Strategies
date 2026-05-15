@@ -1,0 +1,586 @@
+"""Tests for strategies.shared.fill_handlers (Phase 1.2 of SLBT Gate-3
+Remediation — see docs/SLBT_GATE3_REMEDIATION_2026-05-15.md §4.2 + §4.3).
+
+13 tests covering the L2 unified fill-handler surface:
+  - _resolve_close_pnl: 5 tests (partial, full+nt, full+fallback, divergence
+    warning, LONG vs SHORT direction sign)
+  - handle_entry_fill: 4 tests (happy path, no-context, hard-floor on/off,
+    dry-run skip)
+  - handle_exit_fill: 1 test (happy path)
+  - handle_rejection: 1 test (clears + notifies)
+  - handle_cancel_or_expire: 1 test (clears, no notify)
+  - handle_entry_fill negative case: 1 test
+
+Tests use real NT-core OrderEvent constructors via _fixtures.py factories;
+strategies/shared/{submit,cancel}_hard_floor_stop and
+trade_logging.record_open are monkey-patched at the fill_handlers import
+site so the L2 logic is tested in isolation.
+"""
+from __future__ import annotations
+
+from typing import Optional
+
+import pytest
+
+from nautilus_trader.model.enums import OrderSide, PositionSide
+
+from strategies.shared import fill_handlers
+from strategies.shared.tests._fixtures import (
+    StubEntryMetadata,
+    make_cache_stub,
+    make_close_fill_with_position,
+    make_order_canceled,
+    make_order_denied,
+    make_order_expired,
+    make_order_filled,
+    make_order_rejected,
+    make_position_stub,
+    make_strategy_stub,
+)
+
+
+# -----------------------------------------------------------------------------
+# Test doubles for L2 dependencies (monkey-patched into fill_handlers module)
+# -----------------------------------------------------------------------------
+
+class _HardFloorRecorder:
+    def __init__(self):
+        self.submit_calls: list[dict] = []
+        self.cancel_calls: list[dict] = []
+
+    def submit(self, **kwargs):
+        self.submit_calls.append(kwargs)
+
+    def cancel(self, **kwargs):
+        self.cancel_calls.append(kwargs)
+
+
+class _RecordOpenRecorder:
+    def __init__(self, return_value: Optional[int] = 1):
+        self.calls: list[dict] = []
+        self._return_value = return_value
+
+    def __call__(self, pg, **kwargs):
+        self.calls.append({"pg": pg, **kwargs})
+        return self._return_value
+
+
+class _NotifyRejectionRecorder:
+    def __init__(self):
+        self.calls: list[dict] = []
+
+    def __call__(self, event, *, strategy_id):
+        self.calls.append({"event": event, "strategy_id": strategy_id})
+
+
+@pytest.fixture
+def hard_floor_recorder(monkeypatch):
+    rec = _HardFloorRecorder()
+    monkeypatch.setattr(fill_handlers, "submit_hard_floor_stop", rec.submit)
+    monkeypatch.setattr(fill_handlers, "cancel_hard_floor_stop", rec.cancel)
+    return rec
+
+
+@pytest.fixture
+def record_open_recorder(monkeypatch):
+    rec = _RecordOpenRecorder(return_value=42)
+    monkeypatch.setattr(fill_handlers, "record_open", rec)
+    return rec
+
+
+@pytest.fixture
+def notify_rejection_recorder(monkeypatch):
+    """notify_rejection is imported lazily inside handle_rejection (mirrors
+    S6 ATV11 pattern). Patch the module-level callable that handle_rejection
+    references after import."""
+    rec = _NotifyRejectionRecorder()
+    # The handler will do `from strategies._binance_error_classifier import notify_rejection`.
+    # Patch the source module so subsequent imports pick up the recorder.
+    import strategies._binance_error_classifier as classifier_mod
+    monkeypatch.setattr(classifier_mod, "notify_rejection", rec)
+    return rec
+
+
+# -----------------------------------------------------------------------------
+# _resolve_close_pnl — §4.3 hybrid PnL contract
+# -----------------------------------------------------------------------------
+
+def test_resolve_close_pnl_partial_exit_uses_arithmetic_shadow():
+    """post_fill_qty > 0 (cache shows position not flat) -> use shadow
+    arithmetic, source 'arithmetic_partial'."""
+    fill, position = make_close_fill_with_position(
+        side=PositionSide.LONG,
+        entry_price=50_000.00,
+        exit_price=51_000.00,
+        pre_fill_qty=0.001,
+        post_fill_qty=0.0005,
+        qty_precision=4,
+    )
+    cache = make_cache_stub(position)
+    strategy = make_strategy_stub(cache=cache)
+    meta = StubEntryMetadata(direction="long", entry_price=50_000.00)
+
+    pnl, source = fill_handlers._resolve_close_pnl(strategy, fill, meta)
+
+    # Shadow arithmetic: (51000 - 50000) * 0.0005 * 1 = 0.5 USDT
+    assert pnl == pytest.approx(0.5)
+    assert source == "arithmetic_partial"
+
+
+def test_resolve_close_pnl_full_exit_uses_nt_core_when_available():
+    """post_fill_qty == 0 with NT realized_pnl set -> source 'nt_core'."""
+    fill, position = make_close_fill_with_position(
+        side=PositionSide.LONG,
+        entry_price=50_000.00,
+        exit_price=51_000.00,
+        pre_fill_qty=0.001,
+        post_fill_qty=0.0,
+        realized_pnl_usdt=0.95,  # NT-core stamped this; differs slightly from shadow
+    )
+    cache = make_cache_stub(position)
+    strategy = make_strategy_stub(cache=cache)
+    meta = StubEntryMetadata(direction="long", entry_price=50_000.00)
+
+    pnl, source = fill_handlers._resolve_close_pnl(strategy, fill, meta)
+
+    assert pnl == pytest.approx(0.95)  # NT-core wins
+    assert source == "nt_core"
+
+
+def test_resolve_close_pnl_full_exit_falls_back_to_shadow_when_nt_pnl_none():
+    """post_fill_qty == 0 but NT realized_pnl is None -> shadow fallback,
+    source 'arithmetic_fallback'."""
+    fill, position = make_close_fill_with_position(
+        side=PositionSide.LONG,
+        entry_price=50_000.00,
+        exit_price=51_000.00,
+        pre_fill_qty=0.001,
+        post_fill_qty=0.0,
+        realized_pnl_usdt=None,  # NT-core hasn't stamped yet
+    )
+    cache = make_cache_stub(position)
+    strategy = make_strategy_stub(cache=cache)
+    meta = StubEntryMetadata(direction="long", entry_price=50_000.00)
+
+    pnl, source = fill_handlers._resolve_close_pnl(strategy, fill, meta)
+
+    # Shadow: (51000 - 50000) * 0.001 * 1 = 1.0 USDT
+    assert pnl == pytest.approx(1.0)
+    assert source == "arithmetic_fallback"
+
+
+def test_resolve_close_pnl_warns_on_divergence_above_05_percent(caplog):
+    """Full exit with NT and shadow differing > 0.5% emits a log.warning."""
+    import logging
+    fill, position = make_close_fill_with_position(
+        side=PositionSide.LONG,
+        entry_price=50_000.00,
+        exit_price=51_000.00,
+        pre_fill_qty=0.001,
+        post_fill_qty=0.0,
+        realized_pnl_usdt=0.50,  # NT says 0.50; shadow = 1.00 → 50% divergence
+    )
+    cache = make_cache_stub(position)
+    strategy = make_strategy_stub(cache=cache)
+    meta = StubEntryMetadata(direction="long", entry_price=50_000.00)
+
+    with caplog.at_level(logging.WARNING, logger="strategy_stub"):
+        pnl, source = fill_handlers._resolve_close_pnl(strategy, fill, meta)
+
+    assert source == "nt_core"
+    assert pnl == pytest.approx(0.50)
+    assert any("PnL divergence" in rec.message for rec in caplog.records)
+
+
+def test_resolve_close_pnl_short_direction_sign_correct():
+    """SHORT closed at lower price = profit; arithmetic shadow direction sign
+    must be -1 so (exit - entry) * qty * (-1) yields positive PnL."""
+    fill, position = make_close_fill_with_position(
+        side=PositionSide.SHORT,
+        entry_price=50_000.00,
+        exit_price=49_500.00,  # short profits when price drops
+        pre_fill_qty=0.001,
+        post_fill_qty=0.0,
+        realized_pnl_usdt=None,
+    )
+    cache = make_cache_stub(position)
+    strategy = make_strategy_stub(cache=cache)
+    meta = StubEntryMetadata(direction="short", entry_price=50_000.00)
+
+    pnl, source = fill_handlers._resolve_close_pnl(strategy, fill, meta)
+
+    # Shadow: (49500 - 50000) * 0.001 * (-1) = +0.50
+    assert pnl == pytest.approx(0.50)
+    assert source == "arithmetic_fallback"
+
+
+# -----------------------------------------------------------------------------
+# handle_entry_fill — §4.2 entry-fill handler
+# -----------------------------------------------------------------------------
+
+def test_handle_entry_fill_happy_path_attaches_metadata_and_logs_to_pg(
+    hard_floor_recorder, record_open_recorder
+):
+    """Entry fill with pending context: attaches metadata, calls record_open,
+    returns PG row id."""
+    fill = make_order_filled(order_side=OrderSide.BUY, last_qty=0.001, last_px=50_000.00)
+    strategy = make_strategy_stub()
+    meta = StubEntryMetadata(direction="long", entry_price=50_000.00, entry_time_ns=1_700_000_000_000_000_000)
+    strategy.register_pending_entry(fill.client_order_id.value, meta)
+
+    pg_id = fill_handlers.handle_entry_fill(strategy, fill)
+
+    assert pg_id == 42
+    assert strategy.get_metadata(fill.position_id.value) is meta
+    assert len(record_open_recorder.calls) == 1
+    call = record_open_recorder.calls[0]
+    assert call["symbol"] == "BTCUSDT"
+    assert call["direction"] == "long"
+    assert call["qty"] == pytest.approx(0.001)
+    assert call["entry_price"] == pytest.approx(50_000.00)
+    assert call["nt_position_id"] == fill.position_id.value
+    assert call["dry_run"] is False
+
+
+def test_handle_entry_fill_no_pending_context_returns_none_and_skips_pg(
+    hard_floor_recorder, record_open_recorder
+):
+    """If no pending entry context for this client_order_id (e.g. a fill for
+    an out-of-band or stale order), return None without side effects."""
+    fill = make_order_filled()
+    strategy = make_strategy_stub()
+    # No register_pending_entry call.
+
+    result = fill_handlers.handle_entry_fill(strategy, fill)
+
+    assert result is None
+    assert record_open_recorder.calls == []
+    assert hard_floor_recorder.submit_calls == []
+    assert strategy.get_metadata(fill.position_id.value) is None
+
+
+def test_handle_entry_fill_submits_hard_floor_when_configured(
+    hard_floor_recorder, record_open_recorder
+):
+    """cfg.hard_floor_pct > 0 -> submit_hard_floor_stop called with correct args."""
+    from strategies.shared.tests._fixtures import _StrategyStubCfg
+    fill = make_order_filled(order_side=OrderSide.BUY, last_qty=0.001, last_px=50_000.00)
+    strategy = make_strategy_stub(cfg=_StrategyStubCfg(hard_floor_pct=0.15))
+    meta = StubEntryMetadata(direction="long", entry_price=50_000.00)
+    strategy.register_pending_entry(fill.client_order_id.value, meta)
+
+    fill_handlers.handle_entry_fill(strategy, fill)
+
+    assert len(hard_floor_recorder.submit_calls) == 1
+    call = hard_floor_recorder.submit_calls[0]
+    assert call["direction"] == "long"
+    assert call["entry_price"] == pytest.approx(50_000.00)
+    assert call["quantity"] == pytest.approx(0.001)
+    assert call["floor_pct"] == pytest.approx(0.15)
+    assert call["reduce_only"] is True
+
+
+def test_handle_entry_fill_skips_hard_floor_when_pct_zero(
+    hard_floor_recorder, record_open_recorder
+):
+    """cfg.hard_floor_pct == 0 -> no submit_hard_floor_stop call."""
+    fill = make_order_filled()
+    strategy = make_strategy_stub()  # default cfg has hard_floor_pct=0.0
+    meta = StubEntryMetadata(direction="long", entry_price=50_000.00)
+    strategy.register_pending_entry(fill.client_order_id.value, meta)
+
+    fill_handlers.handle_entry_fill(strategy, fill)
+
+    assert hard_floor_recorder.submit_calls == []
+
+
+def test_handle_entry_fill_dry_run_passes_dry_run_true_to_record_open(
+    hard_floor_recorder, record_open_recorder
+):
+    """dry_run=True must be propagated to record_open."""
+    from strategies.shared.tests._fixtures import _StrategyStubCfg
+    fill = make_order_filled()
+    strategy = make_strategy_stub(cfg=_StrategyStubCfg(dry_run=True))
+    meta = StubEntryMetadata(direction="long", entry_price=50_000.00)
+    strategy.register_pending_entry(fill.client_order_id.value, meta)
+
+    fill_handlers.handle_entry_fill(strategy, fill)
+
+    assert record_open_recorder.calls[0]["dry_run"] is True
+
+
+# -----------------------------------------------------------------------------
+# handle_exit_fill — §4.2 exit-fill handler
+# -----------------------------------------------------------------------------
+
+def test_handle_exit_fill_happy_path_cancels_floor_detaches_logs_close(
+    hard_floor_recorder
+):
+    """Exit fill with pending exit context + attached metadata:
+      1. cancel_hard_floor_stop called for symbol
+      2. detach_metadata returns the meta
+      3. _pg.log_trade_close called with PnL + exit details
+      4. Returns (pnl, source)."""
+    fill, position = make_close_fill_with_position(
+        side=PositionSide.LONG,
+        entry_price=50_000.00,
+        exit_price=51_000.00,
+        pre_fill_qty=0.001,
+        post_fill_qty=0.0,
+        realized_pnl_usdt=1.00,
+        ts_event=1_700_000_000_500_000_000,
+    )
+    cache = make_cache_stub(position)
+    strategy = make_strategy_stub(cache=cache)
+    meta = StubEntryMetadata(
+        direction="long",
+        entry_price=50_000.00,
+        entry_time_ns=1_700_000_000_000_000_000,
+    )
+    strategy.attach_metadata(fill.position_id.value, meta)
+    strategy.register_pending_exit(fill.client_order_id.value, "BTCUSDT")
+
+    pnl, source = fill_handlers.handle_exit_fill(strategy, fill)
+
+    assert pnl == pytest.approx(1.00)
+    assert source == "nt_core"
+    assert len(hard_floor_recorder.cancel_calls) == 1
+    assert hard_floor_recorder.cancel_calls[0]["position_key"] == "BTCUSDT"
+    assert strategy.get_metadata(fill.position_id.value) is None  # detached
+    assert len(strategy._pg.log_trade_close_calls) == 1
+    close_call = strategy._pg.log_trade_close_calls[0]
+    assert close_call["symbol"] == "BTCUSDT"
+    assert close_call["exit_price"] == pytest.approx(51_000.00)
+    assert close_call["entry_time_ns"] == 1_700_000_000_000_000_000
+    assert close_call["exit_reason"] == "fill"
+
+
+# -----------------------------------------------------------------------------
+# handle_rejection / handle_cancel_or_expire
+# -----------------------------------------------------------------------------
+
+def test_handle_rejection_clears_pending_and_notifies(notify_rejection_recorder):
+    """OrderRejected: clear pending entry + exit, call notify_rejection."""
+    event = make_order_rejected(reason="MARGIN_INSUFFICIENT")
+    strategy = make_strategy_stub()
+    coid = event.client_order_id.value
+    strategy.register_pending_entry(coid, StubEntryMetadata())
+    strategy.register_pending_exit(coid, "BTCUSDT")
+
+    fill_handlers.handle_rejection(strategy, event)
+
+    # Pending dicts cleared
+    assert strategy._pending_entry_ctx == {}
+    assert strategy._pending_exit_ctx == {}
+    # notify_rejection called once with strategy_id from cfg
+    assert len(notify_rejection_recorder.calls) == 1
+    call = notify_rejection_recorder.calls[0]
+    assert call["event"] is event
+    assert call["strategy_id"] == strategy.cfg.nui_strategy_id
+
+
+def test_handle_rejection_handles_order_denied(notify_rejection_recorder):
+    """OrderDenied (pre-submit) takes the same path as OrderRejected."""
+    event = make_order_denied(reason="PRE_TRADE_RISK_BLOCKED")
+    strategy = make_strategy_stub()
+    strategy.register_pending_entry(event.client_order_id.value, StubEntryMetadata())
+
+    fill_handlers.handle_rejection(strategy, event)
+
+    assert strategy._pending_entry_ctx == {}
+    assert len(notify_rejection_recorder.calls) == 1
+
+
+def test_handle_cancel_or_expire_clears_pending_without_notifying(
+    notify_rejection_recorder
+):
+    """OrderCanceled / OrderExpired clear pending state but DO NOT call
+    notify_rejection (cancel/expire are normal lifecycle, not failures)."""
+    event = make_order_canceled()
+    strategy = make_strategy_stub()
+    strategy.register_pending_entry(event.client_order_id.value, StubEntryMetadata())
+    strategy.register_pending_exit(event.client_order_id.value, "BTCUSDT")
+
+    fill_handlers.handle_cancel_or_expire(strategy, event)
+
+    assert strategy._pending_entry_ctx == {}
+    assert strategy._pending_exit_ctx == {}
+    assert notify_rejection_recorder.calls == []
+
+
+def test_handle_cancel_or_expire_handles_expired(notify_rejection_recorder):
+    """OrderExpired takes the same path as OrderCanceled."""
+    event = make_order_expired()
+    strategy = make_strategy_stub()
+    strategy.register_pending_entry(event.client_order_id.value, StubEntryMetadata())
+
+    fill_handlers.handle_cancel_or_expire(strategy, event)
+
+    assert strategy._pending_entry_ctx == {}
+    assert notify_rejection_recorder.calls == []
+
+
+# -----------------------------------------------------------------------------
+# Audit-driven additions (Phase 1.2 lens C: untested branches + Lens A/B fixes)
+# -----------------------------------------------------------------------------
+
+def test_handle_exit_fill_no_metadata_returns_none_no_metadata_source(
+    hard_floor_recorder
+):
+    """Lens C CRITICAL-1: detach_metadata returns None (post-restart or
+    out-of-band exit) -> (None, 'no_metadata') without crashing or PG write."""
+    fill, _ = make_close_fill_with_position(side=PositionSide.LONG, post_fill_qty=0.0)
+    cache = make_cache_stub()  # empty
+    strategy = make_strategy_stub(cache=cache)
+    # Deliberately no attach_metadata.
+
+    pnl, source = fill_handlers.handle_exit_fill(strategy, fill)
+
+    assert pnl is None
+    assert source == "no_metadata"
+    assert strategy._pg.log_trade_close_calls == []
+
+
+def test_handle_exit_fill_pg_none_skips_log_trade_close_no_crash(
+    hard_floor_recorder
+):
+    """Lens C CRITICAL-2: handle_exit_fill with strategy._pg=None must not
+    crash; PnL still resolved + returned."""
+    fill, position = make_close_fill_with_position(
+        side=PositionSide.LONG, post_fill_qty=0.0, realized_pnl_usdt=0.50,
+    )
+    cache = make_cache_stub(position)
+    strategy = make_strategy_stub(cache=cache, pg=None)
+    meta = StubEntryMetadata(direction="long", entry_price=50_000.00)
+    strategy.attach_metadata(fill.position_id.value, meta)
+
+    pnl, source = fill_handlers.handle_exit_fill(strategy, fill)
+
+    assert pnl == pytest.approx(0.50)
+    assert source == "nt_core"
+    # No assertion on log_trade_close_calls — strategy._pg is None.
+
+
+def test_handle_exit_fill_pnl_pct_position_relative_when_no_equity_attr(
+    hard_floor_recorder
+):
+    """Lens C CRITICAL-3 + Lens B fix: when strategy has no _equity,
+    pnl_pct uses position-notional relative formula
+    (pnl / (entry_price * abs(qty)))."""
+    fill, position = make_close_fill_with_position(
+        side=PositionSide.LONG,
+        entry_price=50_000.00,
+        exit_price=51_000.00,
+        pre_fill_qty=0.001,
+        post_fill_qty=0.0,
+        realized_pnl_usdt=1.00,
+    )
+    cache = make_cache_stub(position)
+    strategy = make_strategy_stub(cache=cache)
+    # Do NOT set strategy._equity
+    meta = StubEntryMetadata(direction="long", entry_price=50_000.00)
+    strategy.attach_metadata(fill.position_id.value, meta)
+
+    fill_handlers.handle_exit_fill(strategy, fill)
+
+    close_call = strategy._pg.log_trade_close_calls[0]
+    # 1.00 USDT / (50000 * 0.001) = 0.02 = 2%
+    assert close_call["pnl_pct"] == pytest.approx(0.02)
+    assert close_call["pnl_abs"] == pytest.approx(1.00)
+
+
+def test_handle_exit_fill_pnl_pct_equity_relative_when_strategy_tracks_equity(
+    hard_floor_recorder
+):
+    """Lens B fix: when strategy._equity is set (S6 ATV11 pattern), use
+    portfolio-relative pnl_pct = pnl / (equity - pnl) — matches gold
+    standard at AdaptiveTrendV11_NT.py:2339."""
+    fill, position = make_close_fill_with_position(
+        side=PositionSide.LONG,
+        entry_price=50_000.00,
+        exit_price=51_000.00,
+        pre_fill_qty=0.001,
+        post_fill_qty=0.0,
+        realized_pnl_usdt=1.00,
+    )
+    cache = make_cache_stub(position)
+    strategy = make_strategy_stub(cache=cache)
+    strategy._equity = 1000.00  # S6 pattern: strategy maintains portfolio equity
+    meta = StubEntryMetadata(direction="long", entry_price=50_000.00)
+    strategy.attach_metadata(fill.position_id.value, meta)
+
+    fill_handlers.handle_exit_fill(strategy, fill)
+
+    close_call = strategy._pg.log_trade_close_calls[0]
+    # S6 formula: 1.00 / (1000 - 1.00) = 1.00 / 999.00 ≈ 0.001001 (~0.1%)
+    assert close_call["pnl_pct"] == pytest.approx(1.00 / 999.00)
+
+
+def test_resolve_close_pnl_position_none_in_cache_falls_back_to_shadow(
+    hard_floor_recorder
+):
+    """Lens C ❓: cache.position(pid) returns None (post-restart cache miss).
+    With post_fill_qty defaulting to 0.0, takes the FULL exit branch with
+    no NT pnl available -> arithmetic_fallback."""
+    fill = make_order_filled(
+        order_side=OrderSide.SELL,  # closing a LONG = SELL
+        last_qty=0.001,
+        last_px=51_000.00,
+    )
+    cache = make_cache_stub()  # Empty — cache.position(pid) returns None
+    strategy = make_strategy_stub(cache=cache)
+    meta = StubEntryMetadata(direction="long", entry_price=50_000.00)
+
+    pnl, source = fill_handlers._resolve_close_pnl(strategy, fill, meta)
+
+    # No position in cache → post_fill_qty=0.0 → FULL exit branch.
+    # No NT pnl → arithmetic_fallback. Shadow: (51000-50000)*0.001*1 = 1.0
+    assert source == "arithmetic_fallback"
+    assert pnl == pytest.approx(1.0)
+
+
+def test_handle_entry_fill_record_open_returns_none_propagates_to_caller(
+    hard_floor_recorder, monkeypatch
+):
+    """Lens C HIGH-5: when record_open returns None (PG insert failure,
+    e.g. connection drop), handle_entry_fill propagates None — does not
+    synthesize a fake row id or hide the failure."""
+    rec = _RecordOpenRecorder(return_value=None)
+    monkeypatch.setattr(fill_handlers, "record_open", rec)
+    fill = make_order_filled()
+    strategy = make_strategy_stub()
+    meta = StubEntryMetadata(direction="long", entry_price=50_000.00)
+    strategy.register_pending_entry(fill.client_order_id.value, meta)
+
+    pg_id = fill_handlers.handle_entry_fill(strategy, fill)
+
+    assert pg_id is None
+    assert len(rec.calls) == 1  # record_open WAS called; it returned None
+
+
+def test_resolve_close_pnl_full_exit_with_meta_entry_price_zero_no_shadow(
+    hard_floor_recorder
+):
+    """Lens A CRITICAL-1+2 fix: when meta.entry_price is 0 (or None), the
+    §4.3-aligned impl computes shadow_pnl=None and returns nt_pnl-only
+    (or 0.0 if nt_pnl also unavailable). Pre-fix this path crashed or
+    produced misleading values."""
+    fill, position = make_close_fill_with_position(
+        side=PositionSide.LONG,
+        entry_price=50_000.00,
+        exit_price=51_000.00,
+        pre_fill_qty=0.001,
+        post_fill_qty=0.0,
+        realized_pnl_usdt=1.00,
+    )
+    cache = make_cache_stub(position)
+    strategy = make_strategy_stub(cache=cache)
+    # Meta with entry_price=0 simulates malformed/post-restart-recovered metadata.
+    meta = StubEntryMetadata(direction="long", entry_price=0.0)
+
+    pnl, source = fill_handlers._resolve_close_pnl(strategy, fill, meta)
+
+    # NT pnl available, shadow_pnl=None due to entry_price=0 guard. No
+    # divergence check fires (both must be non-None).
+    assert pnl == pytest.approx(1.00)
+    assert source == "nt_core"

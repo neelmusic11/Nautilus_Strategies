@@ -500,3 +500,152 @@ def make_close_fill_with_position(
         ts_opened=ts_opened,
     )
     return fill, position
+
+
+# -----------------------------------------------------------------------------
+# Strategy stub (Phase 1.2 dependency — supports L2 fill_handlers tests)
+# -----------------------------------------------------------------------------
+
+class _PgRecorder:
+    """Stand-in for sdk.pg_trade_writer.PgTradeWriter.
+
+    Captures ``log_trade_open`` and ``log_trade_close`` call kwargs into
+    public lists so tests can assert on call args without standing up a
+    real PostgreSQL connection. Returns ``next_pg_id`` from
+    ``log_trade_open`` to mirror the real writer's ``Optional[int]``
+    return contract (pg_trade_writer.py:160).
+    """
+
+    def __init__(self, *, next_pg_id: Optional[int] = 1, connected: bool = True):
+        self.log_trade_open_calls: list = []
+        self.log_trade_close_calls: list = []
+        self.next_pg_id = next_pg_id
+        self._connected = connected
+
+    @property
+    def connected(self) -> bool:
+        return self._connected
+
+    def log_trade_open(self, **kwargs) -> Optional[int]:
+        self.log_trade_open_calls.append(kwargs)
+        return self.next_pg_id
+
+    def log_trade_close(self, **kwargs) -> None:
+        self.log_trade_close_calls.append(kwargs)
+
+
+@dataclass
+class _StrategyStubCfg:
+    """Stub-side cfg namespace. Override fields per test."""
+    hard_floor_pct: float = 0.0
+    dry_run: bool = False
+    nui_strategy_id: str = "test_strategy"
+    nui_display_name: str = "Test Strategy"
+    nui_version: str = "1.0.0"
+    strategy_version: str = "1.0.0"
+    pg_nt_position_id_enabled: bool = True
+
+
+class StrategyStub:
+    """Test stand-in for an NT Strategy + PositionMetadataMixin + SDK-bootstrapped
+    state. Exposes the ``strategy.*`` attribute surface that L2 fill_handlers
+    reads (see SLBT remediation §4.5 SDK bootstrap contract).
+
+    Mirrors:
+      - ``cache.position(pid)``      via embedded StubCache
+      - ``log``                      real Python ``logging.Logger`` (so
+                                     ``log.warning(...)`` works in L2 code)
+      - ``cfg.*``                    via _StrategyStubCfg dataclass
+      - ``_pg``                      _PgRecorder (or None)
+      - ``_nui_client``              opaque (None or test-provided)
+      - ``id``                       StrategyId
+      - PositionMetadataMixin methods (register_pending_*, pop_pending_*,
+        attach_metadata, detach_metadata, get_metadata, clear_pending_order)
+        — direct port of strategies/shared/position_metadata_mixin.py
+        contract; tests can interact identically to a real strategy.
+
+    Methods that the hard_floor_stop / order_factory / submit_order paths
+    need (e.g. ``order_factory.stop_market``, ``cache.instrument``) are NOT
+    implemented — tests must monkeypatch ``submit_hard_floor_stop`` /
+    ``cancel_hard_floor_stop`` at the fill_handlers import site.
+    """
+
+    def __init__(
+        self,
+        *,
+        cache: Optional[StubCache] = None,
+        cfg: Optional[_StrategyStubCfg] = None,
+        pg: Optional[_PgRecorder] = None,
+        nui_client=None,
+        log=None,
+        strategy_id: StrategyId = DEFAULT_STRATEGY_ID,
+    ):
+        import logging as _logging
+        self.cache = cache if cache is not None else make_cache_stub()
+        self.cfg = cfg if cfg is not None else _StrategyStubCfg()
+        self._pg = pg if pg is not None else _PgRecorder()
+        self._nui_client = nui_client
+        self.log = log if log is not None else _logging.getLogger("strategy_stub")
+        self.id = strategy_id
+        # PositionMetadataMixin state
+        self._position_metadata: dict = {}
+        self._pending_entry_ctx: dict = {}
+        self._pending_exit_ctx: dict = {}
+
+    # ── PositionMetadataMixin surface (mirrors position_metadata_mixin.py) ──
+
+    def register_pending_entry(self, coid_value: str, metadata) -> None:
+        self._pending_entry_ctx[coid_value] = metadata
+
+    def register_pending_exit(self, coid_value: str, symbol: str) -> None:
+        self._pending_exit_ctx[coid_value] = symbol
+
+    def pop_pending_entry_context(self, coid_value: str):
+        return self._pending_entry_ctx.pop(coid_value, None)
+
+    def pop_pending_exit_context(self, coid_value: str) -> Optional[str]:
+        return self._pending_exit_ctx.pop(coid_value, None)
+
+    def clear_pending_order(self, coid_value: str) -> None:
+        self._pending_entry_ctx.pop(coid_value, None)
+        self._pending_exit_ctx.pop(coid_value, None)
+
+    def attach_metadata(self, pid_value: str, metadata) -> None:
+        self._position_metadata[pid_value] = metadata
+
+    def detach_metadata(self, pid_value: str):
+        return self._position_metadata.pop(pid_value, None)
+
+    def get_metadata(self, pid_value: str):
+        return self._position_metadata.get(pid_value)
+
+
+def make_strategy_stub(**kwargs) -> StrategyStub:
+    """Convenience factory: ``make_strategy_stub(cache=..., cfg=..., pg=...)``."""
+    return StrategyStub(**kwargs)
+
+
+# -----------------------------------------------------------------------------
+# Default L2 EntryMetadata for fill_handlers tests
+# -----------------------------------------------------------------------------
+
+@dataclass
+class StubEntryMetadata:
+    """Minimal EntryMetadata exposing the §4.3-required interface
+    (``direction``, ``entry_price``, ``entry_time_ns``) plus the
+    ``record_open``-required optional fields with sensible defaults.
+
+    Strategies extend this with their own per-strategy fields; L2 reads
+    via ``getattr(meta, name, default)`` so unknown fields fall back to
+    defaults.
+    """
+    direction: str = "long"
+    entry_price: float = 50_000.00
+    entry_time_ns: int = 0
+    entry_tag: str = ""
+    theta: float = 0.0
+    alpha: float = 0.0
+    L: float = 0.0
+    is_sharpe: float = 0.0
+    weight: float = 0.0
+    month_key: str = ""

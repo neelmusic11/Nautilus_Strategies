@@ -40,6 +40,7 @@ from strategies.shared.hard_floor_stop import (
     submit_hard_floor_stop,
 )
 from strategies.shared.indicator_health import IndicatorRegistry
+from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
 from strategies.shared.position_id import build_hedging_position_id
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.sl_gate_mixin import SLGateMixin
@@ -98,6 +99,7 @@ class _SymState:
 
 
 class RalliV1_NTStrategy(
+    OrderLifecycleMixin,
     PositionMetadataMixin,
     SLGateMixin,
     DailyPnLKillMixin,
@@ -154,6 +156,7 @@ class RalliV1_NTStrategy(
 
     def on_start(self) -> None:
         super().on_start()
+        self._init_order_lifecycle()
         self._init_metadata_mixin()
         self._sl_gates_init()
         self._daily_pnl_kill_reset_baseline(self.cfg.initial_equity)

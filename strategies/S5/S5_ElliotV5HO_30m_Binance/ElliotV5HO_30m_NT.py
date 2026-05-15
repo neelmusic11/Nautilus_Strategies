@@ -42,6 +42,7 @@ from strategies.shared.hard_floor_stop import (
     submit_hard_floor_stop,
 )
 from strategies.shared.indicator_health import IndicatorRegistry
+from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.sl_gate_mixin import SLGateMixin
 
@@ -110,6 +111,7 @@ class _SymState:
 
 
 class ElliotV5HO_30m_NTStrategy(
+    OrderLifecycleMixin,
     PositionMetadataMixin,
     SLGateMixin,
     DailyPnLKillMixin,
@@ -167,6 +169,9 @@ class ElliotV5HO_30m_NTStrategy(
 
     def on_start(self) -> None:
         super().on_start()
+        # OrderLifecycleMixin: structured logging for all 16 NT order events
+        # via super()-chain (active when strategy overrides call super()).
+        self._init_order_lifecycle()
         # PositionMetadataMixin: build _position_metadata / _pending_*_ctx
         # dicts; without this on_save/on_load would AttributeError on
         # container restart.

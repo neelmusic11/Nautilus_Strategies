@@ -1,0 +1,502 @@
+"""strategies/shared/tests/_fixtures.py — OrderEvent + Position stubs for L2 TDD.
+
+Phase 1.1 deliverable for the SLBT Gate-3 Remediation workstream
+(see docs/SLBT_GATE3_REMEDIATION_2026-05-15.md sec 7 + sec A.1 finding ME-15).
+
+Provides minimum-friction factories that construct **real** NT-core events
+(OrderFilled / OrderRejected / OrderCanceled / OrderExpired / OrderDenied)
+using the verified constructor signatures at:
+
+  - nautilus_trader/model/events/order.pyx:4570-4592  (OrderFilled, 21 args)
+  - nautilus_trader/model/events/order.pyx:1983-2009  (OrderRejected)
+  - nautilus_trader/model/events/order.pyx:2285-2308  (OrderCanceled)
+  - nautilus_trader/model/events/order.pyx:2557-2580  (OrderExpired)
+  - nautilus_trader/model/events/order.pyx:663-682    (OrderDenied)
+
+Real constructors are used (not Mock) so the events satisfy NT's runtime
+invariants (positive last_qty, valid order_side, etc.) and behave
+identically to events emitted by the exec-engine.
+
+PositionIds are minted via strategies.shared.position_id.build_hedging_position_id
+to match the Binance HEDGING-mode adapter contract (suffix LONG / SHORT;
+see strategies/shared/position_id.py and Binance adapter
+nautilus_trader/adapters/binance/common/enums.py:666-671).
+
+The leading-underscore module name signals "test infrastructure, not a
+pytest-collected module" — pytest will not auto-discover this file as a
+test module, but tests can import it via:
+
+    from strategies.shared.tests._fixtures import make_order_filled, ...
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from itertools import count
+from typing import Optional
+
+from nautilus_trader.core.uuid import UUID4
+from nautilus_trader.model.enums import (
+    LiquiditySide,
+    OrderSide,
+    OrderType,
+    PositionSide,
+)
+from nautilus_trader.model.events import (
+    OrderCanceled,
+    OrderDenied,
+    OrderExpired,
+    OrderFilled,
+    OrderRejected,
+)
+from nautilus_trader.model.identifiers import (
+    AccountId,
+    ClientOrderId,
+    InstrumentId,
+    PositionId,
+    StrategyId,
+    Symbol,
+    TradeId,
+    TraderId,
+    Venue,
+    VenueOrderId,
+)
+from nautilus_trader.model.objects import Currency, Money, Price, Quantity
+
+from strategies.shared.position_id import build_hedging_position_id
+
+
+# -----------------------------------------------------------------------------
+# Defaults — sensible for HEDGING futures on BINANCE / USDT settlement
+# -----------------------------------------------------------------------------
+
+DEFAULT_TRADER_ID = TraderId("TESTER-000")
+DEFAULT_ACCOUNT_ID = AccountId("BINANCE-001")
+DEFAULT_STRATEGY_ID = StrategyId("S4-RalliV1-001")
+DEFAULT_INSTRUMENT_ID = InstrumentId(Symbol("BTCUSDT"), Venue("BINANCE"))
+DEFAULT_VENUE_ORDER_ID = VenueOrderId("V-1")
+USDT = Currency.from_internal_map("USDT")
+
+# Monotonic counters — repeated factory calls within one test get unique
+# client_order_ids and trade_ids so dedup logic in L2 fill_handlers can
+# distinguish them.
+_client_order_counter = count(1)
+_trade_counter = count(1)
+
+
+def _next_client_order_id(prefix: str = "TEST") -> ClientOrderId:
+    return ClientOrderId(f"O-{prefix}-{next(_client_order_counter):08d}")
+
+
+def _next_trade_id(prefix: str = "TEST") -> TradeId:
+    return TradeId(f"T-{prefix}-{next(_trade_counter):08d}")
+
+
+def _default_position_id(
+    side: OrderSide,
+    *,
+    prefix: str = "S4",
+    symbol: str = "BTCUSDT",
+    sequence: int = 1,
+) -> PositionId:
+    """Mint a HEDGING-suffixed PositionId from an OrderSide.
+
+    BUY -> LONG-suffix; SELL -> SHORT-suffix. Anything else raises.
+    """
+    if side == OrderSide.BUY:
+        pos_side = PositionSide.LONG
+    elif side == OrderSide.SELL:
+        pos_side = PositionSide.SHORT
+    else:
+        raise ValueError(
+            f"OrderFilled fixture default position_id requires "
+            f"OrderSide.BUY or SELL; got {side!r}."
+        )
+    return build_hedging_position_id(prefix, symbol, sequence, pos_side)
+
+
+# -----------------------------------------------------------------------------
+# Event factories
+# -----------------------------------------------------------------------------
+
+def make_order_filled(
+    *,
+    last_qty: float = 0.001,
+    last_px: float = 50_000.00,
+    qty_precision: int = 3,
+    px_precision: int = 2,
+    order_side: OrderSide = OrderSide.BUY,
+    order_type: OrderType = OrderType.MARKET,
+    liquidity_side: LiquiditySide = LiquiditySide.TAKER,
+    commission_usdt: float = 0.025,
+    trader_id: TraderId = DEFAULT_TRADER_ID,
+    strategy_id: StrategyId = DEFAULT_STRATEGY_ID,
+    instrument_id: InstrumentId = DEFAULT_INSTRUMENT_ID,
+    account_id: AccountId = DEFAULT_ACCOUNT_ID,
+    venue_order_id: VenueOrderId = DEFAULT_VENUE_ORDER_ID,
+    client_order_id: Optional[ClientOrderId] = None,
+    trade_id: Optional[TradeId] = None,
+    position_id: Optional[PositionId] = None,
+    currency: Currency = USDT,
+    ts_event: int = 0,
+    ts_init: int = 0,
+    reconciliation: bool = False,
+    info: Optional[dict] = None,
+) -> OrderFilled:
+    """Construct a real NT-core OrderFilled with HEDGING-futures defaults.
+
+    By default, BUY auto-mints a LONG-suffixed position_id (and SELL,
+    SHORT-suffixed) per the Binance adapter contract. Pass an explicit
+    ``position_id=`` to override.
+
+    OrderFilled.__init__ enforces ``Condition.positive_int(last_qty._mem.raw)``
+    at order.pyx:4594 — passing ``last_qty=0.0`` raises ``ValueError``.
+    """
+    return OrderFilled(
+        trader_id=trader_id,
+        strategy_id=strategy_id,
+        instrument_id=instrument_id,
+        client_order_id=client_order_id or _next_client_order_id(),
+        venue_order_id=venue_order_id,
+        account_id=account_id,
+        trade_id=trade_id or _next_trade_id(),
+        position_id=position_id or _default_position_id(order_side),
+        order_side=order_side,
+        order_type=order_type,
+        last_qty=Quantity(last_qty, precision=qty_precision),
+        last_px=Price(last_px, precision=px_precision),
+        currency=currency,
+        commission=Money(commission_usdt, currency),
+        liquidity_side=liquidity_side,
+        event_id=UUID4(),
+        ts_event=ts_event,
+        ts_init=ts_init,
+        reconciliation=reconciliation,
+        info=info,
+    )
+
+
+def make_order_rejected(
+    *,
+    reason: str = "INSUFFICIENT_BALANCE",
+    trader_id: TraderId = DEFAULT_TRADER_ID,
+    strategy_id: StrategyId = DEFAULT_STRATEGY_ID,
+    instrument_id: InstrumentId = DEFAULT_INSTRUMENT_ID,
+    account_id: AccountId = DEFAULT_ACCOUNT_ID,
+    client_order_id: Optional[ClientOrderId] = None,
+    ts_event: int = 0,
+    ts_init: int = 0,
+    reconciliation: bool = False,
+    due_post_only: bool = False,
+) -> OrderRejected:
+    """Real NT-core OrderRejected (order.pyx:1983-2009)."""
+    return OrderRejected(
+        trader_id=trader_id,
+        strategy_id=strategy_id,
+        instrument_id=instrument_id,
+        client_order_id=client_order_id or _next_client_order_id(),
+        account_id=account_id,
+        reason=reason,
+        event_id=UUID4(),
+        ts_event=ts_event,
+        ts_init=ts_init,
+        reconciliation=reconciliation,
+        due_post_only=due_post_only,
+    )
+
+
+def make_order_canceled(
+    *,
+    trader_id: TraderId = DEFAULT_TRADER_ID,
+    strategy_id: StrategyId = DEFAULT_STRATEGY_ID,
+    instrument_id: InstrumentId = DEFAULT_INSTRUMENT_ID,
+    account_id: Optional[AccountId] = DEFAULT_ACCOUNT_ID,
+    venue_order_id: Optional[VenueOrderId] = DEFAULT_VENUE_ORDER_ID,
+    client_order_id: Optional[ClientOrderId] = None,
+    ts_event: int = 0,
+    ts_init: int = 0,
+    reconciliation: bool = False,
+) -> OrderCanceled:
+    """Real NT-core OrderCanceled (order.pyx:2285-2308). venue_order_id and
+    account_id may be None per the constructor signature."""
+    return OrderCanceled(
+        trader_id=trader_id,
+        strategy_id=strategy_id,
+        instrument_id=instrument_id,
+        client_order_id=client_order_id or _next_client_order_id(),
+        venue_order_id=venue_order_id,
+        account_id=account_id,
+        event_id=UUID4(),
+        ts_event=ts_event,
+        ts_init=ts_init,
+        reconciliation=reconciliation,
+    )
+
+
+def make_order_expired(
+    *,
+    trader_id: TraderId = DEFAULT_TRADER_ID,
+    strategy_id: StrategyId = DEFAULT_STRATEGY_ID,
+    instrument_id: InstrumentId = DEFAULT_INSTRUMENT_ID,
+    account_id: Optional[AccountId] = DEFAULT_ACCOUNT_ID,
+    venue_order_id: Optional[VenueOrderId] = DEFAULT_VENUE_ORDER_ID,
+    client_order_id: Optional[ClientOrderId] = None,
+    ts_event: int = 0,
+    ts_init: int = 0,
+    reconciliation: bool = False,
+) -> OrderExpired:
+    """Real NT-core OrderExpired (order.pyx:2557-2580). Same shape as
+    OrderCanceled."""
+    return OrderExpired(
+        trader_id=trader_id,
+        strategy_id=strategy_id,
+        instrument_id=instrument_id,
+        client_order_id=client_order_id or _next_client_order_id(),
+        venue_order_id=venue_order_id,
+        account_id=account_id,
+        event_id=UUID4(),
+        ts_event=ts_event,
+        ts_init=ts_init,
+        reconciliation=reconciliation,
+    )
+
+
+def make_order_denied(
+    *,
+    reason: str = "PRE_SUBMIT_REJECTED",
+    trader_id: TraderId = DEFAULT_TRADER_ID,
+    strategy_id: StrategyId = DEFAULT_STRATEGY_ID,
+    instrument_id: InstrumentId = DEFAULT_INSTRUMENT_ID,
+    client_order_id: Optional[ClientOrderId] = None,
+    ts_init: int = 0,
+) -> OrderDenied:
+    """Real NT-core OrderDenied (order.pyx:663-682).
+
+    Note: OrderDenied has NO account_id and NO ts_event field — only
+    ts_init. It represents pre-submit denial by the strategy or risk
+    engine before the order ever reaches the venue.
+    """
+    return OrderDenied(
+        trader_id=trader_id,
+        strategy_id=strategy_id,
+        instrument_id=instrument_id,
+        client_order_id=client_order_id or _next_client_order_id(),
+        reason=reason,
+        event_id=UUID4(),
+        ts_init=ts_init,
+    )
+
+
+# -----------------------------------------------------------------------------
+# Position stub
+# -----------------------------------------------------------------------------
+
+@dataclass
+class StubPosition:
+    """Lightweight stand-in for nautilus_trader.model.position.Position.
+
+    Use when tests need direct control over post-fill ``quantity`` and
+    ``realized_pnl`` (e.g. testing the partial-vs-full exit branch in
+    fill_handlers._resolve_close_pnl per
+    docs/SLBT_GATE3_REMEDIATION_2026-05-15.md sec 4.3).
+
+    Carries the attributes L2 fill_handlers reads:
+    ``quantity``      — Quantity (.as_double()-able)
+    ``realized_pnl``  — Money or None (.as_double()-able when not None)
+    ``side``          — PositionSide (LONG | SHORT; FLAT rejected at construction)
+    ``avg_px_open``   — float (raw double; matches Position.avg_px_open at
+                        position.pyx:95-96)
+    ``ts_opened``     — int nanoseconds (matches Position.ts_opened at
+                        position.pyx:91; S11 reads this for entry_time_ns
+                        fallback in log_trade_close at
+                        Newstrategy4dcaCTL_NT.py:1369)
+    ``id``, ``strategy_id``, ``instrument_id``,
+    ``opening_order_id``, ``closing_order_id``, ``ts_closed``.
+
+    For end-to-end tests that exercise the real NT Cache, build a real
+    Position via the exec-engine pathway instead of using this stub.
+    """
+    id: PositionId
+    strategy_id: StrategyId
+    instrument_id: InstrumentId
+    side: PositionSide
+    quantity: Quantity
+    avg_px_open: float
+    realized_pnl: Optional[Money] = None
+    opening_order_id: Optional[ClientOrderId] = None
+    closing_order_id: Optional[ClientOrderId] = None
+    ts_opened: int = 0
+    ts_closed: int = 0
+
+
+def make_position_stub(
+    *,
+    side: PositionSide = PositionSide.LONG,
+    post_fill_qty: float = 0.001,
+    qty_precision: int = 3,
+    avg_px_open: float = 50_000.00,
+    realized_pnl_usdt: Optional[float] = None,
+    strategy_id: StrategyId = DEFAULT_STRATEGY_ID,
+    instrument_id: InstrumentId = DEFAULT_INSTRUMENT_ID,
+    position_id: Optional[PositionId] = None,
+    opening_order_id: Optional[ClientOrderId] = None,
+    closing_order_id: Optional[ClientOrderId] = None,
+    ts_opened: int = 0,
+    ts_closed: int = 0,
+) -> StubPosition:
+    """Build a Position-shaped stub for L2 fill_handlers tests.
+
+    Branch hints for sec 4.3 hybrid PnL testing:
+      * ``post_fill_qty > 0`` -> PARTIAL exit: NT-core realized_pnl stays 0,
+        L2 falls back to arithmetic shadow ``(exit-entry)*qty*direction``.
+      * ``post_fill_qty == 0`` with ``realized_pnl_usdt`` set -> FULL exit:
+        L2 reads ``position.realized_pnl.as_double()`` as primary.
+      * ``realized_pnl_usdt=None`` -> field stays None (pre-FLAT-close state).
+
+    PositionSide.FLAT is rejected because HEDGING PositionId requires a
+    LONG or SHORT suffix per build_hedging_position_id contract.
+
+    NT-core Quantity rounding caveat: ``Quantity(value, precision=N)``
+    silently rounds to N decimal places (e.g. ``Quantity(0.0005, precision=3)``
+    becomes ``0.001``). Pass ``qty_precision`` wide enough to preserve the
+    ``post_fill_qty`` you intend to test against — typically
+    ``qty_precision >= -floor(log10(post_fill_qty)) + 1``.
+    """
+    if side not in (PositionSide.LONG, PositionSide.SHORT):
+        raise ValueError(
+            f"StubPosition supports PositionSide.LONG or SHORT only; "
+            f"got {side!r}."
+        )
+    pid = position_id or build_hedging_position_id("S4", "BTCUSDT", 1, side)
+    pnl = (
+        Money(realized_pnl_usdt, USDT)
+        if realized_pnl_usdt is not None
+        else None
+    )
+    return StubPosition(
+        id=pid,
+        strategy_id=strategy_id,
+        instrument_id=instrument_id,
+        side=side,
+        quantity=Quantity(post_fill_qty, precision=qty_precision),
+        avg_px_open=avg_px_open,
+        realized_pnl=pnl,
+        opening_order_id=opening_order_id,
+        closing_order_id=closing_order_id,
+        ts_opened=ts_opened,
+        ts_closed=ts_closed,
+    )
+
+
+# -----------------------------------------------------------------------------
+# Cache stub + paired close-fill helper
+# -----------------------------------------------------------------------------
+
+@dataclass
+class StubCache:
+    """Lightweight stand-in for nautilus_trader.cache.Cache.position(pid).
+
+    Use when L2 fill_handlers tests need to control what
+    ``cache.position(position_id)`` returns for a specific position_id,
+    without instantiating the full NT-core Cache (which requires Engine +
+    Database + msgbus wiring). Use case: testing the §4.3 partial-vs-full
+    exit branch where ``_resolve_close_pnl`` reads
+    ``strategy.cache.position(event.position_id)``.
+
+    Returns the matching StubPosition or ``None`` (mirroring NT Cache
+    behavior on unknown PositionId).
+    """
+    _positions: dict
+
+    def position(self, position_id: PositionId) -> Optional[StubPosition]:
+        return self._positions.get(position_id)
+
+
+def make_cache_stub(*positions: StubPosition) -> StubCache:
+    """Build a StubCache from a variadic list of StubPosition objects.
+
+    Example::
+
+        long_pos = make_position_stub(side=PositionSide.LONG, ...)
+        short_pos = make_position_stub(side=PositionSide.SHORT, ...)
+        cache = make_cache_stub(long_pos, short_pos)
+        assert cache.position(long_pos.id) is long_pos
+        assert cache.position(PositionId("UNKNOWN")) is None
+    """
+    return StubCache(_positions={p.id: p for p in positions})
+
+
+def make_close_fill_with_position(
+    *,
+    side: PositionSide = PositionSide.LONG,
+    entry_price: float = 50_000.00,
+    exit_price: float = 51_000.00,
+    pre_fill_qty: float = 0.001,
+    post_fill_qty: float = 0.0,
+    qty_precision: int = 3,
+    px_precision: int = 2,
+    realized_pnl_usdt: Optional[float] = None,
+    ts_opened: int = 0,
+    ts_event: int = 0,
+    strategy_id: StrategyId = DEFAULT_STRATEGY_ID,
+    instrument_id: InstrumentId = DEFAULT_INSTRUMENT_ID,
+    position_id: Optional[PositionId] = None,
+):
+    """Build a paired ``(close-fill OrderFilled, post-fill StubPosition)``
+    where both share the same ``position_id``, ready to be fed to L2
+    ``fill_handlers._resolve_close_pnl`` tests (§4.3 hybrid PnL).
+
+    The OrderFilled represents the closing fill leg; its ``order_side`` is
+    the opposite of ``side`` (LONG closed by SELL; SHORT closed by BUY).
+    Its ``last_qty`` is the closing-leg size = ``pre_fill_qty - post_fill_qty``.
+
+    The StubPosition represents the cache state **after** the closing fill
+    is applied — so ``post_fill_qty`` is what ``cache.position(pid).quantity``
+    will report.
+
+    Returns ``(OrderFilled, StubPosition)``.
+
+    Constraint: ``pre_fill_qty > post_fill_qty >= 0`` (closing fill must
+    reduce qty, never increase it). Violation raises ``ValueError``.
+
+    Branch hints (mirror make_position_stub):
+      * ``post_fill_qty > 0`` -> partial exit; ``realized_pnl_usdt`` stays None.
+      * ``post_fill_qty == 0`` -> full exit; pass ``realized_pnl_usdt`` to
+        simulate NT-core's FLAT-close PnL stamping.
+    """
+    if side not in (PositionSide.LONG, PositionSide.SHORT):
+        raise ValueError(
+            f"make_close_fill_with_position requires LONG or SHORT; got {side!r}."
+        )
+    if pre_fill_qty <= 0 or post_fill_qty < 0 or pre_fill_qty <= post_fill_qty:
+        raise ValueError(
+            f"Closing fill must reduce qty: pre_fill_qty ({pre_fill_qty}) > "
+            f"post_fill_qty ({post_fill_qty}) >= 0."
+        )
+    last_qty = pre_fill_qty - post_fill_qty
+    pid = position_id or build_hedging_position_id("S4", "BTCUSDT", 1, side)
+    close_side = OrderSide.SELL if side == PositionSide.LONG else OrderSide.BUY
+
+    fill = make_order_filled(
+        order_side=close_side,
+        last_qty=last_qty,
+        last_px=exit_price,
+        qty_precision=qty_precision,
+        px_precision=px_precision,
+        strategy_id=strategy_id,
+        instrument_id=instrument_id,
+        position_id=pid,
+        ts_event=ts_event,
+        ts_init=ts_event,
+    )
+    position = make_position_stub(
+        side=side,
+        post_fill_qty=post_fill_qty,
+        qty_precision=qty_precision,
+        avg_px_open=entry_price,
+        realized_pnl_usdt=realized_pnl_usdt,
+        strategy_id=strategy_id,
+        instrument_id=instrument_id,
+        position_id=pid,
+        ts_opened=ts_opened,
+    )
+    return fill, position

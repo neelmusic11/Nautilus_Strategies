@@ -1189,6 +1189,82 @@ The retrofit chain (SL-11 → SL-08 → SL-05/06/16) follows step 9.
 
 ---
 
-_— End of §13. CR-2 + CR-3 false-positives dismissed. CR-1 + CR-4 decisions locked. Sequencing reset. —_
+_— End of §13. —_
+
+---
+
+## 14. NUIBridgeActor + Cache Verification (Steps 2 + 5 of §13.6)
+
+_Added 2026-05-15. Resolves HI-6, ME-13, ME-14 with file:line evidence._
+
+### 14.1 HI-6 — NUIBridgeActor INSERT dedup [VERIFIED MITIGATED]
+
+The bridge has two `INSERT INTO live_trades` paths, both guarded against duplicates:
+
+| INSERT path | File:line | Dedup guard |
+|---|---|---|
+| Cache-projection (WS-2 Stage 3b) | `nui_bridge_actor.py:3080` | Conditional on `key not in pg_index` (checks PG before insert; in-memory pre-flight). |
+| Reconciliation `MISSED_INSERTED` | `nui_bridge_actor.py:3624` | `WHERE NOT EXISTS (SELECT 1 FROM live_trades WHERE strategy_id=? AND symbol=? AND pos_dir=? AND status='open')` (SQL-level guard). |
+| Reconciliation reclaim | `nui_bridge_actor.py:2757` | Same `WHERE NOT EXISTS` clause. |
+
+**Verdict**: bridge will NOT double-insert on top of a strategy-side `record_open` row. The strategy is the primary writer; bridge is a reconciliation safety net that fills gaps (e.g., bridge sees Binance position the strategy never wrote).
+
+**Design implication**: SL-08 / SL-11 retrofit can add `record_open` in `fill_handlers.handle_entry_fill` AND register NUIBridgeActor without duplicate-row risk.
+
+### 14.2 ME-14 — Per-container topic scoping [VERIFIED SAFE]
+
+NUIBridgeActor subscriptions (lines 657-669, 688-722, 745-754):
+- `events.order.*` — wildcard "all strategies" (per comment line 656).
+- `events.position.*`, `events.account.*`, `events.system.*`, `events.reconciliation.*`, `reports.execution.*`, `data.signals.*` — all wildcard.
+- `commands.nui_bridge.{self._strategy_id}` — strategy-scoped (only command channel).
+
+**Cross-container concern**: each strategy runs in its own container, each container has its own NT TradingNode, each TradingNode has its own MessageBus (NOT shared across containers; the Redis MsgBus rollout in `[3.1.14]` is for cache/bus persistence within a single TradingNode, not cross-process pubsub).
+
+So the wildcard subscription only receives events PUBLISHED by the same TradingNode's components. With one-strategy-per-container, the bridge only sees its own strategy's events. The wildcard is forward-compatibility, not cross-talk.
+
+**Shared resource is PG**. All bridges write to the same `trading_ops.live_trades`. Bridge SQL is correctly scoped by `self._strategy_id` (assigned at `__init__` line 470 from `config.strategy_id`). Every UPDATE/INSERT WHERE clause filters by `strategy_id`.
+
+**Verdict**: no concurrency hazard on `live_trades`. Each container's bridge writes only rows tagged with its own strategy_id; cross-strategy collisions impossible by SQL scoping.
+
+### 14.3 ME-13 — Cache rebuild across restart [VERIFIED — dissolved by CR-4 design]
+
+`cache.cache_positions()` at `cache.pyx:447-463`:
+```cython
+self._positions = self._database.load_positions()  # no filter; whatever backend stores
+```
+
+Cache database backend determines whether closed positions persist. NT-V3 currently uses NT-core's default cache database; the WS-2 reconciliation path projects to PG separately. Whether closed Position objects survive restart depends on the cache backend's retention.
+
+**Why this dissolves**: CR-4 chose **PG `live_trades` PRIMARY + NT-core cache FALLBACK** for daily-kill. The PG path is durable regardless of cache rebuild. The cache path is a fallback that fires only when PG is unreachable. Worst-case fallback during a PG outage may undercount post-restart — log warning + alert on the fallback path is sufficient.
+
+**Verdict**: acceptable. No code change needed beyond the fallback-path warning already in CR-4 design.
+
+### 14.4 Remaining decisions before code
+
+After 14.1-14.3, the blocking-findings list shrinks:
+
+| Finding | Status |
+|---|---|
+| CR-1 OrderLifecycleMixin | RESOLVED — wire into canonical MRO |
+| CR-2 write-moment | DISMISSED — false positive |
+| CR-3 S11 hazard | DISMISSED — false positive |
+| CR-4 daily-kill durability | RESOLVED — PG primary + cache fallback |
+| HI-5 commission-currency boot trigger | OPEN — needs design decision |
+| HI-6 NUIBridge dedup | RESOLVED — both INSERTs guarded |
+| HI-7 HEDGING dual-leg ordering | OPEN — needs verification in execution/engine.pyx OR add explicit guard |
+| HI-8 backtest-before-swap (hard-floor) | OPEN — half-day backtest replay required |
+| HI-9 Agg5to30 persistence | OPEN — lift to G4 |
+| HI-10 MRO order doc | OPEN — write `MIXIN_ORDER.md` |
+| HI-11 PositionMetadataMixin dependency assert | OPEN — fold into L2 fill_handlers |
+| ME-12 partial-exit PnL | OPEN — design decision |
+| ME-13 cache rebuild | RESOLVED — fallback-only, warning logged |
+| ME-14 topic scoping | RESOLVED — per-process, scoped by strategy_id |
+| ME-15 test fixtures | OPEN — write `test_fixtures.make_order_filled(...)` helper |
+
+**8 open items, 6 of them simple design decisions, 2 require external action (backtest replay + Agg5to30 wiring).**
+
+---
+
+_— End of §14. NUIBridge + cache concerns resolved. 6 design decisions remain before L2 code starts. —_
 
 

@@ -1,0 +1,384 @@
+# SLBT Gate-3 Remediation Plan — Adversarial Findings
+
+_Authored: 2026-05-15. Scope: all 5 SLBT ports (SL-05, SL-06, SL-08, SL-11, SL-16). Lens: senior dev + quant-finance, treating "tests pass" as necessary-but-insufficient for live capital._
+
+---
+
+## 0. Executive Summary
+
+Five strategies are in flight. Two are tagged `slbt-port-*-done` (SL-08, SL-11) and look "complete" by the unit-test bar. None are actually production-ready. The adversarial review surfaced:
+
+- **14 cross-cutting issues** that affect every port (sizing, fills, restart state, funding, risk asymmetry, silent error suppression)
+- **5-10 per-strategy specific issues** ranging from algorithmic correctness drift to operational hazards
+- **The unit-test suites cover algebra and wiring; they do not cover the production envelope** — order lifecycle, slippage, partial fills, restart races, funding accounting, statistical robustness, concurrency
+
+The G3 wire-ups (live equity, NT-cache pos count, startup gate, G1/G9/RC1, order routing skeleton, hard-floor stop) closed the worst of the C1-review findings on SL-11 and were preemptively baked into SL-08. They do **not** address the new findings below.
+
+**Recommended path:** Phase G4 cross-cutting fixes BEFORE porting SL-05/SL-16/SL-06 so each new port inherits a remediated baseline. Phase G5 per-strategy specifics layer on top.
+
+**Critical (money-losing) verdict:**
+- SL-08 and SL-11 are NOT promotable to live capital today
+- Paper-mode + dry_run are safe for observability while fixes land
+- SL-16 paper-trade 21-day soak as per the brief is the right gating mechanism for any forward progress
+
+---
+
+## 1. Cross-Cutting Findings
+
+These apply to ALL 5 ports (current + planned). Numbered CX-1 through CX-14 by the priority/severity of the loss they enable.
+
+### CX-1 — Position sizing frozen to `cfg.initial_equity` placeholder
+
+**Where:** `S5/.../ElliotV5HO_30m_NT.py:_open_position`, `S4/.../RalliV1_NT.py:_open_position`.
+**Symptom:** `qty_usdt = (cfg.initial_equity / cfg.max_open_trades) * (1 - fee)`. The constant `initial_equity` is a YAML placeholder; it never reflects actual book equity.
+**Failure mode:** strategy up 50% sizes at the same dollar amount; strategy down 50% still sizes at full dollar amount it can no longer fund. Kelly fraction implied by SLBT is silently violated. Daily-kill uses live equity (G3.T1) but sizing doesn't — asymmetric instrument.
+**Fix:** `qty_usdt = (get_strategy_equity(self) / max_open_trades) * (1 - fee)`. Already imported.
+
+### CX-2 — Hard-floor stop strictly dominates strategy stoploss
+
+**Where:** Every port's `_open_position` + `cfg.stoploss` vs `cfg.hard_floor_pct`.
+**Symptom:** SL-08 has `stoploss=0.30` + `hard_floor_pct=0.12`. SL-11 has `stoploss=0.189` + `hard_floor_pct=0.12`. The exchange-side hard floor at 12% fires BEFORE the strategy-side stop check (which trips at 30% / 18.9%). Strategy stop is dead code.
+**Failure mode:** Backtested Sharpe / drawdown stats are not the live numbers — you've stealth-tightened risk. SLBT W9 evaluated at -30% stops; live runs at -12% effective.
+**Fix:** Pick ONE level. Either raise `hard_floor_pct` above the strategy stoploss (so it's truly catastrophic-only), or drop the strategy-side stop. Re-document the actual effective stop in STRATEGY.md §5.
+
+### CX-3 — `_realized_pnl_tally` updates pre-fill (decision-time, not fill-time)
+
+**Where:** Every port's `_close_position`: `self._realized_pnl_tally += notional * pnl_pct`.
+**Symptom:** Tally updates synchronously at exit-decision time, before the close order is even submitted (let alone filled).
+**Failure modes:**
+- Close order REJECTED → tally rises but position still open → `get_strategy_equity` over-reports equity → daily-kill check uses wrong number
+- Slippage on close → tally based on bar close, actual fill differs → tally diverges from realized
+- Hard-floor fires async (off-cycle, gap, overnight) → strategy never calls `_close_position` → tally never updates → realized PnL is invisible
+**Fix:** Wire `on_order_filled` (or `on_position_changed`); update tally from `position.realized_pnl` post-fill.
+
+### CX-4 — No order-lifecycle event handlers
+
+**Where:** Every port. `submit_order` is fire-and-forget. No `on_order_filled`, `on_order_rejected`, `on_order_denied`, `on_order_expired`, `on_position_changed`, `on_mark_price`.
+**Failure modes:**
+- Order rejected (margin / leverage / filter) → strategy state mutated, exchange has nothing → next bar tries to close phantom position
+- Partial fill → strategy tracks full qty, actual position is fraction → close fails or doubles
+- Mark-price feed not consumed → `_latest_mark` dict empty → `get_strategy_equity` degrades to floor (initial + realized) → no unrealized PnL component → equity miscomputed for daily-kill
+**Fix:** Implement the four critical handlers. `on_order_filled` is the highest-leverage addition (drives CX-3 fix). `on_mark_price` is required for live-equity precision.
+
+### CX-5 — `entry_sequence` resets to 0 on container restart → PositionId collision risk
+
+**Where:** Every port's `_SymState.entry_sequence: int = 0`.
+**Symptom:** After restart, `_states[canon] = _SymState()` → `entry_sequence` is 0. First post-restart entry mints `<PREFIX>-<symbol>-1-LONG`. If Binance still has that exact PositionId active (e.g., a position survived restart), the new order collides.
+**Failure mode:** Either order rejected (good — caught) or — depending on the adapter — silently routed to the wrong hedge slot.
+**Fix:** Persist `entry_sequence` per-canon to PG. Restore at on_start. Or query NT cache for max-suffix and seed `entry_sequence = max + 1`.
+
+### CX-6 — Hard-floor stop tracking dict lost on restart
+
+**Where:** `strategies/shared/hard_floor_stop.py` stores `strategy._hard_floor_stops` in-memory dict.
+**Symptom:** On restart, dict is empty. The exchange-side StopMarket order persists (GTC). Strategy's `cancel_hard_floor_stop(position_key=canon)` becomes a no-op (key miss). Normal exit flow then:
+1. `cancel_hard_floor_stop` returns silently (no log warning)
+2. `close_position(position)` submits a reduce SELL
+3. Hard-floor stop is STILL on the exchange
+4. If close fill races with the hard-floor trigger → double-exit attempt or worse, flip-short
+**Failure modes:** Either order rejection (good — caught) or position flipped to short (catastrophic).
+**Fix:** On `on_start`, query `self.cache.orders_open(strategy_id=self.id)` for hard-floor-tagged orders and reconstruct the `_hard_floor_stops` dict. Add a log.warning when cancel misses on a tracked-position-key.
+
+### CX-7 — No funding-rate cost accounting in PnL or exits
+
+**Where:** Every port (universal — no port models funding).
+**Symptom:** Binance USDT-M futures settle funding every 8 hours. A position held N hours with funding rate F pays N/8 × F as a cost. Worst-case funding regimes have hit +/-0.5%/8h. SL-08 holds up to 1005 minutes (2 funding settlements); SL-11 holds up to ~12 hours (1-2 settlements).
+**Failure modes:**
+- SLBT backtest evaluated alpha without funding cost → live PnL diverges by 0.5-2% per round trip in adverse regimes
+- Exit logic doesn't consider "we've been here long enough that funding ate the alpha" → positions held through expensive funding windows
+- The production plan explicitly calls QF-7 as a Gate-3 blocker; not addressed in any STRATEGY.md
+**Fix:** 
+1. In `_close_position`, fetch funding settlements since entry from PG `funding_rates`, sum to cost, subtract from `_realized_pnl_tally`
+2. Add `funding_cost_so_far` to the exit-decision snapshot; if cost > some threshold of expected alpha, force-exit
+3. SL-16 already uses `FundingPercentile` (C0.1.14) for entry gating — extend the same data source for cost accounting
+
+### CX-8 — No intra-strategy correlation / concentration limit
+
+**Where:** Every port. `max_open_trades=10` caps count but not directional exposure.
+**Symptom:** EWO-dip strategies (SL-08, SL-11) enter on synchronized regime events (market dump). All 10 positions correlate to BTC at >0.8. Effective directional bet = 10× notional, not 10 diversified bets.
+**Failure modes:**
+- Per-trade risk math (Sharpe per position from SLBT) totally breaks at portfolio level when correlation → 1
+- Daily-kill threshold (-8% intraday) easily hit on a correlated dump because 10 highly-correlated -1.5% positions = -15% net
+**Fix:** Add a `max_open_per_beta_bucket` or `max_open_per_sector` cap (3 layers: high-beta alts, mid-cap, large-cap). Or simpler: refuse new entry if `count_open(corr_to_btc > 0.7) >= 3`.
+
+### CX-9 — NT-core RSI [0,1] compensation pattern (incomplete coverage)
+
+**Where:** SL-08 + SL-11 strategies have the `* 100.0` rescale at read site. SL-05 and SL-06 ports — NOT YET DONE — will need it.
+**Symptom:** NT-core `RelativeStrengthIndex` returns `[0, 1]`, not canonical `[0, 100]`. SLBT thresholds are canonical-scale. Without compensation, entry gates that use `rsi < 60` evaluate to `value < 60` where value is always < 1 → gate trivially passes → entry signal effectively unfiltered.
+**Fix at port time:** Apply `inds["rsi_*"].value * 100.0` at every read site for SL-05 and SL-06. Add a `test_rsi_canonical_scale` regression for each.
+**Better fix:** Centralize in `strategies/shared/indicator_helpers.py` as `rsi_canonical(ind: RelativeStrengthIndex) -> float | None`. Then no port can forget.
+
+### CX-10 — `except Exception:` silent suppression in cache paths
+
+**Where:** Every port's `_count_open_positions` and `_close_position`:
+```python
+try:
+    return len(self.cache.positions_open(strategy_id=self.id))
+except Exception:
+    return sum(...)
+```
+**Symptom:** Bare `Exception` catches `KeyError`, `RuntimeError`, `AttributeError` indistinguishably. Falls back to shadow state silently.
+**Failure mode:** Cache health degraded → silent shadow-state divergence → max_open_trades cap silently bypassed → positions multiply.
+**Fix:** Catch only the specific exception NT raises when engine isn't attached (likely `AttributeError` on `self.cache`). Re-raise everything else. Log a warning on the fallback path.
+
+### CX-11 — Daily-kill is asymmetric (halts new entries, ignores existing exposure)
+
+**Where:** `DailyPnLKillMixin._daily_pnl_kill_blocks_entry`. Used in every port.
+**Symptom:** When today's drawdown > threshold (8%), `_daily_pnl_kill_blocks_entry` returns True. Strategy refuses new entries. **Existing 10 positions continue running.**
+**Failure mode:** If the book is fully sized at the moment daily-kill trips, the exposure that just kicked off the kill is the exposure you still have. SL-08's -30% per-position stop means a daily-kill at -8% can still suffer another -22% per existing position. Combined book exposure unchanged.
+**Fix:** Add `daily_kill_action: Literal["halt_entries", "tighten_stops", "flatten"]` config. Default `halt_entries` is the current behavior. `flatten` closes all open positions on trigger.
+
+### CX-12 — `_today_baseline_equity` and `_realized_pnl_tally` lost on restart → daily-kill corruption
+
+**Where:** Every port. `on_start` calls `self._daily_pnl_kill_reset_baseline(self.cfg.initial_equity)`. `_realized_pnl_tally` resets to 0.0.
+**Symptom:** Container restart mid-day → strategy thinks today is fresh → baseline = `cfg.initial_equity` = placeholder.
+**Failure mode:** If pre-restart had -5% intraday loss, post-restart the strategy will eat another -8% before daily-kill kicks in. Net stated risk limit violated by 13% in one day.
+**Fix:** Persist `_today_baseline_equity` AND `_realized_pnl_tally` AND `_today_baseline_date` in PG. Reload at on_start. If `_today_baseline_date == today` use it; else reset.
+
+### CX-13 — Universe empty → silent no-op boot
+
+**Where:** Every port's `on_start`:
+```python
+syms = [s for s in self.cfg.universe if s not in _BL]
+for canon in syms: ...
+```
+**Symptom:** With `cfg.universe = []` (the default), `syms` is empty. The strategy subscribes only to BTC 1h, never enters any position, looks healthy via heartbeat.
+**Failure mode:** Deploy with config typo → strategy looks fine but does nothing. NUI dashboard shows running, no trades, no alerts.
+**Fix:** `assert len(syms) > 0, "Universe is empty — set cfg.universe before deploy"` at on_start. Or emit a NUI alert.
+
+### CX-14 — No bar staleness / NaN / negative-price guards
+
+**Where:** Every port. Indicators receive whatever the bar feed gives.
+**Failure modes:**
+- Feed drops a bar (network blip) → `update_raw` never called → indicators continue with stale `.value` → decisions use stale state
+- Feed sends a junk bar (`low=NaN`, `high=0`, `close < 0`) → indicators propagate NaN/Inf silently → strategy enters or exits on poison data
+- Time-rewind (clock skew, replay): bar.ts_event < prev bar.ts_event → no detection
+**Fix:** Defensive check at top of `_update_pair_5m` / `_process_30m_bar`:
+```python
+if not all(math.isfinite(x) and x > 0 for x in (o, h, l, c, v)):
+    log.warning(...); return
+if h < l or h < c or l > c:
+    log.warning("invalid OHLC"); return
+if bar_ts_ns and bar_ts_ns < st.last_bar_ts_ns:
+    log.warning("time rewind"); return
+```
+
+---
+
+## 2. Per-Strategy Adversarial Analysis
+
+### 2.1 SL-08 RalliV1 (slot S4 — shipped tag `slbt-port-sl08-done`)
+
+**All CX-* apply.** Additionally:
+
+| ID | Severity | Finding |
+|---|---|---|
+| S8-1 | High | EWO low-divisor variant is non-canonical. Thresholds (`ewo_high=2.327`, `ewo_low=-20.988`) are calibrated to low-divisor scale. No mathematical justification in code; "/low" is FT-source convention. If a future engineer "fixes" the divisor to canonical close, thresholds become meaningless but tests still pass. Anti-regression test only covers the divisor attribute, not threshold semantics. |
+| S8-2 | High | 6-sub-signal entry stack has **8 free parameters** (low_offset, low_offset_2, high_offset, ewo_high, ewo_high_2, ewo_low, rsi_buy, rsi_buy_2) — high overfitting risk. No multiple-comparison correction, no purged-CV evidence in STRATEGY.md. |
+| S8-3 | High | W3=1 trade — single observation. Citadel Rule 5 says 30-trade significance floor. STRATEGY.md §7 mentions this; the operational implication (the strategy may have **no out-of-distribution edge**) is not acted on. |
+| S8-4 | Med | ROI tier @ 201 bars (breakeven) — exit at any non-negative price after 16.75h is a coin-flip on cumulative slippage + funding. Not a decision, an absence. |
+| S8-5 | Med | Exit B `rsi_fast > rsi_slow` whips on every micro-rally in choppy markets. Confirm-trade-exit suppress guard (rsi_14<45 AND hma_50>ema_100) is a band-aid. Real fix: N-bar persistence requirement. |
+| S8-6 | Med | `_g9_ok` uses 8640-bar maxlen (30 days of 5m). After symbol delisting / suspension events that produce no bars for hours, the buffer ages and projection arithmetic becomes meaningless. No staleness detection on the buffer itself. |
+| S8-7 | Low | `_metadata_class` returns `S4EntryMetadata` but `_open_position` never instantiates one and never calls `register_pending_entry`. Decorative — wire up or delete. |
+| S8-8 | Low | `core/signals.py` is 0 bytes (committed empty file). Decisions module imports from `S5/core/signals.py`. Either delete the SL-08 stub or document the cross-import. |
+| S8-9 | Low | 515 LoC in one strategy file; `_process_5m_bar` is ~117 lines. Decompose. |
+| S8-10 | Low | `confirm_trade_exit` suppress guard only suppresses signal exits, not stop / custom_sl. Incoherent: if the strategy "believes the position is good," why does -28% custom_sl tighten still trigger? SLBT-faithful, but the semantic is broken. |
+
+### 2.2 SL-11 ElliotV5HO_30m (slot S5 — shipped tag `slbt-port-sl11-done`, `c1-gate3-ready`)
+
+**All CX-* apply.** Additionally:
+
+| ID | Severity | Finding |
+|---|---|---|
+| S11-1 | High | 5m→30m aggregator state (`Agg5to30`) is NOT PERSISTED to Redis. The brief explicitly required this. `to_dict`/`from_dict` exist on the class but `on_save`/`on_load` aren't wired into the strategy. **Container restart mid-30m window discards 5-25 minutes of accumulated 5m bars.** |
+| S11-2 | High | EWO close-divisor variant — opposite of SL-08's low-divisor. **If shared infrastructure ever switches the default**, both ports' thresholds become wrong silently. Add a unit test that asserts SL-11 uses close-divisor (anti-regression-mirror). |
+| S11-3 | High | Trailing stop arms at +3% profit, trails at 0.5%. On 30m bars in a wick-prone alt, a single-bar -0.5% wick after a +3.1% high triggers exit at near-breakeven. Single-bar whipsaw risk. Backtest probably didn't model wicks separately from bar OHLCV. |
+| S11-4 | Med | Dynamic offset `low_offset_dyn = clip(0.978 - 0.02*(vol_ratio - 1), 0.90, 0.99)` — vol_ratio caps at 2.0, so worst-case `dyn = 0.958`. The 0.90 floor is effectively unreachable under normal vol. Floor is dead code unless `vol_k > 0.04`. Documented? No. |
+| S11-5 | Med | ROI tier @ 201 bars at 3% (not 0% like SL-08) — better than SL-08's tier but still arbitrary. Why 3%, not 2% or 4%? No justification. |
+| S11-6 | Med | `_metadata_class` returns `S5EntryMetadata` — same decorative issue as S8-7. |
+| S11-7 | Med | Hard-coded ATR%-vs-SMA fallback at 10 samples (`if len(atr_pct_buf) < 10`). Why 10? Why not full 50? Arbitrary warmup constant. |
+| S11-8 | Low | `_S30m` state attributes (atr_prev_close, atr_pct_buf, quote_vol_buf, bar_count_30m, entry_*, peak_price, position_id, entry_sequence) — 11+ fields per symbol × N symbols × `__dict__` overhead. `@dataclass(slots=True)` cuts ~50% of per-instance memory. |
+| S11-9 | Low | `_realized_pnl_tally` notional estimation uses `cfg.initial_equity` constant — see CX-1; double-counted issue here because BOTH sizing AND realized-tally are anchored to the constant. |
+| S11-10 | Low | NUI `display_name` is "SL-11 ElliotV5HO 30m" but `nui_strategy_id` is `s5_elliotv5ho_30m_binance_nt`. Inconsistent casing across ports for the same field family. |
+
+### 2.3 SL-05 MacheteV8b (slot S2 — NOT YET PORTED, anticipated port hazards)
+
+SLBT source: `research_NTC/strategy_league/strategies/MacheteV8b_NT.py`. **14 NT-core indicators + 4 custom**. **6 entry sub-signals** (quickie, scalp, adx_smas, awesome_macd, gettin_moist, hlhb). **15m signal + 1h informative**. The heaviest port by far.
+
+| ID | Severity | Finding |
+|---|---|---|
+| S5-1 | Critical | **6 sub-signals × 14+ indicators × multiple thresholds = highest overfitting surface of any port.** SLBT W-stats need scrutiny: how many trades per W? If <30 each, every sub-signal could be variance noise. Pre-port: cite W1-W9 trade counts per sub-signal in STRATEGY.md and require a Bonferroni-corrected significance check before live. |
+| S5-2 | Critical | SSL Channel uses SMA basis with ATR(14) Wilder. NT-core ATR seeding diverges from SL-05 hand-rolled by ~1.5e-5 (C0.1.5 finding). On a 15m signal cadence with sustained sub-position-stop volatility, accumulated drift could shift entries by tens of trades per OOS window. Source-verified test loose tolerance (1e-3 rel) is necessary but not sufficient. **Add a 30-day backtest-replay smoke** that compares NT-core-ATR vs hand-rolled-ATR trade counts; require <5% drift. If drift exceeds, switch to hand-rolled ATR (already prepared as fallback). |
+| S5-3 | Critical | AwesomeOscillator uses `(open + close) / 2` midpoint (not standard `(high + low) / 2`). SL-05-specific FT convention. Same hazard as EWO low-divisor (S8-1): a future engineer "fixes" to standard form, thresholds become wrong. Anti-regression test must check the call-site, not just the wrapper. |
+| S5-4 | High | Ichimoku params (20, 60, 120, 30) — `senkou_span_b=120` with `displacement=30` means each bar requires 90+ bars of history just to compute span_b. Preload window must be >> 120+30 = 150 bars. SL-05's `startup_bars` config TBD; current execution plan §3.1 says 96 bars (Ichimoku 120 - 30 = 90 + buffer). **96 is INSUFFICIENT.** Need 200+ bars for span_b stability. |
+| S5-5 | High | STOCHF (not STOCHRSI per plan label) wraps NT-core `Stochastics(5, 3, slowing=1, d_method="moving_average", ma_type=SIMPLE)`. The pinning test exists (C0.1.3) but: NT-core's `d_method` parameter is non-default and Cython-only. If a future NT-core release silently changes the SIMPLE-MA default to EXPONENTIAL, the pin test catches it, but EXISTING live containers won't pick up the change until rebuild. **Plan a rebuild-and-retest cycle if NT-core version bumps.** |
+| S5-6 | High | TEMA(9) — NT-core EMA cascade. EMA seeding divergence from SLBT (SMA-of-first-N vs first-close) is documented for single-EMA cases. For TEMA which cascades 3 EMAs, the seeding drift compounds. Plan §3.1 preload `15m=96` may not converge TEMA(9) — needs ~3×period = 27 bars + cascade settling = ~50 bars minimum. 96 should be ok but verify. |
+| S5-7 | High | Per-position Ichimoku state — `tenkan_h`, `kijun_h` deques used for senkou_a displacement (current senkou_a = (tenkan_30_bars_ago + kijun_30_bars_ago) / 2). **Container restart loses these deques → 30 bars of inaccurate senkou_a = ~7.5 hours on 15m signal where entry filter is wrong.** Persistence needed. |
+| S5-8 | High | RSI(10) on hl2 (not close) — non-standard. The hl2 is `(close + open)/2` (SL-05 convention again). Apply CX-9 RSI x100 compensation; also need a "rsi-on-hl2" wrapper to compute the input. |
+| S5-9 | Med | `quickie` signal: `ADX>30 AND TEMA(9)<BB_mid(20) AND TEMA rising AND SMA200>close` — "TEMA rising" requires previous TEMA. Per-symbol `prev_tema` state. Restart-loss = first post-restart bar fires "rising" trivially. |
+| S5-10 | Med | `awesome_macd` signal: `MACD(12,26,9)>0 AND AO just crossed above 0`. The "just crossed" is a 1-bar transition detection — requires `prev_ao`. Same restart-state-loss issue. |
+| S5-11 | Med | `hlhb` sub-signal uses `RSI10(hl2) crossedAbove 50` — another "just crossed" detection. Three such crossover-based signals (`scalp`, `awesome_macd`, `hlhb`) all need 1-bar lag state persistence. |
+| S5-12 | Med | 1h informative subscription needed (SSL Channel + Ichimoku on 1h). Per-pair 1h bar subscription multiplies bar-rate by 1 per pair. With 150 pairs, that's 150 extra 1h subs. Test cold-start latency carefully. |
+| S5-13 | Med | Stop @ -10% hard (much tighter than SL-08's -30%). Combined with CX-2 hard-floor dominance: if hard_floor=12% (default), hard-floor is ABOVE strategy stop. **STRATEGY-side stop fires FIRST.** Inverse of the SL-08/SL-11 problem. Either way it's inconsistent; rationalize per port. |
+
+### 2.4 SL-16 V1.2 Chandelier (slot S1 cohabit — NOT YET PORTED)
+
+SLBT source: `research_NTC/strategy_league/strategies/VisionDonchianV12BidirChand_SLBT.py`. **HEDGING dual-leg** (long + short positions can be open simultaneously on the same instrument). **Chandelier short stop**. Uses `FundingPercentile` for short-side G2 gating. Paper-first 21-day soak per brief.
+
+| ID | Severity | Finding |
+|---|---|---|
+| S16-1 | Critical | **HEDGING dual-leg = the single highest port-time risk.** PositionId minting must produce two distinct IDs per symbol: `S1V12C-<sym>-<seq>-LONG` AND `S1V12C-<sym>-<seq>-SHORT`. `_count_open_positions` must distinguish. `_close_position` must close the correct leg. Restart-recovery must reattach BOTH legs. **The synthetic kill-mid-trade test must verify both legs reattach cleanly with correct entry/peak/trough prices.** Without this test, any production fault triggers undefined state. |
+| S16-2 | Critical | Chandelier short stop: `stop = rolling_low(22) + ATR(72) × 3.0` (C0.1.13 source-verified). NT-core ATR Wilder seeding divergence (S5-2 mirror) propagates here too. Worse: this is the actual STOP, not just a signal. Stop drift = wrong exit price. Backtest replay must verify <5% trade-count drift; if fails, hand-roll ATR for SL-16. |
+| S16-3 | High | `FundingPercentile` is the ONE strategy that uses funding data — but only for entry gating (G2 short-block). **It doesn't account for funding COST during the position's lifetime.** SL-16 short positions in negative-funding regimes EARN funding; in positive-funding regimes PAY. Backtest probably didn't credit/debit this. Worst case: a short held through 3 days of +0.1%/8h funding pays 0.9% — meaningful drag on a 3%-target-Sharpe strategy. |
+| S16-4 | High | Paper-first 21-day soak is the explicit gate. **But what's the success criterion?** Brief says "mean PnL > 0 + MDD < hard floor." No statistical test (e.g., t-test against random walk null, MC bootstrap on the 21-day P&L stream). 21 days is roughly 600 5m bars per pair × N pairs = thousands of trade opportunities; the mean PnL signal could easily be variance. **Specify the gate as: 95% Sharpe CI > 0.5 from MC bootstrap of the 21-day trade list, NOT mean PnL > 0.** |
+| S16-5 | High | Cohabit with S1V12 Bidir means the SAME instruments may be traded by TWO strategies under the SAME account. PositionId prefix `S1V12C-` vs `S1V12-` distinguishes ownership, but if a trader manually closes a position on Binance UI not knowing which strategy owns it, **the OTHER strategy gets a phantom-fill event with no PositionId match**. NT cache may attribute the close incorrectly. Test: simulate manual UI close and assert correct attribution. |
+| S16-6 | Med | `ChandelierStop` direction parameter (long variant kept per the prior audit user choice). Adds maintenance surface; long variant is dead code in SL-16. If ever activated by config, NO TEST covers the full pipeline behavior with long direction. |
+| S16-7 | Med | Reverse Donchian short signal: `close < min(close[t-N..t-1])`. Standard Donchian min EXCLUDES current bar. NT-core DC `.lower` INCLUDES current bar (C0.1.13 finding — for the rolling-low semantic only). **Verify the entry signal also uses the include-or-exclude convention SLBT uses.** Cite line numbers in port-time review. |
+| S16-8 | Med | `vwap_macro_declining_sessions: int = 3` for G-VWAP macro gate. Defines "sessions" by what — UTC days? Bars? Trading hours? Source ambiguity. Resolve at port time. |
+| S16-9 | Low | Short PositionId suffix "SHORT" — Binance's HEDGING adapter parses this at `nautilus_trader/adapters/binance/common/enums.py:666-671` (per `shared/position_id.py` docstring). A typo (`"Short"`, `"SHORT "`, `"-SHORTX"`) silently mis-routes. The shared helper handles this, but any future inline pid construction in SL-16 must use the shared helper. |
+| S16-10 | Low | Daily diff vs `s1-vd-v12-bidir` mentioned in the brief — no infrastructure for "daily diff trade journal." Implement a comparison report (count, PnL delta, action-by-action audit) before paper-soak starts. |
+
+### 2.5 SL-06 ZvwapStrategy (slot S3 — NOT YET PORTED)
+
+SLBT source: `research_NTC/strategy_league/strategies/ZvwapStrategy_NT.py`. **7 custom indicators** (RollingVWAP, ZVWAP, CTI, CMF, TargetClosePercent, DeadfishState, plus NT-core BB). Deadfish exit guard. **5m signal**. Tier 2 paper-first ≥14 days.
+
+| ID | Severity | Finding |
+|---|---|---|
+| S6-1 | Critical | **DeadfishState per-position serialization** — the C0.1.12 helper has `to_dict`/`from_dict` but the strategy must wire these into `on_save`/`on_load`. SL-11's aggregator persistence is already broken (S11-1); SL-06's DeadfishState is MORE critical because it holds a 4-bar boolean lag deque used in the entry-gate (`deadfish==0 AND ALL 4 lags`). Restart loses 4 lags → entry can fire on a freshly-restarted symbol where pre-restart it would have been blocked. **High-value preservation; high implementation risk.** |
+| S6-2 | Critical | **ZVWAP std uses /N (population), not /(N-1) (sample)** — C0.1.8 source-verified. The anti-regression test exists. But: SL-06 will read the ZVWAP value and compare against thresholds (e.g., `zvwap < -0.5`). If a future refactor switches to /(N-1), zvwap values shrink by factor `sqrt(N/(N-1)) = 1.0377` for N=14 — thresholds become tighter, fewer entries fire. The anti-regression test on the math is necessary; a port-time test on the threshold semantics is also needed. |
+| S6-3 | High | DeadfishState is HYBRID OWNERSHIP — owns BB+CMF internally, accepts EMA200+HA externally (M7 from C0 audit, accepted). **SL-06 must reliably provide HA candle values** (ha_open, ha_close). Heikin-Ashi is a derived chart type; per-pair state required (prev_ha_open, prev_ha_close). Restart loses HA state → first post-restart HA candle is wrong (it's the bar's regular OHLC, not the smoothed Heikin-Ashi). DeadfishState fed wrong HA for ~1-3 bars post-restart → wrong deadfish decision. |
+| S6-4 | High | `tcp_percent_4` = `(max(open[t-4..t]) - close) / close`. Uses OPEN values (not high). **TargetClosePercent class accepts `open_` and `close` separately (C0.1.11).** Verify the SL-06 strategy passes them correctly at port time — easy to wire wrong. |
+| S6-5 | High | `tcp_percent_72` uses 72-bar rolling max — 6 hours of 5m bars. Buffer maxlen=72 in the indicator. Restart loses 6 hours of bar memory. First 72 bars post-restart have an inflated `tcp_percent_72` because the max-of-fewer-bars is smaller. Entry gate `tcp_percent_72 < 0.45` is more permissive post-restart for 6 hours. |
+| S6-6 | High | `zvwap2` entry signal: `(zvwap <= -0.5 on prev bar) AND (zvwap just crossed above 0)`. Prev-bar comparison = 1-bar lag state. Restart-state-loss again. |
+| S6-7 | Med | Profit-exit signal: `profit > 5% AND rsi < 42 AND CMF < -0.4`. CMF on 5m is very noisy. The condition fires on micro-down-moves in profitable positions → premature exits. SLBT presumably has this; document as expected high turnover. |
+| S6-8 | Med | Tier 2 paper-first ≥14 days. Same gate-criterion gap as S16-4 — specify statistical success criterion (MC bootstrap) not just "mean PnL > 0." |
+| S6-9 | Med | CTI(20) uses Pearson correlation of close vs linear sequence — extremely sensitive to outliers. A single bar 3σ above trend pushes CTI down meaningfully. Entry gate `CTI < -0.087` could be triggered by a single noise spike. SLBT may have masking; verify at port time. |
+| S6-10 | Med | Stop @ -39% (loosest of any port). With CX-2 hard-floor dominance: hard_floor=12% strictly dominates 39%. Strategy-side stop completely dead. Stop@39% is calibrated against SL-06's typical drawdown distribution; cutting it to 12% changes the strategy character entirely. |
+| S6-11 | Low | RollingVWAP `price` parameter — SL-06 will feed close. M2 from C0 audit accepted "agnostic" API. Verify SL-06 wiring uses close, not typical price. |
+
+---
+
+## 3. Remediation Plan
+
+### Phase G4 — Cross-Cutting Fixes (apply BEFORE C3/C4/C5)
+
+Sequenced for max leverage: foundational helpers first, then per-port retrofits to SL-08 + SL-11.
+
+| Task | Files | Effort | Description |
+|---|---|---|---|
+| **G4.T1** | `shared/equity.py` (new) or extend `futures_risk.py` | S | Add `current_equity_for_sizing(strategy) -> float`. Wraps `get_strategy_equity` with conservative degraded-floor behavior for sizing path. Document why sizing uses this rather than the daily-kill path. |
+| **G4.T2** | `shared/order_lifecycle.py` (new) | M | Centralize `on_order_filled`, `on_order_rejected`, `on_order_denied`, `on_position_changed`, `on_mark_price` patterns. Mixin that every port can inherit. Updates `_realized_pnl_tally` from fills; populates `_latest_mark`; logs rejections; clears `_pending_entries`. |
+| **G4.T3** | `shared/restart_state.py` (new) + PG migration | M-L | Persist per-strategy: `_today_baseline_equity`, `_today_baseline_date`, `_realized_pnl_tally`, `_first_bar_ts` (per canon), `entry_sequence` (per canon). Load at on_start, save on every bar (or periodic). Survives container restart. |
+| **G4.T4** | `shared/hard_floor_stop.py` | S | Add `reload_tracking_from_cache(strategy)` that queries open orders tagged "hard_floor" and rebuilds `_hard_floor_stops`. Called from on_start in every port. |
+| **G4.T5** | `shared/funding_cost.py` (new) | M | Funding cost accounting. Reads PG `funding_rates`. Computes cumulative funding cost for an open position (per-pair, per-time-window). Returned to strategy at exit-decision time or close-fill time. Subtract from `_realized_pnl_tally`. |
+| **G4.T6** | `shared/indicator_helpers.py` | XS | Add `rsi_canonical(ind) -> float | None` that returns `ind.value * 100.0` post-init. Replaces every port's inline `* 100.0` rescale. Centralizes the [0,1]→[0,100] compensation. |
+| **G4.T7** | `shared/bar_guards.py` (new) | S | Pure-function bar validation: `is_valid_ohlcv(o,h,l,c,v) -> bool`. Catches NaN, Inf, negative, h<l, time-rewind. Every port calls at top of `_update_pair_*`. |
+| **G4.T8** | `shared/strategy_assertions.py` (new) | XS | `assert_universe_non_empty(strategy)` raises `StrategyConfigError` at on_start if `cfg.universe == []`. NUI alert if assertion fails. |
+| **G4.T9** | Each port's `_open_position` | S | Switch sizing from `cfg.initial_equity` → `current_equity_for_sizing(self)`. SL-08 + SL-11 retrofit. |
+| **G4.T10** | Each port's `cfg.stoploss` vs `cfg.hard_floor_pct` | XS | Rationalize: pick one. Either raise hard_floor_pct > stoploss (so it's truly catastrophic), or drop the strategy-side stoploss check. STRATEGY.md §5 updated to reflect actual effective stop. |
+| **G4.T11** | `DailyPnLKillMixin` | M | Add `daily_kill_action: Literal[…]` config. Default `halt_entries` (current). Add `flatten` action that closes all open positions on trigger. SL-08 + SL-11 opt in via config. |
+| **G4.T12** | `shared/concentration.py` (new) | M | Symbol-to-beta-bucket mapping (large-cap = BTC/ETH/SOL; mid-cap; high-beta alts). `max_open_per_bucket: dict` config. Refuses new entry if bucket cap reached. SL-08 + SL-11 retrofit. |
+| **G4.T13** | Every port's `_count_open_positions` and cache calls | XS | Replace `except Exception:` with `except (AttributeError, RuntimeError):` specific catches. Re-raise everything else. Log on fallback. |
+| **G4.T14** | Each port's `__init__` for `_SymState` | XS | Add `@dataclass(slots=True)` to `_SymState`. Memory reduction; no behavior change. |
+| **G4.T15** | `shared/volatility_sizing.py` (new) | M | Optional vol-scaled position sizing. `qty_usdt_vol_adjusted(strategy, atr_pct, target_R) -> float`. Inverse-vol weighting. Each port opts in via config flag. |
+
+### Phase G5 — Per-Strategy Specifics (after G4 lands)
+
+| Task | Strategy | Description |
+|---|---|---|
+| **G5.S8-1** | SL-08 | Wire `_metadata_class` properly. Or delete `S4EntryMetadata` if not used. |
+| **G5.S8-2** | SL-08 | Delete empty `core/signals.py`. Document the cross-import from S5's signals.py. |
+| **G5.S8-3** | SL-08 | Add an N-bar persistence requirement to `rsi_fast > rsi_slow` exit signal (configurable, default 1 = current behavior; ≥2 = suppress whipsaw). |
+| **G5.S8-4** | SL-08 | Anti-regression test: assert EWO low-divisor produces measurably different value from close-divisor at known input. |
+| **G5.S11-1** | SL-11 | Wire `Agg5to30.to_dict/from_dict` into NT `on_save`/`on_load`. Persist to Redis. **Highest priority for SL-11.** |
+| **G5.S11-2** | SL-11 | Anti-regression mirror: assert EWO uses close-divisor in SL-11 (the inverse of SL-08's test). |
+| **G5.S11-3** | SL-11 | Add configurable N-bar persistence to trailing stop (suppress single-wick exits). |
+| **G5.S11-4** | SL-11 | Update STRATEGY.md §5 to reflect actual effective stop after G4.T10. |
+| **G5.S5-1** | SL-05 | Pre-port: cite W1-W9 trade counts per sub-signal. Bonferroni-corrected significance check. Add to STRATEGY.md §1. |
+| **G5.S5-2** | SL-05 | Backtest-replay smoke comparing NT-core ATR vs hand-rolled in SSL Channel context. <5% drift required. Otherwise switch to hand-rolled. |
+| **G5.S5-3** | SL-05 | Anti-regression test for AwesomeOscillator (O+C)/2 midpoint call-site (not just the class wrapper). |
+| **G5.S5-4** | SL-05 | Increase `startup_bars` for 15m signal to 200+ (covers Ichimoku span_b 120 + displacement 30 + buffer). |
+| **G5.S5-5** | SL-05 | Persist Ichimoku tenkan_h/kijun_h deques + sub-signal crossover state (prev_tema, prev_macd, prev_ao, prev_fk, prev_fd, prev_rsi10_hl2). |
+| **G5.S16-1** | SL-16 | Pre-port: design HEDGING dual-leg restart-recovery test (synthetic kill mid-trade, verify both legs reattach). **Gate to merge.** |
+| **G5.S16-2** | SL-16 | Funding-cost accounting during position lifetime (not just G2 entry gating). |
+| **G5.S16-3** | SL-16 | Replace paper-first success criterion "mean PnL > 0" with "95% Sharpe CI > 0.5 from MC bootstrap." |
+| **G5.S16-4** | SL-16 | Daily diff vs `s1-vd-v12-bidir` trade journal — implement comparison report infrastructure. |
+| **G5.S16-5** | SL-16 | Verify Reverse Donchian short signal uses correct include/exclude-current-bar convention. |
+| **G5.S6-1** | SL-06 | DeadfishState `on_save`/`on_load` wiring. Per-position serialization. Restart-recovery test. |
+| **G5.S6-2** | SL-06 | Heikin-Ashi state persistence (prev_ha_open, prev_ha_close per canon). |
+| **G5.S6-3** | SL-06 | Tier 2 paper-first ≥14 days success criterion: MC bootstrap Sharpe CI > 0.5. |
+| **G5.S6-4** | SL-06 | Anti-regression test for TCP4/TCP72 using `open` parameter (not `close`). |
+
+### Phase G6 — Process / Methodology Fixes (cross-cutting)
+
+| Task | Description |
+|---|---|
+| **G6.T1** | Add `verification-before-completion` evidence requirement to every Cn tag: link to docker-compose dry_run replay log + ±5% W9 trade-count diff. |
+| **G6.T2** | Standardize STRATEGY.md §5 format: separate "effective stop" from "configured stop" so the hard-floor dominance problem (CX-2) is impossible to hide. |
+| **G6.T3** | Multi-strategy concurrent-fill test harness. Two strategies open the same instrument simultaneously; assert PositionId attribution + cache state consistency. |
+| **G6.T4** | Funding-rate regression backtest infrastructure. Replay SLBT W1-W9 with funding cost subtracted; report Sharpe shift. Required for QF-7. |
+| **G6.T5** | Define the explicit Gate-3 statistical criteria document. Replace handwavy "mean PnL > 0" with MC bootstrap CI / Bonferroni / purged-CV requirements. Per Citadel Rule 5: 30-trade significance floor per OOS window. |
+
+---
+
+## 4. Triage Matrix
+
+| Severity | Cross-cutting | SL-08 | SL-11 | SL-05 | SL-16 | SL-06 |
+|---|---:|---:|---:|---:|---:|---:|
+| Critical | CX-1, CX-2, CX-3, CX-4 (4) | S8-1, S8-2, S8-3 | S11-1, S11-2, S11-3 | S5-1, S5-2, S5-3 | S16-1, S16-2 | S6-1, S6-2 |
+| High | CX-5–CX-9 (5) | S8-4, S8-5, S8-6 | S11-4, S11-5, S11-6, S11-7 | S5-4, S5-5, S5-6, S5-7, S5-8, S5-13 | S16-3, S16-4, S16-5 | S6-3, S6-4, S6-5, S6-6 |
+| Medium | CX-10–CX-14 (5) | S8-7, S8-8, S8-9, S8-10 | S11-8, S11-9, S11-10 | S5-9, S5-10, S5-11, S5-12 | S16-6, S16-7, S16-8 | S6-7, S6-8, S6-9, S6-10 |
+| Low | — | (rolled into Med) | (rolled into Med) | — | S16-9, S16-10 | S6-11 |
+
+**Total findings:** 14 cross-cutting + 56 per-strategy = **70 issues**.
+
+**Counts by gate priority:**
+- Must-fix-pre-merge: 4 cross-cutting + 14 per-strategy = **18**
+- Must-fix-pre-Gate-3: 5 cross-cutting + 20 per-strategy = **25**
+- Document-or-fix-later: 5 cross-cutting + 22 per-strategy = **27**
+
+---
+
+## 5. Sequencing Recommendation
+
+```
+NOW: Phase G4 (cross-cutting fixes)
+  ├─ G4.T1, T2, T3, T4, T6, T7, T8, T13 (foundations + helpers)
+  ├─ G4.T9, T10, T11, T14 (retrofits to SL-08 + SL-11)
+  └─ G4.T5, T12, T15 (more involved; can be deferred but tag SL-08/SL-11 as `slbt-port-*-gate3-pending`)
+
+Re-tag SL-08 + SL-11: `slbt-port-{sl08,sl11}-gate3-ready` only after G4 closes critical+high CX-* items.
+
+NEXT: Phase C3 (SL-05) port
+  ├─ Inherit all G4 patterns
+  ├─ Apply G5.S5-1..5 at port time
+  └─ Apply CX-9 (RSI canonical) via G4.T6 from the start
+
+THEN: Phase C5 (SL-06) port (paper-first; deferred over SL-16)
+  ├─ Inherit G4 + G5.S6-* 
+  └─ Run 14-day paper before promotion
+
+THEN: Phase C4 (SL-16) port (riskiest; HEDGING dual-leg)
+  ├─ Inherit G4 + G5.S16-*
+  ├─ S16-1 dual-leg restart test is the merge gate
+  └─ Run 21-day paper before promotion
+```
+
+Reorder rationale: SL-16 last because HEDGING dual-leg is the highest implementation risk; getting G4 + 2 more ports under our belt first means we have a much stronger foundation. SL-06 before SL-16 because DeadfishState persistence (S6-1) is a useful trial run for the more complex SL-16 dual-leg persistence (S16-1).
+
+---
+
+## 6. What Would Make A Senior PM Sign Off On Live Capital
+
+Five questions a quant PM asks before allocating dollars. Today's answers in **bold**.
+
+1. **What is your evidence of statistical significance vs random?** → "Backtest Sharpe on W9 OOS." **Insufficient.** Need MC bootstrap CI, purged-CV, Bonferroni for 6-sub-signal stacks (SL-08, SL-05).
+2. **What happens to PnL when funding is adverse?** → "TBD." **Crime of omission.** QF-7 explicit in the plan; not done.
+3. **What happens when the container restarts mid-trade?** → "PositionMetadataMixin reloads." **Incomplete.** `_realized_pnl_tally`, `_today_baseline_equity`, `entry_sequence`, `_hard_floor_stops`, aggregator state — all reset.
+4. **What's the maximum drawdown the strategy can take before it stops trading?** → "8% daily kill." **Misleading.** Daily kill halts entries, not exposure. No multi-day cumulative breaker. No flatten action.
+5. **What evidence do you have the live edge will match backtest?** → "Smoke test ±5% W9 trade count." **Necessary but not sufficient.** No slippage modeling, no fill-quality measurement, no live-vs-backtest reconciliation harness.
+
+Until 4 of 5 of these have green answers, **the strategies belong in paper mode, not live capital**.
+
+---
+
+_End of remediation plan._

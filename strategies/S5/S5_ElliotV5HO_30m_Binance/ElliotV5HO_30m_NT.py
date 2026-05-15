@@ -1,7 +1,8 @@
 """ElliotV5HO_30m_NT — NautilusTrader port of SL-11 for slot S5.
 
 Inheritance order (MRO left-to-right):
-  PositionMetadataMixin -> SLGateMixin -> DailyPnLKillMixin -> Strategy
+  OrderLifecycleMixin -> PositionMetadataMixin -> SLGateMixin
+  -> DailyPnLKillMixin -> Strategy
 
 Bar streams:
   - BTC 1h           -> macro trend EMAs (Entry 2) + SLGateMixin observe
@@ -15,6 +16,7 @@ Decision flow (per completed 30m bar for a pair):
   4. If no position: SLGate entry-block check; if open trades < cap and
      daily-kill not blocking, evaluate_entry -> open on hit.
 """
+import json
 import logging
 import time as _time
 from collections import deque
@@ -108,6 +110,56 @@ class _SymState:
     entry_bar_count: int = 0
     position_id: Optional[PositionId] = None     # G3.T5 hedge slot tracking
     entry_sequence: int = 0                       # increments per entry for unique pid
+
+
+_AGG_STATE_KEY = "S5_AGG5TO30"
+
+
+def _save_aggregators_state(states: dict[str, _SymState]) -> dict[str, bytes]:
+    """HI-9: serialize per-symbol Agg5to30 + bar_count_30m for on_save.
+
+    Returns {} when no states are tracked yet (clean cold-start).
+    """
+    if not states:
+        return {}
+    payload = {
+        sym: {
+            "agg": st.agg.to_dict(),
+            "bar_count_30m": st.bar_count_30m,
+        }
+        for sym, st in states.items()
+    }
+    return {_AGG_STATE_KEY: json.dumps(payload).encode("utf-8")}
+
+
+def _load_aggregators_state(
+    state: dict[str, bytes], destination: dict[str, _SymState]
+) -> int:
+    """HI-9: restore aggregator state from on_load. Returns count restored.
+
+    Symbols in the saved payload but absent from ``destination`` (e.g. the
+    universe shrunk between restarts) are silently dropped.
+    """
+    raw = state.get(_AGG_STATE_KEY)
+    if raw is None:
+        return 0
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        log.warning("[S5] failed to decode aggregator state: %s", exc)
+        return 0
+    restored = 0
+    for sym, entry in payload.items():
+        st = destination.get(sym)
+        if st is None:
+            continue  # symbol not tracked in this container; drop silently
+        try:
+            st.agg.from_dict(entry.get("agg", {}))
+            st.bar_count_30m = int(entry.get("bar_count_30m", 0))
+            restored += 1
+        except (TypeError, ValueError) as exc:
+            log.warning("[S5] skipped aggregator restore for %s: %s", sym, exc)
+    return restored
 
 
 class ElliotV5HO_30m_NTStrategy(
@@ -218,6 +270,28 @@ class ElliotV5HO_30m_NTStrategy(
 
     def on_stop(self) -> None:
         super().on_stop()
+
+    # ── State persistence (HI-9 + PositionMetadataMixin) ──────────────────
+
+    def on_save(self) -> dict[str, bytes]:
+        """Serialize per-symbol Agg5to30 + position metadata for restart.
+
+        Container restart mid-30m bar would otherwise lose 5-25 minutes of
+        accumulated 5m bars. Combined with PositionMetadataMixin metadata
+        persistence so position-tracking dicts also survive.
+        """
+        state: dict[str, bytes] = {}
+        state.update(self._save_metadata_state())
+        state.update(_save_aggregators_state(self._states))
+        return state
+
+    def on_load(self, state: dict[str, bytes]) -> None:
+        meta_count = self._load_metadata_state(state)
+        agg_count = _load_aggregators_state(state, self._states)
+        log.info(
+            "[S5] on_load restored %d position metadata entries + %d aggregator states",
+            meta_count, agg_count,
+        )
 
     # ── Cold-start preload (C0.4 + C0.3 health gate) ──────────────────────
 

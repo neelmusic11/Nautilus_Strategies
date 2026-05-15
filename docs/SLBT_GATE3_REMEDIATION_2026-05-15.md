@@ -993,6 +993,125 @@ def assert_commission_currency_safe(account, settlement_ccy="USDT"):
 
 ---
 
-_— End of §11. NT-core deep audit complete. §10.7 resolved. Design ready for code. —_
+_— End of §11. —_
+
+---
+
+## 12. Adversarial Audit of the L1+L2+L3 Plan (PRE-CODE)
+
+_Added 2026-05-15 at user request: "do adversarial audit of the plan before development starts." Senior-dev pass + parallel Explore-agent audit. 15 findings, 4 CRITICAL — design is NOT code-ready until items 1-14 are addressed._
+
+### 12.1 Findings (severity-ordered)
+
+**CR-1 [CRITICAL] `OrderLifecycleMixin` already exists, plan ignored it**
+- **Evidence**: `strategies/shared/order_lifecycle_mixin.py:60-161` — 161 LoC super()-chain mixin covering all 16 NT order event types with DEBUG (success) + WARNING (denial-class) logging. **Zero strategy consumers** (grep returns only the module's own self-reference + docstrings).
+- **Impact**: L1 design proposes new per-port `on_order_*` overrides without acknowledging the mixin. Two competing patterns ship → MRO ambiguity + duplicate logging.
+- **Decision needed**: (a) delete the mixin (folds logging into L2 fill_handlers + a tiny per-port wrapper), or (b) wire it into the canonical MRO (`OrderLifecycleMixin, PositionMetadataMixin, SLGateMixin, DailyPnLKillMixin, Strategy`) and have L1 overrides call `super().on_order_*` after the L2 helper returns.
+
+**CR-2 [CRITICAL] S1 V1C / V1.2 already have `on_order_filled` — different write semantics**
+- **Evidence**: `S1/S1_VisionDonchian_Binance/VisionDonchianV1C_NT.py:1895` (`def on_order_filled`); also `on_position_opened` at 2663 and `on_position_closed` at 2726. These strategies write to `live_trades` at **entry-decision time** via `record_open` before the order even fills.
+- **Impact**: SL-08/SL-11 plan writes at **fill time**. If we adopt the fill-time pattern only on the new ports, we have a fleet split: half write at decision, half at fill. PG `live_trades` integrity model becomes inconsistent. NUIBridgeActor double-write risk worse on one half than the other.
+- **Decision needed**: pick ONE canonical write moment for the whole fleet, document it in the mixin composition guide, and gate per-port deviation behind written justification.
+
+**CR-3 [CRITICAL] S11 NS4DCA is LIVE without `on_order_filled` — production hazard**
+- **Evidence**: `S11/S11_ns4dca_Binance/Newstrategy4dcaCTL_NT.py` — grep `def on_order_filled|def on_position_opened|def on_position_closed` returns ZERO matches. Confirmed by the §10.2 audit.
+- **Impact**: On exit fills, **`cancel_hard_floor_stop` never fires**. If a hard-floor stop order exists on the exchange and the manual close SELL arrives at nearly the same moment, both can fill — position flips short. On a live shared account this is a real-money catastrophic failure mode.
+- **Decision needed**: **escalate S11 fill-handler retrofit OUT of G7 into IMMEDIATE.** Build a minimal `on_order_filled` for S11 first (just `cancel_hard_floor_stop` on exit), retroactively gain PG visibility, then continue with SLBT work.
+
+**CR-4 [CRITICAL] `daily_kill.py` design assumes cache retains closed positions across restart**
+- **Evidence**: `cache.pyx:5327` `cache.positions(strategy_id=)` includes both open+closed (uses `position_ids()`, not `position_open_ids()`). Closed positions stay in `self._positions` dict (line 139) until `purge_closed_positions(ts_now, ...)` is called explicitly (line 893) — purge is opt-in. BUT on container restart, cache is rebuilt via `load_positions()` (line 455) from the cache database; whether closed positions reload depends on the cache DB config. Currently the fleet uses NT cache + PG projection (WS-2 reconciliation), so the cache database may or may not be the in-process Cache — needs verification.
+- **Impact**: If a strategy closes a -3% trade in the morning, restarts at noon (deploy), reopens to +2% by end-of-day — `daily_kill.py` may see only +2% and miss the daily-kill trigger. The fleet's daily-kill mechanism becomes restart-dependent.
+- **Decision needed**: do NOT replace `_realized_pnl_tally` field directly. Either (a) persist the tally to PG `strategy_state` and reload on `on_start()`, or (b) query PG `live_trades` for today's closed-row PnL sum at startup. The cache is not the source of truth for cross-restart daily PnL.
+
+**HI-5 [HIGH] Commission-currency boot check has no defined trigger**
+- **Evidence**: §11.7 proposes `assert_commission_currency_safe(...)` but doesn't specify when. `on_start()` is too early (no fills yet). `on_order_filled` first-time needs explicit `self._first_fill_seen` state tracking.
+- **Decision needed**: specify the hook explicitly — either (a) preflight via `cache.account()` config check at startup if BNB-discount enrollment is queryable, or (b) one-shot fill-time check with `self._commission_ccy_checked: bool` flag.
+
+**HI-6 [HIGH] NUIBridgeActor INSERT deduplication unverified**
+- **Evidence**: `nui_bridge_actor.py:463-465` docstring says "additive — does not replace existing strategy-level PgTradeWriter calls during the transition period." Actor subscribes wildcard `events.position.*` (line 661 region). Strategy-side `record_open` also writes to `live_trades`. No code citation in the docstring on how the actor dedupes against strategy-side rows.
+- **Impact**: SL-08/SL-11 retrofit + bridge registration = double-write potential. Each open trade may produce one strategy-side row (status='open') + one bridge-side row (also status='open').
+- **Decision needed**: read NUIBridgeActor's `live_trades` INSERT branch end-to-end before adding bridge registration to SL-08/SL-11. If duplicate, design either (a) bridge skips when strategy-side row exists (lookup by nt_position_id + open status), or (b) strategy-side write goes away in favor of bridge-only.
+
+**HI-7 [HIGH] HEDGING dual-leg same-bar fill ordering**
+- **Evidence**: `position.pyx:889-957` computes `realized_pnl` inside the `apply()` call on each OrderFilled. Two simultaneous fills on LONG and SHORT legs of the same instrument produce two `on_order_filled` events. The order they arrive is not guaranteed. If `handle_exit_fill` for LONG reads `position.realized_pnl` while SHORT's apply is mid-flight, no ordering guarantee.
+- **Decision needed**: NT-core is single-threaded per TradingNode; the events fire sequentially on the event loop. But verify via `data_engine.pyx` / `execution/engine.pyx` whether OrderFilled apply-then-publish is atomic per event. Otherwise add an explicit `position.is_closed` guard in handle_exit_fill before reading `realized_pnl`.
+
+**HI-8 [HIGH] Backtest-before-swap rule violated — hard-floor stop timing change**
+- **Evidence**: SL-08 + SL-11 currently submit hard-floor at bar-close. §10/§11 design changes to fill-price (matches S6). Backtest-before-swap is a global rule from CLAUDE.md feedback memories. SL-08 W3 (2022H2) already has 31-trade significance issues per §2.1 S8-3.
+- **Decision needed**: gate the hard-floor timing change behind a 30-day backtest replay comparison. If trade-count drift >5% or Sharpe drift >0.2, the change becomes config-flagged.
+
+**HI-9 [HIGH] Agg5to30 persistence — already flagged as S11-1, defer is wrong**
+- **Evidence**: `strategies/shared/aggregation.py:50-60` has `to_dict`/`from_dict` BUT no strategy class calls `on_save`/`on_load` to invoke them. SL-11 deferred this to G5.
+- **Impact**: Container restart mid-30m bar loses 5-25 min of accumulated 5m bars → wrong indicators for ~1 hour post-restart. This is a hard correctness bug, not a polish item.
+- **Decision needed**: lift S11-1 from G5 deferral → G4 immediate. Wire `on_save`/`on_load` before SL-11 gate-3.
+
+**HI-10 [HIGH] MRO fragility — no canonical mixin order published**
+- **Evidence**: `RalliV1_NT.py:100-105` (and analogues across the fleet) declare `[PositionMetadataMixin, SLGateMixin, DailyPnLKillMixin, Strategy]`. If OrderLifecycleMixin is later added per CR-1(b), each strategy must update its inheritance ORDER (C3 linearization depends on MRO). No canonical order documented.
+- **Decision needed**: write `strategies/shared/MIXIN_ORDER.md` defining the canonical order, plus a unit test (`test_mixin_mro.py`) that asserts each port strategy's MRO matches.
+
+**HI-11 [HIGH] L2 `handle_entry_fill` assumes PositionMetadataMixin without declaring dependency**
+- **Evidence**: §10.4 step 1 calls `PositionMetadataMixin.attach_metadata(...)`. If a port (SL-05 / SL-06 / SL-16) doesn't inherit the mixin, runtime AttributeError on first entry fill.
+- **Decision needed**: `fill_handlers.handle_entry_fill` asserts `hasattr(strategy, "attach_metadata")` at the top with a clear error message. Document the dependency in `MIXIN_ORDER.md`.
+
+**ME-12 [MEDIUM] Partial-exit `position.realized_pnl` returns ZERO until FLAT**
+- **Evidence**: §11.1 confirms `realized_pnl` computes only when position flips to FLAT (`position.pyx:889-957`). Partial exits do not satisfy this — `realized_pnl` stays unchanged. §11.4 hybrid-PnL falls through to NT-core in this case → ZERO recorded.
+- **Decision needed**: in `_resolve_close_pnl`, detect partial exit via `cache.position(event.position_id).quantity > 0` post-fill and switch to the shadow arithmetic formula. Only use `position.realized_pnl` when the leg is flat.
+
+**ME-13 [MEDIUM] Cache retention across restart undocumented**
+- **Evidence**: `cache.pyx:447` `cache_positions()` loads from `self._database.load_positions()`. The retention behavior across container restart depends on the cache database backend (currently NT cache + PG projection per WS-2).
+- **Decision needed**: read `cache_postgres_database.pyx` (or wherever the cache database backend is) to verify whether closed Position objects survive restart. If not, CR-4's PG-backed approach is mandatory.
+
+**ME-14 [MEDIUM] NUIBridgeActor per-container concurrency**
+- **Evidence**: §10.4 L3 design proposes registering NUIBridgeActor in `TradingNodeConfig.actors[]` per strategy container — meaning each of 9 containers runs its own actor instance, all writing to the same PG `live_trades`. Actor topic is wildcard (`events.position.*`).
+- **Impact**: 9 actors observing 9 strategies → cross-talk? Each actor subscribes wildcard but should only see its own container's strategy events (per finding #10 of §11.1, topics are strategy-scoped). Need to verify whether wildcard subscription crosses TradingNode boundaries or stays within the local MessageBus.
+- **Decision needed**: confirm via `nui_bridge_actor.py` constructor / subscription code that each actor only sees its own strategy's events (single-strategy-per-container architecture). If yes, finding dissolves. If no, design needs a central bridge container.
+
+**ME-15 [MEDIUM] L2 test fixtures missing**
+- **Evidence**: `OrderFilled` has 19+ cdef readonly fields, all non-None at construction (`model/events/order.pyx:4570-4619`). Tests for L2 helpers need a realistic event constructor.
+- **Decision needed**: build `strategies/shared/test_fixtures.py` with `make_test_order_filled(symbol, qty, px, position_id, side, ...)` factory using NT-core's actual `OrderFilled.__init__`. Avoid Mock objects.
+
+### 12.2 Findings the audit was wrong about
+
+| Audit claim | Reality |
+|---|---|
+| "cache.positions returns OPEN only" | False — `cache.pyx:5327` `positions()` uses `position_ids()` (all). `positions_open()` is separate. CR-4 reframed to the cross-restart retention concern. |
+| "S1 V1C VisionDonchianV1C_NT.py:710 has on_order_filled" | Line number wrong; actual line is 1895. Existence confirmed; CR-2 stands. |
+
+### 12.3 Severity summary
+
+| Severity | Count | Blockers |
+|---|---|---|
+| CRITICAL | 4 | CR-1, CR-2, CR-3, CR-4 |
+| HIGH | 7 | HI-5..HI-11 |
+| MEDIUM | 4 | ME-12..ME-15 |
+| **Total** | **15** | **11 blocking** |
+
+### 12.4 Plan corrections required before code lands
+
+1. **Decide OrderLifecycleMixin fate** — delete or wire into MRO (CR-1).
+2. **Pick canonical write moment** — at-decision (S1 pattern) vs at-fill (S6 pattern) — for the whole fleet (CR-2).
+3. **Escalate S11 fill-handler retrofit to IMMEDIATE** — minimal `on_order_filled` for `cancel_hard_floor_stop` only, before any SLBT work (CR-3).
+4. **Replace `daily_kill.py` design** — persist tally to PG `strategy_state` OR query PG `live_trades` at startup; do not rely on cache for cross-restart correctness (CR-4).
+5. **Verify NUIBridgeActor dedup** — read its `live_trades` INSERT branch end-to-end before any retrofit (HI-6).
+6. **Verify NUIBridgeActor topic scoping** — wildcard `events.position.*` per-container should be local; confirm (ME-14).
+7. **Gate hard-floor timing change behind a backtest** — 30-day replay, ≤5% trade-count drift gate (HI-8).
+8. **Lift S11-1 (Agg5to30 persistence) to G4** — wire `on_save`/`on_load` (HI-9).
+9. **Document MIXIN_ORDER.md + add MRO unit test** (HI-10, HI-11).
+10. **Partial-exit handling in `_resolve_close_pnl`** — switch to arithmetic when leg not yet flat (ME-12).
+11. **Boot-check trigger** — explicit one-shot first-fill flag or startup preflight (HI-5).
+
+### 12.5 Sequencing impact
+
+The audit shifts the next step from "build L2 fill_handlers.py" to **"resolve the 4 CRITICAL plan corrections + verify the 3 NUIBridgeActor/cache assumptions first."** Concretely:
+
+1. Hotfix S11 on_order_filled (1 hour) → ship to live ASAP (CR-3).
+2. Read NUIBridgeActor INSERT path + cache_database backend (2 hours of investigation, no code).
+3. Decide write-moment + OrderLifecycleMixin fate (1 hour design decision).
+4. Update §10.4 design + write `MIXIN_ORDER.md`.
+5. THEN start TDD on L2.
+
+---
+
+_— End of §12. Code is paused; design corrections pending sign-off. —_
 
 

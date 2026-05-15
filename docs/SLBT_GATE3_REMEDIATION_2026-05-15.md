@@ -583,5 +583,296 @@ The G7 work on existing live strategies is technically outside the SLBT workstre
 
 ---
 
-_— End of audit extension. Document now covers all 9 fleet strategies. —_
+_— End of audit extension. —_
+
+---
+
+## 10. Full Production Wiring Audit (NT-core ↔ NUIBridgeActor ↔ PG ↔ NUI Manager)
+
+_Added 2026-05-15 after the user asked: "check the NUI integration and how the PG DB is maintained in this pass so that the whole idea is formed." The prior cross-cutting findings (CX-1..CX-14) covered algorithm correctness + risk-control gaps. This section covers the **production integration gaps** that prevent SL-08 / SL-11 / future ports from being visible on the NUI dashboard or persisted to PG._
+
+### 10.1 The 3-layer architecture (text diagram)
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│  STRATEGY PROCESS (one Docker container per strategy)                │
+│  ┌────────────────────────────────────────────────────────────────┐  │
+│  │  Strategy class (e.g. AdaptiveTrendV11_NTStrategy)              │  │
+│  │   • inherits PositionMetadataMixin + SLGateMixin                │  │
+│  │   • overrides NT-core hooks: on_order_filled, on_mark_price,    │  │
+│  │     on_order_rejected, on_order_canceled, etc.                  │  │
+│  │   • on entry fill (S6 line 2263):                               │  │
+│  │       record_open(self._pg, symbol=..., qty=event.last_qty, ...)│  │
+│  │       self._nui_report_open(sym, meta)                          │  │
+│  │       self._nui_client.log("INFO", "[OPEN] ...")                │  │
+│  │       submit_hard_floor_stop(strategy=self, ...)                │  │
+│  │   • on exit fill (S6 line 2333):                                │  │
+│  │       self._pg.log_trade_close(symbol=..., exit_price=..., ...) │  │
+│  │       self._nui_report_close(sym, meta, fill_price, pnl)        │  │
+│  │       cancel_hard_floor_stop(strategy=self, position_key=sym)   │  │
+│  │   • on rejection (S6 line 2358):                                │  │
+│  │       notify_rejection(event, strategy_id=cfg.nui_strategy_id)  │  │
+│  │   • periodic: self._nui_heartbeat() emits to NUI Manager        │  │
+│  │   • publishes ALL events via NT MessageBus (automatic)          │  │
+│  └────────────────────────────┬───────────────────────────────────┘  │
+│                               │ MessageBus pub/sub                    │
+│                               ↓                                       │
+│  ┌────────────────────────────────────────────────────────────────┐  │
+│  │  NUIBridgeActor (in-process Actor, separate from Strategy)      │  │
+│  │   • registered in run.py via TradingNodeConfig.actors[]         │  │
+│  │   • subscribes: events.order.*, events.position.*,              │  │
+│  │     events.account.*, signals.kill_switch                       │  │
+│  │   • writes to PG: live_trades, order_events, account_snapshots  │  │
+│  │   • issues PG NOTIFY for real-time NUI Manager delivery         │  │
+│  │   • reconciles NT cache ↔ PG live_trades on startup +           │  │
+│  │     periodically (3000+ LoC at strategies/shared/                │  │
+│  │     nui_bridge_actor.py)                                         │  │
+│  │   • "ADDITIVE — does not replace existing strategy-level         │  │
+│  │     PgTradeWriter calls during the transition period"           │  │
+│  │     (per docstring lines 463-465)                               │  │
+│  └────────────────────────────┬───────────────────────────────────┘  │
+└──────────────────────────────│───────────────────────────────────────┘
+                               │ INSERT + LISTEN/NOTIFY
+                               ↓
+┌──────────────────────────────────────────────────────────────────────┐
+│  PostgreSQL (nt-v3-postgres container, db: trading_ops)              │
+│  Schema in /home/neelesh/NT-V3/postgres/init/ (35 SQL files):       │
+│    01_schema.sql           — base                                    │
+│    11_trading_ops_schema   — live_trades, capital_pool, etc.         │
+│    13_nui_consolidation    — NUI-only columns on live_trades         │
+│    14_event_system         — order_events, position_events           │
+│    17_order_events         — fill/rejected/canceled persistence      │
+│    18_funding_adjustments  — funding_rates by (sym, ts)              │
+│    22_reconciliation_log   — recon audit trail                       │
+│    25_opening_closing_order_ids — link orders ↔ live_trades rows     │
+│    + 26 more (event triggers, retention, idempotency, archive)       │
+└──────────────────────────────┬───────────────────────────────────────┘
+                               │ LISTEN
+                               ↓
+┌──────────────────────────────────────────────────────────────────────┐
+│  NUI Manager (nt-v3-nui container — separate process)                │
+│   • reads PG live_trades to render dashboard                         │
+│   • 11 modules in /home/neelesh/NT-V3/nui/manager/:                  │
+│       manager.py, db.py, auth.py, pg_endpoints.py, pg_trades.py,     │
+│       notifications.py, regime_timeline.py, ui_assets.py,            │
+│       upnl_stream.py, commands.py                                    │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+### 10.2 What each existing live strategy ACTUALLY does
+
+Cross-referenced grep over the 4 existing + 2 shipped ports. Cells: ✓ = wired and operational · ⚠ = partial · ❌ = missing.
+
+| Integration point | S1 V1C | S1 V1.2 | S6 AT-V11 | S11 NS4DCA | SL-08 | SL-11 |
+|---|---|---|---|---|---|---|
+| **PG layer** |  |  |  |  |  |  |
+| `self._pg = PgTradeWriter(...)` init | ✓ | ✓ | ✓ | ✓ | ❌ | ❌ |
+| `record_open(self._pg, ...)` on entry | ✓ | ✓ | ✓ (line 2263) | ✓ | ❌ | ❌ |
+| `self._pg.log_trade_close(...)` on exit | ✓ | ✓ | ✓ (line 2333) | ✓ | ❌ | ❌ |
+| Fills `live_trades.entry_tag` column | ✓ | ✓ | ✓ | ⚠ | ❌ | ❌ |
+| Fills `live_trades.pnl_usdt` column | ✓ | ✓ | ✓ | ❌ (no fill handler) | ❌ | ❌ |
+| **NUI layer** |  |  |  |  |  |  |
+| `self._nui_client = ...` init | ✓ | ✓ | ✓ (line 1955) | ✓ | ❌ | ❌ |
+| `self._nui_heartbeat()` periodic | ✓ | ✓ | ✓ (line 2120) | ✓ | ❌ | ❌ |
+| `self._nui_report_open(...)` on entry | ✓ | ✓ | ✓ (line 2257) | ✓ | ❌ | ❌ |
+| `self._nui_report_close(...)` on exit | ✓ | ✓ | ✓ (line 2328) | ✓ | ❌ | ❌ |
+| `self._nui_client.log(...)` info logs | ✓ | ✓ | ✓ (line 2279) | ⚠ | ❌ | ❌ |
+| `notify_rejection(event, ...)` on reject | ✓ | ✓ | ✓ (line 2358) | ❌ | ❌ | ❌ |
+| `self._nui_client.set_metadata(...)` | ⚠ | ⚠ | ✓ (line 2471) | ⚠ | ❌ | ❌ |
+| **NUIBridgeActor** |  |  |  |  |  |  |
+| `NUIBridgeActor` in TradingNodeConfig.actors[] | ✓ | ✓ | ✓ | ✓ | ❌ | ❌ |
+| MessageBus → PG bridge active | ✓ | ✓ | ✓ | ✓ | ❌ | ❌ |
+| PG live_trades reconciliation on start | ✓ | ✓ | ✓ | ✓ | ❌ | ❌ |
+| **Combined effect** |  |  |  |  |  |  |
+| Trades visible on NUI dashboard | ✓ | ✓ | ✓ | ⚠ (no fill PnL) | ❌ | ❌ |
+| Trades persisted to PG live_trades | ✓ | ✓ | ✓ | ⚠ (open-only, no close PnL) | ❌ | ❌ |
+| Operator alerts on rejection (Telegram) | ✓ | ✓ | ✓ | ❌ | ❌ | ❌ |
+
+**Existential implication for SL-08 + SL-11:** they are currently **invisible to operators**. Open positions wouldn't appear on the NUI dashboard; trade history wouldn't be in PG; no Telegram alerts on rejections. The G3 wire-ups from Phase G3 closed the C1-review algorithmic findings but did NOT touch the operational visibility layer.
+
+### 10.3 New cross-cutting findings (production wiring gaps)
+
+| ID | Severity | Finding | Reuse-source |
+|---|---|---|---|
+| **CX-15** | **Critical** | SL-08 + SL-11 do not instantiate `self._pg = PgTradeWriter(...)`. Trades will never persist to `live_trades`. NUI Manager renders dashboard from `live_trades`; SL-08 + SL-11 will look like "not trading" to operators even when they are. | S6 AT-V11 `_pg` init (search line ~1955 region) + `record_open` import line 207 |
+| **CX-16** | **Critical** | SL-08 + SL-11 do not instantiate `self._nui_client`. No heartbeats, no report_open/close, no info logs reach the dashboard. Operators have no view. | S6 AT-V11 line 1955-1956 (`_nui_client`, `_nui_sdk`) + lines 2103-2185 (heartbeat scaffolding) |
+| **CX-17** | **Critical** | SL-08 + SL-11 do not register `NUIBridgeActor` in their `TradingNodeConfig.actors[]`. Without the bridge, MessageBus events are not projected to PG. Even if the strategy did emit events, the bridge wouldn't be listening. | S6's `s5-elliot-v5ho-30m.yml` overlay vs `at-v11-ho.yml` overlay — the actor is registered via `ImportableActorConfig` in `nt:` section of strategy_config.yaml. Need to check exactly which file does this — see commit history of S6 + S1 V1.2 overlays. |
+| **CX-18** | **High** | SL-08 + SL-11 do not emit `_nui_heartbeat()` on a timer. Docker healthcheck for sibling strategies (s1-vd, at-v11-ho, ns4dca-ctl) reads /tmp/<name>_health from heartbeat. SL-08 and SL-11 do touch `_HEALTH_FILE` from `_heartbeat()` (RalliV1_NT.py:73; ElliotV5HO_30m_NT.py:73), but they don't notify the NUI Manager separately. Healthcheck works; dashboard liveness indicator may not. | S6 line 2185, 2580 `self._nui_heartbeat()` |
+| **CX-19** | **High** | SL-08 + SL-11 do not call `notify_rejection(event, strategy_id=cfg.nui_strategy_id)` on order rejection. Critical operational signal — Telegram alerts on rejections is how operators learn the strategy is broken in real time. | `strategies._binance_error_classifier.notify_rejection` (import + invocation per S6 line 2358) |
+| **CX-20** | High | Strategies that DO have direct PG writes (existing 4 live) ALSO have the NUIBridgeActor running. The two paths write to the **same** `live_trades` rows. Bridge actor's docstring explicitly calls this "additive — does not replace existing strategy-level PgTradeWriter calls." So there is a **double-write** path active in production. Idempotency is enforced by 33_canonical_trade_idempotency.sql; if that index ever fails or schema drifts, we'd get duplicates. No test covers double-write idempotency under race. | None — system-level design choice |
+| **CX-21** | Med | The NUI Manager reads PG `live_trades.pnl_usdt` column. S11 NS4DCA CTL's missing `on_order_filled` means `pnl_usdt` is never populated on close — every S11 trade shows as PnL=NULL on the dashboard. This has been the live state. | S6 line 2333 `log_trade_close(symbol=..., exit_price=...)` populates the column |
+| **CX-22** | Med | `record_open` raises `ValueError` on missing/zero qty (per `trade_logging.py` line 7-9 docstring: "boundary contract introduced after BUG-CONFIG-VIS-001"). SL-08 + SL-11 don't have a fill handler, so they'd be tempted to call `record_open` from `_open_position` at submission time with `size_usdt=`. But the docstring says: "Live fill — qty = float(event.last_qty)". The dry-run shortcut path (size_usdt → derived qty) is for backtest only. Live should use the fill event. This forces SL-08/SL-11 to wire fill handlers before any PG persistence works correctly. | trade_logging.py:7-22 docstring spec |
+
+### 10.4 Revised design — full production wiring path
+
+After auditing NT-core natives + NUI integration + PG persistence, the right design is **NOT** a single OrderLifecycleMixin. It's a **three-layer wiring contract** each port must implement, with shared helpers minimizing copy-paste in each layer.
+
+#### Layer 1 — NT-core event overrides (per-port, ~30 LoC)
+
+Each port directly overrides the native NT-core hooks. No mixin wrapping. Uses NT-core data sources directly:
+
+```python
+class StrategyName_NTStrategy(PositionMetadataMixin, SLGateMixin, DailyPnLKillMixin, Strategy):
+    def on_order_filled(self, event: OrderFilled) -> None:
+        coid = str(event.client_order_id)
+        if coid in self._pending_entries:
+            self._handle_entry_fill(event)
+        elif coid in self._pending_exits:
+            self._handle_exit_fill(event)
+
+    def on_order_rejected(self, event: OrderRejected) -> None:
+        notify_rejection(event, strategy_id=self.cfg.nui_strategy_id)
+        self._pending_entries.pop(str(event.client_order_id), None)
+        self._pending_exits.pop(str(event.client_order_id), None)
+
+    def on_order_denied(self, event: OrderDenied) -> None:
+        # identical to rejected
+        ...
+
+    def on_order_canceled(self, event: OrderCanceled) -> None:
+        # cleanup pending shadow dicts
+        ...
+
+    def on_order_expired(self, event: OrderExpired) -> None:
+        self.on_order_canceled(event)
+
+    def on_mark_price(self, mark: MarkPriceUpdate) -> None:
+        # NT-core cache.mark_price(iid) reads this automatically — but we
+        # also keep a strategy-local copy for the futures_risk helper that
+        # currently reads strategy._latest_mark. See §10.5 for the path.
+        self._latest_mark[mark.instrument_id] = mark.value
+```
+
+`_pending_entries` and `_pending_exits` are strategy-local shadow dicts. **Justification for keeping them** (vs. relying on `cache.order(coid)`): they carry per-strategy context not in the Order object — e.g., `initial_stop`, `entry_tag` reason. Could use NT-core `cache.order(coid)` for symbol + qty + side + position_id but the per-strategy *intent* metadata still needs a place to live. Shadow dicts are the place.
+
+#### Layer 2 — Fill-event helpers (one shared file, ~80 LoC total)
+
+A new `strategies/shared/fill_handlers.py` provides 4 functions that each port's `_handle_entry_fill` / `_handle_exit_fill` calls:
+
+```python
+def handle_entry_fill(strategy, event, pending_entry):
+    """Standard entry-fill processing. Called from strategy.on_order_filled
+    when coid matches a registered pending entry.
+
+    Steps:
+    1. Build per-strategy EntryMetadata (callback: pending_entry["build_metadata"])
+    2. PositionMetadataMixin.attach_metadata(pid_str, meta)
+    3. record_open(self._pg, ..., qty=event.last_qty, ...)
+    4. self._nui_report_open(sym, meta)
+    5. self._nui_client.log("INFO", "[OPEN] ...")
+    6. submit_hard_floor_stop(strategy=self, ..., entry_price=event.last_px,
+       quantity=event.last_qty, position_id=event.position_id)
+    """
+
+def handle_exit_fill(strategy, event):
+    """Standard exit-fill processing. Reads metadata via mixin; computes PnL
+    from event.last_px - position.avg_px_open (NT-core truth); writes:
+    1. cancel_hard_floor_stop(strategy=self, position_key=sym)
+    2. self._realized_pnl_tally += pnl
+    3. self._pg.log_trade_close(symbol=sym, exit_price=event.last_px, ...)
+    4. self._nui_report_close(sym, meta, fill_price, pnl)
+    """
+
+def handle_rejection(strategy, event):
+    """Universal rejection handling: notify_rejection + cleanup pending dicts.
+    Called from strategy.on_order_rejected AND on_order_denied."""
+
+def handle_cancel_or_expire(strategy, event):
+    """Cancel cleanup with NT-auto cid fallback."""
+```
+
+The helpers take `strategy` as their first arg (similar to `submit_hard_floor_stop` pattern). Per-strategy variation lives in:
+- The `pending_entry["build_metadata"]` callback the strategy registers
+- `_nui_report_open` / `_nui_report_close` per-strategy methods
+- Strategy-specific PG schema fields passed as kwargs
+
+#### Layer 3 — NUI client + PG writer wiring (shared init in __init__)
+
+A new `strategies/shared/nui_pg_wiring.py` exposes an `init_nui_and_pg(strategy)` helper:
+
+```python
+def init_nui_and_pg(strategy):
+    """Standard wiring for self._pg + self._nui_client + self._nui_sdk.
+    Reads strategy.cfg.nui_db_path / nui_strategy_id / nui_mode.
+    Call from strategy.__init__ AFTER super().__init__(config).
+    """
+```
+
+The compose overlay still registers `NUIBridgeActor` via `TradingNodeConfig.actors[]` — that's a yaml change, not a code change. Update SL-08 + SL-11's `strategy_config.yaml` to include the bridge actor registration matching the at-v11-ho.yml pattern.
+
+#### What this design does NOT add
+
+- No new abstraction over NT-core hooks (each port overrides them directly).
+- No new helper for `_realized_pnl_tally` aggregation — it's just a `+=` in `handle_exit_fill`.
+- No replacement for `record_open` / `log_trade_close` — they ARE the PG primitives; we just call them.
+- No wrapper around `notify_rejection` — direct call from the rejection handler.
+
+#### What's reused from existing code (no new wheels)
+
+| New code (shared) | Reuse-source |
+|---|---|
+| `fill_handlers.handle_entry_fill` | S6 AT-V11 lines 2202-2275 — verbatim shape |
+| `fill_handlers.handle_exit_fill` | S6 lines 2302-2341 — verbatim shape |
+| `fill_handlers.handle_rejection` | S6 lines 2352-2368 |
+| `fill_handlers.handle_cancel_or_expire` | S6 lines 2370-2401 |
+| `nui_pg_wiring.init_nui_and_pg` | S6 lines ~1955-1990 (NUI client + PG init pattern) |
+| `notify_rejection` | already exists in `strategies/_binance_error_classifier` (S6 imports line 2358) |
+| `record_open` | already in `strategies/shared/trade_logging.py` |
+| `submit_hard_floor_stop` / `cancel_hard_floor_stop` | already in `strategies/shared/hard_floor_stop.py` |
+| `PgTradeWriter` (PG client) | from NUI SDK at `nt-v3/nui/sdk/` (S6 imports via from-line not yet fully traced) |
+
+### 10.5 Updated correction scope per strategy (rev 2)
+
+Each NEW port now has 3-layer wiring tasks PLUS the algorithmic G4 work:
+
+**SL-11 + SL-08** (both shipped, both invisible to NUI/PG):
+- **CX-15.SL-11**: instantiate `self._pg` + call `record_open` in entry fill handler. Reuse-source S6:2263.
+- **CX-15.SL-08**: same shape.
+- **CX-16.SL-11**: instantiate `self._nui_client` + emit heartbeats + report_open/close. Reuse-source S6:1955-2185.
+- **CX-16.SL-08**: same.
+- **CX-17.SL-11**: register `NUIBridgeActor` in strategy_config.yaml's `nt:` section. Reuse-source at-v11-ho.yml or s1-vd.yml.
+- **CX-17.SL-08**: same.
+- **CX-19.SL-11/SL-08**: wire `notify_rejection` in `on_order_rejected` / `on_order_denied`.
+
+**SL-05 / SL-06 / SL-16** (not yet ported): inherit all CX-15..CX-22 wiring patterns from the start via the new shared helpers. Per-port template T3 must include the 3-layer wiring in the strategy class shell, not bolt it on later.
+
+**Existing 4 live strategies**: per CX-21 (S11 missing pnl_usdt) — flagged for G7 escalation. S6, S1 V1C, S1 V1.2 are fully wired (the reuse-sources for this G4 work).
+
+### 10.6 Revised G4 task list
+
+The original G4.T1-T15 list assumed building from scratch. Revised:
+
+| Task | Source | Effort |
+|---|---|---|
+| **G4.T1** | `shared/fill_handlers.py` extracting S6 AT-V11 patterns at lines 2202-2401 | M (~80 LoC + tests) |
+| **G4.T2** | `shared/nui_pg_wiring.py` extracting S6 init pattern at lines ~1955-1990 | S (~50 LoC + tests) |
+| **G4.T3** | restart-state persistence (baseline/tally/first_bar/sequence) — unchanged from rev 1 | M-L |
+| **G4.T4** | hard_floor_stop.reload_tracking_from_cache — unchanged | S |
+| **G4.T5** | funding_cost.py — unchanged | M |
+| **G4.T6** | rsi_canonical helper — unchanged | XS |
+| **G4.T7** | bar_guards.py — unchanged | S |
+| **G4.T8** | strategy_assertions.py — unchanged | XS |
+| **G4.T11** | daily_kill_action flatten — unchanged | M |
+| **G4.T12** | concentration.py — unchanged | M |
+| **G4.T13** | specific exception catches — unchanged | XS |
+| **G4.T14** | @dataclass(slots=True) — unchanged | XS |
+
+Then retrofit SL-08 + SL-11:
+- **SL-08.G4 retrofit**: ~6 changes (override on_order_*, override on_mark_price, init _nui_client + _pg, register NUIBridgeActor in yaml, call new fill_handlers.handle_*, remove the hardcoded `_realized_pnl_tally += notional * pnl_pct` from `_close_position`). ~100 LoC net change.
+- **SL-11.G4 retrofit**: identical shape + the aggregator persistence wire-up (S11-1 deferred from C1).
+
+### 10.7 Open design question
+
+Still need to confirm before any code: **does NT-core's `Position.avg_px_open` give us the right entry price for PnL computation, or do we need to track our own?**
+
+S6 line 2312 uses `self._calc_pnl(meta, fill_price)` — a strategy-side computation taking the stored `meta.entry_price`. S1 V1.2 line 2521 uses `realized_money.as_double()` — NT-core's number from the Position object directly.
+
+Both work; the V1.2 path is more aligned with NT-core. Recommend: in the new shared helpers, prefer `position.realized_pnl.as_double()` (NT-core) and fall back to `(event.last_px - position.avg_px_open) * event.last_qty` if Position is None.
+
+Need to verify in NT-core source that `position.realized_pnl` is reliably populated for closed legs in HEDGING mode before committing.
+
+---
+
+_— End of §10. The doc now covers algorithmic findings (§1-§9) AND production-wiring findings (§10). Total: 22 cross-cutting findings (CX-1..CX-22) + per-strategy specifics for all 9 fleet strategies. —_
+
 

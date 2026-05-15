@@ -1603,6 +1603,237 @@ HI-8 (hard-floor backtest replay) remains the external action gating the live-da
 
 ---
 
-_— End of §17. §16 architecture stands with cadence correction + 3 follow-up items. —_
+_— End of §17. —_
+
+---
+
+## 18. Canonical NT-V3 Architecture Audit — Plan Corrections
+
+_Added 2026-05-15 at user request: "read the architecture document and then cross-verify all the claims and the development process." Read in full: `/home/neelesh/NT-V3/docs/sys_docs/ARCHITECTURE.md` (1220 LoC, current as of `[3.1.16]` shipped 2026-05-08), plus `SDK_INTEGRATION.md` (838 LoC), `STRATEGY_DEPLOYMENT.md` (581 LoC), `NUI_INTEGRATION_MAP.md` (247 LoC). The plan stands but **eleven items were missed or misstated** and need to fold into the active workstream._
+
+### 18.1 What the canonical architecture confirms
+
+- **§4.1.A bridge actor owns WS-2 schema** (`live_trades`, `order_events`, `reconciliation_log`, `equity_snapshots`, `portfolio_stats`). Bridge writes via NT-core in-memory MessageBus subscriptions per strategy.
+- **§4.1.B CDC translator owns WS-3 canonical schema** (`"order"`, `"position"`, `"trade"`, `"order_event"`, `"account"`, etc.). Translator runs out-of-process, consumes per-trader Redis streams. No production consumer reads WS-3 — it's analytics + forensic copy.
+- **§10 reconciler architecture**: NT Cache is TRUTH; PG is downstream projection only.
+- **Phase 7 bridge retirement formally CANCELLED 2026-05-03**. Two writers permanent.
+- **§4.3 Redis MsgBus**: confirmed stream naming `trader-<TRADER_ID>:nautilus_msgbus`, one stream per running strategy. CDC translator consumer group `cdc-translator`. AOF persistence, autotrim_mins=60.
+- **§17 verification stands**: NUIBridgeActor per-container isolation correct; Redis is downstream fanout for CDC, not in-process delivery.
+
+### 18.2 What was MISSED in §10-§17 (corrections needed)
+
+#### MISS-1 [CRITICAL]: `client.register(actor=self)` is mandatory at `on_start()`
+
+Per `SDK_INTEGRATION.md:356-357, 481-495`, every strategy MUST call:
+
+```python
+self._nui_client.register(actor=self)  # single call at on_start()
+```
+
+This call:
+
+1. Queries pre-session realized PnL: `SELECT COALESCE(SUM(pnl_usdt), 0) FROM live_trades WHERE strategy_id=? AND status IN ('closed','reconciled_closed')` — caches for equity compounding (formula at `SDK_INTEGRATION.md:174`: `reported_equity = float(equity) + _pre_session_realized_pnl`).
+2. Sets actor reference so SDK `close_position` / `reduce_position` can call `actor.order_factory.market(...)` and `actor.submit_order(...)`.
+3. Advertises capability flags via `set_metadata("cap_force_exit_all", "true")` etc.
+
+§16 PG-5 mentioned "NautilusUIClient for heartbeat" but didn't surface `register()`. **Add as PG-3.5** in the per-strategy task list.
+
+#### MISS-2 [CRITICAL]: `_handle_force_exit_command` callback contract
+
+Per `SDK_INTEGRATION.md:484-486, 505-517`, strategies that need pre-/post-logic on operator force-exit must register a custom callback that **delegates** to `client.close_position(...)`:
+
+```python
+self._nui_client.set_command_callback("force_exit", self._handle_force_exit_command)
+
+def _handle_force_exit_command(self, payload: dict) -> None:
+    # Pre-logic (e.g., detach metadata, cancel hard-floor)
+    # Then delegate:
+    self._nui_client.close_position(trade_id=payload["tradeid"])
+```
+
+The 4 deployed strategies' `_handle_force_exit_command` were migrated to this pattern in commit `e4f0feb` (Apr 27 2026). SLBT ports without it will use the SDK default (no pre-logic) which is unsafe if `cancel_hard_floor_stop` isn't called before the close fires.
+
+**Add as PG-3.7** in per-strategy task list: implement `_handle_force_exit_command` that calls `cancel_hard_floor_stop` then delegates to `close_position`.
+
+#### MISS-3 [HIGH]: Capability flags via `set_metadata`
+
+Per `NUI_INTEGRATION_MAP.md:194-202`, the dashboard reads strategy-level capability flags from the `metadata` table to enable/disable UI buttons:
+
+- `cap_force_exit_all` — enables "Force Exit All" dashboard button
+- `cap_reduce_position` — enables partial-reduce slider
+- `cap_resubmit_order` — enables resubmit/retry button
+
+`client.register()` (MISS-1) writes these via `set_metadata` if the strategy has the corresponding callbacks. SLBT ports must register the callbacks AND let `register()` advertise them.
+
+**Add as PG-3.8** to per-strategy task list.
+
+#### MISS-4 [HIGH]: `live_trades.id` vs `nt_position_id` dual-key contract
+
+Per `ARCHITECTURE.md:307-316`, there are **two stable identifiers** in `live_trades`:
+
+| Key | Type | Use | Owner |
+|---|---|---|---|
+| `live_trades.id` | `BIGSERIAL` int | UI command routing key (operator clicks → manager resolves to this) | PG-assigned |
+| `nt_position_id` | text e.g. `S4-RALLI-BTC-1-LONG` | NT execution ownership key (`position_id=` on submit_order) | strategy-minted via `build_hedging_position_id` |
+
+Contract: `SDK resolves PG rows by trade_row_id first, falls back to nt_position_id only for backward compatibility.` Operator close commands use `live_trades.id`; execution submit uses `nt_position_id`.
+
+L2 `fill_handlers.handle_entry_fill` must ensure both are populated. `record_open` already writes `nt_position_id`; `live_trades.id` is auto-assigned by PG. **No new code, but document the boundary in §10.4 L2 design**.
+
+#### MISS-5 [HIGH]: `live_trades.qty` is venue/reconciliation owned
+
+Per `ARCHITECTURE.md:379-388` + `SDK_INTEGRATION.md:579-587`:
+
+> "PG mark/uPnL refresh is not allowed to mutate `live_trades.qty`. Quantity is venue/reconciliation owned."
+
+Heartbeat / mark-to-market updates may write `current_price`, `upnl_usdt`, `last_price_ts` — but MUST NOT rewrite `qty`. L2 `handle_entry_fill` writes qty once from `event.last_qty`; thereafter only the bridge's reconciliation path (`PositionStatusReport` → `reports.execution.*`) can update it.
+
+**Add as test assertion in L2 TDD** (ME-15 fixtures): a test that calls `update_open_upnl` and verifies `live_trades.qty` is unchanged. Currently mentioned only implicitly in §15 hybrid PnL design.
+
+#### MISS-6 [MEDIUM]: `PositionChanged` is NOT venue truth
+
+Per `ARCHITECTURE.md:393-411`:
+
+> "The bridge therefore no longer projects open-position size from `PositionChanged.quantity`. The authoritative path is: NT execution clients emit `PositionStatusReport`s. The live execution engine reconciles those reports and publishes native `reports.execution.*` / `reports.execution.*.*` messages. `NUIBridgeActor` projects `live_trades.qty`, `direction`, `side`, `pos_dir`, and `entry_price` from those native execution reports."
+
+For L2 `fill_handlers`, this means **never read `position.quantity` after a `PositionChanged` event to determine ownership**. The §15.2 ME-12 partial-exit branch uses `cache.position(event.position_id).quantity` which IS authoritative for the LOCAL leg's qty (it's been updated by `Position.apply()` per §11.1 finding #2). But for the GLOBAL venue truth, only `PositionStatusReport`-driven `reports.execution.*` events count.
+
+For SLBT ports (HEDGING dual-leg), the per-leg Position state IS the right source. So the L2 design holds. **No code change; document in §15.2.**
+
+#### MISS-7 [MEDIUM]: Bridge `_reconcile_open_pg_against_canonical` (3.1.15+)
+
+Per `ARCHITECTURE.md:654-690`, the bridge runs cross-writer reconciliation between WS-2 (`live_trades`) and WS-3 (canonical `"position"`) at the start of every projection cycle. For any `live_trades` row stuck at `status='open'` whose canonical row says `signed_qty=0` with populated `ts_closed`, the bridge projects the canonical close into WS-2: `status='reconciled_closed'`.
+
+**Implication for CR-4 daily-kill**: the PG `live_trades` source can be self-healing even if the strategy crashes mid-trade. The hybrid design (PG primary + cache fallback) is **strengthened** — daily-kill PG queries can trust closed-status rows because the bridge converges them via canonical truth. **No code change; document as resilience reinforcement in §15.3.**
+
+#### MISS-8 [MEDIUM]: `pg_marketdata_dsn` secret
+
+Per `STRATEGY_DEPLOYMENT.md:176-249`, the canonical overlay declares THREE PG secrets:
+
+```yaml
+secrets:
+  - pg_dsn                    # strategy-side bridge + general PG
+  - trading_ops_dsn           # live_trades + order_events
+  - pg_marketdata_dsn         # NEW: candles + funding_rates reads
+```
+
+SL-08 `.yml.example:36-46` has `pg_dsn` + `trading_ops_dsn` but NOT `pg_marketdata_dsn`. **§16 PG-2 must add this secret** to the compose overlay edit. Otherwise `sdk.pg_marketdata.load_candles_warmup(dsn=...)` won't have a DSN to connect with.
+
+#### MISS-9 [MEDIUM]: 10-item production hardening checklist
+
+Per `STRATEGY_DEPLOYMENT.md:461-482`, the canonical pre-live checklist requires:
+
+1. Testnet week with zero `CrashLoopBackoff`
+2. Heartbeat freshness < 90s sustained over 24h
+3. Force-exit round-trip from dashboard
+4. Telegram `/status` returns expected open positions
+5. Resource limits (`cpus`, `memory`) profiled
+6. Healthcheck TTL matches bar period × 2 (SL-08 5m → TTL 600s; SL-11 30m → TTL 3600s)
+7. `read_only: true` + `cap_drop: [ALL]` enabled
+8. Risk-state command tested (halt → resume cycle)
+9. Position-recovery tested (kill mid-trade, restart, reconcile)
+10. Off-host backup of `${STRATEGIES_DIR}` current
+
+SL-08's `STRATEGY.md` has its own Gate-3 checklist (see Gate-3 section). **Merge the two**: the canonical checklist is the operations gate; the SLBT gate-3 is the code-correctness gate. Both must pass.
+
+#### MISS-10 [LOW]: `initial_historical_backfill.py` (3.1.18+)
+
+Per `ARCHITECTURE.md:608-627`, marketdata bootstrap is solved by a one-shot script that runs at first data-updater container startup. New SLBT ports **inherit this** — no per-strategy bootstrap needed. The 30-day backtest replay for HI-8 hard-floor swap requires the data to be present; verify the data-updater container is running before kicking off backtest replay.
+
+**Document as a prerequisite, not a code task.**
+
+#### MISS-11 [LOW]: Compose YAML label `nautilus.monitor: "true"`
+
+Per `STRATEGY_DEPLOYMENT.md:230`, the compose overlay must include:
+
+```yaml
+labels:
+  nautilus.monitor: "true"
+  nautilus.strategy_id: "<id matches NAUTILUS_UI_STRATEGY_ID env>"
+  nautilus.venue: "BINANCE"
+  nautilus.engine: "nautilus_trader"
+```
+
+SL-08 `.yml.example:48-52` already has these. **Spot-check SL-11 + future ports**.
+
+### 18.3 What was correct (no change needed)
+
+- **§10/§11/§14/§15 design**: matches `ARCHITECTURE.md` two-writer model and `SDK_INTEGRATION.md` SDK contracts.
+- **§17 per-container isolation**: re-confirmed by `ARCHITECTURE.md:1003-1015` "bridge actor is in-process per strategy"; Redis is downstream broker.
+- **§16 SDK reuse identification** (`sdk.pg_marketdata`, `sdk.pg_trade_writer`, `sdk.client.NautilusUIClient`): correct — these are documented as canonical integration points.
+- **§13 CR-3 dismissal**: confirmed — S11's `on_event(self, event)` dispatch matches the documented NT-core event handler pattern (not in any canonical doc but verified at source).
+- **§14.1 NUIBridgeActor INSERT dedup**: confirmed correct for the two `WHERE NOT EXISTS` paths; line 3080 in-memory guard remains a residual race (NEW-1 still applies).
+
+### 18.4 Updated per-strategy task lists
+
+#### SL-08 (`strategies/S4/S4_RalliV1_Binance/`) — REVISED
+
+| ID | Priority | Task | Origin |
+|---|---|---|---|
+| PG-1 | P0 | Add `pg_dsn: str` + `pg_marketdata_dsn: str` config fields; deprecate `db_path` | §16 + MISS-8 |
+| PG-2 | P0 | Swap `cold_start_preload.preload_indicators_from_sqlite()` → `sdk.pg_marketdata.load_candles_warmup` via new `pg_cold_start_preload.py` wrapper | §16 |
+| PG-3 | P0 | `_init_pg()` instantiates `PgTradeWriter` mirroring S6 line 4023-4039 | §16 |
+| **PG-3.5** | **P0** | **`self._nui_client = NautilusUIClient(...)` + `self._nui_client.register(actor=self)` at `on_start()` (mandatory bootstrap)** | **MISS-1** |
+| **PG-3.7** | **P0** | **Implement `_handle_force_exit_command` that cancels hard-floor then delegates to `client.close_position(trade_id=...)`; register via `set_command_callback`** | **MISS-2** |
+| **PG-3.8** | **P0** | **Capability flags via `set_metadata("cap_force_exit_all","true")` etc. — `register()` advertises automatically if callbacks present** | **MISS-3** |
+| PG-4 | P0 | Wire `PgTradeWriter.log_trade_open/log_trade_close` into L2 `fill_handlers` | §16 |
+| PG-5 | P0 | Periodic heartbeat: `self._nui_client.poll(...)` via clock timer (already covered by `register()` + heartbeat config) | §16 (clarified) |
+| PG-6 | P0 | Register `NUIBridgeActor` in compose YAML `actors[]`; add `pg_marketdata_dsn` secret | §16 + MISS-8 |
+| PG-7 | P1 | `risk_state_persistence_enabled: bool` config + wire to `shared/risk_state.py` | §16 |
+| PG-8 | P1 | Funding cost via `sdk.pg_marketdata.load_funding_rates` (if SL-08 uses funding — verify) | §16 |
+| PG-9 | P1 | Verify `/tmp/ralliv1_5m_health` heartbeat written every `on_bar` | §16 |
+| PG-10 | P2 | PG position reconciliation fallback (`_fetch_pg_open_trade_rows`) | §16 |
+| **OPS-1..10** | **gate** | **10-item production-hardening checklist (testnet week, heartbeat 90s, force-exit round-trip, Telegram /status, resource limits, healthcheck TTL, read_only, risk-state, recovery, backup)** | **MISS-9** |
+
+#### SL-11 (`strategies/S5/S5_ElliotV5HO_30m_Binance/`)
+
+Same revised list as SL-08, plus the SL-11-specific PG-2 variant using `load_candles_s11_btc_1h` / `_1h_pair` / `_5m_pair` (signature verification needed) and healthcheck TTL adjusted to 3600s for 30m bars.
+
+#### SL-05 / SL-06 / SL-16 (not yet started)
+
+Bake all PG-1..PG-10 + PG-3.5/3.7/3.8 + OPS-1..10 in from day one.
+
+#### Live strategies (G7)
+
+Per ARCHITECTURE.md §3.2.1: live strategies were migrated to the SDK central-API close-position pattern in commit `e4f0feb` on 2026-04-27. So `_handle_force_exit_command` and `register()` are **already wired** in S1 V1C / V1.2 / S6 ATV11 / S11 NS4DCA. Only G7-LIVE-1..3 (SQLite→PG warmup) + G7-LIVE-4 (OLM wire-up) remain.
+
+### 18.5 Track-record this workstream
+
+Audit miscalls so far:
+
+| # | Audit verdict | Reality | Loc |
+|---|---|---|---|
+| 1 | CR-2 "decision-vs-fill split" | False positive — S1 writes at fill via `on_position_opened` | §13 |
+| 2 | CR-3 "S11 production hazard" | False positive — `on_event` dispatch correct | §13 |
+| 3 | Claim 7 "Redis MsgBus breaks isolation" | False refute — in-process subscribers don't traverse Redis | §17 |
+| 4 | §16 "PG migration is mostly a wiring exercise" | Mostly correct — but missed `register()`, `_handle_force_exit_command`, capability flags | §18 |
+
+Four audit miscalls + a half-correct synthesis. Pattern: audits get the **what** right but sometimes miss the **how**. Mitigation: always cross-check against the canonical architecture doc when an audit's recommendation crosses an integration contract.
+
+### 18.6 Sequencing — adjusted
+
+The 11 misses don't add new gate-3 blockers but DO expand the per-strategy task count from ~10 → ~15. Build sequence updated:
+
+1. **L2** `fill_handlers.py` + `daily_kill.py` + `boot_checks.py` (TDD) — UNCHANGED
+2. **L3** `nui_pg_wiring.py` — UPDATED: must include `register()` + force-exit-callback registration helpers
+3. **`pg_cold_start_preload.py`** thin SDK wrapper — UNCHANGED
+4. **`_fixtures.py` for L2 TDD** — UNCHANGED
+5. **SL-11 retrofit** — UPDATED task list (PG-3.5, PG-3.7, PG-3.8 added; OPS-1..10 gate)
+6. **SL-08 retrofit** — same shape as SL-11
+7. **SL-05 / SL-06 / SL-16 ports** — bake all in
+8. **HI-8** hard-floor backtest replay (depends on MISS-10 marketdata being live)
+9. **NEW-1 / NEW-2 / NEW-3** + **G6 / G7** — stretch
+
+### 18.7 Open questions for user (revised from §16.9)
+
+| # | Question | Why it matters |
+|---|---|---|
+| Q1 | Should L3 `nui_pg_wiring.py` include a `register_force_exit_callback(strategy, cancel_floor_fn, ...)` helper, or leave per-strategy implementation? | Helper reduces SL-08 / SL-11 boilerplate but couples L3 to the hard-floor cleanup pattern. |
+| Q2 | OPS-1..OPS-10 checklist — fold into the existing `STRATEGY.md` Gate-3 checklist per strategy, OR create a single `OPS_GATE_CHECKLIST.md` referenced by all ports? | Single source vs strategy-local. |
+| Q3 | The 4 audit miscalls (§18.5) — should I add a "verify-before-implementing-from-audit" step explicitly to my operating rules? | Patterns of audit miscalls suggest this would prevent rework. |
+
+---
+
+_— End of §18. Plan stands with 11 corrections; per-strategy task counts expanded; sequencing unchanged. —_
 
 

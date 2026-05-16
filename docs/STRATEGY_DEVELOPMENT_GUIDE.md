@@ -809,7 +809,7 @@ Paste the signed-off OPS table into the deployment PR description.
 | 1.3 | L2 `daily_kill.py` | 6 | ✅ shipped (commit `e9625ae`) |
 | 1.4 | L2 `boot_checks.py` (HI-5 commission-currency + BNB-burn) | 7 | ✅ shipped (commit `4ba3a4b`) |
 | 1.5 | L2 `pg_cold_start_preload.py` (SQLite → PG warmup) | 8 | ✅ shipped (commit `61a5208`) |
-| 1.6 | L3 `nui_pg_wiring.py` (init + force_exit helper) | 9 | ✅ shipped (commit `<pending>`) |
+| 1.6 | L3 `nui_pg_wiring.py` (init + force_exit helper) | 9 | ✅ shipped (commit `de3ecb2`) |
 | 2.x | NEW-1 PG unique partial index (`live_trades`) | infra | ⏳ pending |
 | 3.x | Per-strategy retrofits (SL-08, SL-11, SL-05, SL-06, SL-16) | n/a | ⏳ pending |
 

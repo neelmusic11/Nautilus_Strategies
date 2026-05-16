@@ -176,7 +176,9 @@ The C1 independent code review surfaced six wire-ups that have since been comple
 
 ## 8. Pre-live gates (Gate 3 checklist)
 
-- [ ] `pytest strategies/S5/S5_ElliotV5HO_30m_Binance/tests/` — 59 green
+### 8.1 Strategy code-correctness
+
+- [ ] `pytest strategies/S5/S5_ElliotV5HO_30m_Binance/tests/` — 105+ green (Phase 3a Gate-3 adds PG-6/PG-8 + L1 hook tests; was 89)
 - [ ] T12 smoke: 30-day dry_run replay; trade count within ±5% of SLBT W9
 - [ ] Cold-start preload latency logged; within 600s budget
 - [ ] Operator-provided `universe` baked into `strategy_config.yaml`
@@ -188,6 +190,20 @@ The C1 independent code review surfaced six wire-ups that have since been comple
 - [ ] PG `live_trades` row written on open + close
 - [ ] `paper_mode: false` and `dry_run: false` set
 - [ ] `superpowers:requesting-code-review` skill invoked; sign-off appended below
+
+### 8.2 Phase 3a SLBT-port retrofit (PG-1..PG-9)
+
+Per [`docs/SLBT_GATE3_REMEDIATION_2026-05-15.md`](../../docs/SLBT_GATE3_REMEDIATION_2026-05-15.md) §5.2 SL-11 checklist:
+
+- [ ] **PG-1** — cfg fields shipped: `pg_dsn`, `pg_marketdata_dsn`, `nui_display_name`, `nui_version`, `heartbeat_interval_secs` (`23a45eb`)
+- [ ] **PG-2** — PG-primary cold-start warmup with SQLite fallback for backtest point-in-time replay (`6ae23ba`)
+- [ ] **PG-5/PG-7** — L1 event hook dispatch (`on_order_filled`/`rejected`/`canceled`/`expired`) to L2 `fill_handlers` (`14da0a5`)
+- [ ] **PG-6** — HI-5 BNB-burn preflight + L3 SDK bootstrap (`init_nui_and_pg` + `register_force_exit_callback`) + `_nui_heartbeat` method (`b6d813d`)
+- [ ] **PG-8** — Daily-kill threshold uses PG-primary `get_strategy_realized_pnl_today` (durable across container restarts) via `_daily_kill_equity()` helper (`3e32657`)
+- [ ] **PG-9** — Compose overlay updated: `pg_marketdata_dsn` secret + `PG_MARKETDATA_DSN_FILE` env + healthcheck TTL 3600s (30m × 2) (`NT-V3 bddd25a`)
+- [ ] **Pending-state registration follow-up** — `_open_position` / `_close_position` call `register_pending_entry` / `register_pending_exit` before `submit_order` (Phase 3b; until this lands, L1 dispatch is a no-op for L2 because pending dicts are empty per `fill_handlers.py:225-230`)
+- [ ] **HI-5 fail-safe** — In live mode (`paper_mode=False AND dry_run=False`), `_fetch_bnb_burn_status` raises `NotImplementedError` until the operator wires a signed Binance HTTP client (Phase 3.1.17 epic retires `strategies/shared/signing.py`). Acknowledge in the PR description.
+- [ ] **HI-8 backtest replay** — SL-11 W9 (2024H2) hard-floor at-bar-close vs at-fill-price ≤5% trade-count drift, ≤0.2 Sharpe drift
 
 ---
 
@@ -208,5 +224,25 @@ If post-live behaviour degrades (3 consecutive losing days OR NAV drift > 10% fr
 | Date | Phase | Outcome |
 |---|---|---|
 | 2026-05-15 | C1 port | Phase C1 T1-T11 complete; 63 unit tests green |
+| 2026-05-16 | Phase 3a retrofit | PG-1 (`23a45eb`), PG-2 (`6ae23ba`), PG-5+PG-7 (`14da0a5`), PG-6 (`b6d813d`), PG-8 (`3e32657`), PG-9 (NT-V3 `bddd25a`); 312/312 SL-11 + shared regression green |
 | _TBD_ | C1 T12 smoke | trade count vs SLBT W9 |
 | _TBD_ | Gate 3 promotion | operator sign-off |
+
+---
+
+## 11. Operations gate
+
+Run through [`strategies/OPS_GATE_CHECKLIST.md`](../../OPS_GATE_CHECKLIST.md)
+and paste the signed-off table into the deployment PR description. All 10
+items must pass before live cutover (`paper_mode: false` AND `dry_run: false`).
+
+This is the cross-strategy operations gate — separate from §8 above which
+covers SL-11 strategy-specific code correctness. Both gates must pass.
+
+Item highlights for SL-11:
+- **Item 1** (1-week paper soak): 30m bar cadence — soak window covers
+  336 30m bars per pair × N universe pairs, so attribution to single
+  bars is feasible in post-soak debrief.
+- **Item 6** (healthcheck TTL = bar period × 2): SL-11 compose overlay
+  ships TTL=3600s per PG-9 — verify [`NT-V3/strategies.d/s5-elliot-v5ho-30m.yml.example`](../../../NT-V3/strategies.d/s5-elliot-v5ho-30m.yml.example) matches.
+- **Item 9** (position-recovery test): SL-11's `on_load`+`PositionMetadataMixin._load_metadata_state` covers aggregator + position metadata restore; `_save_aggregators_state` HI-9 invariant pins the 30m bar-accumulator continuity across restart.

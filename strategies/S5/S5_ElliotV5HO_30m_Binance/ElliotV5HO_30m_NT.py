@@ -383,6 +383,48 @@ class ElliotV5HO_30m_NTStrategy(
         log.info("[SL-11] preload complete; %d indicators verified initialised",
                  sum(1 for _ in self._registry.items()))
 
+    # ── L1 event hook stubs (Phase 3a PG-5 + PG-7) ────────────────────────
+    #
+    # SLBT plan §5.1 PG-5: override the 4 order-lifecycle hooks to
+    # delegate to the L2 shared helpers in strategies.shared.fill_handlers.
+    # Each calls super().on_order_* to chain OrderLifecycleMixin's
+    # structured logging BEFORE the L2 action, so even fills that miss
+    # the pending-state dispatch still surface in the audit log.
+    #
+    # Pending-state registration at submit sites is a separate concern
+    # (followup commit). When pending state is missing (orphan fill,
+    # cross-strategy reconciliation pickup, manual venue order), the L2
+    # helpers gracefully no-op with a warning per fill_handlers.py:225-230,
+    # so this dispatch wiring is safe to ship before _open_position /
+    # _close_position migrate to register_pending_entry / _exit.
+
+    def on_order_filled(self, event) -> None:
+        """Dispatch to L2 handle_entry_fill or handle_exit_fill based on
+        the pending dict the order was registered in."""
+        super().on_order_filled(event)   # OLM structured log
+        from strategies.shared import fill_handlers
+        coid = event.client_order_id.value
+        if coid in self._pending_entry_ctx:
+            fill_handlers.handle_entry_fill(self, event)
+        elif coid in self._pending_exit_ctx:
+            fill_handlers.handle_exit_fill(self, event)
+        # else: orphan fill — OLM already logged, no L2 action needed.
+
+    def on_order_rejected(self, event) -> None:
+        super().on_order_rejected(event)
+        from strategies.shared import fill_handlers
+        fill_handlers.handle_rejection(self, event)
+
+    def on_order_canceled(self, event) -> None:
+        super().on_order_canceled(event)
+        from strategies.shared import fill_handlers
+        fill_handlers.handle_cancel_or_expire(self, event)
+
+    def on_order_expired(self, event) -> None:
+        super().on_order_expired(event)
+        from strategies.shared import fill_handlers
+        fill_handlers.handle_cancel_or_expire(self, event)
+
     # ── Bar dispatch ──────────────────────────────────────────────────────
 
     def on_bar(self, bar: Bar) -> None:

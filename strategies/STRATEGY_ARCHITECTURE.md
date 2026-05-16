@@ -203,7 +203,7 @@ This is the L1 contract: **thin stubs**. All persistence, hard-floor management,
 ### 3.1 `fill_handlers.py` (Phase 1.2)
 
 **File:** [shared/fill_handlers.py](shared/fill_handlers.py) (296 LoC, commit `421a416`)
-**Tests:** [shared/tests/test_fill_handlers.py](shared/tests/test_fill_handlers.py) (22 tests)
+**Tests:** [shared/tests/test_fill_handlers.py](shared/tests/test_fill_handlers.py) (23 tests — includes the Phase 1.4 wiring test for `check_commission_currency_on_first_fill`)
 **Spec:** [SLBT_GATE3_REMEDIATION §4.2 + §4.3](../docs/SLBT_GATE3_REMEDIATION_2026-05-15.md)
 
 #### 3.1.1 Public surface
@@ -517,7 +517,7 @@ def _utc_today_start_ns(now_utc: Optional[datetime] = None) -> int:
 
 ### 3.3 `boot_checks.py` (Phase 1.4)
 
-**File:** [shared/boot_checks.py](shared/boot_checks.py) (commit `<pending>`, ~140 LoC)
+**File:** [shared/boot_checks.py](shared/boot_checks.py) (commit `4ba3a4b`, 187 LoC)
 **Tests:** [shared/tests/test_boot_checks.py](shared/tests/test_boot_checks.py) (17 tests)
 **Spec:** [SLBT_GATE3_REMEDIATION §4.7 + HI-5](../docs/SLBT_GATE3_REMEDIATION_2026-05-15.md)
 
@@ -792,7 +792,7 @@ Each phase ran 3 parallel adversarial Explore lenses. The pattern:
 | 1.1 | `7cb9b51` | 6 legit (4 critical isinstance-only assertions; cache-pair helper; 3 untested branches) | 2 (PositionIdGenerator format mismatch; "register() emits OrderAccepted") |
 | 1.2 | `421a416` | 3 legit (§4.3 spec divergence on shadow_pnl guard; pnl_pct formula vs S6; 6 untested branches) | 7 (missing _nui_report_open/close redundant; missing nt_position_id gate is legacy; missing equity tracking is strategy-side; defensive nice-to-haves) |
 | 1.3 | `e9625ae` | **2 CRITICAL SQL bugs** (`pnl_abs` column doesn't exist; missing `reconciled_closed` filter) + 5 coverage gaps | 7 (test-friendly patterns; defensive guards; deferred infra work) |
-| 1.4 | `<pending>` | **2 CRITICAL** (Binance error response shape would silently mask auth/rate-limit failures; first-fill check not wired into L2 → not auto-coverage) + 3 coverage additions | 5 (string-bool coercion / event.commission property raise / log.error raise / forward-compat field renames / settlement_currency non-USDT default — all extreme edges, deferred) |
+| 1.4 | `4ba3a4b` | **2 CRITICAL** (Binance error response shape would silently mask auth/rate-limit failures; first-fill check not wired into L2 → not auto-coverage) + 3 coverage additions | 5 (string-bool coercion / event.commission property raise / log.error raise / forward-compat field renames / settlement_currency non-USDT default — all extreme edges, deferred) |
 
 **Total audit-caught bugs across 4 phases:** 13 legit fixes applied; 21 findings verified at source and dismissed. The two Phase 1.4 CRITICALS (Binance error silent-pass + missing L2 wiring) would have left strategies with unverified BNB-burn state at startup AND no automatic per-fill check unless every per-strategy L1 wired it manually.
 

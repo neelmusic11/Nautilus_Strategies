@@ -617,7 +617,7 @@ Paste the signed-off OPS table into the deployment PR description.
 | 1.1 | Test infrastructure (fixtures + stubs) | 10 | ✅ shipped (commit `7cb9b51`) |
 | 1.2 | L2 `fill_handlers.py` | 5 | ✅ shipped (commit `421a416`) |
 | 1.3 | L2 `daily_kill.py` | 6 | ✅ shipped (commit `e9625ae`) |
-| 1.4 | L2 `boot_checks.py` (HI-5 commission-currency + BNB-burn) | 7 | ✅ shipped (commit `<pending>`) |
+| 1.4 | L2 `boot_checks.py` (HI-5 commission-currency + BNB-burn) | 7 | ✅ shipped (commit `4ba3a4b`) |
 | 1.5 | L2 `pg_cold_start_preload.py` (SQLite → PG warmup) | 8 | ⏳ pending |
 | 1.6 | L3 `nui_pg_wiring.py` (init + force_exit helper) | 9 | ⏳ pending |
 | 2.x | NEW-1 PG unique partial index (`live_trades`) | infra | ⏳ pending |

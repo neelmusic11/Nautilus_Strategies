@@ -1,0 +1,675 @@
+# Strategy Architecture — Three-Layer Reference
+
+> **Status:** living document • **Updated:** 2026-05-16 (Phases 1.1–1.3 covered) • **Audience:** strategy authors, NT-V3 platform engineers, anyone porting an SLBT backtest into production • **Companion docs:** [STRATEGY_DEVELOPMENT_GUIDE.md](../docs/STRATEGY_DEVELOPMENT_GUIDE.md), [MIXIN_ORDER.md](shared/MIXIN_ORDER.md), [OPS_GATE_CHECKLIST.md](OPS_GATE_CHECKLIST.md), [docs/SLBT_GATE3_REMEDIATION_2026-05-15.md](../docs/SLBT_GATE3_REMEDIATION_2026-05-15.md), [NT-V3 ARCHITECTURE.md §11](../../NT-V3/docs/sys_docs/ARCHITECTURE.md)
+
+This document describes the **production strategy stack** that lives in `/home/neelesh/Nautilus_Strategies/strategies/`. It complements:
+
+- **NT-V3 ARCHITECTURE.md** — the operational shell (UI, persistence, monitoring, NUI bridge, CDC translator) around N strategy processes
+- **STRATEGY_DEVELOPMENT_GUIDE.md** — the step-by-step how-to for *writing* a new strategy
+- **SLBT_GATE3_REMEDIATION_2026-05-15.md** — the active workstream that drove this architecture
+
+Every claim here is cited to a `file:line` that was read at writing time. Sections are append-only per workstream phase — new modules add a sub-section under §3 (L2) or §4 (L3). The current state is **Phase 1.3 complete** (fixtures, fill_handlers, daily_kill).
+
+---
+
+## Table of Contents
+
+1. [Three-Layer Overview](#1-three-layer-overview)
+2. [L1: Strategy class (per-port)](#2-l1-strategy-class-per-port)
+3. [L2: Shared helpers](#3-l2-shared-helpers)
+   - 3.1 [`fill_handlers.py`](#31-fill_handlerspy-phase-12) (Phase 1.2)
+   - 3.2 [`daily_kill.py`](#32-daily_killpy-phase-13) (Phase 1.3)
+4. [L3: SDK wiring helpers](#4-l3-sdk-wiring-helpers) *(pending — Phase 1.6)*
+5. [Test infrastructure](#5-test-infrastructure-phase-11) (Phase 1.1)
+6. [Cross-cutting contracts](#6-cross-cutting-contracts)
+7. [Audit-driven design history](#7-audit-driven-design-history)
+8. [Evidence Index](#8-evidence-index)
+
+---
+
+## 1. Three-Layer Overview
+
+```
+┌────────────────────────────────────────────────────────────────────────┐
+│                                                                        │
+│   L1   Per-strategy code in strategies/SX/SX_NAME_Binance/             │
+│        ─────────────────────────────────────────────────────           │
+│        • XxxStrategy class (extends Strategy + mixins; see §2.1 MRO)   │
+│        • EntryMetadata dataclass (strategy-specific fields)            │
+│        • on_start: init mixins + SDK bootstrap (§2.2)                  │
+│        • on_bar / on_quote: strategy-specific signal generation        │
+│        • Event hook overrides (on_order_filled, on_order_rejected,     │
+│          on_order_canceled, on_order_expired, on_order_denied) thin    │
+│          wrappers delegating to L2 (§3.1)                              │
+│                                                                        │
+│                              │ delegate via                            │
+│                              ▼                                         │
+│                                                                        │
+│   L2   Shared event-handler + helper logic in strategies/shared/       │
+│        ─────────────────────────────────────────────────────           │
+│        • fill_handlers.py        (Phase 1.2 — §3.1)                    │
+│            handle_entry_fill / handle_exit_fill                        │
+│            handle_rejection / handle_cancel_or_expire                  │
+│            _resolve_close_pnl (§4.3 hybrid)                            │
+│        • daily_kill.py           (Phase 1.3 — §3.2)                    │
+│            get_strategy_realized_pnl_today (PG primary / cache fallback)│
+│        • boot_checks.py          (Phase 1.4 — pending)                 │
+│        • pg_cold_start_preload.py (Phase 1.5 — pending)                │
+│        • Existing helpers:                                             │
+│            hard_floor_stop.py    (catastrophic stop submit/cancel)     │
+│            trade_logging.py      (record_open wrapper)                 │
+│            position_id.py        (HEDGING PositionId minting)          │
+│            sl_gate_mixin.py      (SL gate-stack)                       │
+│            order_lifecycle_mixin.py (16-event super()-chain logger)    │
+│            position_metadata_mixin.py (metadata keyed by PositionId)   │
+│            daily_pnl_kill_mixin.py (threshold-check arithmetic)        │
+│                                                                        │
+│                              │ delegate via                            │
+│                              ▼                                         │
+│                                                                        │
+│   L3   SDK wiring helpers (strategies/shared/nui_pg_wiring.py)         │
+│        ─────────────────────────────────────────────────────           │
+│        • init_nui_and_pg(strategy) — Phase 1.6 (pending)               │
+│        • register_force_exit_callback(strategy, on_cancel_floor)       │
+│                                                                        │
+│                              │ delegate via                            │
+│                              ▼                                         │
+│                                                                        │
+│   SDK  /home/neelesh/NT-V3/nui/sdk/  (bind-mounted /app/sdk)           │
+│        ─────────────────────────────────────────────────────           │
+│        • NautilusUIClient        (client.py:52) — heartbeat/register/  │
+│                                  poll/report_open_trade/close_position │
+│        • PgTradeWriter           (pg_trade_writer.py:91)               │
+│        • pg_marketdata.*         (13 functions for candle/funding warmup)│
+│        • NUIBridgeActor          (nui_bridge_actor.py:456, in-process) │
+│                                                                        │
+│                              │ writes/reads                            │
+│                              ▼                                         │
+│                                                                        │
+│   NT-V3 PLATFORM — PostgreSQL, NT MessageBus, Redis MsgBus, CDC        │
+│   translator, NUI Manager dashboard, telegram-relay (see NT-V3         │
+│   ARCHITECTURE.md §1-§10 for the full system)                          │
+│                                                                        │
+└────────────────────────────────────────────────────────────────────────┘
+```
+
+**Layer responsibilities:**
+
+| Layer | Owns | Reads strategy state via | Does NOT do |
+|---|---|---|---|
+| L1 | strategy-specific signal logic, EntryMetadata fields, event-hook stubs | `self.*` | duplicate L2 logic; reach into NT-V3 platform internals |
+| L2 | event-handler dispatch, hybrid PnL, daily-kill query, boot checks, PG warmup | `strategy.*` attributes (cfg, _pg, _nui_client, cache, log, metadata mixin methods) | strategy-specific signal logic; venue API I/O |
+| L3 | SDK bootstrap orchestration | `strategy.*` | strategy logic; NUI Manager UI flow |
+| SDK | NUI command callbacks, PG INSERT/UPDATE, market-data warmup | DSN env/secret | strategy logic; NT-core internals |
+
+**Trust boundary**: L2/L3 are part of the strategies repo (`strategies/shared/`). SDK lives in `NT-V3/nui/sdk/` and is bind-mounted into strategy containers at `/app/sdk` per `NT-V3/strategies.d/*.yml.example:22`.
+
+**Reuse, not duplication**: L2 helpers exist because S6/S11/SL-08/SL-11 had near-identical 60-100 LoC blocks in their `on_order_filled` handlers (per [SLBT_GATE3_REMEDIATION_2026-05-15.md §4.2](../docs/SLBT_GATE3_REMEDIATION_2026-05-15.md)). Centralizing in L2 reduces drift risk across 5 SLBT-port strategies.
+
+---
+
+## 2. L1: Strategy class (per-port)
+
+### 2.1 Canonical MRO
+
+Source of truth: [shared/MIXIN_ORDER.md](shared/MIXIN_ORDER.md). Enforced by [shared/tests/test_mixin_mro.py](shared/tests/test_mixin_mro.py).
+
+```python
+from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
+from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
+from strategies.shared.position_metadata_mixin import PositionMetadataMixin
+from strategies.shared.sl_gate_mixin import SLGateMixin
+from nautilus_trader.trading.strategy import Strategy
+
+
+class MyPortStrategy(
+    OrderLifecycleMixin,    # 1. event-hook super()-chain (front-mandatory)
+    PositionMetadataMixin,  # 2. attach/detach metadata keyed by PositionId
+    SLGateMixin,            # 3. SL gate-stack helpers (port-only)
+    DailyPnLKillMixin,      # 4. daily-kill arithmetic (port-only)
+    Strategy,               # 5. NT-core base — always last
+):
+    ...
+```
+
+Live strategies (S1, S6, S11) are at varying retrofit stages — see `MIXIN_ORDER.md` per-strategy registry. SLBT ports must use the full 5-class MRO from day one.
+
+### 2.2 on_start sequence (§4.5 contract)
+
+```python
+def on_start(self) -> None:
+    super().on_start()
+    self._init_order_lifecycle()       # OrderLifecycleMixin
+    self._init_metadata_mixin()        # PositionMetadataMixin
+    self._sl_gates_init()              # SLGateMixin
+    self._daily_pnl_kill_reset_baseline(self.cfg.initial_equity)  # DailyPnLKillMixin
+
+    # SDK bootstrap (mandatory per §4.5)
+    self._pg = PgTradeWriter(strategy_id=self.cfg.nui_strategy_id, venue="BINANCE")
+    self._pg.connect()
+
+    self._nui_client = NautilusUIClient(
+        strategy_id=self.cfg.nui_strategy_id,
+        display_name=self.cfg.nui_display_name,
+        version=self.cfg.nui_version,
+        mode=("dry" if self.cfg.dry_run else "live"),
+        venue="BINANCE",
+        initial_equity=self.cfg.initial_equity,
+        account_type="futures",
+    )
+    # Custom callbacks registered BEFORE register() win over SDK defaults via setdefault.
+    self._nui_client.set_command_callback("force_exit", self._handle_force_exit_command)
+    self._nui_client.register(actor=self)  # advertises caps + queries pre-session PnL
+
+    # Heartbeat timer
+    self.clock.set_timer(
+        name="nui_heartbeat",
+        interval=timedelta(seconds=self.cfg.heartbeat_interval_secs or 180),
+        callback=self._nui_heartbeat,
+    )
+```
+
+### 2.3 L1 event hook stubs (delegate to L2)
+
+```python
+def on_order_filled(self, event: OrderFilled) -> None:
+    # Distinguish entry vs exit by pending-context lookup. Most strategies
+    # can dispatch unconditionally and let L2 figure it out.
+    if event.client_order_id.value in self._pending_entry_ctx:
+        handle_entry_fill(self, event)
+    else:
+        handle_exit_fill(self, event)
+
+def on_order_rejected(self, event: OrderRejected) -> None:
+    handle_rejection(self, event)
+
+def on_order_denied(self, event: OrderDenied) -> None:
+    handle_rejection(self, event)
+
+def on_order_canceled(self, event: OrderCanceled) -> None:
+    handle_cancel_or_expire(self, event)
+
+def on_order_expired(self, event: OrderExpired) -> None:
+    handle_cancel_or_expire(self, event)
+```
+
+This is the L1 contract: **thin stubs**. All persistence, hard-floor management, metadata lifecycle, PnL resolution lives in L2.
+
+---
+
+## 3. L2: Shared helpers
+
+### 3.1 `fill_handlers.py` (Phase 1.2)
+
+**File:** [shared/fill_handlers.py](shared/fill_handlers.py) (296 LoC, commit `421a416`)
+**Tests:** [shared/tests/test_fill_handlers.py](shared/tests/test_fill_handlers.py) (22 tests)
+**Spec:** [SLBT_GATE3_REMEDIATION §4.2 + §4.3](../docs/SLBT_GATE3_REMEDIATION_2026-05-15.md)
+
+#### 3.1.1 Public surface
+
+```
+handle_entry_fill(strategy, event: OrderFilled) -> Optional[int]
+handle_exit_fill(strategy, event: OrderFilled, *, exit_reason="fill") -> tuple[Optional[float], str]
+handle_rejection(strategy, event: OrderRejected | OrderDenied) -> None
+handle_cancel_or_expire(strategy, event: OrderCanceled | OrderExpired) -> None
+_resolve_close_pnl(strategy, event: OrderFilled, meta) -> tuple[float, str]   # §4.3 hybrid
+```
+
+#### 3.1.2 Entry-fill flow
+
+```
+              ┌────────────────────────────────────────┐
+              │  L1: on_order_filled(event)            │
+              │   └─ handle_entry_fill(self, event)    │
+              └──────────────────┬─────────────────────┘
+                                 │
+              ┌──────────────────▼─────────────────────┐
+              │ pop_pending_entry_context(coid)        │
+              │  • Yes → meta from L1's submit_order   │
+              │           bookkeeping                  │
+              │  • No  → log INFO, return None         │
+              │           (out-of-band fill — stale or │
+              │            post-restart)               │
+              └──────────────────┬─────────────────────┘
+                                 │ meta exists
+              ┌──────────────────▼─────────────────────┐
+              │ attach_metadata(event.position_id.value│
+              │                 , meta)                │
+              └──────────────────┬─────────────────────┘
+                                 │
+              ┌──────────────────▼─────────────────────┐
+              │ if cfg.hard_floor_pct > 0:             │
+              │   submit_hard_floor_stop(strategy=...,│
+              │     instrument_id, direction,          │
+              │     entry_price, quantity,             │
+              │     position_id=event.position_id,     │
+              │     position_key=symbol,               │
+              │     floor_pct=cfg.hard_floor_pct,      │
+              │     reduce_only=True)                  │
+              └──────────────────┬─────────────────────┘
+                                 │
+              ┌──────────────────▼─────────────────────┐
+              │ record_open(strategy._pg, symbol,      │
+              │   direction, entry_price, qty,         │
+              │   entry_time_ns, strategy_version,     │
+              │   month_key, theta, alpha, l_val,      │
+              │   is_sharpe, weight, dry_run,          │
+              │   nt_position_id=event.position_id.value│
+              │ )                                      │
+              └──────────────────┬─────────────────────┘
+                                 │
+              ┌──────────────────▼─────────────────────┐
+              │ return pg_row_id (Optional[int])       │
+              └────────────────────────────────────────┘
+```
+
+`record_open` is a no-op when `strategy._pg is None` (see [trade_logging.py:71](shared/trade_logging.py#L71)), so L1 doesn't need a `if self._pg:` guard.
+
+#### 3.1.3 Exit-fill flow + §4.3 hybrid PnL
+
+```
+              ┌────────────────────────────────────────┐
+              │  L1: on_order_filled(event)            │
+              │   └─ handle_exit_fill(self, event)     │
+              └──────────────────┬─────────────────────┘
+                                 │
+                 ┌───────────────▼───────────────┐
+                 │ pop_pending_exit_context(coid)│ (may be absent for
+                 │ cancel_hard_floor_stop(symbol)│  operator force-exit)
+                 └───────────────┬───────────────┘
+                                 │
+                 ┌───────────────▼───────────────┐
+                 │ meta = detach_metadata(pid)   │
+                 │   if None: return (None,      │
+                 │   "no_metadata") — exit       │
+                 │   without PG write            │
+                 └───────────────┬───────────────┘
+                                 │ meta exists
+                 ┌───────────────▼───────────────────┐
+                 │ pnl, source = _resolve_close_pnl( │
+                 │   strategy, event, meta)          │
+                 │                                   │
+                 │   See §3.1.4 hybrid branch tree   │
+                 └───────────────┬───────────────────┘
+                                 │
+                 ┌───────────────▼───────────────────┐
+                 │ if strategy._pg is not None:      │
+                 │   pnl_pct = compute_pnl_pct(...)  │
+                 │            (see §3.1.5)           │
+                 │   pg.log_trade_close(             │
+                 │     symbol, entry_time_ns,        │
+                 │     exit_price, exit_time_ns,     │
+                 │     exit_reason, pnl_pct,         │
+                 │     nt_position_id, pnl_abs=pnl,  │
+                 │     venue_order_id_close,         │
+                 │     trade_id_close,               │
+                 │     closing_order_id=coid)        │
+                 └───────────────┬───────────────────┘
+                                 │
+                 ┌───────────────▼───────────┐
+                 │ return (pnl, source)      │
+                 └───────────────────────────┘
+```
+
+#### 3.1.4 `_resolve_close_pnl` — §4.3 hybrid PnL decision tree
+
+```
+                        post_fill_qty = (cache.position(pid).quantity
+                                          if position else 0.0)
+                                       │
+                          ┌────────────┴────────────┐
+                          │                         │
+                    > 0 (PARTIAL)              == 0 (FULL exit)
+                          │                         │
+                          ▼                         ▼
+              ┌────────────────────┐  ┌──────────────────────────────┐
+              │ pnl = (last_px -   │  │ nt_pnl =                     │
+              │  entry_price) *    │  │   position.realized_pnl      │
+              │  last_qty *        │  │     .as_double()             │
+              │  direction_sign    │  │   if position and            │
+              │                    │  │      position.realized_pnl   │
+              │ source =           │  │   else None                  │
+              │ "arithmetic_       │  │                              │
+              │  partial"          │  │ shadow_pnl =                 │
+              └────────────────────┘  │   (last_px - entry_price) *  │
+                                      │   last_qty * direction_sign  │
+                                      │   if meta and                │
+                                      │      meta.entry_price        │
+                                      │   else None                  │
+                                      │                              │
+                                      │ if both non-None and         │
+                                      │    rel_div > 0.5%:           │
+                                      │   log.warning(divergence)    │
+                                      │                              │
+                                      │ pnl = nt_pnl if nt_pnl is    │
+                                      │       not None else          │
+                                      │       (shadow_pnl or 0.0)    │
+                                      │                              │
+                                      │ source = "nt_core"           │
+                                      │   if nt_pnl is not None else │
+                                      │   "arithmetic_fallback"      │
+                                      └──────────────────────────────┘
+```
+
+**Why hybrid?**
+- NT-core `position.realized_pnl` only stamps on FLAT close ([position.pyx:889-957](file:///home/neelesh/NT-V3/nautilus_core/nautilus_trader/model/position.pyx#L889)). Partial exits would report PnL=0 if we relied on NT-core alone.
+- Arithmetic shadow `(exit - entry) * qty * sign` is reliable for partials but doesn't account for commission/funding/rounding.
+- Hybrid: trust NT-core when available (FLAT close), fall back to arithmetic shadow (partial), warn on >0.5% divergence to catch commission-currency mismatches per [HI-5 §4.7](../docs/SLBT_GATE3_REMEDIATION_2026-05-15.md).
+
+#### 3.1.5 `pnl_pct` computation — equity-aware fallback
+
+```python
+equity = getattr(strategy, "_equity", None)
+if equity is not None and (equity - pnl) > 0:
+    pnl_pct = pnl / (equity - pnl)             # S6 portfolio-relative
+else:
+    notional = meta.entry_price * abs(last_qty)
+    pnl_pct = pnl / notional if notional > 0 else 0.0  # position-relative
+```
+
+`pnl_pct` is stored as a fraction (0.025 = +2.5%) per [postgres/init/15_event_triggers.sql:77-78](file:///home/neelesh/NT-V3/postgres/init/15_event_triggers.sql#L77). Two production formulas exist:
+- **S6 ATV11** ([AdaptiveTrendV11_NT.py:2339](S6/S6_AdaptiveTrend_V11_HO_Binance/AdaptiveTrendV11_NT.py#L2339)) — portfolio-relative `pnl / (equity - pnl)`
+- **S11 NS4DCA** ([Newstrategy4dcaCTL_NT.py:1337](S11/S11_ns4dca_Binance/Newstrategy4dcaCTL_NT.py#L1337)) — position-relative `(exit/entry - 1)`
+
+L2 prefers S6 when the strategy maintains `_equity`; otherwise the position-relative fallback. Both write to the same `live_trades.pnl_pct` column — semantic difference matters only for dashboard interpretation.
+
+#### 3.1.6 Rejection vs cancel/expire
+
+| Event | Handler | clear_pending? | notify_rejection? | Log level |
+|---|---|---|---|---|
+| `OrderRejected` | `handle_rejection` | ✅ | ✅ | WARNING |
+| `OrderDenied` | `handle_rejection` | ✅ | ✅ | WARNING |
+| `OrderCanceled` | `handle_cancel_or_expire` | ✅ | ❌ | INFO |
+| `OrderExpired` | `handle_cancel_or_expire` | ✅ | ❌ | INFO |
+
+`notify_rejection` is lazy-imported from `strategies._binance_error_classifier` inside `handle_rejection` to avoid circular imports (mirrors [S6:2358](S6/S6_AdaptiveTrend_V11_HO_Binance/AdaptiveTrendV11_NT.py#L2358) pattern).
+
+#### 3.1.7 Required strategy attributes (the §4.5 contract surface)
+
+L2 reads from `strategy.*`:
+
+| Attribute | Source | Required for |
+|---|---|---|
+| `strategy.cache.position(pid)` | NT-core Cache | `_resolve_close_pnl` |
+| `strategy.log` | NT Actor | all handlers (warnings, info) |
+| `strategy._pg` | SDK bootstrap (§4.5) | PG writes (else no-op) |
+| `strategy._nui_client` | SDK bootstrap | unused by fill_handlers directly; SDK paths covered by `record_open` |
+| `strategy.cfg.hard_floor_pct` | strategy config | entry hard-floor submit |
+| `strategy.cfg.dry_run` | strategy config | `record_open` arg |
+| `strategy.cfg.strategy_version` | strategy config | `record_open` arg |
+| `strategy.cfg.nui_strategy_id` | strategy config | `notify_rejection` arg |
+| `strategy._equity` (optional) | strategy state | portfolio-relative `pnl_pct` |
+| PositionMetadataMixin methods | mixin | all handlers (attach/detach/pop_pending) |
+
+---
+
+### 3.2 `daily_kill.py` (Phase 1.3)
+
+**File:** [shared/daily_kill.py](shared/daily_kill.py) (159 LoC, commit `e9625ae`)
+**Tests:** [shared/tests/test_daily_kill.py](shared/tests/test_daily_kill.py) (16 tests)
+**Spec:** [SLBT_GATE3_REMEDIATION §4.4](../docs/SLBT_GATE3_REMEDIATION_2026-05-15.md)
+
+#### 3.2.1 Public surface
+
+```
+get_strategy_realized_pnl_today(strategy, pg=None, *, now_utc=None) -> float
+_utc_today_start_ns(now_utc=None) -> int           # midnight-UTC rollover helper
+_query_pg_realized_pnl_since(pg, strategy_id, since_ts_ns) -> float    # raw SQL
+_sum_cache_realized_pnl_since(strategy, since_ts_ns) -> float          # cache fallback
+_now_utc() -> datetime                              # test-monkeypatchable
+```
+
+#### 3.2.2 Decision tree
+
+```
+              get_strategy_realized_pnl_today(strategy, pg=None, ...)
+                                  │
+              ┌───────────────────▼───────────────────┐
+              │ if pg is None: pg = strategy._pg       │
+              │ today_start_ns = _utc_today_start_ns() │
+              └───────────────────┬───────────────────┘
+                                  │
+                  ┌───────────────┴────────────────┐
+                  │                                │
+            pg is not None &&             pg is None or not connected
+            pg.connected                       │
+                  │                            │
+                  ▼                            │
+       ┌────────────────────────┐              │
+       │ try _query_pg_realized │              │
+       │   _pnl_since(...)      │              │
+       │ except Exception:      │              │
+       │   log.warning("PG      │              │
+       │     primary failed")   │              │
+       │   fall through ────────┼──────────────┤
+       └────────────────────────┘              │
+                  │                            │
+                  ▼                            ▼
+            return pg_sum         ┌────────────────────────────┐
+                                  │ _sum_cache_realized_pnl_   │
+                                  │ since(strategy, today_start│
+                                  │ _ns)                       │
+                                  │                            │
+                                  │ Σ position.realized_pnl    │
+                                  │   for p in cache.positions │
+                                  │   _closed(strategy_id) if  │
+                                  │   p.ts_closed and          │
+                                  │   p.ts_closed >= since_ns  │
+                                  │   and p.realized_pnl not   │
+                                  │   None                     │
+                                  └────────────────────────────┘
+```
+
+#### 3.2.3 Canonical SQL (the schema-pinned query)
+
+```sql
+SELECT COALESCE(SUM(pnl_usdt), 0)
+FROM live_trades
+WHERE strategy_id = %s
+  AND status IN ('closed', 'reconciled_closed')
+  AND exit_ts_ns IS NOT NULL
+  AND exit_ts_ns >= %s
+```
+
+**Three schema invariants pinned by [test_query_sql_uses_canonical_column_and_status_names](shared/tests/test_daily_kill.py):**
+
+| Element | Why this value | Evidence |
+|---|---|---|
+| `pnl_usdt` column | the realized-PnL column in live_trades; `pnl_abs` is only a PgTradeWriter PARAMETER name, NOT a column | [11_trading_ops_schema.sql:24](file:///home/neelesh/NT-V3/postgres/init/11_trading_ops_schema.sql#L24), [pg_trade_writer.py:261](file:///home/neelesh/NT-V3/nui/sdk/pg_trade_writer.py#L261) |
+| `IN ('closed', 'reconciled_closed')` | bridge-healed positions write `reconciled_closed` with valid PnL; the canonical NT-V3 pattern includes both | [nui/manager/pg_trades.py:534](file:///home/neelesh/NT-V3/nui/manager/pg_trades.py#L534), [nui/sdk/client.py:494](file:///home/neelesh/NT-V3/nui/sdk/client.py#L494), [nui_bridge_actor.py:2085](shared/nui_bridge_actor.py#L2085), [hot-tier-trim.sh:122](file:///home/neelesh/NT-V3/scripts/hot-tier-trim.sh#L122), [validate-storage-predicates.sh:130-138](file:///home/neelesh/NT-V3/scripts/validate-storage-predicates.sh#L130) |
+| `exit_ts_ns` cutoff | nanosecond-precision timestamp added in this migration | [26_entry_exit_ts_ns.sql](file:///home/neelesh/NT-V3/postgres/init/26_entry_exit_ts_ns.sql) |
+
+**Bug history**: the initial Phase 1.3 impl had `SUM(pnl_abs)` (would have crashed in prod, silently fallen back to cache) and `status = 'closed'` (would have silently undercounted bridge-healed PnL). Both caught by Lens B audit before commit; see commit `e9625ae` message + §7 audit history.
+
+#### 3.2.4 UTC midnight semantics
+
+```python
+def _utc_today_start_ns(now_utc: Optional[datetime] = None) -> int:
+    if now_utc is None:
+        now_utc = _now_utc()
+    midnight = datetime(now_utc.year, now_utc.month, now_utc.day, tzinfo=timezone.utc)
+    return int(midnight.timestamp() * 1e9)
+```
+
+- **DST-safe**: UTC has no DST.
+- **Cutoff inclusive**: `>= since_ts_ns` — a position closed at exactly 00:00:00.000 UTC counts as "today".
+- **Test-overridable**: `_now_utc()` is a module-level indirection; tests monkeypatch it without affecting `datetime.now()` callers elsewhere.
+
+#### 3.2.5 PG primary vs cache fallback comparison
+
+| Aspect | PG primary | Cache fallback |
+|---|---|---|
+| **Durable across restarts?** | ✅ (PG persists) | ❌ (in-memory; pre-restart closes lost if cache rebuild misses them) |
+| **Handles bridge-healed rows** | ✅ (`reconciled_closed` filter) | ❌ (positions removed from cache after `purge_closed_positions`) |
+| **Handles dry-run** | n/a (dry-run trades not written) | n/a |
+| **Requires PG connection** | ✅ | ❌ |
+| **When used** | default (`pg.connected==True`) | PG outage / `connected==False` / `pg is None` |
+
+**Operational implication**: a strategy that's running on a degraded PG (e.g., during failover) keeps making correct daily-kill decisions via cache, then resumes durable PG-based decisions when PG recovers. The warning log on PG exception is the operator's signal that durability is currently degraded.
+
+---
+
+## 4. L3: SDK wiring helpers
+
+*Pending — Phase 1.6 will populate this section with `nui_pg_wiring.py` design.*
+
+Planned surface per [SLBT_GATE3_REMEDIATION §4.5 + user-decision Q1](../docs/SLBT_GATE3_REMEDIATION_2026-05-15.md):
+
+```python
+def init_nui_and_pg(strategy) -> None: ...
+def register_force_exit_callback(
+    strategy,
+    *,
+    on_cancel_floor: Callable[[Strategy, str], None] | None = None,
+    on_pre_close: Callable[[Strategy, dict], None] | None = None,
+) -> None: ...
+```
+
+---
+
+## 5. Test infrastructure (Phase 1.1)
+
+**Files:** [shared/tests/_fixtures.py](shared/tests/_fixtures.py), [shared/tests/conftest.py](shared/tests/conftest.py)
+**Spec:** [ME-15 in SLBT_GATE3_REMEDIATION §A.1](../docs/SLBT_GATE3_REMEDIATION_2026-05-15.md)
+**Commit:** `7cb9b51`
+
+### 5.1 OrderEvent factories — real NT-core constructors, not Mock
+
+```
+make_order_filled(*, last_qty, last_px, order_side, ...)   -> OrderFilled
+make_order_rejected(*, reason, ...)                        -> OrderRejected
+make_order_canceled(*, ...)                                -> OrderCanceled
+make_order_expired(*, ...)                                 -> OrderExpired
+make_order_denied(*, reason, ...)                          -> OrderDenied
+```
+
+**HEDGING-correct by default**: `BUY` auto-mints LONG-suffixed PositionId, `SELL` auto-mints SHORT-suffixed, via [build_hedging_position_id](shared/position_id.py#L35) which encodes the Binance adapter contract at [adapters/binance/common/enums.py:666-671](file:///home/neelesh/NT-V3/nautilus_core/nautilus_trader/adapters/binance/common/enums.py#L666). Tests don't have to remember the suffix rule; the factory enforces it.
+
+**Monotonic counters**: `_client_order_counter` / `_trade_counter` ensure repeated factory calls within one test yield unique IDs. Reset per-test via [conftest.py autouse fixture](shared/tests/conftest.py) so test execution order doesn't affect counter values.
+
+### 5.2 StubPosition + StubCache + paired-fill helper
+
+```
+@dataclass StubPosition  — mirrors Position attributes L2 reads
+make_position_stub(side, post_fill_qty, avg_px_open, realized_pnl_usdt, ts_opened, ...)
+
+@dataclass StubCache  — mirrors Cache.position(pid) / positions_closed / positions_open
+make_cache_stub(*positions, closed=[...], open_=[...])
+
+make_close_fill_with_position(side, entry_price, exit_price, pre_fill_qty, post_fill_qty, ...)
+    -> (OrderFilled, StubPosition)  — paired with shared position_id
+```
+
+The paired helper exists because `_resolve_close_pnl` reads BOTH the OrderFilled event AND `cache.position(event.position_id)` — partial-vs-full branch testing requires controlling both, atomically bound to the same PositionId.
+
+### 5.3 StrategyStub — §4.5 bootstrap surface
+
+```python
+StrategyStub(cache=..., cfg=..., pg=..., nui_client=..., log=..., strategy_id=...)
+
+  # PositionMetadataMixin surface
+  .register_pending_entry(coid, metadata)
+  .register_pending_exit(coid, symbol)
+  .pop_pending_entry_context(coid)
+  .pop_pending_exit_context(coid)
+  .clear_pending_order(coid)
+  .attach_metadata(pid, metadata)
+  .detach_metadata(pid)
+  .get_metadata(pid)
+
+  # SDK-bootstrap surface
+  .cache        # StubCache
+  .cfg          # _StrategyStubCfg dataclass
+  ._pg          # _PgRecorder (or None)
+  ._nui_client  # opaque
+  .log          # real Python Logger
+  .id           # StrategyId
+```
+
+**Not implemented** on `StrategyStub`: `order_factory`, `submit_order`, `cache.instrument`. Tests using `submit_hard_floor_stop` / `cancel_hard_floor_stop` monkeypatch them at the import site in `fill_handlers` instead.
+
+---
+
+## 6. Cross-cutting contracts
+
+### 6.1 Dual-key contract (operator commands vs NT execution)
+
+Per [SLBT_GATE3_REMEDIATION §4.10](../docs/SLBT_GATE3_REMEDIATION_2026-05-15.md):
+
+| Key | Type | Purpose | Owner |
+|---|---|---|---|
+| `live_trades.id` | `BIGSERIAL` int | UI command routing (dashboard click) | PG auto-assigned |
+| `nt_position_id` | text e.g. `S4-RALLI-BTC-1-LONG` | NT execution ownership (`position_id=` on submit_order) | strategy via `build_hedging_position_id` |
+
+L2 always passes `nt_position_id` to `record_open` and `log_trade_close` so the two keys stay bound. Operator force-exit resolves `live_trades.id` → `nt_position_id` via the SDK's `client.close_position(trade_id=...)` which internally uses `nt_position_id` for `submit_order`.
+
+### 6.2 PositionMetadataMixin contract — what L2 expects in `meta`
+
+Per [position_metadata_mixin.py](shared/position_metadata_mixin.py):
+
+- `meta` is a strategy-specific dataclass returned by the strategy's `_metadata_class()` override.
+- L2 requires: `meta.direction: str` ("long"|"short"), `meta.entry_price: float`.
+- Optional fields read via `getattr(meta, name, default)` so strategies extend freely: `theta`, `alpha`, `L`, `is_sharpe`, `weight`, `month_key`, `entry_tag`, `entry_time_ns`.
+- See [shared/tests/_fixtures.py `StubEntryMetadata`](shared/tests/_fixtures.py) for the minimal compliant shape.
+
+### 6.3 Hard-floor stop contract
+
+Per [hard_floor_stop.py](shared/hard_floor_stop.py):
+
+- `submit_hard_floor_stop(strategy, instrument_id, direction, entry_price, quantity, position_id, position_key, floor_pct, reduce_only=True)` — submits StopMarket order, tracks in `strategy._hard_floor_stops[position_key]`.
+- `cancel_hard_floor_stop(strategy, position_key)` — looks up the tracked order, cancels it.
+- L1 strategies don't call these directly; L2 fill_handlers manages submit on entry, cancel on exit.
+
+---
+
+## 7. Audit-driven design history
+
+### 7.1 Phase-by-phase audit log
+
+Each phase ran 3 parallel adversarial Explore lenses. The pattern:
+
+```
+   Phase impl (RED → GREEN) → 3-lens audit → verify findings at source
+   → remediate REAL findings → dismiss MISCALLS at source → commit
+```
+
+| Phase | Commit | Audit catches | Findings dismissed at source (verified miscalls) |
+|---|---|---|---|
+| 1.1 | `7cb9b51` | 6 legit (4 critical isinstance-only assertions; cache-pair helper; 3 untested branches) | 2 (PositionIdGenerator format mismatch; "register() emits OrderAccepted") |
+| 1.2 | `421a416` | 3 legit (§4.3 spec divergence on shadow_pnl guard; pnl_pct formula vs S6; 6 untested branches) | 7 (missing _nui_report_open/close redundant; missing nt_position_id gate is legacy; missing equity tracking is strategy-side; defensive nice-to-haves) |
+| 1.3 | `e9625ae` | **2 CRITICAL SQL bugs** (`pnl_abs` column doesn't exist; missing `reconciled_closed` filter) + 5 coverage gaps | 7 (test-friendly patterns; defensive guards; deferred infra work) |
+
+**Total audit-caught bugs across 3 phases:** 11 legit fixes applied; 16 findings verified at source and dismissed. The two Phase 1.3 SQL bugs would have shipped to production (silent fallback + silent undercounting of daily-kill PnL).
+
+### 7.2 Verified miscall track record (operating standard `feedback_verify_audit_findings_at_source.md`)
+
+| Workstream | Total miscalls | Pattern |
+|---|---|---|
+| Prior workstream (§13/§17/§18) | 4 | inferring from grep without checking branch context; assuming per-event hooks are the only NT-core pattern; conflating shared backend with shared in-process delivery |
+| Phase 1.1 audit | 2 | inferring engine behavior from generator class name; fabricating call-graph |
+| Phase 1.2 audit | 7 | confusing parameter name vs column name; missing canonical pattern citations; over-engineering defensive code |
+| Phase 1.3 audit | 7 | similar patterns; one near-miss where the CRITICAL was real |
+
+Every audit finding gets verified at the cited `file:line` BEFORE any code change. The operating standard ([feedback_verify_audit_findings_at_source.md](../../.claude/projects/-home-neelesh/memory/feedback_verify_audit_findings_at_source.md) in user memory) was added in response to the 4 prior miscalls.
+
+---
+
+## 8. Evidence Index
+
+All `file:line` citations in §1-§7 trace to:
+
+| Source | Path |
+|---|---|
+| NT-V3 architecture canonical | `/home/neelesh/NT-V3/docs/sys_docs/ARCHITECTURE.md` |
+| NT-V3 SDK integration guide | `/home/neelesh/NT-V3/docs/SDK_INTEGRATION.md` |
+| NT-core vendored source | `/home/neelesh/NT-V3/nautilus_core/nautilus_trader/` |
+| NUI SDK | `/home/neelesh/NT-V3/nui/sdk/` |
+| PG schema | `/home/neelesh/NT-V3/postgres/init/*.sql` |
+| Operational scripts | `/home/neelesh/NT-V3/scripts/` |
+| NUI Manager (canonical queries) | `/home/neelesh/NT-V3/nui/manager/pg_trades.py` |
+| Strategies repo | `/home/neelesh/Nautilus_Strategies/strategies/` |
+| Unified plan | `/home/neelesh/Nautilus_Strategies/docs/SLBT_GATE3_REMEDIATION_2026-05-15.md` |
+
+---
+
+_— End of STRATEGY_ARCHITECTURE.md as of 2026-05-16 (Phases 1.1–1.3). Next append: Phase 1.4 (boot_checks.py) under §3.3. —_

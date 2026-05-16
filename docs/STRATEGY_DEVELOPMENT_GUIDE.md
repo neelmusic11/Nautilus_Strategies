@@ -1,0 +1,577 @@
+# Strategy Development Guide — SLBT-Port Recipe
+
+> **Status:** living document • **Updated:** 2026-05-16 (covers Phase 1.3 deliverables) • **Audience:** anyone porting an SLBT (Strategy League Backtest) strategy into NT-V3 production • **Companion docs:** [STRATEGY_ARCHITECTURE.md](../strategies/STRATEGY_ARCHITECTURE.md), [MIXIN_ORDER.md](../strategies/shared/MIXIN_ORDER.md), [OPS_GATE_CHECKLIST.md](../strategies/OPS_GATE_CHECKLIST.md), [SLBT_GATE3_REMEDIATION_2026-05-15.md](SLBT_GATE3_REMEDIATION_2026-05-15.md), [NT-V3 SDK_INTEGRATION.md](../../NT-V3/docs/SDK_INTEGRATION.md), [NT-V3 STRATEGY_DEPLOYMENT.md](../../NT-V3/docs/STRATEGY_DEPLOYMENT.md)
+
+This guide is the **recipe** for taking an SLBT backtest and turning it into a live NT-V3 strategy. It's structured as a sequence of steps; each step references the corresponding architectural construct in `STRATEGY_ARCHITECTURE.md`. Steps unlock as Phase 1 modules ship — the current set covers Phases 1.1, 1.2, 1.3.
+
+**Target reader:** has the SLBT backtest working, understands the signal logic, but needs to wire it into NT-V3's L1/L2/L3 stack without re-deriving the architecture each time.
+
+---
+
+## Quick layout summary
+
+A new SLBT-port strategy lives in a single directory under `strategies/SX/SX_NAME_Binance/`:
+
+```text
+strategies/S4/S4_RalliV1_Binance/
+├── RalliV1_NT.py              # The strategy class — L1 code (target ~500-800 LoC)
+├── core/
+│   ├── __init__.py
+│   ├── config.py              # Pydantic-style cfg dataclass
+│   ├── metadata.py            # Strategy-specific EntryMetadata dataclass
+│   └── (other strategy-specific helpers like aggregators, signal models)
+├── tests/
+│   ├── __init__.py
+│   └── test_gates.py          # Strategy-specific gate tests
+├── STRATEGY.md                # Per-strategy docs (signal logic, params, gates)
+└── (any strategy-specific data files)
+```
+
+L2/L3 shared helpers live in `strategies/shared/` — you import them rather than copy.
+
+---
+
+## Table of Contents
+
+| Step | Topic | Phase |
+|---|---|---|
+| [1](#step-1--scaffold-the-strategy-directory) | Scaffold the strategy directory | — |
+| [2](#step-2--define-your-entrymetadata-dataclass) | Define your `EntryMetadata` dataclass | — |
+| [3](#step-3--subclass-strategy-with-canonical-mro) | Subclass `Strategy` with canonical MRO | — |
+| [4](#step-4--implement-on_start) | Implement `on_start` (mixins + SDK bootstrap) | — |
+| [5](#step-5--implement-l1-event-hook-stubs) | Implement L1 event hook stubs | 1.2 |
+| [6](#step-6--integrate-daily-kill-via-pg-primary--cache-fallback) | Integrate daily-kill | 1.3 |
+| [7](#step-7--boot-checks) | Boot checks (commission currency / BNB burn) | *(Phase 1.4 — pending)* |
+| [8](#step-8--pg-cold-start-warmup) | PG cold-start warmup | *(Phase 1.5 — pending)* |
+| [9](#step-9--l3-sdk-wiring) | L3 SDK wiring | *(Phase 1.6 — pending)* |
+| [10](#step-10--write-the-test-suite-use-shared-fixtures) | Write the test suite (use shared fixtures) | 1.1 |
+| [11](#step-11--compose-overlay) | Compose overlay (`NT-V3/strategies.d/*.yml.example`) | — |
+| [12](#step-12--pre-live-gates) | Pre-live gates (MRO test, OPS checklist, paper soak) | — |
+| [Reference](#reference--where-to-find-what) | Where to find what | — |
+
+---
+
+## Step 1 — Scaffold the strategy directory
+
+```bash
+cd /home/neelesh/Nautilus_Strategies
+mkdir -p strategies/SX/SX_NAME_Binance/{core,tests}
+touch strategies/SX/SX_NAME_Binance/SX_NAME_NT.py
+touch strategies/SX/SX_NAME_Binance/core/{__init__.py,config.py,metadata.py}
+touch strategies/SX/SX_NAME_Binance/tests/{__init__.py,test_gates.py}
+touch strategies/SX/SX_NAME_Binance/STRATEGY.md
+```
+
+Pick `SX` (the slot number) by inspecting `STRATEGY_ARCHITECTURE.md §2 fleet integration matrix` and the unified plan §2 strategy fleet table — slots S2, S3, S7 are currently reserved for SL-06, SL-05, SL-16.
+
+**Naming convention** (matches the live fleet):
+- Directory: `SX_NAME_Binance` (e.g. `S4_RalliV1_Binance`)
+- Module file: `NAME_NT.py` (the `_NT` suffix marks the NT-port version of an SLBT strategy)
+- Class: `NAME_NTStrategy` (e.g. `RalliV1_NTStrategy`)
+
+`STRATEGY.md` must end with the "Operations gate" subsection from [OPS_GATE_CHECKLIST.md](../strategies/OPS_GATE_CHECKLIST.md) — verbatim:
+
+```markdown
+### Operations gate
+
+Run through `strategies/OPS_GATE_CHECKLIST.md` and paste the signed-off table
+into the deployment PR description. All 10 items must pass before live cutover.
+```
+
+---
+
+## Step 2 — Define your `EntryMetadata` dataclass
+
+`PositionMetadataMixin` requires each strategy to define an `EntryMetadata` dataclass and override `_metadata_class()` to return its type. This metadata is what gets attached to a position via `attach_metadata` on entry-fill, and detached on exit-fill — see [STRATEGY_ARCHITECTURE.md §3.1.7](../strategies/STRATEGY_ARCHITECTURE.md) for the required fields.
+
+```python
+# strategies/SX/SX_NAME_Binance/core/metadata.py
+
+from __future__ import annotations
+from dataclasses import dataclass
+
+
+@dataclass
+class SXEntryMetadata:
+    # REQUIRED by L2 fill_handlers:
+    direction:    str    = "long"    # "long" or "short"
+    entry_price:  float  = 0.0
+    entry_time_ns: int   = 0         # unix nanoseconds — used by log_trade_close
+
+    # OPTIONAL — written to live_trades via record_open (defaults if absent):
+    entry_tag:    str    = ""
+    theta:        float  = 0.0
+    alpha:        float  = 0.0
+    L:            float  = 0.0
+    is_sharpe:    float  = 0.0
+    weight:       float  = 0.0
+    month_key:    str    = ""
+
+    # STRATEGY-SPECIFIC — anything you need to recover during exit signal
+    # generation. Examples:
+    stop_level:        float = 0.0
+    equity_at_entry:   float = 0.0
+    bar_buffer:        list  = None    # for trailing-stop strategies
+```
+
+**Why field-by-field?** L2 reads required fields directly (`meta.direction`, `meta.entry_price`) and optional ones via `getattr(meta, "name", default)`. Adding a new strategy-specific field is safe — L2 will ignore it.
+
+---
+
+## Step 3 — Subclass `Strategy` with canonical MRO
+
+Per [MIXIN_ORDER.md](../strategies/shared/MIXIN_ORDER.md):
+
+```python
+# strategies/SX/SX_NAME_Binance/SX_NAME_NT.py
+
+from nautilus_trader.trading.strategy import Strategy
+from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
+from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
+from strategies.shared.position_metadata_mixin import PositionMetadataMixin
+from strategies.shared.sl_gate_mixin import SLGateMixin
+
+from .core.metadata import SXEntryMetadata
+
+
+class SX_NAME_NTStrategy(
+    OrderLifecycleMixin,    # 1. event-hook super()-chain (front-mandatory)
+    PositionMetadataMixin,  # 2. metadata keyed by PositionId
+    SLGateMixin,            # 3. SL gate-stack
+    DailyPnLKillMixin,      # 4. daily-kill arithmetic
+    Strategy,               # 5. NT-core base — always last
+):
+    def _metadata_class(self) -> type:
+        return SXEntryMetadata
+```
+
+**Update [shared/MIXIN_ORDER.md](../strategies/shared/MIXIN_ORDER.md) per-strategy registry table** and [test_mixin_mro.py EXPECTED_MROS](../strategies/shared/tests/test_mixin_mro.py) to include your class. Test must pass before next step.
+
+---
+
+## Step 4 — Implement `on_start`
+
+This is the per-§4.5 SDK bootstrap. See [STRATEGY_ARCHITECTURE.md §2.2](../strategies/STRATEGY_ARCHITECTURE.md):
+
+```python
+from datetime import timedelta
+
+from sdk.client import NautilusUIClient
+from sdk.pg_trade_writer import PgTradeWriter
+
+
+def on_start(self) -> None:
+    super().on_start()
+
+    # 1. Init mixin state (order matters — see MIXIN_ORDER.md §"Why this order")
+    self._init_order_lifecycle()
+    self._init_metadata_mixin()
+    self._sl_gates_init()
+    self._daily_pnl_kill_reset_baseline(self.cfg.initial_equity)
+
+    # 2. Strategy-specific state (your aggregators, indicator buffers, etc.)
+    # self._initialize_signal_state()
+
+    # 3. PG writer (writes live_trades / order_events)
+    self._pg = PgTradeWriter(strategy_id=self.cfg.nui_strategy_id, venue="BINANCE")
+    self._pg.connect()
+
+    # 4. NUI client (registration + heartbeat + command callbacks)
+    self._nui_client = NautilusUIClient(
+        strategy_id=self.cfg.nui_strategy_id,
+        display_name=self.cfg.nui_display_name,
+        version=self.cfg.nui_version,
+        mode=("dry" if self.cfg.dry_run else "live"),
+        venue="BINANCE",
+        initial_equity=self.cfg.initial_equity,
+        account_type="futures",          # SLBT ports are HEDGING futures
+    )
+
+    # Custom callbacks registered BEFORE register() win over SDK defaults
+    # (see client.py:1328 set_actor_ref uses setdefault).
+    self._nui_client.set_command_callback("force_exit", self._handle_force_exit_command)
+    self._nui_client.register(actor=self)  # advertises caps + queries pre-session PnL
+
+    # 5. Heartbeat timer
+    self.clock.set_timer(
+        name="nui_heartbeat",
+        interval=timedelta(seconds=self.cfg.heartbeat_interval_secs or 180),
+        callback=self._nui_heartbeat,
+    )
+
+    # 6. Other strategy-specific timers / data subscriptions
+    # self.subscribe_bars(...)
+
+
+def _nui_heartbeat(self, _) -> None:
+    """Called by NT clock every heartbeat_interval_secs."""
+    try:
+        self._nui_client.poll(
+            equity=self._equity if hasattr(self, "_equity") else 0.0,
+            open_pnl=self._open_pnl if hasattr(self, "_open_pnl") else 0.0,
+            open_positions=len(self.cache.positions_open(strategy_id=self.id)),
+            drawdown_pct=0.0,  # compute as appropriate
+        )
+    except Exception:
+        pass  # heartbeat must never crash the strategy
+
+
+def _handle_force_exit_command(self, payload: dict) -> None:
+    """Operator clicked Force Exit. Cancel hard-floor BEFORE delegating to SDK."""
+    from strategies.shared.hard_floor_stop import cancel_hard_floor_stop
+    trade_id = payload.get("tradeid", payload.get("trade_row_id"))
+    symbol = payload.get("symbol")
+    if symbol:
+        cancel_hard_floor_stop(strategy=self, position_key=symbol)
+    if trade_id == "all":
+        self._nui_client.close_all_positions(order_type="market")
+    else:
+        self._nui_client.close_position(trade_id=int(trade_id), order_type="market")
+```
+
+---
+
+## Step 5 — Implement L1 event hook stubs
+
+The L1 event hooks are **thin wrappers** delegating to L2 [fill_handlers.py](../strategies/shared/fill_handlers.py). See [STRATEGY_ARCHITECTURE.md §3.1](../strategies/STRATEGY_ARCHITECTURE.md) for the full L2 surface + design rationale.
+
+```python
+from nautilus_trader.model.events import (
+    OrderFilled,
+    OrderRejected,
+    OrderDenied,
+    OrderCanceled,
+    OrderExpired,
+)
+
+from strategies.shared.fill_handlers import (
+    handle_entry_fill,
+    handle_exit_fill,
+    handle_rejection,
+    handle_cancel_or_expire,
+)
+
+
+def on_order_filled(self, event: OrderFilled) -> None:
+    # Dispatch by pending-context lookup.
+    if event.client_order_id.value in self._pending_entry_ctx:
+        handle_entry_fill(self, event)
+    else:
+        handle_exit_fill(self, event)
+
+def on_order_rejected(self, event: OrderRejected) -> None:
+    handle_rejection(self, event)
+
+def on_order_denied(self, event: OrderDenied) -> None:
+    handle_rejection(self, event)
+
+def on_order_canceled(self, event: OrderCanceled) -> None:
+    handle_cancel_or_expire(self, event)
+
+def on_order_expired(self, event: OrderExpired) -> None:
+    handle_cancel_or_expire(self, event)
+```
+
+**Submitting an entry order** — you must register pending context BEFORE submit_order:
+
+```python
+def _submit_entry(self, instrument_id, symbol, direction, qty, entry_price):
+    from nautilus_trader.model.enums import OrderSide, PositionSide
+    from strategies.shared.position_id import build_hedging_position_id
+
+    order_side = OrderSide.BUY if direction == "long" else OrderSide.SELL
+    pos_side = PositionSide.LONG if direction == "long" else PositionSide.SHORT
+
+    # Mint a HEDGING-mode PositionId (suffix LONG/SHORT mandatory)
+    seq = self._next_entry_sequence(symbol)
+    pid = build_hedging_position_id("SX", symbol, seq, pos_side)
+
+    order = self.order_factory.market(
+        instrument_id=instrument_id,
+        order_side=order_side,
+        quantity=self.cache.instrument(instrument_id).make_qty(qty),
+    )
+
+    # Build + register pending entry metadata BEFORE submit_order
+    meta = SXEntryMetadata(
+        direction=direction,
+        entry_price=entry_price,
+        entry_time_ns=int(self.clock.timestamp_ns()),
+        # ... strategy-specific fields
+    )
+    self.register_pending_entry(order.client_order_id.value, meta)
+
+    self.submit_order(order, position_id=pid)
+```
+
+**Submitting an exit order** — register pending exit before submit:
+
+```python
+def _submit_exit(self, instrument_id, symbol, direction, qty, position_id):
+    from nautilus_trader.model.enums import OrderSide
+
+    # Closing side is the OPPOSITE of the position side
+    close_side = OrderSide.SELL if direction == "long" else OrderSide.BUY
+
+    order = self.order_factory.market(
+        instrument_id=instrument_id,
+        order_side=close_side,
+        quantity=self.cache.instrument(instrument_id).make_qty(qty),
+        reduce_only=True,
+    )
+    self.register_pending_exit(order.client_order_id.value, symbol)
+    self.submit_order(order, position_id=position_id)
+```
+
+---
+
+## Step 6 — Integrate daily-kill via PG primary + cache fallback
+
+`DailyPnLKillMixin` provides the threshold check; [daily_kill.py](../strategies/shared/daily_kill.py) is the L2 data source. See [STRATEGY_ARCHITECTURE.md §3.2](../strategies/STRATEGY_ARCHITECTURE.md).
+
+Wherever you currently check daily realized PnL (typically before opening a new position), call:
+
+```python
+from strategies.shared.daily_kill import get_strategy_realized_pnl_today
+
+
+def _should_block_entry(self) -> bool:
+    """Daily-kill gate: returns True if today's realized PnL has crossed
+    the negative threshold and no new entries should be opened."""
+    today_pnl = get_strategy_realized_pnl_today(self)
+    # DailyPnLKillMixin reads baseline equity from on_start
+    current_equity = self.cfg.initial_equity + today_pnl
+    return self._daily_pnl_kill_blocks_entry(current_equity=current_equity)
+```
+
+**Key benefits over inline tally:**
+- **Durable across restarts** (PG primary path). A container OOM at 11:00 UTC doesn't reset today's losses.
+- **Bridge-healed PnL included** (the `reconciled_closed` rows captured by the canonical query — see [STRATEGY_ARCHITECTURE.md §3.2.3](../strategies/STRATEGY_ARCHITECTURE.md)).
+- **Graceful PG degradation** — auto-falls-back to cache during PG outages, logs a warning so operators know durability is degraded.
+
+`get_strategy_realized_pnl_today(strategy)` defaults `pg` to `strategy._pg` — no extra wiring needed if `on_start` followed Step 4.
+
+---
+
+## Step 7 — Boot checks
+
+*Pending — Phase 1.4 will add [boot_checks.py](../strategies/shared/boot_checks.py).*
+
+Planned wiring:
+
+```python
+from strategies.shared.boot_checks import (
+    assert_bnb_burn_disabled,
+    check_commission_currency_on_first_fill,
+)
+
+# In on_start (preflight)
+assert_bnb_burn_disabled(self._binance_api)  # raises BootCheckError if BNB burn enrolled
+
+# In handle_entry_fill (or L1 stub before delegating)
+check_commission_currency_on_first_fill(self, event)  # one-shot per strategy
+```
+
+---
+
+## Step 8 — PG cold-start warmup
+
+*Pending — Phase 1.5 will add [pg_cold_start_preload.py](../strategies/shared/pg_cold_start_preload.py).*
+
+Planned wiring:
+
+```python
+from strategies.shared.pg_cold_start_preload import preload_indicators_from_pg
+
+# In on_start, after SDK bootstrap
+preload_indicators_from_pg(
+    dsn=self.cfg.pg_marketdata_dsn,
+    bar_specs={("BTCUSDT", "1h"): 200, ("BTCUSDT", "5m"): 100},
+    bar_callback=self._on_warmup_bar,
+)
+```
+
+---
+
+## Step 9 — L3 SDK wiring
+
+*Pending — Phase 1.6 will add [nui_pg_wiring.py](../strategies/shared/nui_pg_wiring.py) with `init_nui_and_pg` + `register_force_exit_callback`.*
+
+The wiring shown in Step 4 (PgTradeWriter + NautilusUIClient + force_exit callback + heartbeat timer) will get collapsed into a single L3 call:
+
+```python
+from strategies.shared.nui_pg_wiring import init_nui_and_pg, register_force_exit_callback
+
+# In on_start, replacing Step 4 boilerplate
+init_nui_and_pg(self)
+register_force_exit_callback(
+    self,
+    on_cancel_floor=lambda strategy, symbol: cancel_hard_floor_stop(strategy=strategy, position_key=symbol),
+)
+```
+
+---
+
+## Step 10 — Write the test suite (use shared fixtures)
+
+Strategy tests live in `strategies/SX/SX_NAME_Binance/tests/`. Import shared fixtures from [shared/tests/_fixtures.py](../strategies/shared/tests/_fixtures.py) — see [STRATEGY_ARCHITECTURE.md §5](../strategies/STRATEGY_ARCHITECTURE.md).
+
+**Recommended test categories:**
+
+```python
+# tests/test_entry_gates.py
+def test_entry_gate_passes_when_signal_strong():
+    """Test your strategy-specific entry logic."""
+    ...
+
+# tests/test_exit_logic.py
+def test_exit_triggers_on_stop_loss():
+    """Test your strategy-specific exit signals."""
+    ...
+
+# tests/test_l2_integration.py — verify the L2 wiring is correct
+from strategies.shared.fill_handlers import handle_entry_fill
+from strategies.shared.tests._fixtures import (
+    make_order_filled, make_strategy_stub,
+)
+from strategies.SX.SX_NAME_Binance.core.metadata import SXEntryMetadata
+
+
+def test_handle_entry_fill_attaches_strategy_metadata():
+    fill = make_order_filled()
+    strategy = make_strategy_stub()
+    meta = SXEntryMetadata(direction="long", entry_price=50_000.0, theta=1.5)
+    strategy.register_pending_entry(fill.client_order_id.value, meta)
+
+    handle_entry_fill(strategy, fill)
+
+    assert strategy.get_metadata(fill.position_id.value) is meta
+    assert strategy._pg.log_trade_open_calls[0]["theta"] == 1.5
+```
+
+**Boundaries:** test YOUR signal logic with strategy-specific tests. The L2 dispatch logic is already covered by `strategies/shared/tests/test_fill_handlers.py` — don't duplicate. Only add L2-integration tests when you want to verify that YOUR EntryMetadata fields propagate correctly through L2.
+
+---
+
+## Step 11 — Compose overlay
+
+The runtime container is configured by a YAML overlay at `NT-V3/strategies.d/sx-NAME.yml.example`. Copy and adapt from an existing overlay (e.g. `s4-ralli-v1.yml.example`):
+
+```yaml
+version: "3.8"
+services:
+  nt-v3-sx-NAME:
+    image: nt-v3-nautilus-runner:latest
+    environment:
+      NAUTILUS_UI_STRATEGY_ID: sx_NAME_binance_nt    # MUST match cfg.nui_strategy_id
+      BINANCE_MODE: testnet                           # flip to "live" only after OPS gate
+      # ... API keys via secrets
+    labels:
+      nautilus.strategy_id: sx_NAME_binance_nt        # MUST match NAUTILUS_UI_STRATEGY_ID
+      nautilus.monitor: "true"                        # health-monitor auto-discovery
+    volumes:
+      - /home/neelesh/Nautilus_Strategies/strategies:/app/strategies:ro
+      - /home/neelesh/NT-V3/nui/sdk:/app/sdk:ro       # SDK bind mount
+    secrets:
+      - pg_marketdata_dsn                              # for PG warmup (Phase 1.5)
+    healthcheck:
+      test: ["CMD-SHELL", "test $(($(date +%s) - $(stat -c %Y /tmp/sx_NAME_health))) -lt $TTL"]
+      # TTL = bar period × 2 seconds:
+      #   5m  bars → TTL=600
+      #   30m bars → TTL=3600
+      #   1h  bars → TTL=7200
+      interval: 60s
+      start_period: 300s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.5"     # tune to observed peak + 30% headroom
+          memory: 512M
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp
+      - /app/nui_db
+```
+
+**Critical cross-references:**
+- `NAUTILUS_UI_STRATEGY_ID` env, `cfg.nui_strategy_id`, and `labels.nautilus.strategy_id` must all match — health-monitor and dashboard routing depend on it.
+- `labels.nautilus.monitor: "true"` is required for [health-monitor](../../NT-V3/ops/health-monitor/) auto-discovery.
+- Healthcheck TTL = `bar_period_seconds × 2` per the OPS_GATE_CHECKLIST item 6.
+
+---
+
+## Step 12 — Pre-live gates
+
+Two gates must pass before `BINANCE_MODE=live` (or `dry_run: false`):
+
+### Gate A — Per-strategy Gate-3 (code correctness)
+
+The strategy's `STRATEGY.md` `## Pre-live gates` subsection. Specific to YOUR strategy's signal logic — typically:
+
+- Backtest-vs-replicated tolerance ≤5%
+- All strategy-specific tests pass
+- Hard-floor backtest replay if hard-floor timing changed (HI-8)
+- MRO test passes ([strategies/shared/tests/test_mixin_mro.py](../strategies/shared/tests/test_mixin_mro.py))
+- L2 integration tests pass
+
+### Gate B — Operations gate (10-item checklist)
+
+[strategies/OPS_GATE_CHECKLIST.md](../strategies/OPS_GATE_CHECKLIST.md). Cover ops-side reality:
+
+1. 1-week testnet/paper soak with zero CrashLoopBackoff
+2. Heartbeat freshness < 90s sustained 24h
+3. Force-exit round-trip from dashboard
+4. Telegram `/status` returns expected open positions
+5. Resource limits profiled (not template defaults)
+6. Healthcheck TTL = bar period × 2
+7. `read_only: true` + `cap_drop: [ALL]` enabled
+8. Risk-state command tested (halt → resume cycle via dashboard)
+9. Position-recovery tested (kill mid-trade, verify reconcile)
+10. Off-host backup of `${STRATEGIES_DIR}` current
+
+Paste the signed-off OPS table into the deployment PR description.
+
+---
+
+## Reference — where to find what
+
+| You need... | Look here |
+|---|---|
+| L1/L2/L3 architecture overview | [STRATEGY_ARCHITECTURE.md §1](../strategies/STRATEGY_ARCHITECTURE.md) |
+| Canonical MRO | [strategies/shared/MIXIN_ORDER.md](../strategies/shared/MIXIN_ORDER.md) |
+| Test fixtures (events + StrategyStub) | [STRATEGY_ARCHITECTURE.md §5](../strategies/STRATEGY_ARCHITECTURE.md) + [shared/tests/_fixtures.py](../strategies/shared/tests/_fixtures.py) |
+| fill_handlers (entry/exit/reject) | [STRATEGY_ARCHITECTURE.md §3.1](../strategies/STRATEGY_ARCHITECTURE.md) + [shared/fill_handlers.py](../strategies/shared/fill_handlers.py) |
+| §4.3 hybrid PnL contract | [STRATEGY_ARCHITECTURE.md §3.1.4](../strategies/STRATEGY_ARCHITECTURE.md) + [SLBT_GATE3_REMEDIATION_2026-05-15.md §4.3](SLBT_GATE3_REMEDIATION_2026-05-15.md) |
+| daily_kill (PG primary + cache) | [STRATEGY_ARCHITECTURE.md §3.2](../strategies/STRATEGY_ARCHITECTURE.md) + [shared/daily_kill.py](../strategies/shared/daily_kill.py) |
+| HEDGING PositionId minting | [shared/position_id.py](../strategies/shared/position_id.py) |
+| Hard-floor stops | [shared/hard_floor_stop.py](../strategies/shared/hard_floor_stop.py) |
+| OPS checklist | [strategies/OPS_GATE_CHECKLIST.md](../strategies/OPS_GATE_CHECKLIST.md) |
+| Compose overlay reference | `NT-V3/strategies.d/s4-ralli-v1.yml.example` |
+| NT-V3 SDK contract | [NT-V3/docs/SDK_INTEGRATION.md](../../NT-V3/docs/SDK_INTEGRATION.md) |
+| NT-V3 deployment overview | [NT-V3/docs/STRATEGY_DEPLOYMENT.md](../../NT-V3/docs/STRATEGY_DEPLOYMENT.md) |
+| NT-V3 platform architecture | [NT-V3/docs/sys_docs/ARCHITECTURE.md §11](../../NT-V3/docs/sys_docs/ARCHITECTURE.md) (Strategy Shared Helpers section) |
+| Active SLBT workstream plan | [SLBT_GATE3_REMEDIATION_2026-05-15.md](SLBT_GATE3_REMEDIATION_2026-05-15.md) |
+| Audit-driven design history | [STRATEGY_ARCHITECTURE.md §7](../strategies/STRATEGY_ARCHITECTURE.md) |
+
+---
+
+## What's still missing (Phase tracker)
+
+| Phase | Topic | Step | Status |
+|---|---|---|---|
+| 1.1 | Test infrastructure (fixtures + stubs) | 10 | ✅ shipped (commit `7cb9b51`) |
+| 1.2 | L2 `fill_handlers.py` | 5 | ✅ shipped (commit `421a416`) |
+| 1.3 | L2 `daily_kill.py` | 6 | ✅ shipped (commit `e9625ae`) |
+| 1.4 | L2 `boot_checks.py` (HI-5 commission-currency + BNB-burn) | 7 | ⏳ pending |
+| 1.5 | L2 `pg_cold_start_preload.py` (SQLite → PG warmup) | 8 | ⏳ pending |
+| 1.6 | L3 `nui_pg_wiring.py` (init + force_exit helper) | 9 | ⏳ pending |
+| 2.x | NEW-1 PG unique partial index (`live_trades`) | infra | ⏳ pending |
+| 3.x | Per-strategy retrofits (SL-08, SL-11, SL-05, SL-06, SL-16) | n/a | ⏳ pending |
+
+This guide will gain Steps 7-9 + tracker updates as each phase ships.
+
+---
+
+_— End of STRATEGY_DEVELOPMENT_GUIDE.md as of 2026-05-16. Next append: Phase 1.4 boot_checks under Step 7. —_

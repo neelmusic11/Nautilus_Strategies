@@ -516,6 +516,45 @@ def test_handle_exit_fill_pnl_pct_equity_relative_when_strategy_tracks_equity(
     assert close_call["pnl_pct"] == pytest.approx(1.00 / 999.00)
 
 
+def test_handle_exit_fill_pnl_pct_equity_minus_pnl_zero_falls_through_to_notional(
+    hard_floor_recorder
+):
+    """Phase-1-closeout boundary pin: when ``strategy._equity == pnl``
+    exactly, ``(equity - pnl) == 0`` → the S6 portfolio-relative formula
+    would divide by zero, so the code (fill_handlers.py:245) falls through
+    to the notional-relative branch.
+
+    Boundary scenario: strategy tracked _equity=1000.00, and a single
+    position closed with realized_pnl=1000.00 (wiping out the tracker).
+    Expected pnl_pct uses notional = entry_price * |qty| = 50000 * 0.001
+    = 50.0; pnl_pct = 1000.0 / 50.0 = 20.0 (the notional-relative
+    formula). NOT 0.0 (which would indicate a div-by-zero / silent loss).
+    """
+    fill, position = make_close_fill_with_position(
+        side=PositionSide.LONG,
+        entry_price=50_000.00,
+        exit_price=51_000.00,
+        pre_fill_qty=0.001,
+        post_fill_qty=0.0,
+        realized_pnl_usdt=1000.00,  # exactly equal to _equity below
+    )
+    cache = make_cache_stub(position)
+    strategy = make_strategy_stub(cache=cache)
+    strategy._equity = 1000.00  # boundary: equity == pnl → (equity - pnl) == 0
+    meta = StubEntryMetadata(direction="long", entry_price=50_000.00)
+    strategy.attach_metadata(fill.position_id.value, meta)
+
+    fill_handlers.handle_exit_fill(strategy, fill)
+
+    close_call = strategy._pg.log_trade_close_calls[0]
+    # Notional-relative fallback: 1000.0 / (50000 * 0.001) = 1000.0 / 50.0 = 20.0
+    assert close_call["pnl_pct"] == pytest.approx(20.0), (
+        "equity - pnl == 0 must fall through to notional-relative formula, "
+        "not trigger div-by-zero or yield 0.0 (silent loss of pnl_pct signal)"
+    )
+    assert close_call["pnl_abs"] == pytest.approx(1000.0)
+
+
 def test_resolve_close_pnl_position_none_in_cache_falls_back_to_shadow(
     hard_floor_recorder
 ):

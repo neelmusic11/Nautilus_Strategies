@@ -68,11 +68,39 @@ def test_utc_today_start_ns_rolls_at_midnight_utc():
 
 
 def test_utc_today_start_ns_uses_utcnow_when_arg_is_none(monkeypatch):
-    """Default arg path: uses datetime.now(timezone.utc)."""
-    fake_now = datetime(2026, 5, 16, 8, 0, 0, tzinfo=timezone.utc)
-    monkeypatch.setattr(daily_kill, "_now_utc", lambda: fake_now)
+    """Default arg path: uses ``_now_utc()`` (which wraps
+    ``datetime.now(timezone.utc)``).
+
+    Phase-1-closeout hardening: previously the fake returned 2026-05-16
+    08:00 UTC which floored to ``_TODAY_START_NS``. If today's real UTC
+    date happened to be 2026-05-16, a refactor that bypassed ``_now_utc``
+    would still pass. Two protections:
+      (a) fake returns a year well in the future (2030) so the result
+          is *guaranteed* to differ from any real datetime.now() output,
+      (b) explicit call_count assertion pins the indirection.
+    """
+    fake_now = datetime(2030, 7, 4, 8, 0, 0, tzinfo=timezone.utc)
+    fake_calls = {"n": 0}
+
+    def fake_now_utc():
+        fake_calls["n"] += 1
+        return fake_now
+
+    monkeypatch.setattr(daily_kill, "_now_utc", fake_now_utc)
+
     ns = daily_kill._utc_today_start_ns(None)
-    assert ns == _TODAY_START_NS
+
+    expected_2030_midnight = int(
+        datetime(2030, 7, 4, 0, 0, 0, tzinfo=timezone.utc).timestamp() * 1e9
+    )
+    assert ns == expected_2030_midnight, (
+        f"floor-to-midnight of fake 2030-07-04 08:00 UTC should equal "
+        f"2030-07-04 00:00 UTC ({expected_2030_midnight}); got {ns}"
+    )
+    assert fake_calls["n"] >= 1, (
+        "_now_utc indirection bypassed — the helper called "
+        "datetime.now(timezone.utc) directly. Refactor regression."
+    )
 
 
 # -----------------------------------------------------------------------------

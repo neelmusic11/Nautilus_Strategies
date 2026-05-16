@@ -408,6 +408,102 @@ def test_force_exit_callback_falls_back_to_trade_row_id_when_tradeid_missing(
     )
 
 
+def test_force_exit_callback_handles_missing_tradeid_logs_and_returns(
+    patched_sdk, monkeypatch, caplog
+):
+    """Phase-1-closeout CRITICAL: a malformed force_exit payload with
+    neither `tradeid` nor `trade_row_id` (e.g. {"symbol": "BTCUSDT"})
+    previously crashed the callback with `TypeError: int() argument
+    must be a string or number, not 'NoneType'` at the `int(trade_id_or_all)`
+    call site.
+
+    Manager-side rejects such payloads at the HTTP boundary
+    (manager.py:1500-1502 raises HTTP 400), but durable-command replay,
+    PG injection, or third-party tooling could still produce them.
+    The callback must:
+      (a) log a clear error (operator-debuggable),
+      (b) return without touching anything destructive — specifically
+          cancel_hard_floor_stop MUST NOT run, since it would pop the
+          tracking dict and cancel the exchange-level protective stop
+          for the symbol (shared/hard_floor_stop.py:156,164), leaving
+          the live position un-protected.
+    """
+    import logging
+
+    cancel_calls: list = []
+    monkeypatch.setattr(
+        nui_pg_wiring,
+        "cancel_hard_floor_stop",
+        lambda **kw: cancel_calls.append(kw),
+    )
+
+    pre_close_calls: list = []
+
+    def on_pre_close(strategy, payload):
+        pre_close_calls.append(payload)
+
+    s = _make_strategy_for_wiring()
+    nui_pg_wiring.init_nui_and_pg(s)
+    nui_pg_wiring.register_force_exit_callback(s, on_pre_close=on_pre_close)
+
+    cb = s._nui_client.command_callbacks["force_exit"]
+
+    # Capture only the strategy_stub logger we wired in _make_strategy_for_wiring
+    with caplog.at_level(logging.ERROR, logger="strategy_stub"):
+        cb({"symbol": "BTCUSDT"})  # NEITHER tradeid NOR trade_row_id
+
+    # (a) error logged with the offending payload
+    assert any(
+        "force_exit refused" in rec.message and "BTCUSDT" in str(rec.args)
+        for rec in caplog.records
+    ), f"expected error log mentioning the payload; got {[r.message for r in caplog.records]}"
+
+    # (b) destructive side effects DID NOT run — hard-floor stop preserved
+    assert cancel_calls == [], (
+        "cancel_hard_floor_stop MUST NOT run for a malformed payload — "
+        "it pops _hard_floor_stops and cancels the exchange protective "
+        "stop. Got calls: %s" % cancel_calls
+    )
+    assert pre_close_calls == [], (
+        "on_pre_close MUST NOT fire for a malformed payload (avoid "
+        "polluting telemetry with corrupt-payload snapshots)."
+    )
+
+    # (c) no SDK close call was made
+    close_calls = [
+        x for x in s._nui_client.call_order
+        if x.startswith("close_position") or x.startswith("close_all_positions")
+    ]
+    assert close_calls == [], (
+        f"no SDK close call expected on malformed payload; got {close_calls}"
+    )
+
+
+def test_force_exit_callback_handles_empty_payload(patched_sdk, monkeypatch):
+    """Companion to the malformed-payload test: `payload={}` (no keys at
+    all) should be handled the same way — log + return, no side effects."""
+    cancel_calls: list = []
+    monkeypatch.setattr(
+        nui_pg_wiring,
+        "cancel_hard_floor_stop",
+        lambda **kw: cancel_calls.append(kw),
+    )
+
+    s = _make_strategy_for_wiring()
+    nui_pg_wiring.init_nui_and_pg(s)
+    nui_pg_wiring.register_force_exit_callback(s)
+
+    cb = s._nui_client.command_callbacks["force_exit"]
+    cb({})  # completely empty payload
+
+    assert cancel_calls == []
+    close_calls = [
+        x for x in s._nui_client.call_order
+        if x.startswith("close_position") or x.startswith("close_all_positions")
+    ]
+    assert close_calls == []
+
+
 def test_register_force_exit_callback_replaces_default_set_in_init(
     patched_sdk, monkeypatch
 ):

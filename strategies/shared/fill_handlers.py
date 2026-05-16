@@ -153,7 +153,7 @@ def handle_entry_fill(strategy, event: OrderFilled) -> Optional[int]:
     symbol = event.instrument_id.symbol.value
 
     # Hard-floor stop (catastrophic protection); skipped when not configured.
-    floor_pct = getattr(strategy.cfg, "hard_floor_pct", 0.0) or 0.0
+    floor_pct = getattr(strategy.cfg, "hard_floor_pct", 0.0)
     if floor_pct > 0.0:
         submit_hard_floor_stop(
             strategy=strategy,

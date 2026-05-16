@@ -92,6 +92,22 @@ def _build_force_exit_callback(
         trade_id_or_all = payload.get("tradeid", payload.get("trade_row_id"))
         symbol = payload.get("symbol")
 
+        # Guard against malformed payloads (neither tradeid nor trade_row_id
+        # present). The manager.py /force_exit endpoint at
+        # NT-V3/nui/manager/manager.py:1500-1502 rejects this with HTTP 400,
+        # but durable-command replay, PG injection, or third-party tooling
+        # could still produce such payloads. Refuse BEFORE side effects:
+        # cancel_hard_floor_stop is destructive (pops _hard_floor_stops and
+        # submits cancel_order on the exchange per
+        # strategies/shared/hard_floor_stop.py:156,164), so running it from
+        # a corrupt payload leaves the live position un-protected.
+        if trade_id_or_all is None:
+            strategy.log.error(
+                "force_exit refused — missing tradeid/trade_row_id: payload=%s",
+                payload,
+            )
+            return
+
         # 1) Cancel hard-floor stop for the symbol (if any tracked).
         if symbol:
             if on_cancel_floor is not None:

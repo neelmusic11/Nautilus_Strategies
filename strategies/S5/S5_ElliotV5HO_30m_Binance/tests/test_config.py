@@ -77,6 +77,52 @@ def test_config_carries_port_time_runtime_fields():
     assert cfg.paper_mode is False
 
 
+def test_config_carries_pg_sdk_bootstrap_fields():
+    """Phase 3a PG-1 (SLBT_GATE3_REMEDIATION_2026-05-15.md §5.2 → §5.1):
+    SDK bootstrap via L3 `init_nui_and_pg` requires these cfg fields
+    on top of the already-present `nui_strategy_id`:
+
+      - `pg_dsn`              — PgTradeWriter connection string
+      - `pg_marketdata_dsn`   — pg_cold_start_preload connection string
+      - `nui_display_name`    — operator-friendly label
+      - `nui_version`         — schema version reported to NUI dashboard
+      - `heartbeat_interval_secs` — heartbeat timer cadence (0 falls back
+        to 180 per Phase 1.6 audit guarantee)
+
+    All defaults are safe placeholders so existing tests/backtests that
+    construct the config without supplying secrets continue to pass; the
+    real values get injected by the strategy container's compose overlay
+    (POSTGRES_DSN_FILE secret + NAUTILUS_UI_STRATEGY_ID env).
+    """
+    from strategies.S5.S5_ElliotV5HO_30m_Binance.core.config import (
+        ElliotV5HO_30m_NTConfig,
+    )
+
+    cfg = ElliotV5HO_30m_NTConfig(strategy_id="S5-test")
+
+    # Already present (regression guard)
+    assert cfg.nui_strategy_id == "s5_elliotv5ho_30m_binance_nt"
+
+    # New for PG-1
+    assert hasattr(cfg, "pg_dsn"), (
+        "pg_dsn missing — required by PgTradeWriter / init_nui_and_pg"
+    )
+    assert cfg.pg_dsn == "", "pg_dsn default must be empty string"
+    assert hasattr(cfg, "pg_marketdata_dsn"), (
+        "pg_marketdata_dsn missing — required by preload_indicators_from_pg"
+    )
+    assert cfg.pg_marketdata_dsn == "", (
+        "pg_marketdata_dsn default must be empty string"
+    )
+    assert cfg.nui_display_name == "S5 ElliotV5HO 30m", (
+        "nui_display_name must be operator-friendly label"
+    )
+    assert cfg.nui_version == "1.0.0", "nui_version must be SemVer string"
+    assert cfg.heartbeat_interval_secs == 180, (
+        "heartbeat_interval_secs default must be 180s per Phase 1.6 contract"
+    )
+
+
 def test_config_is_frozen_pydantic_dataclass():
     """StrategyConfig with frozen=True forbids field reassignment after construction."""
     from strategies.S5.S5_ElliotV5HO_30m_Binance.core.config import (

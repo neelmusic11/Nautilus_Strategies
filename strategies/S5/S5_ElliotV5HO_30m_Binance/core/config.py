@@ -86,6 +86,18 @@ class ElliotV5HO_30m_NTConfig(StrategyConfig, frozen=True):
     nui_mode: str = "live"
     paper_mode: bool = False    # set True to suppress live order routing
 
+    # --- Phase 3a PG-1: SDK bootstrap fields (SLBT plan §5.1/§5.2) ---
+    # `pg_dsn` and `pg_marketdata_dsn` get the real values from compose
+    # secrets at container startup (POSTGRES_DSN_FILE / PG_MARKETDATA_DSN_FILE);
+    # the empty defaults keep unit tests and backtests constructable
+    # without secrets injection. `db_path` (SQLite warmup) remains for one
+    # release window — deprecated by PG-2's `pg_cold_start_preload`.
+    pg_dsn: str = ""
+    pg_marketdata_dsn: str = ""
+    nui_display_name: str = "S5 ElliotV5HO 30m"
+    nui_version: str = "1.0.0"
+    heartbeat_interval_secs: int = 180     # Phase 1.6 contract: 0 falls back to 180
+
 
 @dataclass
 class S5EntryMetadata:

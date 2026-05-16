@@ -21,7 +21,7 @@ Every claim here is cited to a `file:line` that was read at writing time. Sectio
    - 3.2 [`daily_kill.py`](#32-daily_killpy-phase-13) (Phase 1.3)
    - 3.3 [`boot_checks.py`](#33-boot_checkspy-phase-14) (Phase 1.4)
    - 3.4 [`pg_cold_start_preload.py`](#34-pg_cold_start_preloadpy-phase-15) (Phase 1.5)
-4. [L3: SDK wiring helpers](#4-l3-sdk-wiring-helpers) *(pending — Phase 1.6)*
+4. [L3: SDK wiring helpers](#4-l3-sdk-wiring-helpers) (Phase 1.6)
 5. [Test infrastructure](#5-test-infrastructure-phase-11) (Phase 1.1)
 6. [Cross-cutting contracts](#6-cross-cutting-contracts)
 7. [Audit-driven design history](#7-audit-driven-design-history)
@@ -814,19 +814,213 @@ except ImportError:
 
 ## 4. L3: SDK wiring helpers
 
-*Pending — Phase 1.6 will populate this section with `nui_pg_wiring.py` design.*
+**File:** [shared/nui_pg_wiring.py](shared/nui_pg_wiring.py) (commit `<pending>`, ~210 LoC)
+**Tests:** [shared/tests/test_nui_pg_wiring.py](shared/tests/test_nui_pg_wiring.py) (18 tests)
+**Spec:** [SLBT_GATE3_REMEDIATION §4.5 + user-decision Q1](../docs/SLBT_GATE3_REMEDIATION_2026-05-15.md)
 
-Planned surface per [SLBT_GATE3_REMEDIATION §4.5 + user-decision Q1](../docs/SLBT_GATE3_REMEDIATION_2026-05-15.md):
+### 4.1 What L3 collapses
+
+The L3 module collapses the §4.5 per-strategy SDK-bootstrap boilerplate into TWO calls. Without L3, every SLBT-port strategy's `on_start` would duplicate ~25 lines of code. With L3, the on_start SDK section is:
 
 ```python
-def init_nui_and_pg(strategy) -> None: ...
-def register_force_exit_callback(
+def on_start(self) -> None:
+    super().on_start()
+    self._init_order_lifecycle()
+    self._init_metadata_mixin()
+    self._sl_gates_init()
+    self._daily_pnl_kill_reset_baseline(self.cfg.initial_equity)
+    # ... strategy-specific state setup ...
+
+    # L3 SDK bootstrap — two calls replace 25+ lines of boilerplate
+    init_nui_and_pg(self)
+    register_force_exit_callback(self)
+```
+
+### 4.2 Public surface
+
+```
+init_nui_and_pg(strategy) -> None
+    Creates strategy._pg (PgTradeWriter, connected), strategy._nui_client
+    (NautilusUIClient, registered with default force_exit callback).
+    Schedules nui_heartbeat timer. Validates strategy._nui_heartbeat
+    method exists.
+
+register_force_exit_callback(
     strategy,
     *,
-    on_cancel_floor: Callable[[Strategy, str], None] | None = None,
-    on_pre_close: Callable[[Strategy, dict], None] | None = None,
-) -> None: ...
+    on_cancel_floor: Optional[Callable[(strategy, symbol), None]] = None,
+    on_pre_close: Optional[Callable[(strategy, payload), None]] = None,
+) -> None
+    Replaces the default force_exit callback (registered by
+    init_nui_and_pg) with a customized version. Use on_cancel_floor to
+    override the default cancel_hard_floor_stop behavior, or on_pre_close
+    to hook a state-snapshot / observability point between cancel and SDK
+    close.
+
+_build_force_exit_callback(strategy, *, on_cancel_floor, on_pre_close)
+    Internal helper that returns the actual callable. Single source of
+    truth for callback shape; used by both init_nui_and_pg (defaults)
+    and register_force_exit_callback (overrides).
 ```
+
+### 4.3 init_nui_and_pg flow
+
+```
+                init_nui_and_pg(strategy)
+                          │
+              ┌───────────▼───────────────────────────────┐
+              │ if NautilusUIClient is None or            │
+              │    PgTradeWriter is None:                 │
+              │   raise RuntimeError("sdk.* not          │
+              │     available")                          │
+              └───────────┬───────────────────────────────┘
+                          │
+              ┌───────────▼───────────────────────────────┐
+              │ 1) strategy._pg = PgTradeWriter(           │
+              │      strategy_id=cfg.nui_strategy_id,      │
+              │      venue="BINANCE")                      │
+              │    strategy._pg.connect()                  │
+              └───────────┬───────────────────────────────┘
+                          │
+              ┌───────────▼───────────────────────────────┐
+              │ 2) strategy._nui_client = NautilusUIClient(│
+              │      strategy_id, display_name, version,   │
+              │      mode=(dry|live), venue="BINANCE",     │
+              │      initial_equity, account_type="futures"│
+              │    )                                       │
+              └───────────┬───────────────────────────────┘
+                          │
+              ┌───────────▼───────────────────────────────┐
+              │ 3) set_command_callback("force_exit",      │
+              │       _build_force_exit_callback(strategy))│ ← BEFORE register
+              │    SDK's set_actor_ref will setdefault     │   so default wins
+              │    later, but our callback already exists  │   setdefault race
+              │    so it's preserved per §4.5 invariant.   │   (client.py:1354)
+              └───────────┬───────────────────────────────┘
+                          │
+              ┌───────────▼───────────────────────────────┐
+              │ 4) strategy._nui_client.register(           │
+              │      actor=strategy)                       │ ← AFTER callback
+              │    SDK does UPSERT strategies row,         │   registration
+              │    queries pre-session realized_pnl,       │   so our default
+              │    set_actor_ref wires reduce_position /   │   force_exit
+              │    resubmit_order defaults via setdefault. │   stays put
+              └───────────┬───────────────────────────────┘
+                          │
+              ┌───────────▼───────────────────────────────┐
+              │ 5) if not hasattr(strategy, "_nui_         │ ← audit fix:
+              │      heartbeat") or not callable(...):    │   validate
+              │      raise RuntimeError                    │   AT WIRING TIME
+              │    interval = cfg.heartbeat_interval_secs  │   (not 180s later
+              │               or 180  (matches §4.5)       │   when timer fires)
+              │    clock.set_timer(name="nui_heartbeat",  │
+              │      interval=timedelta(seconds=interval),│
+              │      callback=strategy._nui_heartbeat)    │
+              └────────────────────────────────────────────┘
+```
+
+### 4.4 SDK ordering invariant — why the order matters
+
+`client.set_command_callback` at [client.py:1314](../../NT-V3/nui/sdk/client.py#L1314) uses **direct assignment** (`self._cmd_callbacks[command] = callback`). But `client.set_actor_ref` (called from inside `register(actor=...)`) at [client.py:1328-1354](../../NT-V3/nui/sdk/client.py#L1328) uses **setdefault** to wire its defaults — first-registered wins.
+
+So the §4.5 ordering invariant is:
+
+```
+   set_command_callback("force_exit", custom_fn)   ← direct assignment
+                          │
+                          ▼
+   register(actor=self)                            ← internally calls set_actor_ref
+       │
+       └─ set_actor_ref(actor)
+              │
+              └─ _cmd_callbacks.setdefault("force_exit", default_fn)
+                                                            │
+                                                            └─ NO-OP because
+                                                               custom already
+                                                               registered
+```
+
+If we registered the custom callback AFTER `register()`, `set_actor_ref` would have already setdefault'd the SDK default — but `set_command_callback` uses assignment, so the override would still take. Both orderings work for **calling** the callback. The pre-`register` ordering matters only for what the SDK observes during its own initialization (capability flags, etc.).
+
+### 4.5 register_force_exit_callback override flow
+
+```
+       init_nui_and_pg(strategy)
+            │
+            └─ default _build_force_exit_callback(strategy) registered for force_exit
+                                                                    │
+                                                                    ▼
+            └─ register(actor=strategy) — set_actor_ref setdefault is a no-op
+                                                                    │
+                                                                    ▼
+       register_force_exit_callback(strategy, on_cancel_floor=fn)
+            │
+            └─ _build_force_exit_callback(strategy, on_cancel_floor=fn)
+                                                                    │
+                                                                    ▼
+            └─ set_command_callback("force_exit", new_cb)  ← REPLACES default
+                                                              (direct assignment)
+```
+
+Custom force_exit behavior:
+- **`on_cancel_floor=fn(strategy, symbol)`** — override the default `cancel_hard_floor_stop(strategy=..., position_key=symbol)`. Use when the strategy tracks hard-floors by position_id instead of symbol.
+- **`on_pre_close=fn(strategy, payload)`** — observation hook fired AFTER hard-floor cancel + BEFORE the SDK close. Use for state snapshots, structured logging, or cross-cutting metrics without intruding on the close path.
+
+### 4.6 The force_exit callback shape
+
+```python
+def _force_exit_cb(payload: dict) -> None:
+    # 1) Resolve trade_id from dashboard or legacy key
+    trade_id_or_all = payload.get("tradeid", payload.get("trade_row_id"))
+    symbol = payload.get("symbol")
+
+    # 2) Cancel hard-floor stop (default or overridden)
+    if symbol:
+        (on_cancel_floor or cancel_hard_floor_stop)(strategy, symbol)
+
+    # 3) Optional pre-close hook
+    if on_pre_close is not None:
+        on_pre_close(strategy, payload)
+
+    # 4) Delegate to SDK close
+    if trade_id_or_all == "all":
+        strategy._nui_client.close_all_positions(order_type="market")
+    else:
+        strategy._nui_client.close_position(
+            trade_id=int(trade_id_or_all), order_type="market"
+        )
+```
+
+**`tradeid` vs `trade_row_id` fallback**: the NUI Manager sends `tradeid` in most code paths but `trade_row_id` in legacy paths (verified at [manager.py:1564](../../NT-V3/nui/manager/manager.py#L1564) `cmd_payload["trade_row_id"] = trade_row_id`). The fallback `payload.get("tradeid", payload.get("trade_row_id"))` handles both. If both are absent, `int(None)` crashes — by design (malformed command should fail loudly, not silently swallow).
+
+### 4.7 Required strategy attributes / cfg fields
+
+| Attribute | Source | Required by |
+|---|---|---|
+| `cfg.nui_strategy_id` | strategy config | PgTradeWriter + NautilusUIClient + telegram routing |
+| `cfg.nui_display_name` | strategy config | dashboard display |
+| `cfg.nui_version` | strategy config | SDK registration audit log |
+| `cfg.dry_run` | strategy config | NUI mode ("dry" vs "live") |
+| `cfg.initial_equity` | strategy config | NUI pre-session PnL baseline |
+| `cfg.heartbeat_interval_secs` (optional) | strategy config | falls back to 180 via `or` |
+| `strategy._nui_heartbeat(self, _)` | strategy method | clock timer callback (validated at wiring time) |
+| `strategy.clock.set_timer(...)` | NT Actor | scheduling primitive |
+
+### 4.8 Conditional `sdk` imports — same pattern as Phase 1.5
+
+```python
+try:
+    from sdk.client import NautilusUIClient
+except ImportError:
+    NautilusUIClient = None
+
+try:
+    from sdk.pg_trade_writer import PgTradeWriter
+except ImportError:
+    PgTradeWriter = None
+```
+
+Both names live at module scope so tests can monkeypatch with stubs. `init_nui_and_pg` raises a clear `RuntimeError` if either is `None` — production strategy containers always have both bind-mounted at `/app/sdk`.
 
 ---
 
@@ -943,8 +1137,9 @@ Each phase ran 3 parallel adversarial Explore lenses. The pattern:
 | 1.3 | `e9625ae` | **2 CRITICAL SQL bugs** (`pnl_abs` column doesn't exist; missing `reconciled_closed` filter) + 5 coverage gaps | 7 (test-friendly patterns; defensive guards; deferred infra work) |
 | 1.4 | `4ba3a4b` | **2 CRITICAL** (Binance error response shape would silently mask auth/rate-limit failures; first-fill check not wired into L2 → not auto-coverage) + 3 coverage additions | 5 (string-bool coercion / event.commission property raise / log.error raise / forward-compat field renames / settlement_currency non-USDT default — all extreme edges, deferred) |
 | 1.5 | `61a5208` | **3 CRITICAL parity gaps** (`end_ts_ns` silently ignored → backtest replay broken; `timeout_sec` silently ignored → on_start hang risk; `progress_cb` parameter missing entirely) + HIGH bar-dict shape mismatch (6 keys vs SQLite's 8) + 2 coverage additions | 6 (TZ ambiguity / Decimal dtype / NaN-Inf / max_bars=0/-1 / Mapping type hint laxity / partial-warmup catch-and-continue — all DOUBLE PRECISION schema or non-corruption edges, deferred) |
+| 1.6 | `<pending>` | **2 CRITICAL** (heartbeat_interval_secs=0 silently inherited 180 instead of spec's truthy-coalescing → 0 means "fire continuously" which would overwhelm the strategy; `_nui_heartbeat` attribute existence not validated at wiring time → silent deferred crash 180s later) + 1 CRITICAL coverage gap (tradeid→trade_row_id fallback untested) + 3 audit-driven tests added | 9 (only-one-SDK-None asymmetric tests / cfg type safety / register() partial-state recovery / heartbeat timer name collision / stub kwarg typo masking / call_order.index() finds first / hardcoded venue + account_type / register() return value / initial_equity not passed to PG — caller-discipline or test-infrastructure concerns, deferred) |
 
-**Total audit-caught bugs across 5 phases:** 17 legit fixes applied; 27 findings verified at source and dismissed. The three Phase 1.5 CRITICAL parity gaps would have shipped a "drop-in replacement" that silently ignored `end_ts_ns` (breaking backtest workflows), silently ignored `timeout_sec` (letting on_start hang on slow PG), and silently dropped `progress_cb` (no progress logs during long warmups) — every one of these the SQLite variant supports today.
+**Phase 1 COMPLETE.** Total audit-caught bugs across 6 phases: **20 legit fixes applied; 36 findings verified at source and dismissed**. The audit discipline (`feedback_verify_audit_findings_at_source.md`) caught real bugs every phase including Phase 1.3's two CRITICAL SQL bugs (`pnl_abs` column nonexistent, missing `reconciled_closed` filter), Phase 1.4's two CRITICALs (Binance error silent-pass, missing L2 wiring), Phase 1.5's three CRITICAL parity gaps (end_ts_ns, timeout_sec, progress_cb), and Phase 1.6's two CRITICALs (heartbeat=0, _nui_heartbeat validation). Every CRITICAL was verified at source before fixing — no audit miscalls reached production.
 
 ### 7.2 Verified miscall track record (operating standard `feedback_verify_audit_findings_at_source.md`)
 
@@ -977,4 +1172,4 @@ All `file:line` citations in §1-§7 trace to:
 
 ---
 
-_— End of STRATEGY_ARCHITECTURE.md as of 2026-05-16 (Phases 1.1–1.5). Next append: Phase 1.6 (nui_pg_wiring.py L3) under §4. —_
+_— End of STRATEGY_ARCHITECTURE.md as of 2026-05-16. **Phase 1 COMPLETE** (1.1–1.6 all shipped). Next workstreams: Phase 2 (NEW-1 PG unique partial index on live_trades) + Phase 3 (per-strategy retrofits SL-08, SL-11, SL-05, SL-06, SL-16). —_

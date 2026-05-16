@@ -43,7 +43,7 @@ L2/L3 shared helpers live in `strategies/shared/` — you import them rather tha
 | [6](#step-6--integrate-daily-kill-via-pg-primary--cache-fallback) | Integrate daily-kill | 1.3 |
 | [7](#step-7--boot-checks) | Boot checks (commission currency / BNB burn) | 1.4 |
 | [8](#step-8--pg-cold-start-warmup) | PG cold-start warmup | 1.5 |
-| [9](#step-9--l3-sdk-wiring) | L3 SDK wiring | *(Phase 1.6 — pending)* |
+| [9](#step-9--l3-sdk-wiring) | L3 SDK wiring | 1.6 |
 | [10](#step-10--write-the-test-suite-use-shared-fixtures) | Write the test suite (use shared fixtures) | 1.1 |
 | [11](#step-11--compose-overlay) | Compose overlay (`NT-V3/strategies.d/*.yml.example`) | — |
 | [12](#step-12--pre-live-gates) | Pre-live gates (MRO test, OPS checklist, paper soak) | — |
@@ -526,20 +526,132 @@ services:
 
 ## Step 9 — L3 SDK wiring
 
-*Pending — Phase 1.6 will add [nui_pg_wiring.py](../strategies/shared/nui_pg_wiring.py) with `init_nui_and_pg` + `register_force_exit_callback`.*
+[nui_pg_wiring.py](../strategies/shared/nui_pg_wiring.py) collapses the §4.5 SDK-bootstrap boilerplate from Step 4 into two calls. See [STRATEGY_ARCHITECTURE.md §4](../strategies/STRATEGY_ARCHITECTURE.md) for the full design (ordering invariant, override semantics, force_exit callback shape).
 
-The wiring shown in Step 4 (PgTradeWriter + NautilusUIClient + force_exit callback + heartbeat timer) will get collapsed into a single L3 call:
+### 9.1 Simplified `on_start` (replaces Step 4's SDK bootstrap section)
 
 ```python
-from strategies.shared.nui_pg_wiring import init_nui_and_pg, register_force_exit_callback
+from strategies.shared.nui_pg_wiring import (
+    init_nui_and_pg,
+    register_force_exit_callback,
+)
 
-# In on_start, replacing Step 4 boilerplate
-init_nui_and_pg(self)
+
+def on_start(self) -> None:
+    super().on_start()
+
+    # 1. Init mixin state
+    self._init_order_lifecycle()
+    self._init_metadata_mixin()
+    self._sl_gates_init()
+    self._daily_pnl_kill_reset_baseline(self.cfg.initial_equity)
+
+    # 2. Strategy-specific state (your aggregators, indicator buffers, etc.)
+    # self._initialize_signal_state()
+
+    # 3. Boot checks (Step 7 — preflight)
+    assert_bnb_burn_disabled(
+        self._fetch_bnb_burn_status,
+        allow_override=getattr(self.cfg, "allow_bnb_discount", False),
+    )
+
+    # 4. L3 SDK bootstrap — TWO calls replace the 25-line block from Step 4.
+    #    init_nui_and_pg creates self._pg, self._nui_client, registers the
+    #    default force_exit callback, calls register(actor=self), and
+    #    schedules the nui_heartbeat timer.
+    init_nui_and_pg(self)
+    register_force_exit_callback(self)  # uses default cancel_hard_floor_stop
+
+    # 5. PG warmup (Step 8)
+    preload_indicators_from_pg(
+        dsn=self.cfg.pg_marketdata_dsn,
+        bar_specs={("BTCUSDT", "1h"): 200},
+        bar_callback=self._on_warmup_bar,
+    )
+
+    # 6. Strategy-specific timers / data subscriptions
+    # self.subscribe_bars(...)
+
+
+def _nui_heartbeat(self, _) -> None:
+    """L3 schedules this via clock.set_timer. Wrap your equity/PnL state
+    in client.poll() — see Step 4 §4.6.2 for the canonical shape."""
+    try:
+        self._nui_client.poll(
+            equity=self._equity if hasattr(self, "_equity") else 0.0,
+            open_pnl=self._open_pnl if hasattr(self, "_open_pnl") else 0.0,
+            open_positions=len(self.cache.positions_open(strategy_id=self.id)),
+            drawdown_pct=0.0,
+        )
+    except Exception:
+        pass  # heartbeat must never crash the strategy
+```
+
+### 9.2 What `init_nui_and_pg` does
+
+In order:
+1. Creates `self._pg = PgTradeWriter(strategy_id=cfg.nui_strategy_id, venue="BINANCE")` and calls `.connect()`.
+2. Creates `self._nui_client = NautilusUIClient(...)` with all 7 cfg-derived kwargs (strategy_id, display_name, version, mode, venue, initial_equity, account_type).
+3. Registers a **default** force_exit callback BEFORE `register()` so it wins the SDK's `setdefault` race (per §4.5 ordering invariant).
+4. Calls `self._nui_client.register(actor=self)` — SDK upserts the strategies row + queries pre-session realized PnL + wires `reduce_position` / `resubmit_order` defaults.
+5. Validates `self._nui_heartbeat` exists and is callable — fails fast at wiring time rather than 180s later when the timer first fires.
+6. Schedules the `nui_heartbeat` timer with `clock.set_timer(name="nui_heartbeat", interval=timedelta(seconds=heartbeat_interval_secs or 180), callback=self._nui_heartbeat)`.
+
+### 9.3 When to call `register_force_exit_callback` with overrides
+
+The default force_exit callback (registered inside `init_nui_and_pg`) does:
+1. `cancel_hard_floor_stop(strategy=self, position_key=symbol)` for the symbol
+2. `self._nui_client.close_all_positions(order_type="market")` if `tradeid=="all"`
+3. `self._nui_client.close_position(trade_id=int(tradeid), order_type="market")` otherwise
+
+If the default is what you need, calling `register_force_exit_callback(self)` with no kwargs simply re-registers the same default — harmless but redundant. Most SLBT-port strategies will use the default.
+
+Use the override kwargs when:
+
+```python
+# A. Strategy tracks hard-floors by position_id (not symbol)
+def cancel_by_position_id(strategy, symbol):
+    pid = strategy._symbol_to_position_id[symbol]
+    strategy._cancel_floor_by_pid(pid)
+
+register_force_exit_callback(self, on_cancel_floor=cancel_by_position_id)
+
+
+# B. Snapshot strategy state before close (audit trail / Telegram alert)
+def snapshot_on_force_exit(strategy, payload):
+    strategy.log.warning(
+        f"[FORCE_EXIT] symbol={payload.get('symbol')} "
+        f"trade_id={payload.get('tradeid')} equity={strategy._equity:.2f}"
+    )
+    # Save full strategy state to an audit blob, etc.
+
+register_force_exit_callback(self, on_pre_close=snapshot_on_force_exit)
+
+
+# C. Both
 register_force_exit_callback(
     self,
-    on_cancel_floor=lambda strategy, symbol: cancel_hard_floor_stop(strategy=strategy, position_key=symbol),
+    on_cancel_floor=cancel_by_position_id,
+    on_pre_close=snapshot_on_force_exit,
 )
 ```
+
+### 9.4 Required cfg + method surface
+
+Required `cfg.*` fields (the 5 mandatory + 1 optional):
+- `nui_strategy_id: str` — also matches `NAUTILUS_UI_STRATEGY_ID` env and compose `labels.nautilus.strategy_id`
+- `nui_display_name: str` — shown on the dashboard
+- `nui_version: str` — appears in audit logs
+- `dry_run: bool` — switches NUI mode "live" vs "dry"
+- `initial_equity: float` — pre-session PnL baseline
+- `heartbeat_interval_secs: Optional[int]` — defaults to 180 (and `0` falls back to 180 per §4.5 spec — `0` would mean "fire continuously" which is a config bug)
+
+Required strategy methods:
+- `_nui_heartbeat(self, _) -> None` — clock timer callback (validated at wiring time)
+
+### 9.5 Tradeoffs
+
+`init_nui_and_pg` hardcodes `venue="BINANCE"` and `account_type="futures"` — appropriate for the current SLBT fleet (all USDT-M perps on Binance). Future ports on other venues or spot will need helper extensions (a `venue=` kwarg). Not a current blocker.
 
 ---
 
@@ -697,12 +809,12 @@ Paste the signed-off OPS table into the deployment PR description.
 | 1.3 | L2 `daily_kill.py` | 6 | ✅ shipped (commit `e9625ae`) |
 | 1.4 | L2 `boot_checks.py` (HI-5 commission-currency + BNB-burn) | 7 | ✅ shipped (commit `4ba3a4b`) |
 | 1.5 | L2 `pg_cold_start_preload.py` (SQLite → PG warmup) | 8 | ✅ shipped (commit `61a5208`) |
-| 1.6 | L3 `nui_pg_wiring.py` (init + force_exit helper) | 9 | ⏳ pending |
+| 1.6 | L3 `nui_pg_wiring.py` (init + force_exit helper) | 9 | ✅ shipped (commit `<pending>`) |
 | 2.x | NEW-1 PG unique partial index (`live_trades`) | infra | ⏳ pending |
 | 3.x | Per-strategy retrofits (SL-08, SL-11, SL-05, SL-06, SL-16) | n/a | ⏳ pending |
 
-This guide will gain Step 9 + tracker updates as Phase 1.6 ships.
+**Phase 1 COMPLETE.** All 6 L2/L3 shared modules shipped (6 phases, ~3.5K LoC of impl + tests + docs, 203 tests passing). Next workstreams are Phase 2 (infra: NEW-1 PG unique partial index) and Phase 3 (per-strategy retrofits — wire the L2/L3 helpers into SL-08, SL-11, SL-05, SL-06, SL-16 with paper-mode soak per OPS_GATE_CHECKLIST item 1).
 
 ---
 
-_— End of STRATEGY_DEVELOPMENT_GUIDE.md as of 2026-05-16. Next append: Phase 1.6 nui_pg_wiring.py L3 under Step 9. —_
+_— End of STRATEGY_DEVELOPMENT_GUIDE.md as of 2026-05-16. **Phase 1 COMPLETE.** Next append: Phase 2 NEW-1 PG migration under a new "Step 10 — Schema migrations" section. —_

@@ -1,0 +1,256 @@
+"""strategies/shared/nui_pg_wiring.py — L3 SDK bootstrap helpers.
+
+Phase 1.6 of SLBT Gate-3 Remediation
+(see docs/SLBT_GATE3_REMEDIATION_2026-05-15.md §4.5 + Q1).
+
+Collapses the §4.5 per-strategy SDK-bootstrap boilerplate into two L3
+helpers callable from `on_start`:
+
+  • ``init_nui_and_pg(strategy)`` — creates ``strategy._pg``
+    (``PgTradeWriter``), creates ``strategy._nui_client``
+    (``NautilusUIClient``), calls ``client.register(actor=strategy)``
+    so the SDK advertises capability flags + queries pre-session realized
+    PnL, and schedules the periodic heartbeat timer via
+    ``strategy.clock.set_timer``.
+
+  • ``register_force_exit_callback(strategy, *, on_cancel_floor,
+    on_pre_close)`` — registers a force_exit command callback that
+    cancels the hard-floor stop for the symbol BEFORE delegating to the
+    SDK's close API. Optional ``on_cancel_floor`` and ``on_pre_close``
+    kwargs let strategies override the default cancel-by-symbol behavior
+    or hook a pre-close observation point.
+
+Both helpers read from ``strategy.cfg.*`` (per the §4.5 contract — see
+[STRATEGY_ARCHITECTURE.md §4](../STRATEGY_ARCHITECTURE.md)):
+
+  required:    nui_strategy_id, nui_display_name, nui_version, dry_run,
+               initial_equity
+  optional:    heartbeat_interval_secs (default 180s)
+
+The strategy must also expose:
+  • ``_nui_heartbeat(self, _)`` method — heartbeat timer callback, typically
+    wraps ``self._nui_client.poll(equity=..., open_pnl=..., ...)``.
+  • ``clock.set_timer(name, interval, callback)`` — provided by NT-core
+    ``Actor``.
+
+SDK ordering invariant (§4.5)
+=============================
+Custom ``set_command_callback`` MUST run BEFORE ``register(actor=self)``
+because ``client.set_actor_ref`` at nui/sdk/client.py:1328 uses
+``setdefault`` to wire the SDK's default handlers — the FIRST-registered
+callback for a given command wins. The wiring helper respects this by
+registering the force_exit callback inside ``init_nui_and_pg`` BEFORE
+the register call. (``register_force_exit_callback`` called AFTER
+init_nui_and_pg also works — set_command_callback at client.py:1314
+uses direct assignment, replacing any prior callback.)
+"""
+from __future__ import annotations
+
+from datetime import timedelta
+from typing import Any, Callable, Optional
+
+# ``sdk`` is bind-mounted into the strategy container at /app/sdk per
+# NT-V3/strategies.d/*.yml.example — not pip-installed and not importable
+# on the host where tests run. Conditional imports let tests monkeypatch
+# these module-level names via setattr without an import-time crash.
+try:
+    from sdk.client import NautilusUIClient  # type: ignore[import-not-found]
+except ImportError:
+    NautilusUIClient = None  # type: ignore[assignment,misc]
+
+try:
+    from sdk.pg_trade_writer import PgTradeWriter  # type: ignore[import-not-found]
+except ImportError:
+    PgTradeWriter = None  # type: ignore[assignment,misc]
+
+from strategies.shared.hard_floor_stop import cancel_hard_floor_stop
+
+
+DEFAULT_HEARTBEAT_INTERVAL_SECS = 180
+DEFAULT_VENUE = "BINANCE"
+DEFAULT_ACCOUNT_TYPE = "futures"  # SLBT ports are HEDGING futures
+
+
+def _build_force_exit_callback(
+    strategy,
+    *,
+    on_cancel_floor: Optional[Callable[[Any, str], None]] = None,
+    on_pre_close: Optional[Callable[[Any, dict], None]] = None,
+) -> Callable[[dict], None]:
+    """Build the force_exit callback used by both ``init_nui_and_pg`` (default
+    behavior) and ``register_force_exit_callback`` (customized behavior).
+
+    Single source of truth for the callback shape:
+      1) Cancel hard-floor stop for ``symbol`` (custom override or default).
+      2) Optional pre-close hook for state snapshot / observability.
+      3) Delegate to SDK ``close_all_positions`` (tradeid='all') or
+         ``close_position(trade_id=int(...))``.
+    """
+    def _force_exit_cb(payload: dict) -> None:
+        # Trade-id resolution: dashboard may send 'tradeid' (UI) or
+        # 'trade_row_id' (legacy). 'all' is a sentinel for close-all.
+        trade_id_or_all = payload.get("tradeid", payload.get("trade_row_id"))
+        symbol = payload.get("symbol")
+
+        # 1) Cancel hard-floor stop for the symbol (if any tracked).
+        if symbol:
+            if on_cancel_floor is not None:
+                on_cancel_floor(strategy, symbol)
+            else:
+                cancel_hard_floor_stop(strategy=strategy, position_key=symbol)
+
+        # 2) Optional pre-close hook (state snapshot, observability).
+        if on_pre_close is not None:
+            on_pre_close(strategy, payload)
+
+        # 3) Delegate to SDK close — close_all or single-trade.
+        if trade_id_or_all == "all":
+            strategy._nui_client.close_all_positions(order_type="market")
+        else:
+            strategy._nui_client.close_position(
+                trade_id=int(trade_id_or_all),
+                order_type="market",
+            )
+
+    return _force_exit_cb
+
+
+def init_nui_and_pg(strategy) -> None:
+    """Bootstrap the SDK side of the strategy (§4.5 contract).
+
+    Sets:
+      - ``strategy._pg``         — connected ``PgTradeWriter``
+      - ``strategy._nui_client`` — registered ``NautilusUIClient``
+                                   (with default force_exit callback)
+      - schedules the ``nui_heartbeat`` timer on ``strategy.clock``
+
+    Required ``strategy.cfg`` fields: ``nui_strategy_id``,
+    ``nui_display_name``, ``nui_version``, ``dry_run``, ``initial_equity``.
+    Optional: ``heartbeat_interval_secs`` (defaults to 180).
+
+    After this call, the strategy still needs to register its own
+    ``force_exit`` callback via ``register_force_exit_callback`` if the
+    default SDK behavior (no hard-floor cancellation) is not acceptable —
+    SLBT-port strategies should ALWAYS call ``register_force_exit_callback``
+    after ``init_nui_and_pg``.
+
+    Raises
+    ------
+    RuntimeError
+        ``sdk.client`` or ``sdk.pg_trade_writer`` not importable
+        (container missing ``/app/sdk`` bind mount).
+    """
+    if NautilusUIClient is None or PgTradeWriter is None:
+        raise RuntimeError(
+            "sdk.* not available — init_nui_and_pg must be called from "
+            "within a strategy container where /app/sdk is bind-mounted "
+            "(see NT-V3/strategies.d/*.yml.example)."
+        )
+
+    cfg = strategy.cfg
+
+    # 1) PG writer — supplementary persistence path. NUIBridgeActor (the
+    # primary WS-2 writer) is auto-registered via run.py:1381-1398.
+    strategy._pg = PgTradeWriter(
+        strategy_id=cfg.nui_strategy_id,
+        venue=DEFAULT_VENUE,
+    )
+    strategy._pg.connect()
+
+    # 2) NUI client — handles registration, heartbeat, command callbacks,
+    # equity reporting. Constructor at nui/sdk/client.py:52.
+    strategy._nui_client = NautilusUIClient(
+        strategy_id=cfg.nui_strategy_id,
+        display_name=cfg.nui_display_name,
+        version=cfg.nui_version,
+        mode=("dry" if cfg.dry_run else "live"),
+        venue=DEFAULT_VENUE,
+        initial_equity=cfg.initial_equity,
+        account_type=DEFAULT_ACCOUNT_TYPE,
+    )
+
+    # 3) Register DEFAULT force_exit callback BEFORE register() so it
+    # wins the setdefault race at client.py:1328 set_actor_ref. The default
+    # cancels the hard-floor stop for the symbol then delegates to the
+    # SDK close API — see _build_force_exit_callback for the payload
+    # routing. Strategies that need on_cancel_floor / on_pre_close
+    # customization call register_force_exit_callback AFTER init_nui_and_pg
+    # (which uses set_command_callback assignment to replace, not setdefault).
+    strategy._nui_client.set_command_callback(
+        "force_exit",
+        _build_force_exit_callback(strategy),
+    )
+
+    # 4) Register — SDK upserts the strategies row, queries pre-session
+    # realized_pnl, wires the remaining default
+    # reduce_position/resubmit_order callbacks via setdefault.
+    strategy._nui_client.register(actor=strategy)
+
+    # 5) Heartbeat timer — strategy provides _nui_heartbeat(self, _)
+    # which typically calls client.poll(...) to update strategies.last_heartbeat.
+    # Validate the callback exists at wiring time so the failure is here
+    # (clear stack trace) rather than 180s later when the timer first fires
+    # (deferred crash that's hard to debug). Per audit Lens C CRITICAL #5.
+    if not hasattr(strategy, "_nui_heartbeat") or not callable(strategy._nui_heartbeat):
+        raise RuntimeError(
+            "strategy must define a callable `_nui_heartbeat(self, _)` "
+            "method before calling init_nui_and_pg — see "
+            "STRATEGY_DEVELOPMENT_GUIDE.md §4 for the canonical heartbeat shape."
+        )
+    # Match §4.5 spec literal: `cfg.heartbeat_interval_secs or 180`. The
+    # truthy-coalescing makes 0 fall back to the default (audit Lens A
+    # MEDIUM #1) — timedelta(seconds=0) would fire the timer continuously
+    # and overwhelm the strategy's main loop.
+    interval_secs = (
+        getattr(cfg, "heartbeat_interval_secs", None)
+        or DEFAULT_HEARTBEAT_INTERVAL_SECS
+    )
+    strategy.clock.set_timer(
+        name="nui_heartbeat",
+        interval=timedelta(seconds=interval_secs),
+        callback=strategy._nui_heartbeat,
+    )
+
+
+def register_force_exit_callback(
+    strategy,
+    *,
+    on_cancel_floor: Optional[Callable[[Any, str], None]] = None,
+    on_pre_close: Optional[Callable[[Any, dict], None]] = None,
+) -> None:
+    """Register a force_exit command callback that cancels the hard-floor
+    stop BEFORE delegating to the SDK close API.
+
+    Without this wiring, operators clicking "Force Exit" in the dashboard
+    would trigger the SDK's default close path, which does NOT cancel the
+    catastrophic hard-floor stop tracked at
+    ``strategy._hard_floor_stops[symbol]`` — leaving an orphan stop on
+    the exchange that could fire phantom SELLs after the position closes.
+
+    Wire AFTER ``init_nui_and_pg`` (which sets ``strategy._nui_client``).
+    ``set_command_callback`` uses direct assignment (client.py:1314), so
+    this REPLACES the SDK's default callback for ``force_exit``.
+
+    Parameters
+    ----------
+    strategy
+        Must have ``strategy._nui_client`` set (call after ``init_nui_and_pg``).
+    on_cancel_floor : Optional[Callable[(strategy, symbol), None]]
+        Override the default ``cancel_hard_floor_stop(strategy=...,
+        position_key=symbol)`` behavior. Use when the strategy tracks
+        hard-floor stops by something other than symbol (e.g. position_id).
+        Default: ``cancel_hard_floor_stop`` from
+        ``strategies.shared.hard_floor_stop``.
+    on_pre_close : Optional[Callable[(strategy, payload), None]]
+        Hook fired AFTER hard-floor cancel + BEFORE the SDK close call.
+        Use for state snapshots, structured logging, or cross-cutting
+        observability without touching the close path itself.
+    """
+    strategy._nui_client.set_command_callback(
+        "force_exit",
+        _build_force_exit_callback(
+            strategy,
+            on_cancel_floor=on_cancel_floor,
+            on_pre_close=on_pre_close,
+        ),
+    )

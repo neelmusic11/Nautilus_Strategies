@@ -666,7 +666,7 @@ If `strategy.cfg` is `None` or missing `settlement_currency`, the default `"USDT
 
 ### 3.4 `pg_cold_start_preload.py` (Phase 1.5)
 
-**File:** [shared/pg_cold_start_preload.py](shared/pg_cold_start_preload.py) (commit `<pending>`, ~170 LoC)
+**File:** [shared/pg_cold_start_preload.py](shared/pg_cold_start_preload.py) (commit `61a5208`, 202 LoC)
 **Tests:** [shared/tests/test_pg_cold_start_preload.py](shared/tests/test_pg_cold_start_preload.py) (16 tests)
 **Spec:** [SLBT_GATE3_REMEDIATION §4.6](../docs/SLBT_GATE3_REMEDIATION_2026-05-15.md)
 
@@ -942,7 +942,7 @@ Each phase ran 3 parallel adversarial Explore lenses. The pattern:
 | 1.2 | `421a416` | 3 legit (§4.3 spec divergence on shadow_pnl guard; pnl_pct formula vs S6; 6 untested branches) | 7 (missing _nui_report_open/close redundant; missing nt_position_id gate is legacy; missing equity tracking is strategy-side; defensive nice-to-haves) |
 | 1.3 | `e9625ae` | **2 CRITICAL SQL bugs** (`pnl_abs` column doesn't exist; missing `reconciled_closed` filter) + 5 coverage gaps | 7 (test-friendly patterns; defensive guards; deferred infra work) |
 | 1.4 | `4ba3a4b` | **2 CRITICAL** (Binance error response shape would silently mask auth/rate-limit failures; first-fill check not wired into L2 → not auto-coverage) + 3 coverage additions | 5 (string-bool coercion / event.commission property raise / log.error raise / forward-compat field renames / settlement_currency non-USDT default — all extreme edges, deferred) |
-| 1.5 | `<pending>` | **3 CRITICAL parity gaps** (`end_ts_ns` silently ignored → backtest replay broken; `timeout_sec` silently ignored → on_start hang risk; `progress_cb` parameter missing entirely) + HIGH bar-dict shape mismatch (6 keys vs SQLite's 8) + 2 coverage additions | 6 (TZ ambiguity / Decimal dtype / NaN-Inf / max_bars=0/-1 / Mapping type hint laxity / partial-warmup catch-and-continue — all DOUBLE PRECISION schema or non-corruption edges, deferred) |
+| 1.5 | `61a5208` | **3 CRITICAL parity gaps** (`end_ts_ns` silently ignored → backtest replay broken; `timeout_sec` silently ignored → on_start hang risk; `progress_cb` parameter missing entirely) + HIGH bar-dict shape mismatch (6 keys vs SQLite's 8) + 2 coverage additions | 6 (TZ ambiguity / Decimal dtype / NaN-Inf / max_bars=0/-1 / Mapping type hint laxity / partial-warmup catch-and-continue — all DOUBLE PRECISION schema or non-corruption edges, deferred) |
 
 **Total audit-caught bugs across 5 phases:** 17 legit fixes applied; 27 findings verified at source and dismissed. The three Phase 1.5 CRITICAL parity gaps would have shipped a "drop-in replacement" that silently ignored `end_ts_ns` (breaking backtest workflows), silently ignored `timeout_sec` (letting on_start hang on slow PG), and silently dropped `progress_cb` (no progress logs during long warmups) — every one of these the SQLite variant supports today.
 

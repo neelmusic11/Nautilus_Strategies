@@ -211,15 +211,27 @@ def fetch_log_truth_keys(
             "[log_truth] fetch_log_truth_keys query failed for strategy_id=%s: %s",
             strategy_id, exc,
         )
+        return set()
+    finally:
+        # Release the read-only transaction. PgTradeWriter constructs
+        # the conn with `autocommit=False` (nui/sdk/pg_trade_writer.py:113),
+        # so the SELECT above implicitly opened a transaction. Without
+        # this rollback, the conn would stay in `idle in transaction`
+        # forever — incident 2026-05-16 traced an 8.5-day-old idle-in-tx
+        # session from this exact function (PIDs 160545/160661) silently
+        # starving the Phase 2 NEW-1 migration's CREATE UNIQUE INDEX for
+        # 4 hours, causing manager healthz to return 503 every 5s.
+        # Rollback is semantically correct (no writes); commit would
+        # also work. The cursor context manager closes the cursor but
+        # does NOT touch the conn-level transaction.
         try:
             if conn is not None:
                 conn.rollback()
         except Exception as rollback_exc:
             logger.error(
-                "[log_truth] rollback after query failure also failed for strategy_id=%s: %s",
+                "[log_truth] post-fetch rollback failed for strategy_id=%s: %s",
                 strategy_id, rollback_exc,
             )
-        return set()
     return keys
 
 

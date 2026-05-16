@@ -35,6 +35,7 @@ from nautilus_trader.model.events import (
     OrderRejected,
 )
 
+from strategies.shared.boot_checks import check_commission_currency_on_first_fill
 from strategies.shared.hard_floor_stop import (
     cancel_hard_floor_stop,
     submit_hard_floor_stop,
@@ -139,6 +140,12 @@ def handle_entry_fill(strategy, event: OrderFilled) -> Optional[int]:
 
     pid_value = event.position_id.value
     strategy.attach_metadata(pid_value, meta)
+
+    # §4.7 HI-5 first-fill commission-currency check (one-shot via
+    # _commission_ccy_checked sticky flag). Centralized in L2 so all 5
+    # SLBT-port strategies get the check automatically rather than each
+    # wiring it in their L1 on_order_filled override.
+    check_commission_currency_on_first_fill(strategy, event)
 
     fill_qty = float(event.last_qty.as_double())
     fill_px = float(event.last_px.as_double())

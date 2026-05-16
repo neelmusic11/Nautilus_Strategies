@@ -558,6 +558,43 @@ def test_handle_entry_fill_record_open_returns_none_propagates_to_caller(
     assert len(rec.calls) == 1  # record_open WAS called; it returned None
 
 
+def test_handle_entry_fill_invokes_commission_currency_first_fill_check(
+    hard_floor_recorder, record_open_recorder, caplog
+):
+    """Phase 1.4 wiring: handle_entry_fill must call
+    check_commission_currency_on_first_fill so the §4.7 HI-5 check fires
+    automatically for all SLBT-port strategies without per-strategy L1 wiring.
+
+    Verifies the one-shot semantic by checking that the sticky
+    _commission_ccy_checked flag is set after a single fill, AND that a
+    mismatched commission currency triggers the ERROR log."""
+    import logging
+    import types
+
+    from nautilus_trader.model.objects import Currency
+
+    bnb = Currency.from_internal_map("BNB")
+    fill = make_order_filled(order_side=OrderSide.BUY, currency=bnb)
+    strategy = make_strategy_stub()
+    strategy.cfg = types.SimpleNamespace(
+        hard_floor_pct=0.0,
+        dry_run=False,
+        nui_strategy_id="test_strategy",
+        strategy_version="1.0.0",
+        settlement_currency="USDT",
+    )
+    meta = StubEntryMetadata(direction="long", entry_price=50_000.0)
+    strategy.register_pending_entry(fill.client_order_id.value, meta)
+
+    with caplog.at_level(logging.ERROR, logger="strategy_stub"):
+        fill_handlers.handle_entry_fill(strategy, fill)
+
+    # The L2 wiring must have invoked the boot check.
+    assert getattr(strategy, "_commission_ccy_checked", False) is True
+    # Mismatched currency must have produced the ERROR log.
+    assert any("COMMISSION CURRENCY MISMATCH" in r.message for r in caplog.records)
+
+
 def test_resolve_close_pnl_full_exit_with_meta_entry_price_zero_no_shadow(
     hard_floor_recorder
 ):

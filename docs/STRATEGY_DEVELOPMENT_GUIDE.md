@@ -41,7 +41,7 @@ L2/L3 shared helpers live in `strategies/shared/` — you import them rather tha
 | [4](#step-4--implement-on_start) | Implement `on_start` (mixins + SDK bootstrap) | — |
 | [5](#step-5--implement-l1-event-hook-stubs) | Implement L1 event hook stubs | 1.2 |
 | [6](#step-6--integrate-daily-kill-via-pg-primary--cache-fallback) | Integrate daily-kill | 1.3 |
-| [7](#step-7--boot-checks) | Boot checks (commission currency / BNB burn) | *(Phase 1.4 — pending)* |
+| [7](#step-7--boot-checks) | Boot checks (commission currency / BNB burn) | 1.4 |
 | [8](#step-8--pg-cold-start-warmup) | PG cold-start warmup | *(Phase 1.5 — pending)* |
 | [9](#step-9--l3-sdk-wiring) | L3 SDK wiring | *(Phase 1.6 — pending)* |
 | [10](#step-10--write-the-test-suite-use-shared-fixtures) | Write the test suite (use shared fixtures) | 1.1 |
@@ -355,22 +355,75 @@ def _should_block_entry(self) -> bool:
 
 ## Step 7 — Boot checks
 
-*Pending — Phase 1.4 will add [boot_checks.py](../strategies/shared/boot_checks.py).*
+[boot_checks.py](../strategies/shared/boot_checks.py) defends against the HI-5 hazard: BNB-burn enrollment makes commissions paid in BNB at a discount, breaking NT-core's `Position.realized_pnl` (which only deducts commission when `commission.currency == settlement.currency`). Defense-in-depth with TWO layers — see [STRATEGY_ARCHITECTURE.md §3.3](../strategies/STRATEGY_ARCHITECTURE.md) for the full design.
 
-Planned wiring:
+### 7.1 Preflight in `on_start` — `assert_bnb_burn_disabled`
 
 ```python
 from strategies.shared.boot_checks import (
+    BootCheckError,
     assert_bnb_burn_disabled,
-    check_commission_currency_on_first_fill,
 )
 
-# In on_start (preflight)
-assert_bnb_burn_disabled(self._binance_api)  # raises BootCheckError if BNB burn enrolled
 
-# In handle_entry_fill (or L1 stub before delegating)
-check_commission_currency_on_first_fill(self, event)  # one-shot per strategy
+def on_start(self) -> None:
+    super().on_start()
+    # ... mixin init + SDK bootstrap from Step 4 ...
+
+    # HI-5 preflight: ensure Binance account is NOT BNB-burn enrolled.
+    # Strategies wrap their HTTP client into a zero-arg callable that
+    # returns the JSON response from GET /sapi/v1/bnbBurn/status.
+    def _fetch_bnb_burn_status() -> dict:
+        # Use whichever signed-request helper your strategy has —
+        # legacy strategies/shared/signing.py works; NT-core
+        # BinanceHttpClient (3.1.17 epic) also works. The L2 helper
+        # doesn't care, as long as the dict shape is returned.
+        return self._binance_api.signed_get("/sapi/v1/bnbBurn/status")
+
+    try:
+        assert_bnb_burn_disabled(
+            _fetch_bnb_burn_status,
+            allow_override=getattr(self.cfg, "allow_bnb_discount", False),
+        )
+    except BootCheckError as exc:
+        # SLBT-ports MUST fail fast at boot — silently proceeding with an
+        # unverified BNB-burn state corrupts realized_pnl all session.
+        self.log.error(f"BNB-burn preflight failed: {exc}")
+        raise
 ```
+
+The `assert_bnb_burn_disabled` helper:
+- **Raises** `BootCheckError` if either `spotBNBBurn` or `interestBNBBurn` is true and `allow_override=False`.
+- **Raises** `BootCheckError` if the fetch returns a Binance error envelope (`{"code": int, "msg": str}`) — auth/rate-limit failures are NOT silently treated as "not enrolled".
+- **Propagates** exceptions from the fetch callable so the on_start caller decides retry vs fatal.
+- Add `cfg.allow_bnb_discount: bool = False` to your `core/config.py` to make the override operator-controllable.
+
+### 7.2 First-fill check — automatic via L2
+
+`check_commission_currency_on_first_fill` is **wired automatically** into [fill_handlers.handle_entry_fill](../strategies/shared/fill_handlers.py) — see [STRATEGY_ARCHITECTURE.md §3.1.2 entry-fill flow](../strategies/STRATEGY_ARCHITECTURE.md) and §3.3.4. You don't add anything to your L1 hook for it; Step 5's `on_order_filled` stub already gets the check for free.
+
+Required cfg field (defaults to `"USDT"` if missing — appropriate for the current SLBT fleet of Binance USDT-M perps):
+
+```python
+# strategies/SX/SX_NAME_Binance/core/config.py
+
+@dataclass
+class SXConfig:
+    # ... other fields ...
+    settlement_currency: str = "USDT"        # match Binance USDT-M perps
+    allow_bnb_discount: bool = False         # default: fail-fast on BNB enrollment
+```
+
+The first-fill check:
+- **One-shot** per strategy session (`_commission_ccy_checked` sticky flag — subsequent fills incur zero extra cost).
+- **Log ERROR (not raise)** on mismatch — mid-trade crash is worse than silently-wrong commission accounting. Operators see the ERROR in Telegram/logs and halt manually.
+- **No-op** when `commission.currency == settlement_currency` (happy path).
+
+### 7.3 What this does NOT cover
+
+- **Mid-session BNB-burn re-enrollment between fills** — the one-shot check fires on the FIRST fill only. If the operator enables BNB burn on the Binance account AFTER the first fill of a session, the strategy will not detect the change until the next restart. Mitigation: operations runbook should include "don't toggle BNB burn while strategies are live".
+- **Non-USDT settlement currencies** — defaults assume USDT. Future ports on coin-M perps (settled in BTC) must set `cfg.settlement_currency = "BTC"` explicitly to opt out of the default.
+- **Rate-limit / 429 retry** in the fetch callable — caller's responsibility. Recommend exponential backoff with 1-2 retries.
 
 ---
 
@@ -564,14 +617,14 @@ Paste the signed-off OPS table into the deployment PR description.
 | 1.1 | Test infrastructure (fixtures + stubs) | 10 | ✅ shipped (commit `7cb9b51`) |
 | 1.2 | L2 `fill_handlers.py` | 5 | ✅ shipped (commit `421a416`) |
 | 1.3 | L2 `daily_kill.py` | 6 | ✅ shipped (commit `e9625ae`) |
-| 1.4 | L2 `boot_checks.py` (HI-5 commission-currency + BNB-burn) | 7 | ⏳ pending |
+| 1.4 | L2 `boot_checks.py` (HI-5 commission-currency + BNB-burn) | 7 | ✅ shipped (commit `<pending>`) |
 | 1.5 | L2 `pg_cold_start_preload.py` (SQLite → PG warmup) | 8 | ⏳ pending |
 | 1.6 | L3 `nui_pg_wiring.py` (init + force_exit helper) | 9 | ⏳ pending |
 | 2.x | NEW-1 PG unique partial index (`live_trades`) | infra | ⏳ pending |
 | 3.x | Per-strategy retrofits (SL-08, SL-11, SL-05, SL-06, SL-16) | n/a | ⏳ pending |
 
-This guide will gain Steps 7-9 + tracker updates as each phase ships.
+This guide will gain Steps 8-9 + tracker updates as each phase ships.
 
 ---
 
-_— End of STRATEGY_DEVELOPMENT_GUIDE.md as of 2026-05-16. Next append: Phase 1.4 boot_checks under Step 7. —_
+_— End of STRATEGY_DEVELOPMENT_GUIDE.md as of 2026-05-16. Next append: Phase 1.5 pg_cold_start_preload under Step 8. —_

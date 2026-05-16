@@ -19,6 +19,7 @@ Every claim here is cited to a `file:line` that was read at writing time. Sectio
 3. [L2: Shared helpers](#3-l2-shared-helpers)
    - 3.1 [`fill_handlers.py`](#31-fill_handlerspy-phase-12) (Phase 1.2)
    - 3.2 [`daily_kill.py`](#32-daily_killpy-phase-13) (Phase 1.3)
+   - 3.3 [`boot_checks.py`](#33-boot_checkspy-phase-14) (Phase 1.4)
 4. [L3: SDK wiring helpers](#4-l3-sdk-wiring-helpers) *(pending — Phase 1.6)*
 5. [Test infrastructure](#5-test-infrastructure-phase-11) (Phase 1.1)
 6. [Cross-cutting contracts](#6-cross-cutting-contracts)
@@ -235,6 +236,11 @@ _resolve_close_pnl(strategy, event: OrderFilled, meta) -> tuple[float, str]   # 
               ┌──────────────────▼─────────────────────┐
               │ attach_metadata(event.position_id.value│
               │                 , meta)                │
+              └──────────────────┬─────────────────────┘
+                                 │
+              ┌──────────────────▼─────────────────────┐
+              │ check_commission_currency_on_first_    │ ← Phase 1.4 (§3.3)
+              │ fill(strategy, event)  (one-shot)      │
               └──────────────────┬─────────────────────┘
                                  │
               ┌──────────────────▼─────────────────────┐
@@ -509,6 +515,154 @@ def _utc_today_start_ns(now_utc: Optional[datetime] = None) -> int:
 
 ---
 
+### 3.3 `boot_checks.py` (Phase 1.4)
+
+**File:** [shared/boot_checks.py](shared/boot_checks.py) (commit `<pending>`, ~140 LoC)
+**Tests:** [shared/tests/test_boot_checks.py](shared/tests/test_boot_checks.py) (17 tests)
+**Spec:** [SLBT_GATE3_REMEDIATION §4.7 + HI-5](../docs/SLBT_GATE3_REMEDIATION_2026-05-15.md)
+
+#### 3.3.1 The hazard (HI-5)
+
+Binance "BNB burn" enrollment makes commissions charged in BNB at a ~25% discount. NT-core's `Position.realized_pnl` at [position.pyx:889-957](file:///home/neelesh/NT-V3/nautilus_core/nautilus_trader/model/position.pyx#L889) only deducts commission when `commission.currency == settlement.currency`. Mismatch → `realized_pnl` silently overstates profitability across the entire strategy session, which feeds into:
+- §4.3 hybrid PnL `nt_core` branch (Phase 1.2) — `live_trades.pnl_usdt` overstated
+- §4.4 daily-kill SQL sum (Phase 1.3) — daily realized PnL overstated, possibly missing a halt that should have fired
+- Dashboard / Telegram alerts — operators see wrong numbers
+
+Defense-in-depth: BOTH a preflight check (catch the config issue at startup) AND a first-fill check (catch operator drift mid-session).
+
+#### 3.3.2 Public surface
+
+```
+BootCheckError(Exception)
+    raised by preflight checks when account state is incompatible
+    with strategy assumptions and no operator override has been granted.
+
+assert_bnb_burn_disabled(
+    fetch_bnb_burn_status: Callable[[], Mapping[str, Any]],
+    *, allow_override: bool = False,
+) -> None
+    Preflight (call from on_start). Raises BootCheckError if either
+    spotBNBBurn or interestBNBBurn is true and allow_override is False.
+
+check_commission_currency_on_first_fill(strategy, event) -> None
+    First-fill check (auto-wired in L2 handle_entry_fill). One-shot
+    log.error on commission/settlement currency mismatch. Does NOT
+    raise — mid-trade crash is worse than silently wrong accounting.
+```
+
+#### 3.3.3 Preflight decision tree
+
+```
+                    assert_bnb_burn_disabled(fetch, *, allow_override=False)
+                                       │
+              ┌────────────────────────▼────────────────────────┐
+              │ response = fetch()                              │
+              │  • caller owns HTTP + signing                   │
+              │  • fetch exceptions propagate (caller decides   │
+              │    retry vs fatal)                              │
+              └────────────────────────┬────────────────────────┘
+                                       │
+                  ┌────────────────────┼────────────────────┐
+                  │                    │                    │
+        response has                response has        response is a
+        {"code", "msg"}             spot/interest       success dict
+            keys                      flags
+                  │                    │                    │
+                  ▼                    │                    │
+       ┌────────────────────┐          │                    │
+       │ raise BootCheckError│          │                    │
+       │ (auth/rate-limit   │          │                    │
+       │  error — do NOT    │          │                    │
+       │  silently pass)    │          │                    │
+       └────────────────────┘          │                    │
+                                       └────────┬───────────┘
+                                                ▼
+                       ┌────────────────────────────────────┐
+                       │ spot_enrolled = response.get(      │
+                       │   "spotBNBBurn", False)            │
+                       │ interest_enrolled = ... same       │
+                       └────────────────────────────────────┘
+                                                │
+                          ┌─────────────────────┴──────────────────────┐
+                          │                                            │
+                  neither enrolled                          at least one enrolled
+                          │                                            │
+                          ▼                                            │
+                ┌─────────────────┐                  ┌─────────────────┴────────────────┐
+                │ return (happy)  │                  │                                  │
+                └─────────────────┘            allow_override=False              allow_override=True
+                                                     │                                  │
+                                                     ▼                                  ▼
+                                           ┌─────────────────────┐          ┌──────────────────────┐
+                                           │ raise BootCheckError│          │ log.warning(...) +   │
+                                           └─────────────────────┘          │ return (proceed)     │
+                                                                            └──────────────────────┘
+```
+
+#### 3.3.4 First-fill check — auto-wired in `fill_handlers.handle_entry_fill`
+
+The Phase 1.2 entry-fill flow (see §3.1.2) now includes the commission-currency check between `attach_metadata` and the hard-floor / `record_open` calls:
+
+```
+              ┌──────────────────────────────────────┐
+              │ attach_metadata(pid_value, meta)     │
+              └────────────────────┬─────────────────┘
+                                   │
+              ┌────────────────────▼─────────────────┐
+              │ check_commission_currency_on_first_  │ ← Phase 1.4 wiring
+              │ fill(strategy, event)                │
+              │  • one-shot via _commission_ccy_     │
+              │    checked sticky flag               │
+              │  • log.error on mismatch (no raise)  │
+              └────────────────────┬─────────────────┘
+                                   │
+              ┌────────────────────▼─────────────────┐
+              │ submit_hard_floor_stop(...)          │
+              │   if cfg.hard_floor_pct > 0          │
+              └──────────────────────────────────────┘
+                                   │
+                                   ▼
+                          record_open(...)
+```
+
+All 5 SLBT-port strategies inherit the check for free — no per-strategy L1 wiring required. The check fires exactly once per strategy session (`_commission_ccy_checked` sticky flag), so subsequent fills incur no extra cost.
+
+#### 3.3.5 The fetch callable contract
+
+`assert_bnb_burn_disabled` takes a `Callable[[], Mapping[str, Any]]` rather than a concrete `api_client`. Rationale:
+- **Decouples L2 from the HTTP-client transition** — strategies on the legacy [strategies/shared/signing.py](shared/signing.py) and strategies that migrate to NT-core's `BinanceHttpClient` (Phase 3.1.17 epic per [feedback_nt_v3_operating_standards](../../.claude/projects/-home-neelesh/memory/feedback_nt_v3_operating_standards.md)) both work without L2 changes.
+- **Testability** — tests pass a `lambda: {...}` returning a deterministic response without mocking HTTP.
+
+Caller responsibilities:
+- HTTP + signing (HMAC-SHA256 or Ed25519)
+- Timestamp / `recvWindow` / `X-MBX-APIKEY` header per [Binance docs](https://binance-docs.github.io/apidocs/spot/en/#bnb-burn-status-user_data)
+- Rate-limit handling (caller's 429-retry logic if any)
+- JSON parsing — boolean values must arrive as Python `True`/`False`, not strings (Python's `bool("false")` is `True`)
+
+#### 3.3.6 Why log ERROR (not raise) on first-fill mismatch?
+
+By the time the first fill arrives, the strategy has live orders in flight. Crashing mid-trade is worse than continuing with silently-wrong commission accounting:
+
+| Behavior | Effect on open positions | Operator recovery |
+|---|---|---|
+| Log ERROR, continue | Existing positions managed normally; new fills accounted (slightly wrong) | Operator sees ERROR in Telegram/logs, can halt + reconcile manually |
+| Raise mid-trade | Strategy container crashes; orders left in unknown state; NUIBridgeActor must reconcile from venue | Recovery requires investigating crash + reconcile cycle |
+
+The preflight is the "raise" tier; the first-fill is the "log loudly + degrade gracefully" tier.
+
+#### 3.3.7 Required strategy attributes (the first-fill check surface)
+
+| Attribute | Source | Required for |
+|---|---|---|
+| `strategy.cfg.settlement_currency` | strategy config (defaults to "USDT" if missing) | comparison target |
+| `strategy.log.error(...)` | NT Actor | the mismatch warning |
+| `strategy._commission_ccy_checked` | created on first call (sticky bool) | one-shot semantics |
+| `event.commission.currency` | `OrderFilled` from NT exec engine | source value being checked |
+
+If `strategy.cfg` is `None` or missing `settlement_currency`, the default `"USDT"` applies — appropriate for the current SLBT fleet which is all Binance USDT-M perps. Future non-USDT ports (e.g., coin-M) MUST set `cfg.settlement_currency` explicitly to opt out of the default.
+
+---
+
 ## 4. L3: SDK wiring helpers
 
 *Pending — Phase 1.6 will populate this section with `nui_pg_wiring.py` design.*
@@ -638,8 +792,9 @@ Each phase ran 3 parallel adversarial Explore lenses. The pattern:
 | 1.1 | `7cb9b51` | 6 legit (4 critical isinstance-only assertions; cache-pair helper; 3 untested branches) | 2 (PositionIdGenerator format mismatch; "register() emits OrderAccepted") |
 | 1.2 | `421a416` | 3 legit (§4.3 spec divergence on shadow_pnl guard; pnl_pct formula vs S6; 6 untested branches) | 7 (missing _nui_report_open/close redundant; missing nt_position_id gate is legacy; missing equity tracking is strategy-side; defensive nice-to-haves) |
 | 1.3 | `e9625ae` | **2 CRITICAL SQL bugs** (`pnl_abs` column doesn't exist; missing `reconciled_closed` filter) + 5 coverage gaps | 7 (test-friendly patterns; defensive guards; deferred infra work) |
+| 1.4 | `<pending>` | **2 CRITICAL** (Binance error response shape would silently mask auth/rate-limit failures; first-fill check not wired into L2 → not auto-coverage) + 3 coverage additions | 5 (string-bool coercion / event.commission property raise / log.error raise / forward-compat field renames / settlement_currency non-USDT default — all extreme edges, deferred) |
 
-**Total audit-caught bugs across 3 phases:** 11 legit fixes applied; 16 findings verified at source and dismissed. The two Phase 1.3 SQL bugs would have shipped to production (silent fallback + silent undercounting of daily-kill PnL).
+**Total audit-caught bugs across 4 phases:** 13 legit fixes applied; 21 findings verified at source and dismissed. The two Phase 1.4 CRITICALS (Binance error silent-pass + missing L2 wiring) would have left strategies with unverified BNB-burn state at startup AND no automatic per-fill check unless every per-strategy L1 wired it manually.
 
 ### 7.2 Verified miscall track record (operating standard `feedback_verify_audit_findings_at_source.md`)
 
@@ -672,4 +827,4 @@ All `file:line` citations in §1-§7 trace to:
 
 ---
 
-_— End of STRATEGY_ARCHITECTURE.md as of 2026-05-16 (Phases 1.1–1.3). Next append: Phase 1.4 (boot_checks.py) under §3.3. —_
+_— End of STRATEGY_ARCHITECTURE.md as of 2026-05-16 (Phases 1.1–1.4). Next append: Phase 1.5 (pg_cold_start_preload.py) under §3.4. —_

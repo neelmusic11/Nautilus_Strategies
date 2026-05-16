@@ -393,36 +393,74 @@ def make_position_stub(
 
 @dataclass
 class StubCache:
-    """Lightweight stand-in for nautilus_trader.cache.Cache.position(pid).
+    """Lightweight stand-in for nautilus_trader.cache.Cache.
 
-    Use when L2 fill_handlers tests need to control what
-    ``cache.position(position_id)`` returns for a specific position_id,
-    without instantiating the full NT-core Cache (which requires Engine +
-    Database + msgbus wiring). Use case: testing the §4.3 partial-vs-full
-    exit branch where ``_resolve_close_pnl`` reads
-    ``strategy.cache.position(event.position_id)``.
+    Exposes only the slice of NT Cache that L2 reads:
+      ``position(position_id)`` -> StubPosition | None
+      ``positions_closed(strategy_id=...)`` -> list[StubPosition]
+      ``positions_open(strategy_id=...)`` -> list[StubPosition]
 
-    Returns the matching StubPosition or ``None`` (mirroring NT Cache
-    behavior on unknown PositionId).
+    Use when L2 helpers (fill_handlers / daily_kill) need to control what
+    the cache returns without instantiating the full NT-core Cache.
+
+    `closed_positions` and `open_positions` are populated explicitly via
+    make_cache_stub kwargs; `position(pid)` looks up across both sets.
     """
     _positions: dict
+    _closed: list = None
+    _open: list = None
+
+    def __post_init__(self):
+        if self._closed is None:
+            self._closed = []
+        if self._open is None:
+            self._open = []
 
     def position(self, position_id: PositionId) -> Optional[StubPosition]:
         return self._positions.get(position_id)
 
+    def positions_closed(self, strategy_id: Optional[StrategyId] = None) -> list:
+        """Mirrors Cache.positions_closed(strategy_id=...) at cache.pyx:5397.
+        When strategy_id is provided, filters; otherwise returns all closed."""
+        if strategy_id is None:
+            return list(self._closed)
+        return [p for p in self._closed if p.strategy_id == strategy_id]
 
-def make_cache_stub(*positions: StubPosition) -> StubCache:
-    """Build a StubCache from a variadic list of StubPosition objects.
+    def positions_open(self, strategy_id: Optional[StrategyId] = None) -> list:
+        """Mirrors Cache.positions_open(strategy_id=...) at cache.pyx:5362."""
+        if strategy_id is None:
+            return list(self._open)
+        return [p for p in self._open if p.strategy_id == strategy_id]
 
-    Example::
 
-        long_pos = make_position_stub(side=PositionSide.LONG, ...)
-        short_pos = make_position_stub(side=PositionSide.SHORT, ...)
-        cache = make_cache_stub(long_pos, short_pos)
-        assert cache.position(long_pos.id) is long_pos
-        assert cache.position(PositionId("UNKNOWN")) is None
+def make_cache_stub(
+    *positions: StubPosition,
+    closed: Optional[list] = None,
+    open_: Optional[list] = None,
+) -> StubCache:
+    """Build a StubCache.
+
+    Positional args populate the ``position(pid)`` lookup (typical for
+    fill_handlers tests where a single in-flight position is paired with
+    a fill event).
+
+    ``closed=[...]`` populates ``positions_closed(strategy_id=...)``
+    (typical for daily_kill cache-fallback tests).
+
+    ``open_=[...]`` populates ``positions_open(strategy_id=...)``.
     """
-    return StubCache(_positions={p.id: p for p in positions})
+    pos_lookup = {p.id: p for p in positions}
+    # Also include closed/open positions in the lookup so position(pid) works
+    # uniformly regardless of which list a position lives in.
+    for p in (closed or []):
+        pos_lookup.setdefault(p.id, p)
+    for p in (open_ or []):
+        pos_lookup.setdefault(p.id, p)
+    return StubCache(
+        _positions=pos_lookup,
+        _closed=list(closed or []),
+        _open=list(open_ or []),
+    )
 
 
 def make_close_fill_with_position(

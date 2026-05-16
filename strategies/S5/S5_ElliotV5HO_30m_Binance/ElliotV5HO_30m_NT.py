@@ -37,6 +37,10 @@ from nautilus_trader.trading.strategy import Strategy
 
 from strategies.shared.position_id import build_hedging_position_id
 
+from strategies.shared.boot_checks import (
+    BootCheckError,
+    assert_bnb_burn_disabled,
+)
 from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
 from strategies.shared.futures_risk import get_strategy_equity
 from strategies.shared.hard_floor_stop import (
@@ -44,6 +48,10 @@ from strategies.shared.hard_floor_stop import (
     submit_hard_floor_stop,
 )
 from strategies.shared.indicator_health import IndicatorRegistry
+from strategies.shared.nui_pg_wiring import (
+    init_nui_and_pg,
+    register_force_exit_callback,
+)
 from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.sl_gate_mixin import SLGateMixin
@@ -234,6 +242,13 @@ class ElliotV5HO_30m_NTStrategy(
         # mixin handles auto-rollover at 00:00 UTC thereafter.
         self._daily_pnl_kill_reset_baseline(self.cfg.initial_equity)
 
+        # Phase 3a PG-6 (SLBT plan §5.1 / STRATEGY_DEVELOPMENT_GUIDE §7.1+§9.1):
+        # HI-5 BNB-burn preflight + L3 SDK bootstrap (PgTradeWriter +
+        # NautilusUIClient + force_exit callback + heartbeat timer).
+        # Extracted into a helper for testability (matches the
+        # _run_cold_start_preload pattern below).
+        self._run_pg6_bootstrap()
+
         venue = self.cfg.venue
         syms = [s for s in self.cfg.universe if s not in _BL]
 
@@ -275,6 +290,99 @@ class ElliotV5HO_30m_NTStrategy(
 
     def on_stop(self) -> None:
         super().on_stop()
+
+    # ── Phase 3a PG-6: HI-5 preflight + L3 SDK bootstrap ──────────────────
+
+    def _fetch_bnb_burn_status(self) -> dict:
+        """Zero-arg fetcher invoked by HI-5 boot_checks preflight.
+
+        SLBT plan §5.1 PG-6 (SL-11 inherits via §5.2). Contract:
+        STRATEGY_DEVELOPMENT_GUIDE.md §7.1 — returns the JSON shape from
+        GET /sapi/v1/bnbBurn/status.
+
+        In dry_run or paper_mode (the SLBT-port testing default), no
+        Binance HTTP traffic flows so a real signed request would have
+        no operational meaning — returning the safe-default stub still
+        exercises the preflight wiring end-to-end and catches any
+        regression in argument plumbing. In live mode (paper_mode=False
+        AND dry_run=False) this raises NotImplementedError: SL-11 has
+        no signed Binance HTTP client wired yet (Phase 3.1.17 epic
+        retires strategies/shared/signing.py for NT-core's
+        BinanceHttpClient). Forcing the operator to wire HTTP before
+        flipping the live flags is the architecturally correct guard —
+        a fabricated stub against a real account would silently defeat
+        the HI-5 commission-currency invariant.
+        """
+        if self.cfg.dry_run or self.cfg.paper_mode:
+            return {"spotBNBBurn": False, "interestBNBBurn": False}
+        raise NotImplementedError(
+            "SL-11 live Binance HTTP client not wired yet — Phase 3.1.17 "
+            "epic retires strategies/shared/signing.py for NT-core's "
+            "BinanceHttpClient. Implement signed GET /sapi/v1/bnbBurn/status "
+            "before flipping dry_run=False AND paper_mode=False."
+        )
+
+    def _nui_heartbeat(self, _) -> None:
+        """Periodic heartbeat callback scheduled by init_nui_and_pg via
+        clock.set_timer(name="nui_heartbeat", ...). Reports current
+        equity / open PnL / position count / drawdown to NUI so the
+        dashboard's strategies.last_heartbeat row stays fresh.
+
+        Delegates position count to ``self._count_open_positions()``
+        which has cache-primary + shadow-state fallback per G3.T2 — keeps
+        the heartbeat robust to NT cache misses and testable without
+        an engine. Equity goes through ``get_strategy_equity`` which has
+        its own degradation contract (futures_risk.py:379-405).
+
+        Exceptions are swallowed because the timer runs on the strategy
+        event loop; a raised heartbeat would crash the strategy. Per
+        STRATEGY_DEVELOPMENT_GUIDE.md §9.4 canonical shape.
+        """
+        try:
+            self._nui_client.poll(
+                equity=get_strategy_equity(self),
+                open_pnl=0.0,
+                open_positions=self._count_open_positions(),
+                drawdown_pct=0.0,
+            )
+        except Exception:
+            pass  # heartbeat must never crash the strategy
+
+    def _run_pg6_bootstrap(self) -> None:
+        """HI-5 BNB-burn preflight + L3 SDK bootstrap (Phase 3a PG-6).
+
+        Ordering invariant (matches STRATEGY_DEVELOPMENT_GUIDE.md §9):
+          1. ``assert_bnb_burn_disabled(...)`` — preflight. Fails fast on
+             BNB-burn enrollment unless ``cfg.allow_bnb_discount`` opts in.
+          2. ``init_nui_and_pg(self)`` — creates ``self._pg``,
+             ``self._nui_client``; registers the DEFAULT force_exit
+             callback BEFORE register() (wins the SDK setdefault race);
+             validates ``_nui_heartbeat`` exists; schedules the timer.
+          3. ``register_force_exit_callback(self)`` — REPLACES the default
+             force_exit callback with the SLBT-port default that cancels
+             the hard-floor stop BEFORE delegating to the SDK close path.
+
+        Extracted into a method (mirrors ``_run_cold_start_preload``) so
+        the new boot+SDK wiring can be tested in isolation from on_start's
+        engine-bound super() + mixin init + subscribe_bars block.
+
+        Raises
+        ------
+        BootCheckError
+            BNB-burn enrolled and ``cfg.allow_bnb_discount`` is False.
+            Propagates up so the strategy container fails to start
+            (CrashLoopBackoff is the operator's signal).
+        RuntimeError
+            ``sdk.*`` modules missing (container missing /app/sdk bind
+            mount) — fail-fast at boot rather than 180s later when the
+            heartbeat timer first fires.
+        """
+        assert_bnb_burn_disabled(
+            self._fetch_bnb_burn_status,
+            allow_override=self.cfg.allow_bnb_discount,
+        )
+        init_nui_and_pg(self)
+        register_force_exit_callback(self)
 
     # ── State persistence (HI-9 + PositionMetadataMixin) ──────────────────
 

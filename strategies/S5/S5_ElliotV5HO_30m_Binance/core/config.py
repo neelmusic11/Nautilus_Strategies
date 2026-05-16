@@ -98,6 +98,15 @@ class ElliotV5HO_30m_NTConfig(StrategyConfig, frozen=True):
     nui_version: str = "1.0.0"
     heartbeat_interval_secs: int = 180     # Phase 1.6 contract: 0 falls back to 180
 
+    # --- Phase 3a PG-6: HI-5 BNB-burn preflight + commission-currency
+    # contract (SLBT plan §5.1 / STRATEGY_DEVELOPMENT_GUIDE §7.1). The
+    # default settlement is USDT (Binance USDT-M perps). allow_bnb_discount
+    # opts the operator into the BNB-burn fee discount AFTER acknowledging
+    # the NT-core realized_pnl consequence — by default the preflight
+    # fails fast on enrollment.
+    allow_bnb_discount: bool = False
+    settlement_currency: str = "USDT"
+
 
 @dataclass
 class S5EntryMetadata:

@@ -41,6 +41,7 @@ from strategies.shared.boot_checks import (
     BootCheckError,
     assert_bnb_burn_disabled,
 )
+from strategies.shared.daily_kill import get_strategy_realized_pnl_today
 from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
 from strategies.shared.futures_risk import get_strategy_equity
 from strategies.shared.hard_floor_stop import (
@@ -193,9 +194,12 @@ class ElliotV5HO_30m_NTStrategy(
         self._btc_inds: dict = {}
         self._btc_bar_type_1h: Optional[BarType] = None
         self._preloading: bool = False    # suppresses entries/exits during cold-start replay
-        # Strategy-local equity state for get_strategy_equity (G3.T1, fixes I-1).
-        # _realized_pnl_tally is added per close; _latest_mark caches push marks.
-        self._realized_pnl_tally: float = 0.0
+        # Strategy-local mark cache for get_strategy_equity unrealized-PnL
+        # path (G3.T1, fixes I-1). The realized accumulator was removed in
+        # PG-8 — durability-critical realized PnL now comes from the PG
+        # primary helper via _daily_kill_equity; futures_risk.get_strategy_
+        # equity gracefully degrades to ``initial + unrealized_open`` via
+        # the 0.0 getattr fallback at futures_risk.py:394.
         self._latest_mark: dict = {}
         # G3.T4: G1 (BTC regime) + G9 (notional) + RC1 (history age) state.
         self._btc_sma_buf: deque = deque(maxlen=config.btc_sma_bars)
@@ -384,6 +388,52 @@ class ElliotV5HO_30m_NTStrategy(
         init_nui_and_pg(self)
         register_force_exit_callback(self)
 
+    # ── Phase 3a PG-8: PG-primary realized-PnL gate for daily-kill ────────
+
+    def _daily_kill_equity(self) -> float:
+        """Compute the equity input to ``_daily_pnl_kill_*`` per
+        STRATEGY_DEVELOPMENT_GUIDE.md §6 canonical pattern:
+
+            current_equity = cfg.initial_equity + today_realized_pnl
+
+        ``today_realized_pnl`` comes from the PG-primary
+        ``get_strategy_realized_pnl_today`` helper (Phase 1.3, ``e9625ae``)
+        which queries ``live_trades.pnl_usdt`` summed since 00:00 UTC.
+        On PG outage or pg=None, the helper auto-falls-back to the NT
+        cache (``cache.positions_closed`` filtered by ts_closed).
+
+        Why NOT ``get_strategy_equity(self)``: that path includes
+        unrealized PnL of open positions (volatile mark-to-market). The
+        daily-kill threshold guards against REALIZED losses — open
+        positions might recover, and flat'ing the book on paper drawdown
+        would defeat the strategy's exit logic.
+
+        Why NOT the previous strategy-local ``_realized_pnl_tally``: that
+        accumulator was volatile across container restarts. A container
+        OOM at 11:00 UTC would silently reset today's loss count and
+        re-arm the strategy with a fresh kill budget.
+
+        ``self._pg`` is set by ``init_nui_and_pg`` (PG-6). If on_start
+        hasn't run yet (unit tests, backtests without SDK), ``getattr``
+        returns None; the helper falls back to cache. If BOTH PG and
+        cache are unavailable (e.g., __new__-bypass test stubs where
+        ``self.cache`` is None) we degrade to the floor (initial_equity)
+        — matching get_strategy_equity's "never raise to the caller"
+        contract at futures_risk.py:379-405. A broken realized-PnL read
+        must not crash the entry path; conservative sizing is safer.
+        """
+        try:
+            today_realized = get_strategy_realized_pnl_today(
+                self, getattr(self, "_pg", None),
+            )
+        except Exception as exc:
+            log.warning(
+                "[SL-11] _daily_kill_equity: realized-PnL read failed "
+                "(%s); falling back to initial_equity floor", exc,
+            )
+            today_realized = 0.0
+        return float(self.cfg.initial_equity) + float(today_realized)
+
     # ── State persistence (HI-9 + PositionMetadataMixin) ──────────────────
 
     def on_save(self) -> dict[str, bytes]:
@@ -539,9 +589,12 @@ class ElliotV5HO_30m_NTStrategy(
         _heartbeat()
         # SLGate funding/G2 lookups anchor on this bar's timestamp.
         self._sl_current_bar_ts_ns = bar.ts_event
-        # Daily-kill rollover check uses live mark-to-market equity (G3.T1).
+        # PG-8: daily-baseline reset uses the PG-primary realized PnL
+        # source (durable across restarts) — same equity definition as the
+        # entry-block threshold check so the drawdown computation is
+        # internally consistent across midnight.
         self._daily_pnl_kill_check_reset(
-            current_equity=get_strategy_equity(self),
+            current_equity=self._daily_kill_equity(),
         )
 
         bt = bar.bar_type
@@ -691,12 +744,12 @@ class ElliotV5HO_30m_NTStrategy(
         if self.cfg.rc1_enabled and not self._rc1_ok(canon, bar_ts_ns):
             return
 
-        # SLGate entry-block + daily-kill (live equity per G3.T1)
+        # SLGate entry-block + daily-kill (PG-primary realized PnL per PG-8)
         blocked, reason = self._sl_entry_blocked(canon)
         if blocked:
             log.debug("[SL-11] %s entry blocked: %s", canon, reason)
             return
-        if self._daily_pnl_kill_blocks_entry(get_strategy_equity(self)):
+        if self._daily_pnl_kill_blocks_entry(self._daily_kill_equity()):
             return
 
         # Open-trades cap
@@ -869,12 +922,11 @@ class ElliotV5HO_30m_NTStrategy(
         if st.entry_price is None:
             return
         pnl_pct = (exit_price - st.entry_price) / st.entry_price
-        # G3.T1: feed realised PnL tally so get_strategy_equity reflects it
-        # post-close. Notional is initial_equity / max_open_trades (matches
-        # the SLBT sizing assumption); precise per-position size lands with
-        # the order-routing wiring (G3.T5).
-        notional = self.cfg.initial_equity / max(self.cfg.max_open_trades, 1)
-        self._realized_pnl_tally += notional * pnl_pct
+        # PG-8: the strategy-local realised PnL accumulator was retired —
+        # durability-critical realized PnL (used by the daily-kill
+        # threshold) now flows from the PG primary helper via
+        # _daily_kill_equity. The PG bridge writes live_trades.pnl_usdt at
+        # close; get_strategy_realized_pnl_today queries that source.
         log.info(
             "[SL-11] %s CLOSE reason=%s entry=%.6f exit=%.6f pnl=%.3f%% bars=%d",
             canon, reason, st.entry_price, exit_price, pnl_pct * 100,

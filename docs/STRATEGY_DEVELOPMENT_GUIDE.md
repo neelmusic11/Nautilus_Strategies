@@ -42,7 +42,7 @@ L2/L3 shared helpers live in `strategies/shared/` — you import them rather tha
 | [5](#step-5--implement-l1-event-hook-stubs) | Implement L1 event hook stubs | 1.2 |
 | [6](#step-6--integrate-daily-kill-via-pg-primary--cache-fallback) | Integrate daily-kill | 1.3 |
 | [7](#step-7--boot-checks) | Boot checks (commission currency / BNB burn) | 1.4 |
-| [8](#step-8--pg-cold-start-warmup) | PG cold-start warmup | *(Phase 1.5 — pending)* |
+| [8](#step-8--pg-cold-start-warmup) | PG cold-start warmup | 1.5 |
 | [9](#step-9--l3-sdk-wiring) | L3 SDK wiring | *(Phase 1.6 — pending)* |
 | [10](#step-10--write-the-test-suite-use-shared-fixtures) | Write the test suite (use shared fixtures) | 1.1 |
 | [11](#step-11--compose-overlay) | Compose overlay (`NT-V3/strategies.d/*.yml.example`) | — |
@@ -429,20 +429,98 @@ The first-fill check:
 
 ## Step 8 — PG cold-start warmup
 
-*Pending — Phase 1.5 will add [pg_cold_start_preload.py](../strategies/shared/pg_cold_start_preload.py).*
+[pg_cold_start_preload.py](../strategies/shared/pg_cold_start_preload.py) is a strict drop-in replacement for the legacy SQLite warmup path ([cold_start_preload.py:26 `preload_indicators_from_sqlite`](../strategies/shared/cold_start_preload.py#L26)). Strategies migrating off SQLite swap only the DSN argument + function name — bar-dict shape, callback signature, progress callback, and timeout enforcement all match. See [STRATEGY_ARCHITECTURE.md §3.4](../strategies/STRATEGY_ARCHITECTURE.md) for the full design + SQLite ↔ PG parity matrix.
 
-Planned wiring:
+### 8.1 Wiring in `on_start`
 
 ```python
 from strategies.shared.pg_cold_start_preload import preload_indicators_from_pg
+from strategies.shared.indicator_health import verify_all_initialized
 
-# In on_start, after SDK bootstrap
-preload_indicators_from_pg(
-    dsn=self.cfg.pg_marketdata_dsn,
-    bar_specs={("BTCUSDT", "1h"): 200, ("BTCUSDT", "5m"): 100},
-    bar_callback=self._on_warmup_bar,
-)
+
+def on_start(self) -> None:
+    super().on_start()
+    # ... mixin init + SDK bootstrap (Step 4) + boot checks (Step 7) ...
+
+    # PG warmup — replays most-recent N bars per (sym, tf) through the
+    # callback in ascending ts order. EMAs / Donchians / etc. end up
+    # .initialized=True before the first live bar arrives.
+    def _on_warmup_bar(sym: str, tf: str, bar: dict) -> None:
+        # bar has 8 keys: symbol, timeframe, ts_ns, open, high, low, close, volume
+        if tf == "1h":
+            self._ema_1h.update_raw(bar["close"])
+        elif tf == "5m":
+            self._ema_5m.update_raw(bar["close"])
+        # ... or append to bar buffers, run aggregators, etc.
+
+    counts = preload_indicators_from_pg(
+        dsn=self.cfg.pg_marketdata_dsn,
+        bar_specs={
+            ("BTCUSDT", "1h"): 200,    # 200 hourly bars for 1h indicators
+            ("BTCUSDT", "5m"): 500,    # 500 5m bars for fast indicators
+        },
+        bar_callback=_on_warmup_bar,
+        timeout_sec=120.0,             # bound on_start latency
+        progress_cb=lambda sym, tf, idx, total: self.log.info(
+            f"[WARMUP] {sym}/{tf}: {idx}/{total}"
+        ),
+    )
+    self.log.info(f"[WARMUP] complete: {counts}")
+
+    # Verify every indicator is initialized — catches under-fetch upstream.
+    verify_all_initialized(self, indicators=[...])
 ```
+
+### 8.2 Required cfg field
+
+```python
+# strategies/SX/SX_NAME_Binance/core/config.py
+
+@dataclass
+class SXConfig:
+    # ... other fields ...
+    pg_marketdata_dsn: str = ""        # POSTGRES_DSN_FILE secret value
+    # Legacy SQLite field stays as deprecated for one release cycle:
+    db_path: str = ""                  # deprecated; remove after migration
+```
+
+The DSN follows the SDK's resolution priority at [nui/sdk/client.py:105-127](../../NT-V3/nui/sdk/client.py#L105): explicit `postgresql://`-prefixed value, then `POSTGRES_DSN` env, then `POSTGRES_DSN_FILE` secret.
+
+### 8.3 Migrating from the SQLite variant
+
+Mechanical swap; no other changes needed:
+
+```diff
+- from strategies.shared.cold_start_preload import preload_indicators_from_sqlite
++ from strategies.shared.pg_cold_start_preload import preload_indicators_from_pg
+  ...
+- preload_indicators_from_sqlite(
+-     db_path=self.cfg.db_path,
++ preload_indicators_from_pg(
++     dsn=self.cfg.pg_marketdata_dsn,
+      bar_specs={("BTCUSDT", "1h"): 200},
+      bar_callback=self._on_warmup_bar,
+      timeout_sec=120.0,
+      progress_cb=self._warmup_progress_log,
+  )
+```
+
+Compose overlay update (NT-V3 side) — add the `pg_marketdata_dsn` secret to the strategy service:
+
+```yaml
+services:
+  nt-v3-sx-NAME:
+    secrets:
+      - pg_marketdata_dsn      # mounts the DSN file
+    environment:
+      POSTGRES_DSN_FILE: /run/secrets/pg_marketdata_dsn
+```
+
+### 8.4 What this does NOT support (yet)
+
+- **`end_ts_ns` point-in-time replay** — the SDK's `load_candles_warmup` has no ts-cutoff argument. The wrapper **raises ValueError** if `end_ts_ns` is supplied — silent ignore would let backtest callers proceed with most-recent-N bars while thinking they had point-in-time semantics. Backtests that need ts cutoff: keep using `preload_indicators_from_sqlite` for now.
+- **Per-pair batching** — wrapper calls the SDK once per `(sym, tf)` pair. For SLBT-scope (2-6 pairs) this is negligible (~300ms total warmup). For future 20+ pair workloads, a batched mode could be added.
+- **Mid-loop exception recovery** — if the SDK raises on pair 3 of 5, the exception propagates and the caller receives no partial dict. Partial warmup is worse than failed warmup; on_start should fail fast and retry.
 
 ---
 
@@ -618,13 +696,13 @@ Paste the signed-off OPS table into the deployment PR description.
 | 1.2 | L2 `fill_handlers.py` | 5 | ✅ shipped (commit `421a416`) |
 | 1.3 | L2 `daily_kill.py` | 6 | ✅ shipped (commit `e9625ae`) |
 | 1.4 | L2 `boot_checks.py` (HI-5 commission-currency + BNB-burn) | 7 | ✅ shipped (commit `4ba3a4b`) |
-| 1.5 | L2 `pg_cold_start_preload.py` (SQLite → PG warmup) | 8 | ⏳ pending |
+| 1.5 | L2 `pg_cold_start_preload.py` (SQLite → PG warmup) | 8 | ✅ shipped (commit `<pending>`) |
 | 1.6 | L3 `nui_pg_wiring.py` (init + force_exit helper) | 9 | ⏳ pending |
 | 2.x | NEW-1 PG unique partial index (`live_trades`) | infra | ⏳ pending |
 | 3.x | Per-strategy retrofits (SL-08, SL-11, SL-05, SL-06, SL-16) | n/a | ⏳ pending |
 
-This guide will gain Steps 8-9 + tracker updates as each phase ships.
+This guide will gain Step 9 + tracker updates as Phase 1.6 ships.
 
 ---
 
-_— End of STRATEGY_DEVELOPMENT_GUIDE.md as of 2026-05-16. Next append: Phase 1.5 pg_cold_start_preload under Step 8. —_
+_— End of STRATEGY_DEVELOPMENT_GUIDE.md as of 2026-05-16. Next append: Phase 1.6 nui_pg_wiring.py L3 under Step 9. —_

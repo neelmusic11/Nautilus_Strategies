@@ -20,6 +20,7 @@ Every claim here is cited to a `file:line` that was read at writing time. Sectio
    - 3.1 [`fill_handlers.py`](#31-fill_handlerspy-phase-12) (Phase 1.2)
    - 3.2 [`daily_kill.py`](#32-daily_killpy-phase-13) (Phase 1.3)
    - 3.3 [`boot_checks.py`](#33-boot_checkspy-phase-14) (Phase 1.4)
+   - 3.4 [`pg_cold_start_preload.py`](#34-pg_cold_start_preloadpy-phase-15) (Phase 1.5)
 4. [L3: SDK wiring helpers](#4-l3-sdk-wiring-helpers) *(pending — Phase 1.6)*
 5. [Test infrastructure](#5-test-infrastructure-phase-11) (Phase 1.1)
 6. [Cross-cutting contracts](#6-cross-cutting-contracts)
@@ -663,6 +664,154 @@ If `strategy.cfg` is `None` or missing `settlement_currency`, the default `"USDT
 
 ---
 
+### 3.4 `pg_cold_start_preload.py` (Phase 1.5)
+
+**File:** [shared/pg_cold_start_preload.py](shared/pg_cold_start_preload.py) (commit `<pending>`, ~170 LoC)
+**Tests:** [shared/tests/test_pg_cold_start_preload.py](shared/tests/test_pg_cold_start_preload.py) (16 tests)
+**Spec:** [SLBT_GATE3_REMEDIATION §4.6](../docs/SLBT_GATE3_REMEDIATION_2026-05-15.md)
+
+#### 3.4.1 What it replaces
+
+Strict drop-in replacement for [shared/cold_start_preload.py:26 `preload_indicators_from_sqlite`](shared/cold_start_preload.py#L26). Strategies swap their on_start warmup call by changing only the DSN argument and the function name:
+
+```python
+# Before (SQLite path):
+preload_indicators_from_sqlite(
+    db_path=cfg.db_path,
+    bar_specs={("BTCUSDT", "1h"): 200},
+    bar_callback=self._on_warmup_bar,
+)
+
+# After (PG path):
+preload_indicators_from_pg(
+    dsn=cfg.pg_marketdata_dsn,
+    bar_specs={("BTCUSDT", "1h"): 200},
+    bar_callback=self._on_warmup_bar,
+)
+```
+
+Both functions:
+- Take the same `bar_specs: Mapping[(symbol, timeframe), max_bars]` shape
+- Take the same `bar_callback(symbol, timeframe, bar_dict)` signature
+- Pass an 8-key `bar_dict` (`symbol`, `timeframe`, `ts_ns`, `open`, `high`, `low`, `close`, `volume`)
+- Return the same `dict[(symbol, timeframe), int]` (per-pair bar counts)
+- Support the same kwargs: `end_ts_ns`, `timeout_sec`, `progress_cb`
+- Replay bars in ascending ts order
+
+#### 3.4.2 Public surface
+
+```
+preload_indicators_from_pg(
+    dsn,
+    bar_specs,
+    bar_callback,
+    *,
+    venue="BINANCE",
+    end_ts_ns=None,
+    timeout_sec=600.0,
+    progress_cb=None,
+) -> dict[(symbol, timeframe), int]
+```
+
+#### 3.4.3 Replay flow
+
+```
+              preload_indicators_from_pg(dsn, bar_specs, bar_callback, ...)
+                                 │
+              ┌──────────────────▼──────────────────┐
+              │ if load_candles_warmup is None:     │ ← /app/sdk not mounted
+              │     raise RuntimeError              │
+              │ if end_ts_ns is not None:           │ ← SDK has no ts cutoff
+              │     raise ValueError                │   yet; use SQLite for
+              │ started = time.monotonic()          │   backtest replay
+              └──────────────────┬──────────────────┘
+                                 │
+              ┌──────────────────▼──────────────────┐
+              │ for (sym, tf), max_bars in          │
+              │ bar_specs.items():                  │
+              │   result = load_candles_warmup(     │
+              │     dsn=dsn, symbols=[sym],         │ ← one SDK call per pair
+              │     venue=venue, timeframe=tf,      │   (simpler than batching;
+              │     max_bars=max_bars)              │   negligible for 2-6 pairs)
+              │   df = result.get(sym)              │
+              │   if df is None or len(df)==0:      │
+              │     counts[(sym, tf)] = 0           │
+              │     continue                        │
+              └──────────────────┬──────────────────┘
+                                 │
+              ┌──────────────────▼──────────────────┐
+              │ for idx, row in df.iterrows():      │
+              │   if elapsed > timeout_sec:         │ ← matches SQLite L96-100
+              │     raise TimeoutError              │
+              │   bar = {symbol, timeframe, ts_ns,  │
+              │     open, high, low, close, volume} │
+              │   bar_callback(sym, tf, bar)        │
+              │   if progress_cb and (idx+1) %      │ ← matches SQLite L103-104
+              │     100 == 0:                       │
+              │     progress_cb(sym, tf, idx+1, n)  │
+              │ if progress_cb and n > 0:           │
+              │   progress_cb(sym, tf, n, n)        │ ← final completion signal
+              └──────────────────┬──────────────────┘
+                                 │
+              ┌──────────────────▼──────────────────┐
+              │ return counts (complete mirror of   │
+              │   bar_specs keys, value=actual N)   │
+              └─────────────────────────────────────┘
+```
+
+#### 3.4.4 SQLite ↔ PG parity matrix
+
+| Aspect | SQLite variant | PG variant | Notes |
+|---|---|---|---|
+| `bar_specs` shape | `dict[(sym, tf), int]` | identical | drop-in |
+| `bar_callback` signature | `(sym, tf, bar) -> None` | identical | drop-in |
+| `bar` dict keys | 8: symbol, timeframe, ts_ns + OHLCV | identical (audit-fixed; initial impl had 6) | strict parity |
+| Return shape | `dict[(sym, tf), int]` | identical | drop-in |
+| `end_ts_ns` cutoff | implemented (SQL `WHERE ts_ns < ?`) | **raises ValueError** | SDK has no ts cutoff; fail loud not silent |
+| `timeout_sec` enforcement | wall-clock per-bar check | identical | audit-fixed |
+| `progress_cb` callback | every 100 bars + final | identical | audit-fixed |
+| Empty input → empty output | `{}` | `{}` | edge case |
+| PG row ordering | n/a | trusts SDK's `ORDER BY ts ASC` (no re-sort); test pins the trust boundary | docs the contract |
+| Conditional sdk import | n/a | `try/except ImportError` for host-vs-container compat | tests can monkeypatch |
+
+#### 3.4.5 Why per-pair SDK calls (not batched)
+
+The SDK's `load_candles_warmup(dsn, symbols: list[str], venue, timeframe, max_bars)` accepts a multi-symbol list. The wrapper iterates per-pair (single-symbol calls) instead of batching because:
+- The wrapper's `bar_specs` allows different `max_bars` per pair — batching would require over-fetch + per-symbol post-trim
+- SLBT-scope pair counts are 2-6 per strategy — 6 PG queries × ~50ms ≈ 300ms warmup, negligible
+- Per-pair semantics are simpler to test + reason about
+
+For future ports with N > 20 pairs, the per-pair iteration becomes an optimization opportunity (documented limitation; not a correctness bug).
+
+#### 3.4.6 Required strategy attributes / cfg fields
+
+```python
+# In core/config.py
+@dataclass
+class SXConfig:
+    pg_marketdata_dsn: str = ""  # POSTGRES_DSN_FILE secret value
+    # ... legacy SQLite path field stays as deprecated for one release cycle:
+    db_path: str = ""  # deprecated; remove after migration
+```
+
+The DSN is resolved per [SDK DSN-priority at client.py:105-127](file:///home/neelesh/NT-V3/nui/sdk/client.py#L105): `db_path` field if it starts with `postgresql://`, else `POSTGRES_DSN` env, else `POSTGRES_DSN_FILE` secret.
+
+#### 3.4.7 The conditional `sdk` import
+
+```python
+try:
+    from sdk.pg_marketdata import load_candles_warmup
+except ImportError:
+    load_candles_warmup = None  # tests monkeypatch this name
+```
+
+`sdk` lives at `/app/sdk` in the strategy container (bind-mounted per `NT-V3/strategies.d/*.yml.example:22`) and is NOT pip-installed on the host. The conditional import:
+- Lets tests monkey-patch `pg_cold_start_preload.load_candles_warmup` via module-level `setattr`
+- Lets the module import successfully on the host (where pytest runs)
+- Raises `RuntimeError` at first call when `None`, giving a clear "container misconfigured" message instead of an opaque `ImportError`
+
+---
+
 ## 4. L3: SDK wiring helpers
 
 *Pending — Phase 1.6 will populate this section with `nui_pg_wiring.py` design.*
@@ -793,8 +942,9 @@ Each phase ran 3 parallel adversarial Explore lenses. The pattern:
 | 1.2 | `421a416` | 3 legit (§4.3 spec divergence on shadow_pnl guard; pnl_pct formula vs S6; 6 untested branches) | 7 (missing _nui_report_open/close redundant; missing nt_position_id gate is legacy; missing equity tracking is strategy-side; defensive nice-to-haves) |
 | 1.3 | `e9625ae` | **2 CRITICAL SQL bugs** (`pnl_abs` column doesn't exist; missing `reconciled_closed` filter) + 5 coverage gaps | 7 (test-friendly patterns; defensive guards; deferred infra work) |
 | 1.4 | `4ba3a4b` | **2 CRITICAL** (Binance error response shape would silently mask auth/rate-limit failures; first-fill check not wired into L2 → not auto-coverage) + 3 coverage additions | 5 (string-bool coercion / event.commission property raise / log.error raise / forward-compat field renames / settlement_currency non-USDT default — all extreme edges, deferred) |
+| 1.5 | `<pending>` | **3 CRITICAL parity gaps** (`end_ts_ns` silently ignored → backtest replay broken; `timeout_sec` silently ignored → on_start hang risk; `progress_cb` parameter missing entirely) + HIGH bar-dict shape mismatch (6 keys vs SQLite's 8) + 2 coverage additions | 6 (TZ ambiguity / Decimal dtype / NaN-Inf / max_bars=0/-1 / Mapping type hint laxity / partial-warmup catch-and-continue — all DOUBLE PRECISION schema or non-corruption edges, deferred) |
 
-**Total audit-caught bugs across 4 phases:** 13 legit fixes applied; 21 findings verified at source and dismissed. The two Phase 1.4 CRITICALS (Binance error silent-pass + missing L2 wiring) would have left strategies with unverified BNB-burn state at startup AND no automatic per-fill check unless every per-strategy L1 wired it manually.
+**Total audit-caught bugs across 5 phases:** 17 legit fixes applied; 27 findings verified at source and dismissed. The three Phase 1.5 CRITICAL parity gaps would have shipped a "drop-in replacement" that silently ignored `end_ts_ns` (breaking backtest workflows), silently ignored `timeout_sec` (letting on_start hang on slow PG), and silently dropped `progress_cb` (no progress logs during long warmups) — every one of these the SQLite variant supports today.
 
 ### 7.2 Verified miscall track record (operating standard `feedback_verify_audit_findings_at_source.md`)
 
@@ -827,4 +977,4 @@ All `file:line` citations in §1-§7 trace to:
 
 ---
 
-_— End of STRATEGY_ARCHITECTURE.md as of 2026-05-16 (Phases 1.1–1.4). Next append: Phase 1.5 (pg_cold_start_preload.py) under §3.4. —_
+_— End of STRATEGY_ARCHITECTURE.md as of 2026-05-16 (Phases 1.1–1.5). Next append: Phase 1.6 (nui_pg_wiring.py L3) under §4. —_

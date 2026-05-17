@@ -13,6 +13,8 @@ It runs on **5-minute bars**, holds up to **15 concurrent positions** at **$100 
 
 **Production baseline (2020--2026, NT engine):** Sharpe 3.711, MDD -9.1%, CAGR 17.7%, Calmar 1.940, $5k to $11,744.
 
+**Class MRO**: `[OrderLifecycleMixin, PositionMetadataMixin, Strategy]` — see [`strategies/shared/MIXIN_ORDER.md`](../../shared/MIXIN_ORDER.md) for canonical order + update procedure.
+
 ### Canonical source
 This NT implementation is the authoritative version.
 

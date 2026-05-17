@@ -21,6 +21,8 @@ It runs on **6-hour bars**, holds up to **10 longs + 5 shorts** simultaneously, 
 
 **Production baseline (2020--2026):** Sharpe 0.931, MDD -15.94%, Calmar 1.222, $10k to $29,529.
 
+**Class MRO**: `[OrderLifecycleMixin, PositionMetadataMixin, Strategy]` — see [`strategies/shared/MIXIN_ORDER.md`](../../shared/MIXIN_ORDER.md) for canonical order + update procedure.
+
 ---
 
 ## 2. Signal Logic

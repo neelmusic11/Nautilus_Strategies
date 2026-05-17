@@ -189,6 +189,8 @@ NautilusTrader TradingNode
 
 All signal logic is inline in `VisionDonchianV1_NT.py` (1088 lines). No external delegate.
 
+**Class MRO (V1C/V1.2)**: `[OrderLifecycleMixin, PositionMetadataMixin, Strategy]` — see [`strategies/shared/MIXIN_ORDER.md`](../shared/MIXIN_ORDER.md) for canonical order + update procedure.
+
 ---
 
 ## Files

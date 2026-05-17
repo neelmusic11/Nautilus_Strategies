@@ -20,6 +20,8 @@ _Last updated: 2026-05-15_
 
 **Source backtest:** `research_NTC/strategy_league/strategies/ElliotV5HO_30m_NT.py` (line refs below). W9 OOS metrics are the gate for the smoke test (T12).
 
+**Class MRO**: `[OrderLifecycleMixin, PositionMetadataMixin, SLGateMixin, DailyPnLKillMixin, Strategy]` — see [`strategies/shared/MIXIN_ORDER.md`](../../shared/MIXIN_ORDER.md) for canonical order + update procedure.
+
 ---
 
 ## 2. Signal Logic (30m bars)

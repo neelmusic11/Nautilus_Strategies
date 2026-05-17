@@ -747,10 +747,10 @@ Add a runtime test that publishes a synthetic event from a different `trader_id`
 
 ### 6.4 G6 process fixes
 
-- Add `verify-before-implementing-from-audit` to operating standards (§8.3 below)
-- Document audit-miscall track record + mitigation pattern
-- Cross-link `MIXIN_ORDER.md` from each strategy's STRATEGY.md
-- Add MRO-update procedure to onboarding doc for new port authors
+- [x] Add `verify-before-implementing-from-audit` to operating standards — in §8.3 above
+- [x] Document audit-miscall track record + mitigation pattern — §13 + §8.3 cover this
+- [x] Cross-link `MIXIN_ORDER.md` from each strategy's STRATEGY.md — added to S1/S4/S5/S6/S11 (2026-05-17)
+- [x] Add MRO-update procedure to onboarding doc for new port authors — `STRATEGY_DEVELOPMENT_GUIDE.md` Step 3 already covers this (line 148)
 
 ### 6.5 OPS_GATE_CHECKLIST.md (separate file)
 

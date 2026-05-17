@@ -19,6 +19,8 @@ _Last updated: 2026-05-17_
 
 **Source backtest:** `research_NTC/strategy_league/strategies/RalliV1_NT.py`. W1=… W3=1 (single window, below significance) / W5=20 / W2=22 — sample-size caveat applies per the brief.
 
+**Class MRO**: `[OrderLifecycleMixin, PositionMetadataMixin, SLGateMixin, DailyPnLKillMixin, Strategy]` — see [`strategies/shared/MIXIN_ORDER.md`](../../shared/MIXIN_ORDER.md) for canonical order + update procedure.
+
 ---
 
 ## 2. Signal Logic (5m bars)

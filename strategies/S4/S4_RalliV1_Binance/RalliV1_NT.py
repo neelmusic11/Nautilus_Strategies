@@ -262,6 +262,36 @@ class RalliV1_NTStrategy(
         log.info("[SL-08] preload complete; %d indicators verified",
                  sum(1 for _ in self._registry.items()))
 
+    # ── L1 event hooks (Phase 3c PG-5 + PG-7) ────────────────────────────
+    #
+    # Each hook calls super().on_order_* to chain OrderLifecycleMixin
+    # structured logging BEFORE the L2 action. Mirrors SL-11 pattern at
+    # ElliotV5HO_30m_NT.py:574-599.
+
+    def on_order_filled(self, event) -> None:
+        super().on_order_filled(event)
+        from strategies.shared import fill_handlers
+        coid = event.client_order_id.value
+        if coid in self._pending_entry_ctx:
+            fill_handlers.handle_entry_fill(self, event)
+        elif coid in self._pending_exit_ctx:
+            fill_handlers.handle_exit_fill(self, event)
+
+    def on_order_rejected(self, event) -> None:
+        super().on_order_rejected(event)
+        from strategies.shared import fill_handlers
+        fill_handlers.handle_rejection(self, event)
+
+    def on_order_canceled(self, event) -> None:
+        super().on_order_canceled(event)
+        from strategies.shared import fill_handlers
+        fill_handlers.handle_cancel_or_expire(self, event)
+
+    def on_order_expired(self, event) -> None:
+        super().on_order_expired(event)
+        from strategies.shared import fill_handlers
+        fill_handlers.handle_cancel_or_expire(self, event)
+
     # ── Bar dispatch ──────────────────────────────────────────────────────
 
     def on_bar(self, bar: Bar) -> None:

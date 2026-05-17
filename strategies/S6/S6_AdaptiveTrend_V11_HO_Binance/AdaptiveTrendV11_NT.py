@@ -195,6 +195,7 @@ from strategies.shared.log_truth import (
 # S1 or S11 cache position that happens to carry a generic prefix).
 _STRATEGY_PREFIX_TOKENS = frozenset({"ATV11-", "ADAPTIVE", "-EXTERNAL"})
 
+from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
 from strategies.shared.order_sizing import quantize_qty_to_step
 from strategies.shared.position_id import build_hedging_position_id
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
@@ -1812,7 +1813,7 @@ def _try_import_sdk():
 # SECTION D — NautilusTrader Strategy
 # ═══════════════════════════════════════════════════════════════════════════
 
-class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
+class AdaptiveTrendV11_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, Strategy):
     """
     NautilusTrader execution layer wrapping the full AdaptiveTrendV11HO signal pipeline.
 
@@ -2000,6 +2001,8 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
         """Subscribe to 6h bars for all universe symbols."""
         log.info(f"[NT] on_start — universe={len(self._cfg.universe)} symbols")
         heartbeat()
+        # G7-2: OLM pending-state dicts (needed before first order submit)
+        self._init_order_lifecycle()
 
         # Subscribe to 6h bars on Binance USDT-M Futures
         bar_spec = BarSpecification(6, BarAggregation.HOUR, PriceType.LAST)
@@ -2197,6 +2200,7 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
 
     def on_order_filled(self, event: OrderFilled) -> None:
         """Handle order fill — open/close position tracking (live mode only)."""
+        super().on_order_filled(event)
         coid = str(event.client_order_id)
 
         if coid in self._pending_entries:
@@ -2350,6 +2354,7 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
                         pass
 
     def on_order_rejected(self, event: OrderRejected) -> None:
+        super().on_order_rejected(event)
         coid = str(event.client_order_id)
         reason = str(event.reason) if hasattr(event, 'reason') else "unknown"
         log.warning(f"[NT] ORDER REJECTED: {coid} — {reason}")
@@ -2376,6 +2381,7 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
         restart. Shadow maps are keyed by client_order_id; cache fallback
         covers NT-auto-minted cids (e.g. close_position, if ever adopted).
         """
+        super().on_order_canceled(event)
         coid = str(event.client_order_id)
         pending_entry = self._pending_entries.pop(coid, None)
         if pending_entry is not None:

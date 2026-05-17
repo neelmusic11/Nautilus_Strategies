@@ -327,10 +327,15 @@ class ElliotV5HO_30m_NTStrategy(
         )
 
     def _nui_heartbeat(self, _) -> None:
-        """Periodic heartbeat callback scheduled by init_nui_and_pg via
-        clock.set_timer(name="nui_heartbeat", ...). Reports current
-        equity / open PnL / position count / drawdown to NUI so the
-        dashboard's strategies.last_heartbeat row stays fresh.
+        """Periodic heartbeat callback. Declared on the class (required
+        by ``init_nui_and_pg``'s wiring-time validation at
+        ``nui_pg_wiring.py:210``) and invoked via the NT clock timer
+        scheduled by that helper as ``set_timer(name="nui_heartbeat",
+        interval=cfg.heartbeat_interval_secs or 180s, callback=...)``.
+
+        Reports current equity / open PnL / position count / drawdown to
+        NUI so the dashboard's ``strategies.last_heartbeat`` row stays
+        fresh.
 
         Delegates position count to ``self._count_open_positions()``
         which has cache-primary + shadow-state fallback per G3.T2 — keeps
@@ -360,11 +365,21 @@ class ElliotV5HO_30m_NTStrategy(
              BNB-burn enrollment unless ``cfg.allow_bnb_discount`` opts in.
           2. ``init_nui_and_pg(self)`` — creates ``self._pg``,
              ``self._nui_client``; registers the DEFAULT force_exit
-             callback BEFORE register() (wins the SDK setdefault race);
-             validates ``_nui_heartbeat`` exists; schedules the timer.
-          3. ``register_force_exit_callback(self)`` — REPLACES the default
-             force_exit callback with the SLBT-port default that cancels
-             the hard-floor stop BEFORE delegating to the SDK close path.
+             callback BEFORE register() (wins the SDK setdefault race
+             at ``client.py:1328 set_actor_ref``); validates
+             ``_nui_heartbeat`` exists; schedules the timer. The default
+             callback ALREADY cancels the hard-floor stop before
+             delegating to ``close_position`` — see
+             ``_build_force_exit_callback`` at nui_pg_wiring.py:74-131.
+          3. ``register_force_exit_callback(self)`` (no kwargs) — calls
+             ``set_command_callback`` again, which uses direct assignment
+             (client.py:1314) rather than setdefault, so this REPLACES
+             the step-2 default with an IDENTICAL one. Per
+             STRATEGY_DEVELOPMENT_GUIDE.md §9.3: "harmless but redundant
+             without on_cancel_floor / on_pre_close override kwargs".
+             Retained for symmetry + to advertise the explicit wiring
+             point for future overrides (e.g., a custom
+             ``on_pre_close`` snapshot hook).
 
         Extracted into a method (mirrors ``_run_cold_start_preload``) so
         the new boot+SDK wiring can be tested in isolation from on_start's

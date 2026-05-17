@@ -33,6 +33,11 @@ from nautilus_trader.model.enums import (
 from nautilus_trader.model.identifiers import InstrumentId, PositionId
 from nautilus_trader.trading.strategy import Strategy
 
+from strategies.shared.boot_checks import (
+    BootCheckError,
+    assert_bnb_burn_disabled,
+)
+from strategies.shared.daily_kill import get_strategy_realized_pnl_today
 from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
 from strategies.shared.futures_risk import get_strategy_equity
 from strategies.shared.hard_floor_stop import (
@@ -40,6 +45,10 @@ from strategies.shared.hard_floor_stop import (
     submit_hard_floor_stop,
 )
 from strategies.shared.indicator_health import IndicatorRegistry
+from strategies.shared.nui_pg_wiring import (
+    init_nui_and_pg,
+    register_force_exit_callback,
+)
 from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
 from strategies.shared.position_id import build_hedging_position_id
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
@@ -161,6 +170,9 @@ class RalliV1_NTStrategy(
         self._sl_gates_init()
         self._daily_pnl_kill_reset_baseline(self.cfg.initial_equity)
 
+        # Phase 3c PG-6: HI-5 BNB-burn preflight + L3 SDK bootstrap.
+        self._run_pg6_bootstrap()
+
         venue = self.cfg.venue
         syms = [s for s in self.cfg.universe if s not in _BL]
 
@@ -261,6 +273,53 @@ class RalliV1_NTStrategy(
         verify_all_initialized(self._registry)
         log.info("[SL-08] preload complete; %d indicators verified",
                  sum(1 for _ in self._registry.items()))
+
+    # ── Phase 3c PG-6: HI-5 preflight + L3 SDK bootstrap ──────────────────
+
+    def _fetch_bnb_burn_status(self) -> dict:
+        """Zero-arg fetcher for HI-5 boot_checks preflight.
+
+        In dry_run or paper_mode returns the safe-default stub.
+        In live mode raises NotImplementedError until Phase 3.1.17 wires
+        a signed Binance HTTP client. Mirrors SL-11 pattern.
+        """
+        if self.cfg.dry_run or self.cfg.paper_mode:
+            return {"spotBNBBurn": False, "interestBNBBurn": False}
+        raise NotImplementedError(
+            "SL-08 live Binance HTTP client not wired yet — Phase 3.1.17 "
+            "epic retires strategies/shared/signing.py for NT-core's "
+            "BinanceHttpClient. Implement signed GET /sapi/v1/bnbBurn/status "
+            "before flipping dry_run=False AND paper_mode=False."
+        )
+
+    def _nui_heartbeat(self, _) -> None:
+        """Periodic heartbeat callback scheduled by init_nui_and_pg.
+
+        Reports equity / open PnL / position count / drawdown to NUI.
+        Exceptions are swallowed — heartbeat crash would kill the strategy.
+        """
+        try:
+            self._nui_client.poll(
+                equity=get_strategy_equity(self),
+                open_pnl=0.0,
+                open_positions=self._count_open_positions(),
+                drawdown_pct=0.0,
+            )
+        except Exception:
+            pass
+
+    def _run_pg6_bootstrap(self) -> None:
+        """HI-5 BNB-burn preflight + L3 SDK bootstrap (Phase 3c PG-6).
+
+        Ordering: assert_bnb_burn_disabled → init_nui_and_pg →
+        register_force_exit_callback. Mirrors SL-11 _run_pg6_bootstrap.
+        """
+        assert_bnb_burn_disabled(
+            self._fetch_bnb_burn_status,
+            allow_override=self.cfg.allow_bnb_discount,
+        )
+        init_nui_and_pg(self)
+        register_force_exit_callback(self)
 
     # ── L1 event hooks (Phase 3c PG-5 + PG-7) ────────────────────────────
     #

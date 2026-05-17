@@ -8,10 +8,9 @@ Per SLBT plan §5.1 PG-6 + STRATEGY_DEVELOPMENT_GUIDE.md §7.1/§9.1.
 """
 from __future__ import annotations
 
-import inspect
 import types
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -28,10 +27,12 @@ def _cfg(**kw):
 
 
 def _states_with_open_count(n: int) -> dict:
+    from strategies.S4.S4_RalliV1_Binance.RalliV1_NT import _SymState
     states = {}
     for i in range(n):
-        ns = SimpleNamespace(entry_price=1.0 if i < n else None)
-        states[f"SYM{i}"] = ns
+        st = _SymState()
+        st.entry_price = 100.0 + i
+        states[f"SYM{i}"] = st
     return states
 
 
@@ -135,25 +136,33 @@ def test_nui_heartbeat_method_exists_on_class():
     assert callable(RalliV1_NTStrategy._nui_heartbeat)
 
 
+class _PollStub:
+    def __init__(self, raises=None):
+        self.poll_calls: list[dict] = []
+        self._raises = raises
+
+    def poll(self, **kwargs):
+        if self._raises is not None:
+            raise self._raises
+        self.poll_calls.append(kwargs)
+
+
 def test_nui_heartbeat_calls_poll_with_kwargs():
     """Heartbeat must call self._nui_client.poll(...) with equity/open_pnl/
-    open_positions/drawdown_pct — same shape as SL-11."""
+    open_positions/drawdown_pct."""
     s = RalliV1_NTStrategy.__new__(RalliV1_NTStrategy)
     s.cfg = _cfg()
-    s._states = _states_with_open_count(0)
-    mock_client = MagicMock()
-    s._nui_client = mock_client
-
-    from unittest.mock import patch as _patch
-    with _patch(
-        "strategies.shared.futures_risk.get_strategy_equity",
-        return_value=1000.0,
-    ):
-        s._nui_heartbeat(None)
-
-    assert mock_client.poll.called, "_nui_heartbeat must call _nui_client.poll"
-    _, kwargs = mock_client.poll.call_args
-    assert "equity" in kwargs or len(mock_client.poll.call_args.args) >= 1
+    s._states = _states_with_open_count(2)
+    stub = _PollStub()
+    s._nui_client = stub
+    s._nui_heartbeat(None)
+    assert len(stub.poll_calls) == 1
+    kw = stub.poll_calls[0]
+    assert "equity" in kw
+    assert "open_pnl" in kw
+    assert "open_positions" in kw
+    assert "drawdown_pct" in kw
+    assert kw["open_positions"] == 2
 
 
 def test_nui_heartbeat_swallows_exceptions():
@@ -161,88 +170,83 @@ def test_nui_heartbeat_swallows_exceptions():
     s = RalliV1_NTStrategy.__new__(RalliV1_NTStrategy)
     s.cfg = _cfg()
     s._states = {}
-    mock_client = MagicMock()
-    mock_client.poll.side_effect = RuntimeError("poll failed")
-    s._nui_client = mock_client
-
-    from unittest.mock import patch as _patch
-    with _patch(
-        "strategies.shared.futures_risk.get_strategy_equity",
-        return_value=1000.0,
-    ):
-        s._nui_heartbeat(None)  # must not raise
+    s._nui_client = _PollStub(raises=RuntimeError("poll failed"))
+    s._nui_heartbeat(None)  # must not raise
 
 
 # ---------------------------------------------------------------------------
 # PG-6 — _run_pg6_bootstrap call order + propagation
 # ---------------------------------------------------------------------------
 
-def _run_pg6_bootstrap_with_mocks(cfg, *, allow_bnb_discount=False):
-    """Run _run_pg6_bootstrap on a bare __new__ instance with SDK mocked."""
-    import strategies.shared.nui_pg_wiring as _wiring
-
-    s = RalliV1_NTStrategy.__new__(RalliV1_NTStrategy)
-    s.cfg = cfg
-
-    recorded = []
-
-    def _fake_assert(fetcher, *, allow_override):
-        recorded.append(("assert_bnb_burn_disabled", allow_override))
-
-    def _fake_init_nui(strategy):
-        recorded.append(("init_nui_and_pg",))
-        strategy._pg = MagicMock()
-        strategy._nui_client = MagicMock()
-
-    def _fake_register_force_exit(strategy, **kw):
-        recorded.append(("register_force_exit_callback",))
-
-    with (
-        patch("strategies.shared.boot_checks.assert_bnb_burn_disabled", _fake_assert),
-        patch.object(_wiring, "init_nui_and_pg", _fake_init_nui),
-        patch.object(_wiring, "register_force_exit_callback", _fake_register_force_exit),
-    ):
-        s._run_pg6_bootstrap()
-
-    return recorded
+class _RecorderStub:
+    def __init__(self):
+        self.call_order: list[str] = []
 
 
-def test_run_pg6_bootstrap_call_order():
+def _patch_pg6_targets(monkeypatch, recorder, *, preflight_raises=None):
+    """Patch the three module-level call sites at the strategy module
+    (where they are imported) so monkeypatch.setattr replaces the local
+    binding. Mirrors SL-11 test pattern."""
+    import strategies.S4.S4_RalliV1_Binance.RalliV1_NT as mod
+
+    captured: dict = {}
+
+    def fake_preflight(fetcher, *, allow_override=False):
+        recorder.call_order.append("assert_bnb_burn_disabled")
+        captured["allow_override"] = allow_override
+        if preflight_raises is not None:
+            raise preflight_raises
+
+    def fake_init(strategy):
+        recorder.call_order.append("init_nui_and_pg")
+        strategy._nui_client = types.SimpleNamespace(
+            set_command_callback=lambda *a, **kw: None,
+        )
+        strategy._pg = types.SimpleNamespace()
+
+    def fake_register(strategy, **kw):
+        recorder.call_order.append("register_force_exit_callback")
+
+    monkeypatch.setattr(mod, "assert_bnb_burn_disabled", fake_preflight)
+    monkeypatch.setattr(mod, "init_nui_and_pg", fake_init)
+    monkeypatch.setattr(mod, "register_force_exit_callback", fake_register)
+    return captured
+
+
+def test_run_pg6_bootstrap_call_order(monkeypatch):
     """Ordering: assert_bnb_burn_disabled → init_nui_and_pg →
-    register_force_exit_callback.
-
-    The assert must come BEFORE SDK init so a bad BNB-burn account never
-    reaches PgTradeWriter.connect(); init must come before force_exit so
-    _nui_client is set when the callback is registered."""
-    cfg = _cfg(dry_run=True)
-    recorded = _run_pg6_bootstrap_with_mocks(cfg)
-    names = [r[0] for r in recorded]
-    assert names == [
+    register_force_exit_callback. Mirrors SL-11 STRATEGY_DEVELOPMENT_GUIDE §9."""
+    recorder = _RecorderStub()
+    _patch_pg6_targets(monkeypatch, recorder)
+    s = RalliV1_NTStrategy.__new__(RalliV1_NTStrategy)
+    s.cfg = _cfg(dry_run=True)
+    s._run_pg6_bootstrap()
+    assert recorder.call_order == [
         "assert_bnb_burn_disabled",
         "init_nui_and_pg",
         "register_force_exit_callback",
     ]
 
 
-def test_run_pg6_bootstrap_propagates_allow_bnb_discount():
-    """cfg.allow_bnb_discount=True must be forwarded to assert_bnb_burn_disabled."""
-    cfg = _cfg(dry_run=True, allow_bnb_discount=True)
-    recorded = _run_pg6_bootstrap_with_mocks(cfg, allow_bnb_discount=True)
-    assert_call = next(r for r in recorded if r[0] == "assert_bnb_burn_disabled")
-    assert assert_call[1] is True
+def test_run_pg6_bootstrap_propagates_allow_bnb_discount(monkeypatch):
+    """cfg.allow_bnb_discount=True must be forwarded to the preflight."""
+    recorder = _RecorderStub()
+    captured = _patch_pg6_targets(monkeypatch, recorder)
+    s = RalliV1_NTStrategy.__new__(RalliV1_NTStrategy)
+    s.cfg = _cfg(dry_run=True, allow_bnb_discount=True)
+    s._run_pg6_bootstrap()
+    assert captured["allow_override"] is True
 
 
-def test_run_pg6_bootstrap_propagates_boot_check_error():
+def test_run_pg6_bootstrap_propagates_boot_check_error(monkeypatch):
     """BootCheckError from assert_bnb_burn_disabled must propagate up so the
     container CrashLoopBackoffs on BNB-burn enrollment."""
     from strategies.shared.boot_checks import BootCheckError
 
+    recorder = _RecorderStub()
+    _patch_pg6_targets(monkeypatch, recorder,
+                       preflight_raises=BootCheckError("BNB burn enrolled"))
     s = RalliV1_NTStrategy.__new__(RalliV1_NTStrategy)
     s.cfg = _cfg(dry_run=True)
-
-    with patch(
-        "strategies.shared.boot_checks.assert_bnb_burn_disabled",
-        side_effect=BootCheckError("BNB burn enrolled"),
-    ):
-        with pytest.raises(BootCheckError):
-            s._run_pg6_bootstrap()
+    with pytest.raises(BootCheckError):
+        s._run_pg6_bootstrap()

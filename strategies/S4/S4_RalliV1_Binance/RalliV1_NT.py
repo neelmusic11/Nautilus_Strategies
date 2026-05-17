@@ -678,3 +678,51 @@ class RalliV1_NTStrategy(
         st.entry_tag = ""
         st.entry_bar_count = 0
         st.position_id = None
+
+    # ── PG-13: reconciliation fallback ───────────────────────────────────
+
+    def _fetch_pg_open_trade_rows(self) -> list[tuple[str, str, float, float]]:
+        """Best-effort open rows from PG for reconciliation overlay.
+
+        Returns tuples: (symbol, direction, entry_price, qty).
+        Falls back to empty list if PG is unavailable.
+        """
+        pg = getattr(self, "_pg", None)
+        if pg is None or not pg.connected:
+            return []
+        conn = getattr(pg, "_conn", None)
+        if conn is None:
+            return []
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT symbol,
+                           COALESCE(direction, 'long') AS direction,
+                           COALESCE(entry_price, 0)::double precision AS entry_price,
+                           COALESCE(qty, 0)::double precision AS qty
+                    FROM live_trades
+                    WHERE strategy_id = %s
+                      AND status = 'open'
+                      AND COALESCE(qty, 0) > 0
+                    ORDER BY id DESC
+                    LIMIT 500
+                    """,
+                    (self.cfg.nui_strategy_id,),
+                )
+                rows = cur.fetchall() or []
+        except Exception:
+            return []
+        out: list[tuple[str, str, float, float]] = []
+        for row in rows:
+            try:
+                symbol = str(row[0] or "").upper().strip()
+                direction = str(row[1] or "").lower().strip()
+                entry_price = float(row[2] or 0.0)
+                qty = float(row[3] or 0.0)
+                if not symbol:
+                    continue
+                out.append((symbol, direction, entry_price, qty))
+            except Exception:
+                continue
+        return out

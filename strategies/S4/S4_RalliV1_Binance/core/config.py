@@ -82,6 +82,20 @@ class RalliV1_NTConfig(StrategyConfig, frozen=True):
     nui_mode: str = "live"
     paper_mode: bool = False
 
+    # --- Phase 3c PG-1: SDK bootstrap fields (SLBT plan §5.1) ---
+    # `pg_dsn` and `pg_marketdata_dsn` get the real values from compose
+    # secrets at container startup; empty defaults keep unit tests and
+    # backtests constructable without secrets injection.
+    pg_dsn: str = ""
+    pg_marketdata_dsn: str = ""
+    nui_display_name: str = "S4 RalliV1"
+    nui_version: str = "1.0.0"
+    heartbeat_interval_secs: int = 180     # Phase 1.6 contract: 0 falls back to 180
+
+    # --- Phase 3c PG-6: HI-5 BNB-burn preflight + commission-currency ---
+    allow_bnb_discount: bool = False
+    settlement_currency: str = "USDT"
+
 
 @dataclass
 class S4EntryMetadata:
@@ -96,6 +110,9 @@ class S4EntryMetadata:
     entry_price: float = 0.0
     size_usdt: float = 0.0
     entry_bar_count: int = 0
+    # Phase 3b L2-required fields (direct attrs, no getattr default in L2)
+    direction: str = "long"
+    entry_time_ns: int = 0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -107,4 +124,7 @@ class S4EntryMetadata:
             entry_price=float(d.get("entry_price", 0.0)),
             size_usdt=float(d.get("size_usdt", 0.0)),
             entry_bar_count=int(d.get("entry_bar_count", 0)),
+            # Phase 3b new fields with back-compat defaults
+            direction=str(d.get("direction", "long")),
+            entry_time_ns=int(d.get("entry_time_ns", 0)),
         )

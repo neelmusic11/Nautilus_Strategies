@@ -521,6 +521,11 @@ class Newstrategy4dcaCTL_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, 
         t0 = _time.time()
         heartbeat()
 
+        assert STOPLOSS_FLOOR == -self._cfg.hard_floor_pct, (
+            f"STOPLOSS_FLOOR ({STOPLOSS_FLOOR}) out of sync with "
+            f"hard_floor_pct ({self._cfg.hard_floor_pct}) — update core/config.py"
+        )
+
         self._init_nui()
         self._nui_log("INFO", "━━━ STARTUP BEGIN ━━━")
         self._nui_log("INFO", f"Strategy: ns4dca CTL (NT Spot) v{self._cfg.nui_version}")

@@ -1,5 +1,5 @@
 # SL-08 RalliV1 — Strategy Reference
-_Last updated: 2026-05-15_
+_Last updated: 2026-05-17_
 
 ---
 
@@ -87,9 +87,17 @@ Reuses `effective_stop` + `roi_should_exit` from SL-11's `signals.py` (same alge
 
 ## 4. Cold-start preload
 
-Triggered in `on_start()` when `cfg.db_path` is set. Window:
+Triggered in `on_start()` when `cfg.pg_marketdata_dsn` is set (live/paper) or
+when `cfg.preload_end_ts_ns` + `cfg.db_path` are set (backtest point-in-time
+replay). Preload window per pair:
 - `("BTC", "1h")` — `cfg.btc_sma_bars` (4800) bars for G1 SMA
 - `(canon, "5m")` — 200 bars per pair (matches SLBT warmup)
+
+**Live/paper** — `strategies.shared.pg_cold_start_preload.preload_indicators_from_pg`
+(PG-primary; reads `cfg.pg_marketdata_dsn` via `PG_MARKETDATA_DSN_FILE` secret).
+
+**Backtest** — `strategies.shared.cold_start_preload.preload_indicators_from_sqlite`
+(SQLite point-in-time replay to `cfg.preload_end_ts_ns`).
 
 `verify_all_initialized` fail-fast on missing indicator warmth.
 
@@ -121,32 +129,81 @@ Bound at runtime via `cfg.position_id_prefix = "S4-RALLI-"`. Admitted by `STRATE
 - **RSI [0, 1] compensation**: documented inline at the read site. SL-05 + SL-06 ports will need the same when wired.
 - **EWO low-divisor preservation**: CRITICAL — `divisor='low'` is the SL-08-specific variant of EWO. Test `test_build_pair_indicators_uses_low_divisor_ewo` is the regression guard.
 - **NT-core EMA / ATR seeding divergence**: within the 95% threshold per backtest-before-swap rule; T12 smoke verifies.
-- **Fill-event handlers + on_mark_price**: deferred to operator-deployment validation. `_realized_pnl_tally` currently estimates synchronously at decision time using notional sizing.
+- **Fill-event handlers + on_mark_price**: `on_order_filled`/`rejected`/`canceled`/`expired` dispatch to L2 `fill_handlers`; `on_mark_price` hook deferred (populate `_latest_mark` for live mark-to-market equity inside `get_strategy_equity`).
+- **HI-5 fail-safe**: In live mode, `_fetch_bnb_burn_status` raises `NotImplementedError` until a signed Binance HTTP client is wired (Phase 3.1.17 signing-unification epic).
+- **Partial-fill recovery**: Minimum-viable order routing has no resubmit logic on REJECTED / EXPIRED.
 
 ---
 
 ## 8. Pre-live gates (Gate 3 checklist)
 
-- [ ] `pytest strategies/S4/S4_RalliV1_Binance/tests/` — 28+ green
+### 8.1 Strategy code-correctness
+
+- [ ] `pytest strategies/S4/S4_RalliV1_Binance/tests/` — 281+ green (Phase 3c adds PG-6/PG-8 + L1 hook + pending-state tests; was ~250)
 - [ ] T12 smoke: 30-day dry_run replay; trade count within ±5% of SLBT W9
+- [ ] Cold-start preload latency logged; within 600s budget
 - [ ] Operator-provided `universe` baked into `strategy_config.yaml`
 - [ ] Operator-provided `initial_equity` baked into `strategy_config.yaml`
-- [ ] PG `live_trades` row written on open + close
-- [ ] Cross-strategy correlation vs the 4 existing live strategies + SL-11 <= 0.7 (QF-6)
+- [ ] Cross-strategy correlation vs existing 4 live strategies + SL-11 ≤ 0.7 (QF-6)
 - [ ] Monte Carlo bootstrap 95% Sharpe CI > 0.5 (QF-8)
-- [ ] PositionMetadata persists across container restart
-- [ ] NUI bridge logs trade open + close events
+- [ ] PositionMetadata persists across container restart (synthetic kill test)
+- [ ] NUI bridge logs trade open + close events (verify `nui_strategy_id = s4_ralli_v1_binance_nt`)
+- [ ] PG `live_trades` row written on open + close
 - [ ] `paper_mode: false` AND `dry_run: false`
-- [ ] `superpowers:requesting-code-review` skill invoked; sign-off appended
+- [ ] `superpowers:requesting-code-review` skill invoked; sign-off appended below
+
+### 8.2 Phase 3c SLBT-port retrofit (PG-1..PG-9)
+
+Per [`docs/SLBT_GATE3_REMEDIATION_2026-05-15.md`](../../docs/SLBT_GATE3_REMEDIATION_2026-05-15.md) §5.1 SL-08 checklist:
+
+- [x] **PG-1** — cfg fields shipped: `pg_dsn`, `pg_marketdata_dsn`, `nui_display_name`, `nui_version`, `heartbeat_interval_secs`, `allow_bnb_discount`, `settlement_currency`; `S4EntryMetadata` augmented with `direction` + `entry_time_ns` (`41e5fb7`)
+- [x] **PG-2** — PG-primary cold-start warmup with SQLite fallback for backtest point-in-time replay (`3e1f1df`)
+- [x] **PG-5/PG-7** — L1 event hook dispatch (`on_order_filled`/`rejected`/`canceled`/`expired`) to L2 `fill_handlers` (`a5764f7`)
+- [x] **PG-6** — HI-5 BNB-burn preflight + L3 SDK bootstrap (`init_nui_and_pg` + `register_force_exit_callback`) + `_nui_heartbeat` method (`60e9e2a`)
+- [x] **PG-8** — Daily-kill threshold uses PG-primary `get_strategy_realized_pnl_today` (durable across container restarts) via `_daily_kill_equity()` helper; `_realized_pnl_tally` removed (`df046e9`)
+- [x] **Phase 3b** — `_open_position` / `_close_position` call `register_pending_entry` / `register_pending_exit` before `submit_order`; `_close_position` uses explicit `order_factory.market(reduce_only=True)` (`2cf4e39`)
+- [x] **PG-9** — Compose overlay updated: `pg_marketdata_dsn` secret + `PG_MARKETDATA_DSN_FILE` env + healthcheck TTL confirmed 600s (5m × 2) (NT-V3 `HEAD`)
+- [ ] **HI-5 fail-safe** — `_fetch_bnb_burn_status` raises `NotImplementedError` in live mode until Phase 3.1.17 signing-unification wires a signed Binance HTTP client. Acknowledge in promotion PR.
+- [ ] **HI-8 backtest replay** — SL-08 W9 (2024H2) hard-floor at-bar-close vs at-fill-price ≤5% trade-count drift, ≤0.2 Sharpe drift
 
 ---
 
 ## 9. Rollback plan
 
 If post-live behaviour degrades (3 consecutive losing days OR NAV drift > 10% from backtest OR stuck-position count > 2):
-1. Identify via NUI / health-monitor.
-2. `nt-v3-ack <strategy_id> <alert_id>`.
+1. Identify failure via NUI dashboard / health-monitor Telegram.
+2. `nt-v3-ack <strategy_id> <alert_id>` to log operator awareness.
 3. `docker compose down s4-ralli-v1`.
-4. Inspect PG `live_trades` rows; manual close on Binance if needed.
-5. Restart in `paper_mode: true` for 1 week of diff analysis.
+4. Inspect PG `live_trades` rows for open positions; manual close on Binance if needed.
+5. Restart in `paper_mode: true` for 48 hours of diff analysis.
 6. Decision: re-port vs shelve.
+
+---
+
+## 10. Validation log
+
+| Date | Phase | Outcome |
+|---|---|---|
+| 2026-05-15 | C2 port baseline | Phase C2 initial port; ~250 unit tests green |
+| 2026-05-17 | Phase 3c retrofit | PG-1 (`41e5fb7`), PG-2 (`3e1f1df`), PG-5+PG-7 (`a5764f7`), PG-6 (`60e9e2a`), PG-8 (`df046e9`), Phase 3b (`2cf4e39`), PG-9 (NT-V3 HEAD); 281/281 SL-08 + shared regression green |
+| _TBD_ | C2 T12 smoke | trade count vs SLBT W9 |
+| _TBD_ | Gate 3 promotion | operator sign-off |
+
+---
+
+## 11. Operations gate
+
+Run through [`strategies/OPS_GATE_CHECKLIST.md`](../../OPS_GATE_CHECKLIST.md)
+and paste the signed-off table into the deployment PR description. All 10
+items must pass before live cutover (`paper_mode: false` AND `dry_run: false`).
+
+This is the cross-strategy operations gate — separate from §8 above which
+covers SL-08 strategy-specific code correctness. Both gates must pass.
+
+Item highlights for SL-08:
+- **Item 1** (48-hour paper soak): 5m bar cadence — soak window covers
+  576 5m bars per pair × N universe pairs, so attribution to single
+  bars is feasible in post-soak debrief.
+- **Item 6** (healthcheck TTL = bar period × 2): SL-08 compose overlay
+  ships TTL=600s per PG-9 — verify [`NT-V3/strategies.d/s4-ralli-v1.yml.example`](../../../NT-V3/strategies.d/s4-ralli-v1.yml.example) matches.
+- **Item 9** (position-recovery test): SL-08's `on_load` + `PositionMetadataMixin._load_metadata_state` covers `_SymState` indicator-warmth + position metadata restore across container restart.

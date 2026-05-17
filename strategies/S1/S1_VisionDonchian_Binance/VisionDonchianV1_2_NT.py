@@ -278,6 +278,10 @@ from strategies.shared.futures_risk import (
 )
 from strategies.shared.position_id import build_hedging_position_id
 from strategies.shared.risk_state import load_peak, save_peak
+from strategies.shared.symbol_normalization import (
+    to_futures_ticker,
+    from_futures_ticker,
+)
 from strategies.shared.trade_logging import record_open
 
 log = logging.getLogger(__name__)
@@ -353,22 +357,6 @@ class _NullNUIClient:
 
 
 BLACKLIST = frozenset(["LUNA", "LUNC", "USTC", "BNB"])
-
-_FUTURES_SYMBOL_MAP: dict[str, str] = {
-    "PEPE":   "1000PEPE",
-    "BONK":   "1000BONK",
-    "SHIB":   "1000SHIB",
-    "FLOKI":  "1000FLOKI",
-    "SATS":   "1000SATS",
-    "LUNC":   "1000LUNC",
-    "XEC":    "1000XEC",
-    "RATS":   "1000RATS",
-    "CAT":    "1000CAT",
-    "CHEEMS": "1000CHEEMS",
-    "WHY":    "1000WHY",
-    "X":      "1000X",
-}
-_FUTURES_SYMBOL_REVERSE: dict[str, str] = {v: k for k, v in _FUTURES_SYMBOL_MAP.items()}
 
 
 @dataclass
@@ -608,7 +596,7 @@ class VisionDonchianV1_2_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, 
 
         skipped_syms = []
         for i, sym in enumerate(universe):
-            futures_base = _FUTURES_SYMBOL_MAP.get(sym, sym)
+            futures_base = to_futures_ticker(sym)
             iid = InstrumentId.from_str(f"{futures_base}USDT-PERP.BINANCE")
 
             instrument = self.cache.instrument(iid)
@@ -1276,7 +1264,7 @@ class VisionDonchianV1_2_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, 
         funding_gate_contract = self._funding_gate_contract
 
         for db_sym, grp in df.groupby("symbol"):
-            sym = _FUTURES_SYMBOL_REVERSE.get(db_sym, db_sym)
+            sym = from_futures_ticker(db_sym)
             ts_ns = grp["ts_ns"].astype(int).tolist()
             rates = grp["rate"].astype(float).tolist()
             if preload_end_ts_ns is None:
@@ -1811,7 +1799,7 @@ class VisionDonchianV1_2_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, 
         }
         kept = []
         for sym in universe:
-            db_sym = _FUTURES_SYMBOL_MAP.get(sym, sym)
+            db_sym = to_futures_ticker(sym)
             first = first_bar.get(sym) or first_bar.get(db_sym)
             if first is not None and first <= cutoff:
                 kept.append(sym)
@@ -1838,7 +1826,7 @@ class VisionDonchianV1_2_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, 
 
         for sym in self._bar_types:
             try:
-                db_sym = _FUTURES_SYMBOL_MAP.get(sym, sym)
+                db_sym = to_futures_ticker(sym)
                 df = _pg_sym(
                     dsn, db_sym,
                     venue=self._cfg.venue.upper(),
@@ -2200,8 +2188,9 @@ class VisionDonchianV1_2_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, 
             raw = instrument_id.symbol.value
         raw = str(raw)
         base = raw.replace("USDT-PERP", "")
-        if base in _FUTURES_SYMBOL_REVERSE:
-            return _FUTURES_SYMBOL_REVERSE[base]
+        logical = from_futures_ticker(base)
+        if logical != base:
+            return logical
         if base in self._bar_types:
             return base
         return None

@@ -915,6 +915,23 @@ class ElliotV5HO_30m_NTStrategy(
             quantity=qty,
             time_in_force=TimeInForce.IOC,
         )
+        # Phase 3b: register pending entry context BEFORE the order is
+        # submitted so the L1 dispatch wired in Phase 3a PG-5 (14da0a5)
+        # lands in L2 handle_entry_fill with metadata available. Direct
+        # meta build (not via a helper) so the field set is auditable at
+        # the call site. SL-11 is long-only futures so direction="long"
+        # is fixed.
+        coid = order.client_order_id.value
+        entry_meta = S5EntryMetadata(
+            entry_tag=entry_tag,
+            peak_price=entry_price,
+            size_usdt=float(qty) * entry_price,
+            entry_bar_count=st.bar_count_30m,
+            direction="long",
+            entry_price=entry_price,
+            entry_time_ns=int(self.clock.timestamp_ns()),
+        )
+        self.register_pending_entry(coid, entry_meta)
         self.submit_order(order, position_id=pid)
         # G3.T6: exchange-side catastrophic hard floor. Uses bar close as
         # the entry-price proxy (no fill handler yet); a 1-2% fill drift
@@ -947,8 +964,14 @@ class ElliotV5HO_30m_NTStrategy(
             canon, reason, st.entry_price, exit_price, pnl_pct * 100,
             st.bar_count_30m - st.entry_bar_count,
         )
-        # G3.T5/T6 real-order path: cancel hard-floor stop then close via NT
-        # cache lookup. Paper / dry_run paths only touch shadow state.
+        # G3.T5/T6 real-order path: cancel hard-floor stop then submit an
+        # explicit reduce_only market close so the client_order_id is
+        # available for Phase 3b register_pending_exit (matches live S11
+        # NS4DCA pattern at Newstrategy4dcaCTL_NT_Futures.py:1218-1233).
+        # Paper / dry_run paths only touch shadow state. NT-core's
+        # high-level NT-Strategy close-position helper mints the close
+        # order internally and gives no coid handle, breaking the L2
+        # dispatch contract — do NOT use it after Phase 3b.
         if not self.cfg.paper_mode and not self.cfg.dry_run and st.position_id is not None:
             cancel_hard_floor_stop(strategy=self, position_key=canon)
             try:
@@ -956,7 +979,21 @@ class ElliotV5HO_30m_NTStrategy(
             except Exception:
                 position = None
             if position is not None and not position.is_closed:
-                self.close_position(position)
+                if st.instrument_id is None:
+                    log.error("[SL-11] %s CLOSE aborted: instrument_id unset", canon)
+                else:
+                    close_qty = position.quantity
+                    close_order = self.order_factory.market(
+                        instrument_id=st.instrument_id,
+                        order_side=OrderSide.SELL,  # SL-11 long-only → SELL to close
+                        quantity=close_qty,
+                        time_in_force=TimeInForce.IOC,
+                        reduce_only=True,            # perp: never accidentally open a short
+                    )
+                    close_coid = close_order.client_order_id.value
+                    symbol = st.instrument_id.symbol.value
+                    self.register_pending_exit(close_coid, symbol)
+                    self.submit_order(close_order, position_id=st.position_id)
         # I-7 invariant: clearing entry_price/peak_price/entry_bar_count is
         # sufficient because the next _open_position will re-set
         # entry_bar_count = bar_count_30m at that moment, so bars_held is

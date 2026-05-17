@@ -116,12 +116,30 @@ class S5EntryMetadata:
     This stores only what NT does NOT: the entry tag (which entry signal
     triggered) and the peak price (for the trailing-stop computation), plus
     the entry bar count for ROI/time/custom-SL elapsed-bars calculations.
+
+    Phase 3b additions (L2 fill_handlers REQUIRES these as direct attrs,
+    not getattr-with-default) — see STRATEGY_DEVELOPMENT_GUIDE.md §2:
+      - direction       — read by ``_resolve_close_pnl`` at fill_handlers
+                          .py:79; SL-11 is long-only futures, default
+                          ``"long"``
+      - entry_price     — read by ``_resolve_close_pnl`` at fill_handlers
+                          .py:88/100 and ``handle_exit_fill`` at line 248
+                          for pnl_pct fallback
+      - entry_time_ns   — read by ``handle_exit_fill`` at line 237
+                          (``getattr(meta, "entry_time_ns", 0) or
+                          event.ts_event``); strategy-stamped at
+                          register-pending time is more accurate than
+                          inferring from event.ts_event at fill time.
     """
 
     entry_tag: str = ""
     peak_price: float = 0.0
     size_usdt: float = 0.0
     entry_bar_count: int = 0
+    # Phase 3b L2-required fields (direct attrs, no getattr default in L2)
+    direction: str = "long"
+    entry_price: float = 0.0
+    entry_time_ns: int = 0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -133,4 +151,10 @@ class S5EntryMetadata:
             peak_price=float(d.get("peak_price", 0.0)),
             size_usdt=float(d.get("size_usdt", 0.0)),
             entry_bar_count=int(d.get("entry_bar_count", 0)),
+            # Phase 3b new fields with back-compat defaults: pre-Phase-3b
+            # on_save state dicts will lack these keys; .get(...) returns
+            # the dataclass default ("long"/0.0/0) so legacy restore works.
+            direction=str(d.get("direction", "long")),
+            entry_price=float(d.get("entry_price", 0.0)),
+            entry_time_ns=int(d.get("entry_time_ns", 0)),
         )

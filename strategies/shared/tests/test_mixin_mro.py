@@ -1,9 +1,9 @@
 """Regression guard for the canonical strategy MRO.
 
-Enforces ``strategies/shared/MIXIN_ORDER.md`` across SLBT-port strategies.
-Live strategies (S1 V1C / V1.2 / S6 ATV11 / S11 NS4DCA) are NOT covered
-here — they will be retrofit under the G7 existing-strategies workstream
-with paper-mode verification.
+Enforces ``strategies/shared/MIXIN_ORDER.md`` across all strategies —
+SLBT ports (S4, S5) and live G7 retrofits (S1 V1C / V1.2 / S6 ATV11 /
+S11 NS4DCA). G7 strategies are now covered after the G7-1 retrofit
+(2026-05-17) added OrderLifecycleMixin to each.
 
 The test imports each strategy class and walks ``cls.__mro__``, filtering
 out NT-core's ``Actor`` / ``Component`` / ``object`` bases that sit below
@@ -44,6 +44,39 @@ EXPECTED_MROS: dict[str, tuple[str, list[str]]] = {
             "PositionMetadataMixin",
             "SLGateMixin",
             "DailyPnLKillMixin",
+            "Strategy",
+        ],
+    ),
+    # ── G7 live-strategy retrofits (2026-05-17) ────────────────────────
+    "VisionDonchianV1C_NTStrategy": (
+        "strategies.S1.S1_VisionDonchian_Binance.VisionDonchianV1C_NT.VisionDonchianV1C_NTStrategy",
+        [
+            "OrderLifecycleMixin",
+            "PositionMetadataMixin",
+            "Strategy",
+        ],
+    ),
+    "VisionDonchianV1_2_NTStrategy": (
+        "strategies.S1.S1_VisionDonchian_Binance.VisionDonchianV1_2_NT.VisionDonchianV1_2_NTStrategy",
+        [
+            "OrderLifecycleMixin",
+            "PositionMetadataMixin",
+            "Strategy",
+        ],
+    ),
+    "AdaptiveTrendV11_NTStrategy": (
+        "strategies.S6.S6_AdaptiveTrend_V11_HO_Binance.AdaptiveTrendV11_NT.AdaptiveTrendV11_NTStrategy",
+        [
+            "OrderLifecycleMixin",
+            "PositionMetadataMixin",
+            "Strategy",
+        ],
+    ),
+    "Newstrategy4dcaCTL_NTStrategy": (
+        "strategies.S11.S11_ns4dca_Binance.Newstrategy4dcaCTL_NT.Newstrategy4dcaCTL_NTStrategy",
+        [
+            "OrderLifecycleMixin",
+            "PositionMetadataMixin",
             "Strategy",
         ],
     ),

@@ -13,6 +13,9 @@ account:       spot
 
 nt:
   oms_type: NETTING
+  # Binance Spot instrument provider loads 3584 instruments (~2.5 min).
+  # Default timeout_connection=120s races the load — raise to 300s.
+  timeout_connection: 300
   capabilities:
     - native_stop             # AL-P1-CFG-001: manage_stop=True for graceful shutdown position flattening
     - external_order_claims   # NT-native strategy_id attribution for venue-reconciled positions

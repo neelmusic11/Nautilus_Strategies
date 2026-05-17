@@ -597,28 +597,30 @@ Each plan: prose context + nested checklist. Priority tags: **P0** = gate-3 bloc
 
 #### Checklist
 
-- [ ] **P0 PG-1** Add to `core/config.py`: `pg_dsn: str = ""`, `pg_marketdata_dsn: str = ""`, `nui_strategy_id: str = "s4_ralli_v1_binance_nt"`, `nui_display_name: str = "S4 RalliV1"`, `nui_version: str = "1.0.0"`, `heartbeat_interval_secs: int = 180`. Deprecate `db_path` for one release.
-- [ ] **P0 PG-2** Build `strategies/shared/pg_cold_start_preload.py` (thin wrapper around `sdk.pg_marketdata.load_candles_warmup`). Update `RalliV1_NT.py` cold-start path (currently around `on_start` at line 155) to use the PG wrapper. Verify `load_candles_warmup` signature handles SL-08's (BTC 1h + per-pair 5m) bar specs.
-- [ ] **P0 PG-3** Build L2 modules (`fill_handlers.py`, `daily_kill.py`, `boot_checks.py`) — TDD with `strategies/shared/tests/_fixtures.py:make_order_filled` factory.
-- [ ] **P0 PG-4** Build L3 module (`nui_pg_wiring.py`) with `init_nui_and_pg(strategy)` + `register_force_exit_callback(strategy, on_cancel_floor)` helpers.
-- [ ] **P0 PG-5** Wire L1 in `RalliV1_NTStrategy`:
+- [x] **P0 PG-1** Add to `core/config.py`: `pg_dsn: str = ""`, `pg_marketdata_dsn: str = ""`, `nui_strategy_id: str = "s4_ralli_v1_binance_nt"`, `nui_display_name: str = "S4 RalliV1"`, `nui_version: str = "1.0.0"`, `heartbeat_interval_secs: int = 180`. Deprecate `db_path` for one release. _(commit `41e5fb7`)_
+- [x] **P0 PG-2** Build `strategies/shared/pg_cold_start_preload.py` (thin wrapper around `sdk.pg_marketdata.load_candles_warmup`). Update `RalliV1_NT.py` cold-start path (currently around `on_start` at line 155) to use the PG wrapper. Verify `load_candles_warmup` signature handles SL-08's (BTC 1h + per-pair 5m) bar specs. _(commit `3e1f1df`)_
+- [x] **P0 PG-3** Build L2 modules (`fill_handlers.py`, `daily_kill.py`, `boot_checks.py`) — TDD with `strategies/shared/tests/_fixtures.py:make_order_filled` factory. _(Phase 1 shared modules)_
+- [x] **P0 PG-4** Build L3 module (`nui_pg_wiring.py`) with `init_nui_and_pg(strategy)` + `register_force_exit_callback(strategy, on_cancel_floor)` helpers. _(Phase 1 shared modules)_
+- [x] **P0 PG-5** Wire L1 in `RalliV1_NTStrategy`:
    - Override `on_order_filled`, `on_order_rejected`, `on_order_canceled`, `on_order_expired`, `on_mark_price`
    - Each delegates to L2 helpers
    - All call `super().on_order_*` to chain OLM logging
-- [ ] **P0 PG-6** Wire SDK bootstrap in `on_start`: per §4.5 — `PgTradeWriter`, `NautilusUIClient`, custom `_handle_force_exit_command` registered BEFORE `register(actor=self)`, periodic heartbeat timer.
-- [ ] **P0 PG-7** Implement `_handle_force_exit_command(self, payload)` — cancels hard-floor for symbol then delegates to `client.close_position(trade_id=int(payload["tradeid"]))`. Use L3 helper.
-- [ ] **P0 PG-8** Replace `_realized_pnl_tally` field with `daily_kill.get_strategy_realized_pnl_today(self, self._pg)` at every daily-kill check site.
-- [ ] **P0 PG-9** Compose overlay edits (cross-repo to `NT-V3/strategies.d/s4-ralli-v1.yml.example`):
+   _(commit `a5764f7`)_
+- [x] **P0 PG-6** Wire SDK bootstrap in `on_start`: per §4.5 — `PgTradeWriter`, `NautilusUIClient`, custom `_handle_force_exit_command` registered BEFORE `register(actor=self)`, periodic heartbeat timer. _(commit `60e9e2a`)_
+- [x] **P0 PG-7** Implement `_handle_force_exit_command(self, payload)` — cancels hard-floor for symbol then delegates to `client.close_position(trade_id=int(payload["tradeid"]))`. Use L3 helper. _(commit `a5764f7`)_
+- [x] **P0 PG-8** Replace `_realized_pnl_tally` field with `daily_kill.get_strategy_realized_pnl_today(self, self._pg)` at every daily-kill check site. _(commit `df046e9`)_
+- [x] **P0 PG-9** Compose overlay edits (cross-repo to `NT-V3/strategies.d/s4-ralli-v1.yml.example`):
    - Add `pg_marketdata_dsn` secret to `secrets:` block
    - Confirm `NAUTILUS_UI_STRATEGY_ID` env matches `cfg.nui_strategy_id`
    - Confirm `labels.nautilus.strategy_id` matches
    - Confirm `labels.nautilus.monitor: "true"` present
    - Add `NUIBridgeActor` registration in `TradingNodeConfig.actors[]` via `run.py` (verify auto-registration via `nui_bridge_strategy_id` config field)
+   _(NT-V3 commit `7daf3d1`)_
 - [ ] **P1 PG-10** `risk_state_persistence_enabled: bool = False` config field; wire to `strategies/shared/risk_state.py`.
 - [ ] **P1 PG-11** Funding cost via `sdk.pg_marketdata.load_funding_rates` IF SL-08 references funding in PnL (verify by reading `RalliV1_NT.py` for any funding reference).
 - [ ] **P1 PG-12** Verify health file (`/tmp/ralliv1_5m_health`) is written every `on_bar` (already wired at line 64-69; just confirm).
 - [ ] **P2 PG-13** PG position reconciliation fallback (`_fetch_pg_open_trade_rows` from S6 ATV11 lines 4079-4130 pattern) — uses bridge's reconciliation as primary so this is true belt-and-braces.
-- [ ] **P0 STRATEGY.md update**: append a Gate-3 checklist subsection that references `OPS_GATE_CHECKLIST.md` (see §6.5).
+- [x] **P0 STRATEGY.md update**: append a Gate-3 checklist subsection that references `OPS_GATE_CHECKLIST.md` (see §6.5). _(commit `498856d`)_
 - [ ] **P0 HI-8** Backtest replay: 30-day SL-08 W3 (2022H2) window comparing hard-floor at bar-close vs fill-price. Acceptance: ≤5% trade-count drift, ≤0.2 Sharpe drift. External workstream; blocks the hard-floor timing swap in L2.
 - [ ] **P0 OPS gate** All 10 items in `OPS_GATE_CHECKLIST.md` pass (§6.5).
 
@@ -628,11 +630,18 @@ Each plan: prose context + nested checklist. Priority tags: **P0** = gate-3 bloc
 
 #### Checklist
 
-Same as SL-08 §5.1, with these adjustments:
+Same as SL-08 §5.1 (PG-1..PG-9 all done via Phase 3a commits), with these adjustments:
 
-- [ ] **P0 PG-2** Use `sdk.pg_marketdata.load_candles_s11_btc_1h` + `load_candles_s11_1h_pair` + `load_candles_s11_5m_pair` (named for live S11 NS4DCA but signature should match SL-11's needs — **verify signatures match before reuse**; if mismatch, add `load_candles_sl11_*` variants or generalize via `load_candles_warmup`).
-- [ ] **P0 PG-9** Compose overlay path: `NT-V3/strategies.d/s5-elliot-v5ho-30m.yml.example`. Healthcheck TTL adjusted to 3600s (30m bars × 2).
+- [x] **P0 PG-1** Config fields added. _(commit `23a45eb`)_
+- [x] **P0 PG-2** Use `sdk.pg_marketdata.load_candles_s11_btc_1h` + `load_candles_s11_1h_pair` + `load_candles_s11_5m_pair` (named for live S11 NS4DCA but signature should match SL-11's needs — **verify signatures match before reuse**; if mismatch, add `load_candles_sl11_*` variants or generalize via `load_candles_warmup`). _(commit `6ae23ba`; signatures verified)_
+- [x] **P0 PG-3/4** Shared L2/L3 modules. _(Phase 1)_
+- [x] **P0 PG-5/7** L1 event hooks + force_exit. _(commit `14da0a5`)_
+- [x] **P0 PG-6** SDK bootstrap at on_start. _(commit `b6d813d`)_
+- [x] **P0 PG-8** Daily-kill PG-primary. _(commit `3e32657`)_
+- [x] **P0 PG-9** Compose overlay path: `NT-V3/strategies.d/s5-elliot-v5ho-30m.yml.example`. Healthcheck TTL adjusted to 3600s (30m bars × 2). _(NT-V3 commit `bddd25a`)_
+- [x] **P0 STRATEGY.md** Gate-3 checklist subsection added. _(commit `01edec3`)_
 - [ ] **P0 HI-8** Backtest replay window: SL-11 W9 (2024H2) per the SLBT plan.
+- [ ] **P0 OPS gate** All 10 items in `OPS_GATE_CHECKLIST.md` pass (§6.5).
 
 ### 5.3 SL-05 (S3 port, not started)
 
@@ -702,7 +711,7 @@ Same as SL-05.
 
 ## 6. Cross-Cutting Tasks
 
-### 6.1 NEW-1: PG unique partial index on `live_trades`
+### 6.1 NEW-1: PG unique partial index on `live_trades` ✅ DONE
 
 **Background**: NUIBridgeActor's cache-projection INSERT at `nui_bridge_actor.py:3080` uses an in-memory `if key not in pg_index` guard (not SQL-level `WHERE NOT EXISTS`). Race possible if `PgTradeWriter` writes between pg_index snapshot and INSERT.
 
@@ -717,6 +726,8 @@ WHERE status = 'open';
 Convert line 3080 INSERT to `INSERT ... ON CONFLICT DO UPDATE` (qty/recon_status update).
 
 **Severity**: MEDIUM. Belt-and-braces; bridge already handles via in-memory guard most of the time.
+
+**Status**: _(NT-V3 commit `5c19031`)_
 
 ### 6.2 NEW-2: Ops runbook update
 

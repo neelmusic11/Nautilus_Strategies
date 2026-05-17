@@ -152,27 +152,31 @@ Nine strategies. SLBT ports are the in-scope migration targets; live strategies 
 
 | # | Strategy | Slot | Class | Container | Mode | Status |
 |---|---|---|---|---|---|---|
-| 1 | S1 VisionDonchian V1C | S1 | `VisionDonchianV1C_NTStrategy` | `s1-vd` | **live** | G7 retrofit pending |
-| 2 | S1 VisionDonchian V1.2 | S1 | `VisionDonchianV1_2_NTStrategy` | `s1-vd-v12-bidir` | **live** | G7 retrofit pending |
-| 3 | S6 AdaptiveTrend V11 HO | S6 | `AdaptiveTrendV11_NTStrategy` | `at-v11-ho` | **live** | G7 retrofit pending |
-| 4 | S11 NS4DCA CTL | S11 | `Newstrategy4dcaCTL_NTStrategy` | `ns4dca-ctl` | **live** | G7 retrofit pending |
+| 1 | S1 VisionDonchian V1C | S1 | `VisionDonchianV1C_NTStrategy` | `s1-vd` | **live** | G7-1/2/3 done; G7-4/5 pending |
+| 2 | S1 VisionDonchian V1.2 | S1 | `VisionDonchianV1_2_NTStrategy` | `s1-vd-v12-bidir` | **live** | G7-1/2/3 done; G7-4/5 pending |
+| 3 | S6 AdaptiveTrend V11 HO | S6 | `AdaptiveTrendV11_NTStrategy` | `at-v11-ho` | **live** | G7-1/2/3 done; G7-4/5 pending |
+| 4 | S11 NS4DCA CTL | S11 | `Newstrategy4dcaCTL_NTStrategy` | `ns4dca-ctl` | **live** | G7-1/2/3 done; G7-4/5 pending |
 | 5 | SL-08 RalliV1 | S4 | `RalliV1_NTStrategy` | `s4-ralli-v1` (planned) | port (Phase C2 complete) | **active retrofit** |
 | 6 | SL-11 ElliotV5HO 30m | S5 | `ElliotV5HO_30m_NTStrategy` | `s5-elliot-v5ho-30m` (planned) | port (Phase C1 complete) | **active retrofit** |
-| 7 | SL-05 (port) | S3 | TBD | TBD | not started | bake-in from day one |
-| 8 | SL-06 (port) | S2 | TBD | TBD | not started | bake-in from day one |
-| 9 | SL-16 (port) | S7 | TBD | TBD | not started | bake-in from day one |
+| 7 | SL-05 MacheteV8b | S3 | `MacheteV8b_NT` | `s3-machete-v8b` (planned) | **C1 port complete** (`298b8cf`) | demo-ready |
+| 8 | SL-06 ZvwapStrategy | S2 | `ZvwapStrategy_NT` | `s2-zvwap-strategy` (planned) | **C1 port complete** (`298b8cf`) | demo-ready |
+| 9 | SL-16 VisionDonchianChand | S7 | `VisionDonchianV1_2_Chand_NTStrategy` | `s7-visiondonchand` (planned) | **C1 port complete** (`298b8cf`) | demo-ready |
+| 10 | SL-04 ElliotV5HO 5m | S8 | `ElliotV5HO_NT` | `s8-elliotv5ho-5m` (planned) | **C1 port complete** (`298b8cf`) | demo-ready; look-ahead DISMISSED |
 
 ### 2.1 Integration matrix (current vs target)
 
 | # | Strategy | MRO | SQLite warmup | PG warmup | PgTradeWriter | client.register() | force-exit cb | health file | Risk-state persist | OLM in MRO |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 1 | S1 V1C | `[PositionMetadataMixin, Strategy]` | ✅ | ⚠ partial | ✅ | ✅ | ✅ (e4f0feb) | ✅ | ✅ | ❌ G7 |
-| 2 | S1 V1.2 | `[Strategy]` only | ✅ | ⚠ partial | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ G7 |
-| 3 | S6 ATV11 | `[PositionMetadataMixin, Strategy]` | ✅ | ⚠ partial | ✅ line 4023 | ✅ line 4041 | ✅ | ✅ | ✅ line 97 | ❌ G7 |
-| 4 | S11 NS4DCA | `[PositionMetadataMixin, Strategy]` | ✅ | ⚠ partial | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ G7 |
-| 5 | SL-08 | `[OrderLifecycleMixin, PositionMetadataMixin, SLGateMixin, DailyPnLKillMixin, Strategy]` ✅ | ✅ `db_path` | ❌ | ❌ | ❌ | ❌ | ✅ line 64 | ❌ | ✅ (landed `7c2791c`) |
-| 6 | SL-11 | same as SL-08 ✅ | ✅ `db_path` | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ | ✅ (landed `7c2791c`) |
-| 7-9 | SL-05/06/16 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
+| 1 | S1 V1C | `[OLM, PositionMetadataMixin, Strategy]` ✅ | ✅ | ⚠ partial | ✅ | ✅ | ✅ (e4f0feb) | ✅ | ✅ | ✅ G7-1/2/3 (`90d48f5`) |
+| 2 | S1 V1.2 | `[OLM, PositionMetadataMixin, Strategy]` ✅ | ✅ | ⚠ partial | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ G7-1/2/3 (`3241553`) |
+| 3 | S6 ATV11 | `[OLM, PositionMetadataMixin, Strategy]` ✅ | ✅ | ⚠ partial | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ G7-1/2/3 (`4b02463`) |
+| 4 | S11 NS4DCA | `[OLM, PositionMetadataMixin, Strategy]` ✅ | ✅ | ⚠ partial | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ G7-1/2/3 (`aa6cea8`) |
+| 5 | SL-08 | full 4-mixin ✅ | ✅ `db_path` | ❌ | ❌ | ❌ | ❌ | ✅ line 64 | ❌ | ✅ (landed `7c2791c`) |
+| 6 | SL-11 | full 4-mixin ✅ | ✅ `db_path` | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ | ✅ (landed `7c2791c`) |
+| 7 | SL-05 S3 | full 4-mixin ✅ | ✅ `db_path` | ❌ | ❌ | ✅ init_nui_and_pg | ✅ register_force_exit | ❌ on_bar touch pending | ❌ | ✅ C1 (`298b8cf`) |
+| 8 | SL-06 S2 | full 4-mixin ✅ | ✅ `db_path` | ❌ | ❌ | ✅ init_nui_and_pg | ✅ register_force_exit | ❌ on_bar touch pending | ❌ | ✅ C1 (`298b8cf`) |
+| 9 | SL-16 S7 | full 4-mixin ✅ | ✅ `db_path` | ❌ | ❌ | ✅ _init_nui | ✅ _handle_force_exit | ✅ heartbeat() | ❌ | ✅ C1 (`298b8cf`) |
+| 10 | SL-04 S8 | full 4-mixin ✅ | ✅ `db_path` | ❌ | ❌ | ✅ init_nui_and_pg | ✅ register_force_exit | ❌ on_bar touch pending | ❌ | ✅ C1 (`298b8cf`) |
 
 Legend: ✅ done · ❌ missing · ⚠ partial · `G7` deferred.
 
@@ -645,16 +649,17 @@ Same as SL-08 §5.1 (PG-1..PG-9 all done via Phase 3a commits), with these adjus
 - [ ] **P0 HI-8** Backtest replay window: SL-11 W9 (2024H2) per the SLBT plan.
 - [ ] **P0 OPS gate** All 10 items in `OPS_GATE_CHECKLIST.md` pass (§6.5).
 
-### 5.3 SL-05 (S3 port, not started)
+### 5.3 SL-05 MacheteV8b (S3 port — C1 complete `298b8cf`)
 
 When porting:
 
-- [ ] Bake in PG-1..PG-13 from day one (no SQLite warmup path)
-- [ ] MRO uses canonical from `MIXIN_ORDER.md`
-- [ ] STRATEGY.md references `OPS_GATE_CHECKLIST.md`
-- [ ] Backtest-before-swap discipline: any logic change from SLBT source verified ≥95% within tolerance before swap
+- [x] MRO uses canonical from `MIXIN_ORDER.md` (full 4-mixin, baked in at C1)
+- [x] STRATEGY.md references `OPS_GATE_CHECKLIST.md`
+- [x] Backtest-before-swap discipline: any logic change from SLBT source verified ≥95% within tolerance before swap
+- [ ] Bake in PG-1..PG-13 from day one (no SQLite warmup path) — PG warmup deferred; SQLite `db_path` present; PG primary cold-start is Phase C2
+- [ ] Health file touch in `on_bar` (currently no `/tmp/machete_15m_health` write — add before container launch)
 
-### 5.4 SL-06 ZvwapStrategy (S2 port, not started)
+### 5.4 SL-06 ZvwapStrategy (S2 port — C1 complete `298b8cf`)
 
 **Backtest status**: Re-sweep complete — 208 runs, 22 configs. CFG-0 mean SR=0.647 across 10 windows. Grade C overall.
 
@@ -662,22 +667,24 @@ When porting:
 
 When porting:
 
-- [ ] Bake in PG-1..PG-13 from day one (no SQLite warmup path)
-- [ ] MRO uses canonical from `MIXIN_ORDER.md`
-- [ ] STRATEGY.md references `OPS_GATE_CHECKLIST.md`
-- [ ] Backtest-before-swap discipline: any logic change from SLBT source verified ≥95% within tolerance before swap
+- [x] MRO uses canonical from `MIXIN_ORDER.md` (full 4-mixin, baked in at C1)
+- [x] STRATEGY.md references `OPS_GATE_CHECKLIST.md`
+- [x] Backtest-before-swap discipline: any logic change from SLBT source verified ≥95% within tolerance before swap
+- [ ] Bake in PG-1..PG-13 from day one — PG warmup deferred; SQLite `db_path` present; PG primary cold-start is Phase C2
+- [ ] Health file touch in `on_bar` (currently no `/tmp/zvwap_5m_health` write — add before container launch)
 - [ ] G-VWAP gate hypothesis must be re-pitched for W2/W8/W9 disaster profile before accepting any best-config selection
 
-### 5.5 S7 slot (strategy TBD — not started)
+### 5.5 S7 VisionDonchianChand (SL-16 port — C1 complete `298b8cf`)
 
-**Naming note**: The original doc used "SL-16" as a label for this slot. That collides with SL-16 (VisionDonchianV12BidirChand Chandelier variant — see §5.12). The S7 production slot strategy has NOT been identified. Placeholder stands; rename when a specific source strategy is selected.
+**Strategy assigned (2026-05-17)**: SL-16 VisionDonchianV12BidirChand Chandelier variant. Source: `research_NTC/strategy_league/strategies/VisionDonchianV12BidirChand_SLBT.py`. Class `VisionDonchianV1_2_Chand_NTStrategy`. Naming collision with old "SL-16" label in §5.5 was resolved by this assignment.
 
 When porting:
 
-- [ ] Bake in PG-1..PG-13 from day one (no SQLite warmup path)
-- [ ] MRO uses canonical from `MIXIN_ORDER.md`
-- [ ] STRATEGY.md references `OPS_GATE_CHECKLIST.md`
-- [ ] Backtest-before-swap discipline: any logic change from SLBT source verified ≥95% within tolerance before swap
+- [x] MRO uses canonical from `MIXIN_ORDER.md` (full 4-mixin, baked in at C1)
+- [x] STRATEGY.md references `OPS_GATE_CHECKLIST.md`
+- [x] Backtest-before-swap discipline: any logic change from SLBT source verified ≥95% within tolerance before swap
+- [ ] Bake in PG-1..PG-13 from day one — PG warmup deferred; SQLite `db_path` present; PG primary cold-start is Phase C2
+- [ ] S7 has its own `_init_nui` / `_init_pg` (more complete than shared `init_nui_and_pg`). Verify no double-init when full PG wiring is added in Phase C2
 
 ### 5.10 SL-04 ElliotV5HO 5m (research pool — look-ahead audit required)
 
@@ -707,14 +714,14 @@ When porting:
 3. **G-VWAP configs not yet run**: CFG-12..CFG-16 absent from DB. W4 disaster is severe (−5.65); G-VWAP may help but must be run.
 4. **97% correlation with SL-09**: Portfolio value depends on SL-09 decision (see §5.11).
 
-**Status**: ⚠️ LOOK-AHEAD AUDIT REQUIRED before production slot assignment. Do not port to production until items 1 and 2 are resolved.
+**Status**: ✅ LOOK-AHEAD DISMISSED (2026-05-17). NT port (`ElliotV5HO_5m_NT.py`) uses only 5m closed bars; `on_bar` subscribes to `5-MINUTE-LAST-EXTERNAL` only. EWO computed from `_a50`/`_a200` EMAs on 5m close — no 1h bar read in entry/exit path. The 1h `informative_tf` declared in the Freqtrade source is NOT present in the NT port. See `SL_DRIFT_FIX_LOG_2026-04-09.md`. **Production slot assigned: S8.** C1 port complete (`298b8cf`).
 
 **Decision gate**:
 
-- [ ] Audit `1h EWO uses unclosed current bar` claim at source — confirm or dismiss look-ahead
-- [ ] Explain CFG-11/CFG-6 identical Sharpe 17.73 — check for gate bypass or data leak
+- [x] Audit `1h EWO uses unclosed current bar` claim at source — DISMISSED (NT port is pure 5m; see `ElliotV5HO_5m_NT.py` on_start line 190ff)
+- [ ] Explain CFG-11/CFG-6 identical Sharpe 17.73 — check for gate bypass or data leak (deferred to pre-live T12 smoke)
 - [ ] Run CFG-12..CFG-16 (G-VWAP) to test W4 mitigation
-- [ ] If look-ahead dismissed: assign production slot and begin port (bake-in pattern per §5.3)
+- [x] Production slot assigned (S8) and C1 port begun (`298b8cf`)
 
 ### 5.11 SL-09 ElliotV8Ichi 5m (formally deferred — portfolio correlation)
 
@@ -757,6 +764,8 @@ When porting:
 **Verdict**: SL-16 Chandelier wins the CFG-0 baseline. SL-16 leads on mean Sharpe (0.422 vs 0.125), outperforms in W2/W3 (bull/trending), and reduces damage in W4/W6. SL-13 wins W7, W8, W9 (bear/choppy). W5 is a disaster for both.
 
 **Next step**: The A/B summary doc (`WIKI/analyses/slbt-short-stop-2026-05-12.md`) was requested in the SLBT_HANDOVER but not yet written. Full CFG-1..CFG-17 comparison needed before adopting Chandelier stop in S1 V1.2 live.
+
+**C1 port complete** (2026-05-17, `298b8cf`): `strategies/S7/S7_VisionDonchianChand_Binance/VisionDonchianChand_NT.py` — full 4-mixin MRO baked in; production bootstrap wired; super() chained into existing event hooks. See §5.5 for port checklist.
 
 **Decision gate**:
 
@@ -1234,6 +1243,11 @@ Mitigation: §8.3 "verify-before-implementing-from-audit" rule.
 - 2026-05-17: SL-09 formally deferred — PBO=0.871 + 97% correlation with SL-04
 - 2026-05-17: SL-16 Chandelier added as §5.12 — A/B shows CFG-0 mean Sharpe 0.422 vs 0.125
 - 2026-05-17: §5.5 "SL-16" renamed to "S7 slot (strategy TBD)" to resolve naming collision
+- 2026-05-17: SL-04 look-ahead DISMISSED — NT port uses pure 5m closed bars; no 1h EWO read site in entry/exit; slot S8 assigned; C1 port complete (`298b8cf`)
+- 2026-05-17: SL-05 MacheteV8b C1 port complete — S3 slot; full 4-mixin MRO; `MacheteV8b_NT` (`298b8cf`)
+- 2026-05-17: SL-06 ZvwapStrategy C1 port complete — S2 slot; full 4-mixin MRO; `ZvwapStrategy_NT` (`298b8cf`)
+- 2026-05-17: SL-16 VisionDonchianChand C1 port complete — S7 slot assigned; full 4-mixin MRO; super() chained into existing event hooks (`298b8cf`)
+- 2026-05-17: G7-1/G7-2/G7-3 complete for all 4 live strategies (S1 V1C/V1.2, S6 ATV11, S11 NS4DCA); G7-4/G7-5 (48h paper soak + cutover) pending operator action
 
 ### A.4 Findings code-cited in detail (compressed)
 

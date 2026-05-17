@@ -96,6 +96,11 @@ class RalliV1_NTConfig(StrategyConfig, frozen=True):
     allow_bnb_discount: bool = False
     settlement_currency: str = "USDT"
 
+    # --- Phase 3c PG-10: risk-state persistence across container restarts ---
+    # When True, load_peak() rehydrates the daily-kill baseline on on_start so
+    # a mid-day restart measures drawdown from the correct pre-restart equity.
+    risk_state_persistence_enabled: bool = False
+
 
 @dataclass
 class S4EntryMetadata:

@@ -616,9 +616,9 @@ Each plan: prose context + nested checklist. Priority tags: **P0** = gate-3 bloc
    - Confirm `labels.nautilus.monitor: "true"` present
    - Add `NUIBridgeActor` registration in `TradingNodeConfig.actors[]` via `run.py` (verify auto-registration via `nui_bridge_strategy_id` config field)
    _(NT-V3 commit `7daf3d1`)_
-- [ ] **P1 PG-10** `risk_state_persistence_enabled: bool = False` config field; wire to `strategies/shared/risk_state.py`.
-- [ ] **P1 PG-11** Funding cost via `sdk.pg_marketdata.load_funding_rates` IF SL-08 references funding in PnL (verify by reading `RalliV1_NT.py` for any funding reference).
-- [ ] **P1 PG-12** Verify health file (`/tmp/ralliv1_5m_health`) is written every `on_bar` (already wired at line 64-69; just confirm).
+- [x] **P1 PG-10** `risk_state_persistence_enabled: bool = False` config field; wire to `strategies/shared/risk_state.py`. _(load_peak gates daily-kill baseline on restart)_
+- [x] **P1 PG-11** Funding cost via `sdk.pg_marketdata.load_funding_rates` IF SL-08 references funding in PnL — **N/A**: RalliV1_NT.py has zero funding references; no wiring needed.
+- [x] **P1 PG-12** Verify health file (`/tmp/ralliv1_5m_health`) is written every `on_bar` — **CONFIRMED**: `_heartbeat()` is first call in `on_bar()` (RalliV1_NT.py:378).
 - [ ] **P2 PG-13** PG position reconciliation fallback (`_fetch_pg_open_trade_rows` from S6 ATV11 lines 4079-4130 pattern) — uses bridge's reconciliation as primary so this is true belt-and-braces.
 - [x] **P0 STRATEGY.md update**: append a Gate-3 checklist subsection that references `OPS_GATE_CHECKLIST.md` (see §6.5). _(commit `498856d`)_
 - [ ] **P0 HI-8** Backtest replay: 30-day SL-08 W3 (2022H2) window comparing hard-floor at bar-close vs fill-price. Acceptance: ≤5% trade-count drift, ≤0.2 Sharpe drift. External workstream; blocks the hard-floor timing swap in L2.

@@ -52,6 +52,7 @@ from strategies.shared.nui_pg_wiring import (
 from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
 from strategies.shared.position_id import build_hedging_position_id
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
+from strategies.shared.risk_state import load_peak
 from strategies.shared.sl_gate_mixin import SLGateMixin
 
 from strategies.S4.S4_RalliV1_Binance.core.config import (
@@ -168,7 +169,12 @@ class RalliV1_NTStrategy(
         self._init_order_lifecycle()
         self._init_metadata_mixin()
         self._sl_gates_init()
-        self._daily_pnl_kill_reset_baseline(self.cfg.initial_equity)
+        _baseline_eq = (
+            load_peak(self.cfg.nui_strategy_id, fallback=self.cfg.initial_equity)
+            if self.cfg.risk_state_persistence_enabled
+            else self.cfg.initial_equity
+        )
+        self._daily_pnl_kill_reset_baseline(_baseline_eq)
 
         # Phase 3c PG-6: HI-5 BNB-burn preflight + L3 SDK bootstrap.
         self._run_pg6_bootstrap()

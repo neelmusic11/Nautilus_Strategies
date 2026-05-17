@@ -2785,6 +2785,16 @@ class AdaptiveTrendV11_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, St
         # Load market caps from DB
         mcap_df = self._load_mcap(bar_ts)
 
+        # Staleness guard: activate approx fallback if CMC/CG data is stale.
+        if mcap_df is not None:
+            latest = pd.to_datetime(mcap_df["date"].max()).date()
+            staleness = (bar_ts.date() - latest).days
+            if staleness > 3:
+                log.warning(
+                    f"mcap_df stale by {staleness}d (latest {latest}) — using approx fallback"
+                )
+                mcap_df = None  # activates compute_approx_market_cap() in build_universe()
+
         month_start = bar_ts.replace(
             day=1, hour=0, minute=0, second=0, microsecond=0
         )

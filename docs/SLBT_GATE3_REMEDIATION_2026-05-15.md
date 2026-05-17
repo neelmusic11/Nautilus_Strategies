@@ -218,6 +218,7 @@ Key public methods (file:line at signature):
 | `reduce_position(trade_id, fraction)` | 1438 | Wrapper for partial close. |
 
 **DSN resolution priority** (`client.py:105-127`):
+
 1. `db_path` field if it starts with `postgresql://` or `postgres://`
 2. `POSTGRES_DSN` env var
 3. `POSTGRES_DSN_FILE` secret file path
@@ -579,6 +580,7 @@ Currently SL-08 and SL-11 submit hard-floor at bar-close. The L2 design changes 
 ### 4.10 Operator command routing — dual-key contract
 
 `live_trades.id` is UI routing key; `nt_position_id` is execution ownership key. L1 + L2 must:
+
 - Mint `nt_position_id` via `build_hedging_position_id(prefix, symbol, sequence, side)` (`strategies/shared/position_id.py:35`)
 - Write `nt_position_id` to `live_trades` on entry (via `PgTradeWriter.log_trade_open` or `record_open`)
 - On exit, submit with `position_id=PositionId(<nt_position_id>)` so the LONG leg closes the LONG leg, not opens a phantom SHORT
@@ -646,24 +648,127 @@ Same as SL-08 §5.1 (PG-1..PG-9 all done via Phase 3a commits), with these adjus
 ### 5.3 SL-05 (S3 port, not started)
 
 When porting:
+
 - [ ] Bake in PG-1..PG-13 from day one (no SQLite warmup path)
 - [ ] MRO uses canonical from `MIXIN_ORDER.md`
 - [ ] STRATEGY.md references `OPS_GATE_CHECKLIST.md`
 - [ ] Backtest-before-swap discipline: any logic change from SLBT source verified ≥95% within tolerance before swap
 
-### 5.4 SL-06 (S2 port, not started)
+### 5.4 SL-06 ZvwapStrategy (S2 port, not started)
 
-Same as SL-05.
+**Backtest status**: Re-sweep complete — 208 runs, 22 configs. CFG-0 mean SR=0.647 across 10 windows. Grade C overall.
 
-### 5.5 SL-16 (S7 port, not started)
+**Why missing from original doc (2026-05-15)**: Re-sweep was pending when this doc was written. CFG-16 G-VWAP hypothesis from SL-08 does NOT transfer: disaster windows for SL-06 are W2/W8/W9, not W3 (gate audit Item 4 formally deferred in `research_NTC/strategy_league/docs/GATE_AUDIT_FIXES.md`). Must re-pitch G-VWAP on a W2/W8/W9 hypothesis before this strategy gets a production config. Pending operator GO on re-sweep design.
 
-Same as SL-05.
+When porting:
+
+- [ ] Bake in PG-1..PG-13 from day one (no SQLite warmup path)
+- [ ] MRO uses canonical from `MIXIN_ORDER.md`
+- [ ] STRATEGY.md references `OPS_GATE_CHECKLIST.md`
+- [ ] Backtest-before-swap discipline: any logic change from SLBT source verified ≥95% within tolerance before swap
+- [ ] G-VWAP gate hypothesis must be re-pitched for W2/W8/W9 disaster profile before accepting any best-config selection
+
+### 5.5 S7 slot (strategy TBD — not started)
+
+**Naming note**: The original doc used "SL-16" as a label for this slot. That collides with SL-16 (VisionDonchianV12BidirChand Chandelier variant — see §5.12). The S7 production slot strategy has NOT been identified. Placeholder stands; rename when a specific source strategy is selected.
+
+When porting:
+
+- [ ] Bake in PG-1..PG-13 from day one (no SQLite warmup path)
+- [ ] MRO uses canonical from `MIXIN_ORDER.md`
+- [ ] STRATEGY.md references `OPS_GATE_CHECKLIST.md`
+- [ ] Backtest-before-swap discipline: any logic change from SLBT source verified ≥95% within tolerance before swap
+
+### 5.10 SL-04 ElliotV5HO 5m (research pool — look-ahead audit required)
+
+**Why missing from original doc (2026-05-15)**: Re-sweep was still in progress as of 2026-05-10. The doc was written before results were available.
+
+**Backtest status**: Re-sweep complete — 160 runs, 16 configs (CFG-0..CFG-11 + ISO variants). CFG-0 mean SR=2.102 across 10 windows.
+
+**Window profile (CFG-0)**:
+
+| Window | Sharpe | MDD | Trades |
+| --- | --- | --- | --- |
+| W1 | 4.65 | −0.30 | 252 |
+| W2 | 3.02 | −0.58 | 119 |
+| W3 | 2.29 | −0.08 | 25 |
+| W4 | **−5.65** | −0.90 | 63 |
+| W5 | −0.19 | −0.23 | 31 |
+| W6 | 1.90 | −0.46 | 203 |
+| W7 | 2.03 | −0.47 | 174 |
+| W8 | 2.80 | −1.07 | 167 |
+| W9 | 3.25 | −1.04 | 793 |
+| FULL | 6.91 | −0.23 | 70 |
+
+**Red flags requiring investigation before production decision**:
+
+1. **Look-ahead risk**: Pre-fix synthesis flagged "1h EWO uses unclosed current bar at 5m entry time — up to 55-min look-ahead." This is independent of the BTC-bar fix and must be audited at source (`research_NTC/strategy_league/strategies/ElliotV8Ichi_NT.py` or equivalent) before accepting any config selection.
+2. **Suspicious outlier configs**: CFG-11 and CFG-6 both show Sharpe 17.73 — identical values across different gate combinations are a look-ahead or gate-bypass signature.
+3. **G-VWAP configs not yet run**: CFG-12..CFG-16 absent from DB. W4 disaster is severe (−5.65); G-VWAP may help but must be run.
+4. **97% correlation with SL-09**: Portfolio value depends on SL-09 decision (see §5.11).
+
+**Status**: ⚠️ LOOK-AHEAD AUDIT REQUIRED before production slot assignment. Do not port to production until items 1 and 2 are resolved.
+
+**Decision gate**:
+
+- [ ] Audit `1h EWO uses unclosed current bar` claim at source — confirm or dismiss look-ahead
+- [ ] Explain CFG-11/CFG-6 identical Sharpe 17.73 — check for gate bypass or data leak
+- [ ] Run CFG-12..CFG-16 (G-VWAP) to test W4 mitigation
+- [ ] If look-ahead dismissed: assign production slot and begin port (bake-in pattern per §5.3)
+
+### 5.11 SL-09 ElliotV8Ichi 5m (formally deferred — portfolio correlation)
+
+**Why missing from original doc (2026-05-15)**: Re-sweep was pending and no explicit rejection decision had been documented. Oversight — should have been listed as formally deferred.
+
+**Backtest status**: 208 runs, 22 configs. CFG-0 mean SR=0.364.
+
+**Rejection rationale** (from `research_NTC/strategy_league/analysis/outputs/reports/`):
+
+1. **PBO=0.871 (extreme overfitting)** — fails the PBO < 0.70 production gate across all configs
+2. **97.2% return correlation with SL-04** — zero marginal portfolio value if SL-04 is already in book
+3. **S13/S14 gates produce 0 trades** due to `rsi_fast<35` pre-filter incompatibility — gate stack cannot be applied without first removing the filter (requires re-backtest)
+4. Suspicious CFG-1/2/3 all show identical Sharpe 4.863 — look-ahead or degenerate-gate signature
+
+**Decision**: **FORMALLY DEFERRED.** Do not port. If SL-04 is eventually rejected AND SL-09 correlation drops below 70% after differentiating (removing `rsi_fast<35`), revisit. Otherwise retire.
+
+### 5.12 SL-16 VisionDonchianV12BidirChand — Chandelier short-stop variant (A/B vs SL-13)
+
+**Why missing from original doc (2026-05-15)**: SL-16 was added to the SLBT harness on 2026-05-12 (commit documented in `research_NTC/strategy_league/docs/SLBT_HANDOVER_2026-05-12.md`). The GATE3 doc was written on 2026-05-15 before the full walk-forward sweep was complete. The label "SL-16" was also erroneously used in §5.5 for the S7 slot (corrected there).
+
+**What it is**: V1.2 (SL-13) with Chandelier exit replacing ATR-trail for short positions. Hypothesis: Chandelier stop (ATR from swing-high) closes shorts earlier in recovery, reducing W4/W5 damage.
+
+**Backtest status**: 162 runs, 18 configs (CFG-0..CFG-17 — full G-VWAP sweep included).
+
+**A/B comparison vs SL-13 at CFG-0** (9 walk-forward windows):
+
+| Window | SL-13 Sharpe | SL-16 Sharpe | Winner | Notes |
+| --- | --- | --- | --- | --- |
+| W1 | 0.753 | 0.747 | ≈ tie | |
+| W2 | 1.423 | **2.895** | SL-16 | +104% |
+| W3 | 2.585 | **4.112** | SL-16 | +59% |
+| W4 | −1.410 | **−1.267** | SL-16 | less damage |
+| W5 | −2.753 | −2.851 | SL-13 | Chandelier slightly worse |
+| W6 | −0.317 | **−0.163** | SL-16 | less damage |
+| W7 | **1.600** | 1.280 | SL-13 | |
+| W8 | **−2.060** | −2.209 | SL-13 | less damage |
+| W9 | **1.302** | 1.253 | SL-13 | |
+| **Mean** | **0.125** | **0.422** | **SL-16 +238%** | |
+
+**Verdict**: SL-16 Chandelier wins the CFG-0 baseline. SL-16 leads on mean Sharpe (0.422 vs 0.125), outperforms in W2/W3 (bull/trending), and reduces damage in W4/W6. SL-13 wins W7, W8, W9 (bear/choppy). W5 is a disaster for both.
+
+**Next step**: The A/B summary doc (`WIKI/analyses/slbt-short-stop-2026-05-12.md`) was requested in the SLBT_HANDOVER but not yet written. Full CFG-1..CFG-17 comparison needed before adopting Chandelier stop in S1 V1.2 live.
+
+**Decision gate**:
+
+- [ ] Write `WIKI/analyses/slbt-short-stop-2026-05-12.md` comparing SL-13 vs SL-16 across all 18 configs × 9 windows (MDD, win-rate, avg-hold-hours, trade count)
+- [ ] If Chandelier wins on best-config selection: apply to S1 V1.2 live via backtest-before-swap workflow (§8.1 rule)
+- [ ] If ATR-trail wins: document decision and mark SL-16 as experimental-closed
 
 ### 5.6 S1 V1C (`strategies/S1/S1_VisionDonchian_Binance/VisionDonchianV1C_NT.py`) — G7
 
 **Context**: LIVE. Class at line 485. Multi-SQLite (`db_path`, `funding_db_path`, `trades_db_path`, `nui_db_path` at lines 111-113). Has per-event hooks (`on_order_filled` at line 1895, `on_position_opened` at line 2663, `on_position_closed` at line 2726). Uses `PgTradeWriter` via `record_open` at line 2698 (live path) and line 1588 (dry-run path). `_handle_force_exit_command` already migrated (commit `e4f0feb` 2026-04-27 per `ARCHITECTURE.md:289-291`).
 
-#### Checklist (G7)
+#### Checklist — G7 (S1 V1C)
 
 - [x] **G7-1** Add `OrderLifecycleMixin` to MRO at front: `[OrderLifecycleMixin, PositionMetadataMixin, Strategy]`. Update `tests/test_mixin_mro.py` `EXPECTED_MROS` to add S1 V1C. _(commit `90d48f5` 2026-05-17)_
 - [x] **G7-2** Call `self._init_order_lifecycle()` at top of `on_start()`. _(commit `90d48f5` 2026-05-17)_
@@ -675,7 +780,7 @@ Same as SL-05.
 
 **Context**: LIVE. Class at line 426. MRO is just `(Strategy)` — no mixins. Has `PgTradeWriter` integration.
 
-#### Checklist (G7)
+#### Checklist — G7 (S1 V1.2)
 
 - [x] **G7-1** Add `OrderLifecycleMixin` + `PositionMetadataMixin` to MRO: `[OrderLifecycleMixin, PositionMetadataMixin, Strategy]`. Test update. _(commit `3241553` 2026-05-17)_
 - [x] **G7-2** Call `self._init_order_lifecycle()` + `self._init_metadata_mixin()` at on_start. _(commit `3241553` 2026-05-17)_
@@ -687,7 +792,7 @@ Same as SL-05.
 
 **Context**: LIVE, **gold-standard reference** for the fleet. Class at line 1815. MRO `[PositionMetadataMixin, Strategy]`. SQLite warmup of `binance_master_data.sqlite` at line 310. `PgTradeWriter` at line 4023. NUI heartbeat at line 4041-4068. `_handle_force_exit_command` already migrated.
 
-#### Checklist (G7)
+#### Checklist — G7 (S6 ATV11)
 
 - [x] **G7-1** Add `OrderLifecycleMixin` at front of MRO. _(commit `4b02463` 2026-05-17)_
 - [x] **G7-2** Init OLM at on_start. _(commit `4b02463` 2026-05-17)_
@@ -699,7 +804,7 @@ Same as SL-05.
 
 **Context**: LIVE. Class at line 305. Uses legacy `on_event(self, event)` dispatch (isinstance branches) at line 1266 — fully wired: entry fill at 1268, exit fill at 1327 (`cancel_hard_floor_stop` at 1332), denial at 1379 (`notify_rejection` at 1386). No production hazard despite earlier audit flag (false positive — §13 of audit history).
 
-#### Checklist (G7)
+#### Checklist — G7 (S11 NS4DCA)
 
 - [x] **G7-1** Add `OrderLifecycleMixin` to MRO. Note: OLM uses per-event method overrides (`on_order_filled` etc.) and `super().on_order_*`. S11 uses `on_event` dispatch. The two patterns coexist — `on_event` is the Actor-level dispatcher; per-event hooks are downstream of it. Test update to verify both patterns work together. _(commit `aa6cea8` 2026-05-17; 6/6 MRO tests + 404/404 total green)_
 - [x] **G7-2** Init OLM at on_start. _(commit `aa6cea8` 2026-05-17)_
@@ -732,6 +837,7 @@ Convert line 3080 INSERT to `INSERT ... ON CONFLICT DO UPDATE` (qty/recon_status
 ### 6.2 NEW-2: Ops runbook update
 
 Document the `binance-data-updater` cadence in the ops runbook (`NT-V3/docs/sys_docs/OPERATIONS.md`):
+
 - 1h candles HOURLY at HH:10
 - 6h candles 4×/day at 01:30, 06:30, 12:30, 18:30 UTC
 - Funding rates 1×/day at 01:00 UTC
@@ -759,6 +865,7 @@ Add a runtime test that publishes a synthetic event from a different `trader_id`
 Per user decision Q2 — single source of truth referenced from each strategy's `STRATEGY.md`. File: `strategies/OPS_GATE_CHECKLIST.md` (to be created in §7 sequencing step 11).
 
 10 items per `STRATEGY_DEPLOYMENT.md:461-482`:
+
 1. One week testnet/paper with zero `CrashLoopBackoff`
 2. Heartbeat freshness < 90s sustained over 24h
 3. Force-exit round-trip from dashboard (operator click → fill in PG)
@@ -774,7 +881,7 @@ Per user decision Q2 — single source of truth referenced from each strategy's 
 
 ## 7. Sequencing + Dependencies
 
-```
+```text
 ┌─────────────────────────────────────────────────────────────────────┐
 │ PHASE 1 — Shared modules (TDD, in order)                            │
 │  1. strategies/shared/tests/_fixtures.py (make_order_filled)        │
@@ -814,6 +921,7 @@ Per user decision Q2 — single source of truth referenced from each strategy's 
 ```
 
 Critical paths:
+
 - **HI-8 backtest replay can run in parallel** with Phase 1+2 (external workstream).
 - **G7 retrofits gated on paper-mode soak** — each live strategy needs 1-week paper run before cutover. Stagger so only one is in soak at a time.
 
@@ -840,6 +948,7 @@ Critical paths:
 ### 8.2 NT-core + Binance support verification
 
 Any new feature touching exchange behavior must cite:
+
 - NT-core source (`/home/neelesh/NT-V3/nautilus_core/nautilus_trader/...`) at file:line.
 - Binance API reference if it's a venue-side feature.
 - Existing strategy that uses the feature (reuse evidence).
@@ -851,6 +960,7 @@ Per user decision Q3. Added 2026-05-15 after 4 audit miscalls in this workstream
 **Rule**: when an audit (Explore-agent or otherwise) recommends an implementation step that crosses an integration contract (SDK API, NT-core hook, schema column, container topology), **cross-check the canonical NT-V3 docs and source at file:line BEFORE writing the implementation**. The audit's `what` may be right while its `how` is wrong.
 
 **Process**:
+
 1. Read the agent's finding.
 2. Identify each cited file:line in the finding.
 3. Open each file at the cited line and verify the claim independently.
@@ -860,11 +970,12 @@ Per user decision Q3. Added 2026-05-15 after 4 audit miscalls in this workstream
    - `/home/neelesh/NT-V3/docs/STRATEGY_DEPLOYMENT.md`
 5. Only then write code or doc.
 
-**Mitigates**: claims based on inference, training-data memories, or paraphrased agent summaries.
+_Mitigates_: claims based on inference, training-data memories, or paraphrased agent summaries.
 
 ### 8.4 Unified-plan invariants
 
 When extending this plan:
+
 1. Every architectural claim must cite file:line read at writing time (not paraphrased from memory).
 2. Every task must reference (a) the file to be modified, (b) the verified reuse source.
 3. False-positive findings get archived in Appendix A.1; not deleted (forensic record).
@@ -1119,6 +1230,10 @@ Mitigation: §8.3 "verify-before-implementing-from-audit" rule.
 - 2026-05-15: Q1 L3 `register_force_exit_callback` helper INCLUDED
 - 2026-05-15: Q2 OPS-1..10 in single `OPS_GATE_CHECKLIST.md`
 - 2026-05-15: Q3 verify-before-implementing-from-audit rule ADDED
+- 2026-05-17: SL-04 added as §5.10 — look-ahead audit required before slot assignment
+- 2026-05-17: SL-09 formally deferred — PBO=0.871 + 97% correlation with SL-04
+- 2026-05-17: SL-16 Chandelier added as §5.12 — A/B shows CFG-0 mean Sharpe 0.422 vs 0.125
+- 2026-05-17: §5.5 "SL-16" renamed to "S7 slot (strategy TBD)" to resolve naming collision
 
 ### A.4 Findings code-cited in detail (compressed)
 

@@ -595,7 +595,7 @@ class SLGateMixin:
         mean_r = sum(log_rets) / len(log_rets)
         variance = sum((r - mean_r) ** 2 for r in log_rets) / len(log_rets)
         # Annualise based on bar frequency (approximate)
-        bars_per_year = 365 * 24 * 12  # 5m default
+        bars_per_year = 365 * 24 * 12  # 5m only — update if enabling vscore on non-5m strategy
         rv = math.sqrt(variance * bars_per_year)
 
         score = 1.0 - max(rv - vol_floor, 0.0) / vol_floor

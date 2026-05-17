@@ -804,7 +804,8 @@ MIN_SHORT_AGE_MONTHS  = 18
 MAX_SHORT_PRIOR_PUMP  = 0.30
 MAX_SHORT_VOL_SPIKE   = 10.0
 MAX_SHORT_MONTHLY_VOL = 0.50
-MEME_PREFIXES         = ("1000", "1000000")
+MEME_PREFIXES         = ("1000", "1000000")  # operates on BINANCE BASE symbols (e.g. "1000PEPE") — short-quality filter only
+# Not equivalent to S1's logical-symbol BLACKLIST; do not merge.
 
 
 def passes_liquidity_filter(df, cal_start, cal_end, m_start):

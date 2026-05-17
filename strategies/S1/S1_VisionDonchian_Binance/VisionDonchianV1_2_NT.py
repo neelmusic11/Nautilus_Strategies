@@ -356,7 +356,7 @@ class _NullNUIClient:
     def set_command_callback(self, *args, **kwargs) -> None: return None
 
 
-BLACKLIST = frozenset(["LUNA", "LUNC", "USTC", "BNB"])
+BLACKLIST = frozenset(["LUNA", "LUNC", "USTC", "BNB"])  # operates on LOGICAL symbols (e.g. "BNB") — universe-level hard exclusion
 
 
 @dataclass

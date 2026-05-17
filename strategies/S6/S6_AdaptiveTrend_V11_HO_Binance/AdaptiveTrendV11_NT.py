@@ -205,6 +205,10 @@ from strategies.shared.risk_state import (
     save_halted,
     save_peak,
 )
+from strategies.shared.symbol_normalization import (
+    to_futures_ticker,
+    from_futures_ticker,
+)
 from strategies.shared.trade_logging import record_open
 
 log = logging.getLogger(__name__)
@@ -303,44 +307,9 @@ def _read_binance_credentials() -> tuple[str, str, str]:
     return api_key, api_secret, base_url
 
 
-# ── Binance Futures symbol mapping ──────────────────────────────────────
-# Some tokens trade under a different ticker on Binance USDT-M Futures.
-# Keys = logical name (matches DB candles column), Values = Binance futures base.
-# Map logical symbol → Binance USDT-M Futures base.
-# Sourced from: SELECT DISTINCT symbol FROM candles WHERE symbol LIKE '1000%'
-# on binance_master_data.sqlite (2026-03-26).
-_FUTURES_SYMBOL_MAP: dict[str, str] = {
-    "PEPE":   "1000PEPE",
-    "BONK":   "1000BONK",
-    "SHIB":   "1000SHIB",
-    "FLOKI":  "1000FLOKI",
-    "SATS":   "1000SATS",
-    "LUNC":   "1000LUNC",
-    "XEC":    "1000XEC",
-    "RATS":   "1000RATS",
-    "CAT":    "1000CAT",
-    "CHEEMS": "1000CHEEMS",
-    "WHY":    "1000WHY",
-    "X":      "1000X",
-}
-# Note: 1000000BOB and 1000000MOG are stored in DB as-is (no un-prefixed variant)
-# Reverse: Binance futures base → logical name
-_FUTURES_SYMBOL_REVERSE: dict[str, str] = {v: k for k, v in _FUTURES_SYMBOL_MAP.items()}
-
-
-def _to_futures_symbol(sym: str) -> str:
-    """Map a logical symbol to the Binance futures base symbol."""
-    return _FUTURES_SYMBOL_MAP.get(sym, sym)
-
-
-def _to_logical_symbol(sym: str) -> str:
-    """Map a Binance futures base symbol back to the logical strategy symbol."""
-    return _FUTURES_SYMBOL_REVERSE.get(sym, sym)
-
-
 def _normalize_plan_symbols(entries: list[tuple]) -> list[tuple]:
     """Normalize plan tuples to logical symbols while preserving tuple payload."""
-    return [(_to_logical_symbol(entry[0]), *entry[1:]) for entry in entries]
+    return [(from_futures_ticker(entry[0]), *entry[1:]) for entry in entries]
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1619,7 +1588,7 @@ def _compute_carry_mult(sym: str, m_start: pd.Timestamp,
     """CWM carry gate multiplier for one symbol at month start (AJ params)."""
     df = funding_data.get(sym)
     if df is None:
-        df = funding_data.get(_to_futures_symbol(sym))
+        df = funding_data.get(to_futures_ticker(sym))
     if df is None or len(df) < CARRY_ROLL + CARRY_LAG + 1:
         return 1.0
 
@@ -2009,7 +1978,7 @@ class AdaptiveTrendV11_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, St
 
         for sym in self._cfg.universe:
             # Map logical symbol to Binance futures ticker (e.g. PEPE → 1000PEPE)
-            futures_base = _FUTURES_SYMBOL_MAP.get(sym, sym)
+            futures_base = to_futures_ticker(sym)
             iid = InstrumentId.from_str(f"{futures_base}USDT-PERP.BINANCE")
             bar_type = BarType(iid, bar_spec)
             self._bar_types[sym] = bar_type
@@ -3383,7 +3352,7 @@ class AdaptiveTrendV11_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, St
             return
 
         # Build list of DB symbols (Binance futures naming, e.g. 1000PEPE)
-        db_symbols = [_FUTURES_SYMBOL_MAP.get(sym, sym) for sym in self._cfg.universe]
+        db_symbols = [to_futures_ticker(sym) for sym in self._cfg.universe]
         # Use max of per-symbol limits — warmup fn accepts a single max_bars
         # BTC needs 720, others 480; fetch 720 for all (extras dropped by deque maxlen)
         max_bars = 720
@@ -3398,7 +3367,7 @@ class AdaptiveTrendV11_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, St
 
         total_loaded = 0
         for sym in self._cfg.universe:
-            db_symbol = _FUTURES_SYMBOL_MAP.get(sym, sym)
+            db_symbol = to_futures_ticker(sym)
             df = warmup_data.get(db_symbol)
             if df is None or df.empty:
                 log.warning(f"[NT] No historical bars for {db_symbol}")
@@ -3513,7 +3482,7 @@ class AdaptiveTrendV11_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, St
         for sym in plan_syms:
             if sym in self._bar_types:
                 continue  # already subscribed
-            futures_base = _FUTURES_SYMBOL_MAP.get(sym, sym)
+            futures_base = to_futures_ticker(sym)
             iid = InstrumentId.from_str(f"{futures_base}USDT-PERP.BINANCE")
             bar_type = BarType(iid, bar_spec)
             self._bar_types[sym] = bar_type
@@ -3567,7 +3536,7 @@ class AdaptiveTrendV11_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, St
         if base is None:
             return None
         # Reverse-map futures symbol to logical name (e.g. 1000PEPE → PEPE)
-        logical = _FUTURES_SYMBOL_REVERSE.get(base, base)
+        logical = from_futures_ticker(base)
         if logical in self._bar_buffers:
             return logical
         return None
@@ -3582,7 +3551,7 @@ class AdaptiveTrendV11_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, St
         base = iid_str.split("USDT")[0] if "USDT" in iid_str else None
         if base is None:
             return None
-        return _FUTURES_SYMBOL_REVERSE.get(base, base)
+        return from_futures_ticker(base)
 
     def _sym_from_instrument_id(self, instrument_id) -> str | None:
         """Extract logical symbol from a NT instrument_id (cache.order path).
@@ -3598,7 +3567,7 @@ class AdaptiveTrendV11_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, St
         base = iid_str.split("USDT")[0] if "USDT" in iid_str else None
         if base is None:
             return None
-        return _FUTURES_SYMBOL_REVERSE.get(base, base)
+        return from_futures_ticker(base)
 
     def _coerce_position_float(self, value: object) -> float:
         """Best-effort numeric conversion for Nautilus model objects."""

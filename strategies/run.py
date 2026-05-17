@@ -1104,6 +1104,8 @@ def _build_exec_clients(
     api_secret: str,
     environment,
     *,
+    universe: list | None = None,
+    symbol_map: dict | None = None,
     futures_leverages: dict | None = None,
     futures_margin_types: dict | None = None,
     adapter_overrides: dict | None = None,
@@ -1161,11 +1163,21 @@ def _build_exec_clients(
         )
 
     elif account == "spot":
+        _sym_map = symbol_map or {}
+        if universe:
+            from nautilus_trader.model.identifiers import InstrumentId
+            _spot_ids = frozenset(
+                InstrumentId.from_str(f"{_sym_map.get(s, s)}USDT.BINANCE")
+                for s in universe
+            )
+            _spot_provider = InstrumentProviderConfig(load_ids=_spot_ids)
+        else:
+            _spot_provider = InstrumentProviderConfig(load_all=True)
         clients["BINANCE"] = BinanceExecClientConfig(
             api_key=api_key,
             api_secret=api_secret,
             account_type=BinanceAccountType.SPOT,
-            instrument_provider=InstrumentProviderConfig(load_all=True),
+            instrument_provider=_spot_provider,
             environment=environment,
             **adpt_kw,
         )
@@ -1317,6 +1329,8 @@ def build_trading_node(
             api_key=api_key,
             api_secret=api_secret,
             environment=environment,
+            universe=universe,
+            symbol_map=symbol_map,
             futures_leverages=nt_cfg.get("futures_leverages"),
             futures_margin_types=nt_cfg.get("futures_margin_types"),
             adapter_overrides=nt_contract.get("adapter"),

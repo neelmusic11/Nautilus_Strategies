@@ -71,6 +71,31 @@ DEFAULT_VENUE = "BINANCE"
 DEFAULT_ACCOUNT_TYPE = "futures"  # SLBT ports are HEDGING futures
 
 
+def _is_numeric_tradeid(value: Any) -> bool:
+    """Type guard for force_exit tradeid: accept int values or numeric
+    strings (e.g., "456" from JSON payloads). Booleans are rejected even
+    though ``isinstance(True, int)`` is True in Python — a boolean
+    tradeid is unambiguously a payload corruption.
+
+    Phase 3a Lens C audit 2026-05-17: extends the Phase 1.6 closeout
+    None guard (c6b750b) to cover all non-numeric types that would
+    crash at ``int(...)`` AFTER cancel_hard_floor_stop already fired.
+    """
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    if isinstance(value, str):
+        # Allow negative numerics in case future schema permits them;
+        # str.isdigit() rejects '-1' so we round-trip through int().
+        try:
+            int(value)
+            return True
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
 def _build_force_exit_callback(
     strategy,
     *,
@@ -92,19 +117,36 @@ def _build_force_exit_callback(
         trade_id_or_all = payload.get("tradeid", payload.get("trade_row_id"))
         symbol = payload.get("symbol")
 
-        # Guard against malformed payloads (neither tradeid nor trade_row_id
-        # present). The manager.py /force_exit endpoint at
-        # NT-V3/nui/manager/manager.py:1500-1502 rejects this with HTTP 400,
-        # but durable-command replay, PG injection, or third-party tooling
-        # could still produce such payloads. Refuse BEFORE side effects:
-        # cancel_hard_floor_stop is destructive (pops _hard_floor_stops and
-        # submits cancel_order on the exchange per
-        # strategies/shared/hard_floor_stop.py:156,164), so running it from
-        # a corrupt payload leaves the live position un-protected.
+        # Guard against malformed payloads. The manager.py /force_exit
+        # endpoint at NT-V3/nui/manager/manager.py:1500-1502 rejects
+        # malformed inputs with HTTP 400, but durable-command replay, PG
+        # injection, or third-party tooling could still produce them.
+        # Refuse BEFORE side effects: cancel_hard_floor_stop is
+        # destructive (pops _hard_floor_stops and submits cancel_order
+        # on the exchange per strategies/shared/hard_floor_stop.py:156,
+        # 164), so running it from a corrupt payload leaves the live
+        # position un-protected mid-fail.
+        #
+        # Type guard (Lens C audit 2026-05-17 CRITICAL): the original
+        # None guard (Phase 1.6 closeout c6b750b) caught the
+        # `int(None)` ValueError but not arbitrary non-numeric tradeids
+        # (e.g. "abc", [1, 2], {"id": 1}) which would crash mid-callback
+        # AFTER cancel_hard_floor_stop already fired. Accept only:
+        #   - the literal "all" sentinel (string)
+        #   - int values (close_position(trade_id=int(...)))
+        #   - numeric strings (e.g., "456" from JSON payloads)
+        # Anything else is malformed; refuse loudly with the payload.
         if trade_id_or_all is None:
             strategy.log.error(
                 "force_exit refused — missing tradeid/trade_row_id: payload=%s",
                 payload,
+            )
+            return
+        if trade_id_or_all != "all" and not _is_numeric_tradeid(trade_id_or_all):
+            strategy.log.error(
+                "force_exit refused — tradeid must be 'all', int, or "
+                "numeric string; got type=%s value=%r payload=%s",
+                type(trade_id_or_all).__name__, trade_id_or_all, payload,
             )
             return
 

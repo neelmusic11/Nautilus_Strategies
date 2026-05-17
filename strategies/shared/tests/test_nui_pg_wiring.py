@@ -504,6 +504,178 @@ def test_force_exit_callback_handles_empty_payload(patched_sdk, monkeypatch):
     assert close_calls == []
 
 
+def test_force_exit_callback_handles_non_numeric_tradeid_after_hard_floor_cancel(
+    patched_sdk, monkeypatch, caplog
+):
+    """Lens C audit 2026-05-17 CRITICAL: a malformed force_exit payload
+    with a non-numeric tradeid (e.g. {"tradeid": "abc", "symbol": "BTCUSDT"})
+    crashed at `int(trade_id_or_all)` AFTER cancel_hard_floor_stop already
+    fired — leaving the live position un-protected mid-fail.
+
+    Same class of bug as the Phase 1.6 closeout `int(None)` finding
+    (`c6b750b`); the existing guard only handled the None case, NOT
+    arbitrary non-numeric strings, lists, dicts, etc.
+
+    The callback must validate the tradeid type BEFORE step 1's
+    destructive cancel_hard_floor_stop runs. Order matters:
+
+      (a) refuse before any side effects (cancel + close)
+      (b) log a clear operator error
+      (c) hard-floor stop on the exchange MUST remain in place
+    """
+    import logging
+
+    cancel_calls: list = []
+    monkeypatch.setattr(
+        nui_pg_wiring,
+        "cancel_hard_floor_stop",
+        lambda **kw: cancel_calls.append(kw),
+    )
+
+    s = _make_strategy_for_wiring()
+    nui_pg_wiring.init_nui_and_pg(s)
+    nui_pg_wiring.register_force_exit_callback(s)
+
+    cb = s._nui_client.command_callbacks["force_exit"]
+
+    with caplog.at_level(logging.ERROR, logger="strategy_stub"):
+        # Must not raise — guard refuses cleanly.
+        cb({"tradeid": "abc", "symbol": "BTCUSDT"})
+
+    # (a) destructive side effects DID NOT run
+    assert cancel_calls == [], (
+        "cancel_hard_floor_stop MUST NOT run for a non-numeric tradeid "
+        "— it pops _hard_floor_stops and cancels the exchange-level "
+        "protective stop, leaving the live position un-protected. "
+        "Got calls: %s" % cancel_calls
+    )
+
+    # (b) error logged with the offending payload
+    assert any(
+        "force_exit refused" in rec.message for rec in caplog.records
+    ), (
+        "expected an operator-debuggable error log; got %s"
+        % [r.message for r in caplog.records]
+    )
+
+    # (c) no SDK close call was made
+    close_calls = [
+        x for x in s._nui_client.call_order
+        if x.startswith("close_position") or x.startswith("close_all_positions")
+    ]
+    assert close_calls == [], (
+        "no SDK close call expected on malformed tradeid; got %s" % close_calls
+    )
+
+
+def test_force_exit_callback_handles_list_tradeid(patched_sdk, monkeypatch):
+    """Companion: a list value (e.g. operator dashboard sends an array
+    of trade IDs as a single payload) must also be refused — int([1]) raises
+    TypeError mid-callback after the hard-floor was already cancelled."""
+    cancel_calls: list = []
+    monkeypatch.setattr(
+        nui_pg_wiring,
+        "cancel_hard_floor_stop",
+        lambda **kw: cancel_calls.append(kw),
+    )
+
+    s = _make_strategy_for_wiring()
+    nui_pg_wiring.init_nui_and_pg(s)
+    nui_pg_wiring.register_force_exit_callback(s)
+
+    cb = s._nui_client.command_callbacks["force_exit"]
+    # Must not raise.
+    cb({"tradeid": [1, 2, 3], "symbol": "BTCUSDT"})
+
+    assert cancel_calls == []
+    close_calls = [
+        x for x in s._nui_client.call_order
+        if x.startswith("close_position") or x.startswith("close_all_positions")
+    ]
+    assert close_calls == []
+
+
+def test_force_exit_callback_still_accepts_numeric_string_tradeid(
+    patched_sdk, monkeypatch
+):
+    """Positive regression: '123' (numeric string from JSON payload) is
+    a legitimate format the dashboard may send. The guard must accept
+    it, not falsely reject. int('123') succeeds; the type guard's job
+    is to refuse INPUTS THAT WOULD RAISE int()."""
+    monkeypatch.setattr(
+        nui_pg_wiring,
+        "cancel_hard_floor_stop",
+        lambda **kw: None,
+    )
+
+    s = _make_strategy_for_wiring()
+    nui_pg_wiring.init_nui_and_pg(s)
+    nui_pg_wiring.register_force_exit_callback(s)
+
+    cb = s._nui_client.command_callbacks["force_exit"]
+    cb({"tradeid": "456", "symbol": "BTCUSDT"})
+
+    # close_position with trade_id=456 SHOULD have been called
+    assert any(
+        x == "close_position:456:market" for x in s._nui_client.call_order
+    ), (
+        "guard incorrectly rejected a valid numeric-string tradeid; "
+        "call order: %s" % s._nui_client.call_order
+    )
+
+
+def test_force_exit_callback_still_accepts_int_tradeid(
+    patched_sdk, monkeypatch
+):
+    """Positive regression: native int tradeid (the most common dashboard
+    format) must still pass the guard."""
+    monkeypatch.setattr(
+        nui_pg_wiring,
+        "cancel_hard_floor_stop",
+        lambda **kw: None,
+    )
+
+    s = _make_strategy_for_wiring()
+    nui_pg_wiring.init_nui_and_pg(s)
+    nui_pg_wiring.register_force_exit_callback(s)
+
+    cb = s._nui_client.command_callbacks["force_exit"]
+    cb({"tradeid": 789, "symbol": "BTCUSDT"})
+
+    assert any(
+        x == "close_position:789:market" for x in s._nui_client.call_order
+    ), (
+        "guard incorrectly rejected an int tradeid; call order: %s"
+        % s._nui_client.call_order
+    )
+
+
+def test_force_exit_callback_still_accepts_all_sentinel(
+    patched_sdk, monkeypatch
+):
+    """Positive regression: the 'all' sentinel must still route to
+    close_all_positions and NOT trip the type guard."""
+    monkeypatch.setattr(
+        nui_pg_wiring,
+        "cancel_hard_floor_stop",
+        lambda **kw: None,
+    )
+
+    s = _make_strategy_for_wiring()
+    nui_pg_wiring.init_nui_and_pg(s)
+    nui_pg_wiring.register_force_exit_callback(s)
+
+    cb = s._nui_client.command_callbacks["force_exit"]
+    cb({"tradeid": "all", "symbol": "BTCUSDT"})
+
+    assert any(
+        x == "close_all_positions:market" for x in s._nui_client.call_order
+    ), (
+        "'all' sentinel must route to close_all_positions; call order: %s"
+        % s._nui_client.call_order
+    )
+
+
 def test_register_force_exit_callback_replaces_default_set_in_init(
     patched_sdk, monkeypatch
 ):

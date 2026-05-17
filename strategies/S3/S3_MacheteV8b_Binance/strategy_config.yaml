@@ -38,13 +38,43 @@ nt:
 
 # ── Strategy config ───────────────────────────────────────────────────────
 config:
-  universe: []
+  universe:
+    - BTC
+    - ETH
+    - XRP
+    - SOL
+    - BNB
+    - ADA
+    - DOGE
+    - AVAX
+    - DOT
+    - LINK
+    - POL
+    - UNI
+    - ATOM
+    - LTC
+    - NEAR
+    - FIL
+    - APT
+    - ARB
+    - OP
+    - SUI
+    - SEI
+    - AAVE
+    - ETC
+    - BCH
+    - FET
+    - INJ
+    - TIA
+    - PEPE
+    - WIF
+    - JUP
   venue: BINANCE
-  dry_run: true
+  dry_run: false
 
   db_path: "/mnt/data/master_data.sqlite"
   preload_end_ts_ns: 0
-  initial_equity: 1000.0
+  initial_equity: 450.0
   max_open_trades: 10
   fee: 0.0005
 

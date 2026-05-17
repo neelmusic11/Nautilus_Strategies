@@ -110,6 +110,7 @@ from strategies.shared.log_truth import (
 # an AT-V11 or S1 cache position that happens to carry a generic prefix).
 _STRATEGY_PREFIX_TOKENS = frozenset({"NS4DCA-", "NEWSTRATEGY", "-EXTERNAL"})
 
+from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
 from strategies.shared.order_sizing import quantize_qty_to_step
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.risk_state import load_peak, save_peak
@@ -302,7 +303,7 @@ class _S11EntryMetadata:
 # SECTION D — NautilusTrader Strategy
 # ═══════════════════════════════════════════════════════════════════════════
 
-class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
+class Newstrategy4dcaCTL_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, Strategy):
     """
     NautilusTrader execution for ns4dca CTL on Binance Spot.
 
@@ -528,6 +529,9 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
 
         # Init PostgreSQL dual-write (DBA C4)
         self._init_pg()
+
+        # G7-2: OLM pending-state dicts (needed before first order submit)
+        self._init_order_lifecycle()
 
         # ── Init trades DB ──────────────────────────────────────────────
         self._init_trades_db()

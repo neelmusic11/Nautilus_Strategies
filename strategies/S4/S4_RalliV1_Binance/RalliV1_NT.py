@@ -609,6 +609,18 @@ class RalliV1_NTStrategy(
             quantity=qty,
             time_in_force=TimeInForce.IOC,
         )
+        # Phase 3b: register pending entry BEFORE the order is submitted so
+        # the L1 on_order_filled dispatch finds the context already populated.
+        coid = order.client_order_id.value
+        entry_meta = S4EntryMetadata(
+            entry_tag=entry_tag,
+            entry_price=entry_price,
+            size_usdt=float(qty) * entry_price,
+            entry_bar_count=st.bar_count_5m,
+            direction="long",
+            entry_time_ns=int(self.clock.timestamp_ns()),
+        )
+        self.register_pending_entry(coid, entry_meta)
         self.submit_order(order, position_id=pid)
         submit_hard_floor_stop(
             strategy=self,
@@ -640,7 +652,21 @@ class RalliV1_NTStrategy(
             except Exception:
                 position = None
             if position is not None and not position.is_closed:
-                self.close_position(position)
+                close_qty = position.quantity
+                # Phase 3b: explicit market(reduce_only=True) to get the coid
+                # for register_pending_exit. The NT-Strategy close-position
+                # helper mints the close order internally, losing the handle.
+                close_order = self.order_factory.market(
+                    instrument_id=st.instrument_id,
+                    order_side=OrderSide.SELL,
+                    quantity=close_qty,
+                    time_in_force=TimeInForce.IOC,
+                    reduce_only=True,
+                )
+                close_coid = close_order.client_order_id.value
+                symbol = st.instrument_id.symbol.value
+                self.register_pending_exit(close_coid, symbol)
+                self.submit_order(close_order, position_id=st.position_id)
         # I-7 invariant: keep bar_count_5m monotonic.
         st.entry_price = None
         st.entry_tag = ""

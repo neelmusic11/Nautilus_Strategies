@@ -741,6 +741,8 @@ Document the `binance-data-updater` cadence in the ops runbook (`NT-V3/docs/sys_
 
 ### 6.3 NEW-3: NUIBridgeActor subscription-isolation smoke test
 
+- [x] **DONE 2026-05-17** — `tests/test_nui_bridge_isolation.py` (commit `669c5b1`). 3 tests: handler-no-cross, same-bus-delivers, wildcard-no-cross. All pass. Note: NT-core uses `*` as multi-level wildcard (not AMQP `#`).
+
 Add a runtime test that publishes a synthetic event from a different `trader_id` (e.g., via separate TradingNode in same test) and asserts the local bridge's handler does NOT fire. Locks in the §1.2 per-container isolation claim.
 
 **Severity**: LOW. Per-container isolation already verified at source (`component.pyx:2759-2791`); this is belt-and-braces against future NT-core regressions.
@@ -1092,7 +1094,7 @@ CX-15 PG persistence gap, CX-16 NUI visibility gap, CX-17 NUIBridgeActor registr
 |---|---|---|
 | NEW-1 PG unique partial index on live_trades | MEDIUM | Folded into Phase 2 (§7) |
 | NEW-2 Ops runbook cadence doc | LOW | §6.2 |
-| NEW-3 NUIBridgeActor isolation smoke test | LOW | §6.3 |
+| NEW-3 NUIBridgeActor isolation smoke test | LOW | ✅ DONE 2026-05-17 |
 
 ### A.2 Audit miscall track record
 

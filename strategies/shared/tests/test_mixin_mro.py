@@ -47,6 +47,47 @@ EXPECTED_MROS: dict[str, tuple[str, list[str]]] = {
             "Strategy",
         ],
     ),
+    # ── SLBT ports (2026-05-17) ───────────────────────────────────────────
+    "ZvwapStrategy_NT": (
+        "strategies.S2.S2_ZvwapStrategy_Binance.ZvwapStrategy_NT.ZvwapStrategy_NT",
+        [
+            "OrderLifecycleMixin",
+            "PositionMetadataMixin",
+            "SLGateMixin",
+            "DailyPnLKillMixin",
+            "Strategy",
+        ],
+    ),
+    "MacheteV8b_NT": (
+        "strategies.S3.S3_MacheteV8b_Binance.MacheteV8b_NT.MacheteV8b_NT",
+        [
+            "OrderLifecycleMixin",
+            "PositionMetadataMixin",
+            "SLGateMixin",
+            "DailyPnLKillMixin",
+            "Strategy",
+        ],
+    ),
+    "VisionDonchianV1_2_Chand_NTStrategy": (
+        "strategies.S7.S7_VisionDonchianChand_Binance.VisionDonchianChand_NT.VisionDonchianV1_2_Chand_NTStrategy",
+        [
+            "OrderLifecycleMixin",
+            "PositionMetadataMixin",
+            "SLGateMixin",
+            "DailyPnLKillMixin",
+            "Strategy",
+        ],
+    ),
+    "ElliotV5HO_NT": (
+        "strategies.S8.S8_ElliotV5HO_5m_Binance.ElliotV5HO_5m_NT.ElliotV5HO_NT",
+        [
+            "OrderLifecycleMixin",
+            "PositionMetadataMixin",
+            "SLGateMixin",
+            "DailyPnLKillMixin",
+            "Strategy",
+        ],
+    ),
     # ── G7 live-strategy retrofits (2026-05-17) ────────────────────────
     "VisionDonchianV1C_NTStrategy": (
         "strategies.S1.S1_VisionDonchian_Binance.VisionDonchianV1C_NT.VisionDonchianV1C_NTStrategy",

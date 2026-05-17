@@ -1,0 +1,111 @@
+# SL-16 VisionDonchianChand — NautilusTrader config (Binance USDT-M Futures, slot S7)
+# Engine: NautilusTrader TradingNode
+#
+# Strategy: Bidir Donchian breakout 1h — long bull (A/B) + short bear (C/D).
+# Chandelier stop variant: rolling-low anchor (22 bars) + ATR×3.0 cushion.
+
+# ── Runner fields ─────────────────────────────────────────────────────────
+strategy_path: "VisionDonchianChand_NT:VisionDonchianV1_2_Chand_NTStrategy"
+config_path:   "VisionDonchianChand_NT:VisionDonchianV1_2_Chand_NTConfig"
+account:       futures
+
+nt:
+  oms_type: HEDGING
+  capabilities:
+    - native_stop
+    - external_order_claims
+  adapter:
+    treat_expired_as_canceled: true
+  exec_engine:
+    reconciliation: true
+    open_check_interval_secs: 5.0
+    position_check_interval_secs: 30.0
+    filter_position_reports: true
+    own_books_audit_interval_secs: 30
+    reconciliation_lookback_mins: 0
+    position_check_lookback_mins: 14400
+  risk_engine:
+    bypass: false
+    max_order_submit_rate: "5/00:00:01"
+  portfolio:
+    use_mark_prices: true
+  data_engine:
+    time_bars_skip_first_non_full_bar: true
+  message_bus:
+    database:
+      type: redis
+      host: nt-v3-redis
+      port: 6379
+
+# ── Strategy config ───────────────────────────────────────────────────────
+config:
+  universe: []
+  venue: BINANCE
+  timeframe: "1h"
+  dry_run: true
+
+  db_path: "/mnt/data/master_data.sqlite"
+  preload_end_ts_ns: 0
+  initial_equity: 1000.0
+  fee: 0.0005
+
+  # Donchian signal params (WF validated — DO NOT modify)
+  donchian_n: 1200
+  atr_len: 72
+  atr_mult: 3.5
+  stoploss: 0.20
+
+  # Short leg
+  short_donchian_n: 1200
+  short_atr_mult: 3.5
+  short_stoploss: 0.20
+
+  # Chandelier stop (SL-16 variant)
+  chandelier_lookback_bars: 22
+  chandelier_atr_mult: 3.0
+
+  # Capacity
+  max_open_trades: 10
+  max_short_trades: 5
+
+  # Regime leverage
+  leverage_a: 3.0
+  leverage_b: 1.5
+  short_leverage_c: 1.5
+  short_leverage_d: 3.0
+
+  # Bear persistence
+  bear_persist_days: 14
+
+  # SLGate / shared-gate configs — leave OFF; flip via NUI at Gate 3.
+  g1_enabled: true
+  btc_sma_bars: 4800
+  g2_enabled: false
+  g9_enabled: true
+  min_daily_notional_usdt: 1000000.0
+  rc1_enabled: false
+  min_history_months: 12
+  g9_liq_enabled: false
+  reg_v11_enabled: false
+  g2_ho_enabled: false
+  s13_enabled: false
+  s14_enabled: false
+  vscore_enabled: false
+  gamma_enabled: false
+  gvwap_macro_enabled: false
+  gvwap_dev_enabled: false
+  gvwap_width_enabled: false
+
+  # Port-time runtime
+  daily_kill_threshold: 0.08
+  hard_floor_pct: 0.12
+  position_id_prefix: "S7-VDC-"
+  allow_bnb_discount: false
+
+# ── NUI integration ───────────────────────────────────────────────────────
+nui:
+  db_path:       /app/nui_db/nautilus_ui.sqlite
+  strategy_id:   s7_visiondonchand_binance_nt
+  display_name:  "S7 VisionDonchianChand"
+  version:       "1.2.0"
+  heartbeat_interval_m: 3

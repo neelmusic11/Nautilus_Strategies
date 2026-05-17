@@ -1,0 +1,83 @@
+# SL-05 MacheteV8b — NautilusTrader config (Binance USDT-M Futures, slot S3)
+# Engine: NautilusTrader TradingNode
+#
+# Strategy: Multi-signal 15m (ADX/MACD/SSL/Ichimoku). 1h informative filter/exit. Long-only.
+
+# ── Runner fields ─────────────────────────────────────────────────────────
+strategy_path: "MacheteV8b_NT:MacheteV8b_NT"
+config_path:   "MacheteV8b_NT:MacheteV8bConfig"
+account:       futures
+
+nt:
+  oms_type: HEDGING
+  capabilities:
+    - native_stop
+    - external_order_claims
+  adapter:
+    treat_expired_as_canceled: true
+  exec_engine:
+    reconciliation: true
+    open_check_interval_secs: 5.0
+    position_check_interval_secs: 30.0
+    filter_position_reports: true
+    own_books_audit_interval_secs: 30
+    reconciliation_lookback_mins: 0
+    position_check_lookback_mins: 14400
+  risk_engine:
+    bypass: false
+    max_order_submit_rate: "5/00:00:01"
+  portfolio:
+    use_mark_prices: true
+  data_engine:
+    time_bars_skip_first_non_full_bar: true
+  message_bus:
+    database:
+      type: redis
+      host: nt-v3-redis
+      port: 6379
+
+# ── Strategy config ───────────────────────────────────────────────────────
+config:
+  universe: []
+  venue: BINANCE
+  dry_run: true
+
+  db_path: "/mnt/data/master_data.sqlite"
+  preload_end_ts_ns: 0
+  initial_equity: 1000.0
+  max_open_trades: 10
+  fee: 0.0005
+
+  # Signal params (SLBT defaults — DO NOT modify without WF revalidation)
+  startup_bars_15m: 500
+  stoploss: 0.10
+
+  # SLGate / shared-gate configs — leave OFF; flip via NUI at Gate 3.
+  g1_enabled: false
+  btc_sma_bars: 4800
+  g9_enabled: true
+  min_daily_notional_usdt: 2000000.0
+  rc1_enabled: true
+  min_history_months: 12
+  g2_enabled: false
+  g9_liq_enabled: false
+  reg_v11_enabled: false
+  g2_ho_enabled: false
+  s13_enabled: false
+  s14_enabled: false
+  vscore_enabled: false
+  gamma_enabled: false
+
+  # Port-time runtime
+  daily_kill_threshold: 0.08
+  hard_floor_pct: 0.12
+  position_id_prefix: "S3-MACHETE-"
+  allow_bnb_discount: false
+
+# ── NUI integration ───────────────────────────────────────────────────────
+nui:
+  db_path:       /app/nui_db/nautilus_ui.sqlite
+  strategy_id:   s3_machete_v8b_binance_nt
+  display_name:  "S3 MacheteV8b"
+  version:       "1.0.0"
+  heartbeat_interval_m: 3

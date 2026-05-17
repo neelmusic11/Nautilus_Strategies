@@ -279,6 +279,7 @@ from strategies.shared.log_truth import (
 _STRATEGY_PREFIX_TOKENS = frozenset({"S1-", "VISION", "-EXTERNAL"})
 
 from strategies.shared.order_sizing import quantize_qty_to_step
+from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.futures_risk import (
     FuturesRiskError,
@@ -482,7 +483,7 @@ _PERSISTED_STATE_KEYS = frozenset(
 # SECTION D — NautilusTrader Strategy
 # ═══════════════════════════════════════════════════════════════════════════
 
-class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
+class VisionDonchianV1C_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, Strategy):
     """
     NautilusTrader execution for S1 VisionDonchian V1.
 
@@ -666,6 +667,9 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
 
         # Init PostgreSQL dual-write (DBA C4)
         self._init_pg()
+
+        # G7-2: OLM pending-state dicts (needed before first order submit)
+        self._init_order_lifecycle()
 
         # ── STEP 2: Resolve universe ──────────────────────────────────
         self._nui_log("INFO", "[1/6] Discovering universe...")
@@ -1893,6 +1897,7 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
     # ═══════════════════════════════════════════════════════════════════
 
     def on_order_filled(self, event: OrderFilled) -> None:
+        super().on_order_filled(event)
         oid = event.client_order_id.value
         if oid in self._pending_entries:
             sym = self._pending_entries.pop(oid)
@@ -1902,6 +1907,7 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
             log.info(f"[S1] FILLED exit: {sym} @ {float(event.last_px):.4f}")
 
     def on_order_rejected(self, event: OrderRejected) -> None:
+        super().on_order_rejected(event)
         oid = event.client_order_id.value
         sym, kind = self._resolve_order_sym_and_kind(event)
         reason = getattr(event, "reason", "unknown")
@@ -1928,6 +1934,7 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
         live exits use NT-auto-generated cids, so we resolve the symbol via
         the cache when shadow maps miss.
         """
+        super().on_order_canceled(event)
         oid = event.client_order_id.value
         sym, kind = self._resolve_order_sym_and_kind(event)
         log.info(f"[S1] Order {oid} canceled: {sym} kind={kind}")
@@ -1935,6 +1942,7 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
 
     def on_order_expired(self, event: OrderExpired) -> None:
         """TIF expiry cleanup — identical to cancel (terminal-but-not-filled)."""
+        super().on_order_expired(event)
         oid = event.client_order_id.value
         sym, kind = self._resolve_order_sym_and_kind(event)
         log.info(f"[S1] Order {oid} expired: {sym} kind={kind}")

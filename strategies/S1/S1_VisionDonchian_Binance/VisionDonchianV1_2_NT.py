@@ -267,7 +267,9 @@ from strategies.shared.log_truth import (
 # AT-V11 or ns4dca cache position that happens to carry a generic prefix).
 _STRATEGY_PREFIX_TOKENS = frozenset({"S1-", "S1V12-", "VISION", "-EXTERNAL"})
 
+from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
 from strategies.shared.order_sizing import quantize_qty_to_step
+from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.futures_risk import (
     FuturesRiskError,
     configure as _fr_configure,
@@ -419,11 +421,37 @@ _PERSISTED_STATE_KEYS = frozenset(
 )
 
 
+@dataclass
+class _V12EntryMetadata:
+    """Per-position metadata for V1.2 — long/short bidirectional positions.
+
+    Stored via PositionMetadataMixin; read by L2 fill_handlers on exit fill.
+    Fields align with the L2 _resolve_close_pnl contract.
+    """
+    direction: str = "long"        # "long" or "short"
+    entry_price: float = 0.0       # actual fill price
+    size_usdt: float = 0.0
+    entry_time_ns: int = 0
+
+    def to_dict(self) -> dict:
+        from dataclasses import asdict
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "_V12EntryMetadata":
+        return cls(
+            direction=str(d.get("direction", "long")),
+            entry_price=float(d.get("entry_price", 0.0)),
+            size_usdt=float(d.get("size_usdt", 0.0)),
+            entry_time_ns=int(d.get("entry_time_ns", 0)),
+        )
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # SECTION D — NautilusTrader Strategy
 # ═══════════════════════════════════════════════════════════════════════════
 
-class VisionDonchianV1_2_NTStrategy(Strategy):
+class VisionDonchianV1_2_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, Strategy):
     """
     VisionDonchian V1.2 — Donchian Breakout with Bear-Regime Short Leg.
 
@@ -436,6 +464,9 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
       3. If bull regime: check long exits, then long entries (V1C logic)
       4. If bear regime: force-exit all LONGS, then check short exits, then short entries
     """
+
+    def _metadata_class(self) -> type:
+        return _V12EntryMetadata
 
     def __init__(self, config: VisionDonchianV1_2_NTConfig) -> None:
         super().__init__(config)
@@ -477,6 +508,9 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
         self._pair_ema_count: dict[str, int]   = {}   # bars seen (warmup)
 
         # ── Open positions (long + short, keyed by symbol) ──────────────
+        # G7-1: PositionMetadataMixin stores per-position metadata durably.
+        # Dry-run falls back to _open_positions shadow dict.
+        self._init_metadata_mixin()
         self._open_positions: dict[str, OpenPosition] = {}
 
         # ── G2: Funding rate state ──────────────────────────────────────
@@ -547,6 +581,9 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
         self._nui_log("INFO", f"Initial equity: ${self._cfg.initial_equity:,.0f}")
 
         self._init_pg()
+
+        # G7-2: OLM pending-state dicts (needed before first order submit)
+        self._init_order_lifecycle()
 
         # ── Resolve universe ──────────────────────────────────────────
         self._nui_log("INFO", "[1/6] Discovering universe...")
@@ -1840,6 +1877,7 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
     # ═══════════════════════════════════════════════════════════════════
 
     def on_order_filled(self, event: OrderFilled) -> None:
+        super().on_order_filled(event)
         oid = event.client_order_id.value
         if oid in self._pending_entries:
             sym = self._pending_entries.pop(oid)
@@ -1849,6 +1887,7 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             log.info(f"[V1.2] FILLED exit: {sym} @ {float(event.last_px):.4f}")
 
     def on_order_rejected(self, event: OrderRejected) -> None:
+        super().on_order_rejected(event)
         oid = event.client_order_id.value
         sym, kind = self._resolve_order_sym_and_kind(event)
         reason = getattr(event, "reason", "unknown")
@@ -1875,6 +1914,7 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
         live exits use NT-auto-generated cids, so we resolve the symbol via
         the cache when shadow maps miss.
         """
+        super().on_order_canceled(event)
         oid = event.client_order_id.value
         sym, kind = self._resolve_order_sym_and_kind(event)
         log.info(f"[V1.2] Order {oid} canceled: {sym} kind={kind}")
@@ -1882,6 +1922,7 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
 
     def on_order_expired(self, event: OrderExpired) -> None:
         """TIF expiry cleanup — identical to cancel (terminal-but-not-filled)."""
+        super().on_order_expired(event)
         oid = event.client_order_id.value
         sym, kind = self._resolve_order_sym_and_kind(event)
         log.info(f"[V1.2] Order {oid} expired: {sym} kind={kind}")

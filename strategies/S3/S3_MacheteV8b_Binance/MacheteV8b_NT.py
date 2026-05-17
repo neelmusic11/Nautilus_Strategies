@@ -34,8 +34,10 @@ from __future__ import annotations
 import logging
 import math
 import sqlite3
+import time as _time
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path as _Path
 from typing import Optional
 
 from nautilus_trader.config import StrategyConfig
@@ -52,6 +54,15 @@ from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.sl_gate_mixin import SLGateMixin
 
 log = logging.getLogger(__name__)
+
+_HEALTH_FILE = _Path("/tmp/machete_15m_health")
+
+
+@dataclass
+class _EntryMeta:
+    canon: str
+    entry_price: float
+
 
 # ── Symbol mapping ────────────────────────────────────────────────────────────
 _FM: dict[str, str] = {
@@ -380,6 +391,7 @@ class MacheteV8b_NT(
     # ── Bar handler ───────────────────────────────────────────────────────────
 
     def on_bar(self, bar: Bar) -> None:
+        _HEALTH_FILE.write_text(str(_time.time()))
         # F-A14 (Item 1): anchor funding-rate lookups to this bar's timestamp.
         self._sl_current_bar_ts_ns = bar.ts_event
         spec = bar.bar_type.spec
@@ -983,10 +995,12 @@ class MacheteV8b_NT(
             return
 
         log.info("[SL-05] submitting BUY %s qty=%s price=%.4f", canon, qty, price)
-        self.submit_order(self.order_factory.market(
+        order = self.order_factory.market(
             instrument_id=inst_id, order_side=OrderSide.BUY,
             quantity=qty, time_in_force=TimeInForce.IOC,
-        ))
+        )
+        self.register_pending_entry(order.client_order_id.value, _EntryMeta(canon=canon, entry_price=price))
+        self.submit_order(order)
         self._positions[canon] = price
 
     def _close_position(self, canon: str, bar: Bar, reason: str = "") -> None:
@@ -1003,7 +1017,12 @@ class MacheteV8b_NT(
                 "[SL-05] closing %s qty=%s reason=%s",
                 canon, pos.quantity, reason,
             )
-            self.close_position(pos)
+            close_order = self.order_factory.market(
+                instrument_id=inst_id, order_side=OrderSide.SELL,
+                quantity=pos.quantity, time_in_force=TimeInForce.IOC, reduce_only=True,
+            )
+            self.register_pending_exit(close_order.client_order_id.value, inst_id.symbol.value)
+            self.submit_order(close_order, position_id=pos.id)
         self._positions.pop(canon, None)
 
     # ── Gate helpers ──────────────────────────────────────────────────────────

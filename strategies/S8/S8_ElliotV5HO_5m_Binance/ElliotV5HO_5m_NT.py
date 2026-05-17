@@ -48,8 +48,10 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import time as _time
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path as _Path
 from typing import Optional
 
 from nautilus_trader.config import StrategyConfig
@@ -65,6 +67,15 @@ from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.sl_gate_mixin import SLGateMixin
 
 log = logging.getLogger(__name__)
+
+_HEALTH_FILE = _Path("/tmp/elliotv5ho_5m_health")
+
+
+@dataclass
+class _EntryMeta:
+    canon: str
+    entry_price: float
+
 
 _FM: dict[str, str] = {
     "PEPE": "1000PEPE", "BONK": "1000BONK", "SHIB": "1000SHIB",
@@ -249,6 +260,7 @@ class ElliotV5HO_NT(
         log.info("[SL-04] on_start: %d symbols subscribed", len(syms))
 
     def on_bar(self, bar: Bar) -> None:
+        _HEALTH_FILE.write_text(str(_time.time()))
         # F-A14 (Item 1): anchor funding-rate lookups to this bar's timestamp.
         self._sl_current_bar_ts_ns = bar.ts_event
         symbol_str = bar.bar_type.instrument_id.symbol.value
@@ -447,10 +459,12 @@ class ElliotV5HO_NT(
             qty = instrument.make_qty(qty_raw)
         except ValueError:
             return  # qty rounds to 0 for integer-lot instruments after VSCORE scaling
-        self.submit_order(self.order_factory.market(
+        order = self.order_factory.market(
             instrument_id=inst_id, order_side=OrderSide.BUY,
             quantity=qty, time_in_force=TimeInForce.IOC,
-        ))
+        )
+        self.register_pending_entry(order.client_order_id.value, _EntryMeta(canon=canon, entry_price=float(bar.close)))
+        self.submit_order(order)
         self._positions[canon] = float(bar.close)
 
     def _close_position(self, canon: str, bar: Bar, reason: str = "") -> None:
@@ -461,7 +475,12 @@ class ElliotV5HO_NT(
             self._positions.pop(canon, None); self._peak.pop(canon, None)
             return
         for pos in positions:
-            self.close_position(pos)
+            close_order = self.order_factory.market(
+                instrument_id=inst_id, order_side=OrderSide.SELL,
+                quantity=pos.quantity, time_in_force=TimeInForce.IOC, reduce_only=True,
+            )
+            self.register_pending_exit(close_order.client_order_id.value, inst_id.symbol.value)
+            self.submit_order(close_order, position_id=pos.id)
         self._positions.pop(canon, None); self._peak.pop(canon, None)
         log.info("[SL-04] %s CLOSE reason=%s", canon, reason)
 

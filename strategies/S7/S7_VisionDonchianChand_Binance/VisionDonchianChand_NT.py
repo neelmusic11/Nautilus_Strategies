@@ -71,7 +71,7 @@ DO NOT CHANGE without full WF revalidation:
 import time as _time
 from pathlib import Path as _Path
 
-HEALTH_FILE  = _Path("/tmp/s1_vd_v12_bidir_health")
+HEALTH_FILE  = _Path("/tmp/vdc_chand_1h_health")
 MAX_AGE_SECS = 7200
 
 def heartbeat() -> None:

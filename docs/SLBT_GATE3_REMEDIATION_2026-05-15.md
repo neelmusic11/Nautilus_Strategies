@@ -659,7 +659,7 @@ Same as SL-05.
 - [ ] **G7-1** Add `OrderLifecycleMixin` to MRO at front: `[OrderLifecycleMixin, PositionMetadataMixin, Strategy]`. Update `tests/test_mixin_mro.py` `EXPECTED_MROS` to add S1 V1C.
 - [ ] **G7-2** Call `self._init_order_lifecycle()` at top of `on_start()`.
 - [ ] **G7-3** Replace multi-SQLite warmup with `sdk.pg_marketdata.load_candles_s1*` (already exists) + `load_funding_rates_s1`. Update config to add `pg_dsn` / `pg_marketdata_dsn`; deprecate `db_path` / `funding_db_path`.
-- [ ] **G7-4** Paper-mode soak: 1 week with `dry_run: true` against PG-only warmup. Verify trade count + Sharpe within ±5% of baseline.
+- [ ] **G7-4** Paper-mode soak: 48 hours with `dry_run: true` against PG-only warmup. Verify trade count + Sharpe within ±5% of baseline.
 - [ ] **G7-5** Production cutover after soak.
 
 ### 5.7 S1 V1.2 (`strategies/S1/S1_VisionDonchian_Binance/VisionDonchianV1_2_NT.py`) — G7
@@ -671,7 +671,7 @@ Same as SL-05.
 - [ ] **G7-1** Add `OrderLifecycleMixin` + `PositionMetadataMixin` to MRO: `[OrderLifecycleMixin, PositionMetadataMixin, Strategy]`. Test update.
 - [ ] **G7-2** Call `self._init_order_lifecycle()` + `self._init_metadata_mixin()` at on_start.
 - [ ] **G7-3** Replace SQLite warmup with `sdk.pg_marketdata.load_candles_s1*`.
-- [ ] **G7-4** Paper-mode soak 1 week.
+- [ ] **G7-4** Paper-mode soak 48 hours.
 - [ ] **G7-5** Cutover.
 
 ### 5.8 S6 ATV11 (`strategies/S6/S6_AdaptiveTrend_V11_HO_Binance/AdaptiveTrendV11_NT.py`) — G7
@@ -683,7 +683,7 @@ Same as SL-05.
 - [ ] **G7-1** Add `OrderLifecycleMixin` at front of MRO.
 - [ ] **G7-2** Init OLM at on_start.
 - [ ] **G7-3** Replace `binance_master_data.sqlite` reads with `sdk.pg_marketdata.load_candles_warmup`. Verify all SQLite call sites covered.
-- [ ] **G7-4** Paper-mode soak 1 week.
+- [ ] **G7-4** Paper-mode soak 48 hours.
 - [ ] **G7-5** Cutover.
 
 ### 5.9 S11 NS4DCA (`strategies/S11/S11_ns4dca_Binance/Newstrategy4dcaCTL_NT.py`) — G7
@@ -695,7 +695,7 @@ Same as SL-05.
 - [ ] **G7-1** Add `OrderLifecycleMixin` to MRO. Note: OLM uses per-event method overrides (`on_order_filled` etc.) and `super().on_order_*`. S11 uses `on_event` dispatch. The two patterns coexist — `on_event` is the Actor-level dispatcher; per-event hooks are downstream of it. Test update to verify both patterns work together.
 - [ ] **G7-2** Init OLM at on_start.
 - [ ] **G7-3** Replace SQLite warmup with `sdk.pg_marketdata.load_candles_s11_*` (already exists, named after this strategy).
-- [ ] **G7-4** Paper-mode soak 1 week.
+- [ ] **G7-4** Paper-mode soak 48 hours.
 - [ ] **G7-5** Cutover.
 
 ---

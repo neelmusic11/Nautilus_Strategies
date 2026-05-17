@@ -10,9 +10,9 @@ Use as a literal checkbox list — paste into the deployment PR description for 
 
 ## The 10 items
 
-### 1. Testnet / paper-mode soak — zero CrashLoopBackoff for 1 week
+### 1. Testnet / paper-mode soak — zero CrashLoopBackoff for 48 hours
 
-- [ ] Strategy container has been running in `BINANCE_MODE=testnet` (or `dry_run: true`) for ≥ 7 consecutive days.
+- [ ] Strategy container has been running in `BINANCE_MODE=testnet` (or `dry_run: true`) for ≥ 48 hours (2 days).
 - [ ] `docker compose ps` shows the container in `Up` state without restart count > 0 across the window.
 - [ ] No CrashLoopBackoff events in `docker events --filter container=nt-v3-<alias>`.
 - [ ] No SIGKILL / OOM events in `dmesg` or container logs.
@@ -48,7 +48,7 @@ Use as a literal checkbox list — paste into the deployment PR description for 
 ### 5. Resource limits profiled — not template defaults
 
 - [ ] Compose overlay's `deploy.resources.limits.{cpus,memory}` is sized to the strategy's observed peak + 30% headroom.
-- [ ] Memory: peak observed via `docker stats` over the 1-week soak (item 1).
+- [ ] Memory: peak observed via `docker stats` over the 48-hour soak (item 1).
 - [ ] CPU: P99 observed via `docker stats` over the same window.
 - [ ] Not using the template defaults from `STRATEGY_DEPLOYMENT.md` (e.g., not the generic `cpus: "1.5"` from `s4-ralli-v1.yml.example`).
 

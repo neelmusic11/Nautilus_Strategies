@@ -214,7 +214,7 @@ If post-live behaviour degrades (3 consecutive losing days OR NAV drift > 10% fr
 2. `nt-v3-ack <strategy_id> <alert_id>` to log operator awareness.
 3. `docker compose down s5-elliot-v5ho-30m`.
 4. Inspect PG `live_trades` rows for open positions; manual close on Binance if needed.
-5. Restart in `paper_mode: true` for 1 week of diff analysis.
+5. Restart in `paper_mode: true` for 48 hours of diff analysis.
 6. Decision: re-port vs shelve.
 
 ---
@@ -240,8 +240,8 @@ This is the cross-strategy operations gate — separate from §8 above which
 covers SL-11 strategy-specific code correctness. Both gates must pass.
 
 Item highlights for SL-11:
-- **Item 1** (1-week paper soak): 30m bar cadence — soak window covers
-  336 30m bars per pair × N universe pairs, so attribution to single
+- **Item 1** (48-hour paper soak): 30m bar cadence — soak window covers
+  96 30m bars per pair × N universe pairs, so attribution to single
   bars is feasible in post-soak debrief.
 - **Item 6** (healthcheck TTL = bar period × 2): SL-11 compose overlay
   ships TTL=3600s per PG-9 — verify [`NT-V3/strategies.d/s5-elliot-v5ho-30m.yml.example`](../../../NT-V3/strategies.d/s5-elliot-v5ho-30m.yml.example) matches.

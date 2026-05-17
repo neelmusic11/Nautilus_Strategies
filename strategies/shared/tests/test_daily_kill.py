@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -435,4 +436,149 @@ def test_cache_fallback_includes_position_closed_exactly_at_midnight():
     assert pnl == pytest.approx(3.33), (
         "position closed at exactly today_start_ns must be included "
         "(>= is inclusive)"
+    )
+
+
+# -----------------------------------------------------------------------------
+# Idle-in-transaction release regression — Lens C audit finding 2026-05-17
+# -----------------------------------------------------------------------------
+# Mirrors the canonical pattern at tests/test_log_truth_helpers.py:192-257
+# (incident 2026-05-16: 8.5d-old idle-in-tx sessions from fetch_log_truth_keys
+# silently starved the Phase 2 NEW-1 migration for 4h).
+#
+# daily_kill._query_pg_realized_pnl_since fires on EVERY 30m bar via
+# SL-11's _daily_kill_equity (Phase 3a PG-8, ElliotV5HO_30m_NT.py:393-435),
+# so the accumulation rate is FAR higher than log_truth's once-per-startup
+# leak — making this regression more consequential than the original.
+
+
+class _FakeCursor:
+    def __init__(self, row):
+        self._row = row
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_a):
+        return False
+
+    def execute(self, sql, params):
+        pass
+
+    def fetchone(self):
+        return self._row
+
+
+class _FakeConn:
+    """Tracks tx-lifecycle calls so tests can assert the conn is not left
+    in `idle in transaction` after a read. PgTradeWriter sets
+    ``autocommit=False`` at nui/sdk/pg_trade_writer.py:113, so any SELECT
+    implicitly opens a transaction that MUST be released."""
+
+    def __init__(self, row):
+        self._row = row
+        self.commit_calls = 0
+        self.rollback_calls = 0
+
+    def cursor(self):
+        return _FakeCursor(self._row)
+
+    def commit(self):
+        self.commit_calls += 1
+
+    def rollback(self):
+        self.rollback_calls += 1
+
+
+class _FakePg:
+    def __init__(self, row, connected=True):
+        self.connected = connected
+        self._conn = _FakeConn(row)
+
+
+def test_query_pg_realized_pnl_releases_tx_on_success_path():
+    """REGRESSION (incident 2026-05-16 — pattern detected by Lens C audit
+    on 2026-05-17): _query_pg_realized_pnl_since must release the
+    connection's implicit transaction (commit or rollback) on the success
+    path. Without this, psycopg2 leaves the conn in `idle in transaction`
+    state, accumulating AccessShareLocks on live_trades and silently
+    starving future DDL.
+
+    Production fingerprint (log_truth incident): two s1_vd strategy
+    containers held tx open for 8.5 days, blocking the Phase 2 NEW-1
+    migration for 4h with manager healthz failing every 5s on
+    lock-timeout.
+
+    Why this regression matters MORE than the log_truth case: daily_kill
+    fires on EVERY 30m bar (48× per pair per day) via SL-11's
+    _daily_kill_equity (PG-8, b6d813d/3e32657). With the SLBT fleet
+    wave (SL-08/SL-05/SL-06/SL-16 retrofits to follow), accumulation
+    rate would be hundreds of leaked tx/day vs log_truth's
+    once-per-startup."""
+    pg = _FakePg(row=(123.45,))
+
+    result = daily_kill._query_pg_realized_pnl_since(
+        pg, "s5_elliotv5ho_30m_binance_nt", _TODAY_START_NS,
+    )
+
+    assert result == pytest.approx(123.45), (
+        "function must continue to return the correct sum"
+    )
+    conn = pg._conn
+    total_releases = conn.commit_calls + conn.rollback_calls
+    assert total_releases >= 1, (
+        "After _query_pg_realized_pnl_since returns, the conn's implicit "
+        "tx MUST be released (commit or rollback). Either is acceptable "
+        "for a read-only query. Got commit_calls=%d rollback_calls=%d "
+        "— missing release is the same class of bug as the 2026-05-16 "
+        "8.5d-idle-in-tx incident on fetch_log_truth_keys."
+        % (conn.commit_calls, conn.rollback_calls)
+    )
+
+
+def test_query_pg_realized_pnl_releases_tx_on_exception_path():
+    """Same release guarantee on the failure path. If the SELECT raises
+    (e.g., live_trades schema drift, table lock conflict), the wrapper
+    must STILL release the tx — otherwise a partially-opened tx leaks
+    forever."""
+    class _RaisingCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def execute(self, sql, params):
+            raise RuntimeError("simulated query-time failure")
+
+        def fetchone(self):
+            return None
+
+    class _RaisingConn:
+        def __init__(self):
+            self.commit_calls = 0
+            self.rollback_calls = 0
+
+        def cursor(self):
+            return _RaisingCursor()
+
+        def commit(self):
+            self.commit_calls += 1
+
+        def rollback(self):
+            self.rollback_calls += 1
+
+    conn = _RaisingConn()
+    pg = SimpleNamespace(connected=True, _conn=conn)
+
+    with pytest.raises(RuntimeError):
+        daily_kill._query_pg_realized_pnl_since(
+            pg, "s5_elliotv5ho_30m_binance_nt", _TODAY_START_NS,
+        )
+
+    total_releases = conn.commit_calls + conn.rollback_calls
+    assert total_releases >= 1, (
+        "Exception path must also release the tx so the conn isn't left "
+        "idle-in-transaction. Got commit_calls=%d rollback_calls=%d."
+        % (conn.commit_calls, conn.rollback_calls)
     )

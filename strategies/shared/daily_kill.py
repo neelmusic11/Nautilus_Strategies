@@ -84,21 +84,48 @@ def _query_pg_realized_pnl_since(pg, strategy_id: str, since_ts_ns: int) -> floa
 
     Raises any psycopg2 exception encountered — the caller
     (``get_strategy_realized_pnl_today``) catches and falls back to cache.
+
+    Idle-in-transaction release (added 2026-05-17, Lens C audit):
+    PgTradeWriter constructs the conn with ``autocommit=False`` at
+    ``nui/sdk/pg_trade_writer.py:113``, so the SELECT above implicitly
+    opens a transaction. The cursor context manager closes the cursor
+    but does NOT touch the conn-level tx. Without an explicit
+    rollback() in finally, the conn stays in `idle in transaction`
+    forever — same pattern as the 2026-05-16 8.5-day incident on
+    ``log_truth.fetch_log_truth_keys`` (PIDs 160545/160661) which
+    silently starved the Phase 2 NEW-1 CREATE UNIQUE INDEX migration
+    for 4 hours with manager healthz returning 503 every 5s. daily_kill
+    fires on EVERY 30m bar via SL-11's _daily_kill_equity (PG-8), so
+    accumulation rate is hundreds of leaks/day vs log_truth's once-
+    per-startup pattern — making the regression more consequential.
+    Rollback is semantically correct (read-only query); commit would
+    also work.
     """
-    with pg._conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT COALESCE(SUM(pnl_usdt), 0)
-            FROM live_trades
-            WHERE strategy_id = %s
-              AND status IN ('closed', 'reconciled_closed')
-              AND exit_ts_ns IS NOT NULL
-              AND exit_ts_ns >= %s
-            """,
-            (strategy_id, since_ts_ns),
-        )
-        row = cur.fetchone()
-        return float(row[0]) if row and row[0] is not None else 0.0
+    try:
+        with pg._conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT COALESCE(SUM(pnl_usdt), 0)
+                FROM live_trades
+                WHERE strategy_id = %s
+                  AND status IN ('closed', 'reconciled_closed')
+                  AND exit_ts_ns IS NOT NULL
+                  AND exit_ts_ns >= %s
+                """,
+                (strategy_id, since_ts_ns),
+            )
+            row = cur.fetchone()
+            return float(row[0]) if row and row[0] is not None else 0.0
+    finally:
+        # Release the implicit read-only tx whether the query succeeded
+        # or raised. Mirrors the canonical fix at log_truth.py:215-234.
+        try:
+            pg._conn.rollback()
+        except Exception:
+            # If the conn itself is broken (e.g., remote already closed),
+            # there's nothing we can do — but swallowing keeps the caller's
+            # exception (or return value) intact.
+            pass
 
 
 def _sum_cache_realized_pnl_since(strategy, since_ts_ns: int) -> float:

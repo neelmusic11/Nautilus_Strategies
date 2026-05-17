@@ -16,6 +16,26 @@ _FUTURES_PREFIX_MAP = {
     "1000000MOG": "MOG",
 }
 
+# Forward map: logical symbol → Binance USDT-M Futures base (e.g. PEPE → 1000PEPE).
+# WHY and X added 2026-05-17; absent from earlier _FUTURES_PREFIX_MAP (inverse-only).
+_FUTURES_SYMBOL_MAP: dict[str, str] = {
+    "PEPE": "1000PEPE", "BONK": "1000BONK", "SHIB": "1000SHIB",
+    "FLOKI": "1000FLOKI", "SATS": "1000SATS", "LUNC": "1000LUNC",
+    "XEC": "1000XEC", "RATS": "1000RATS", "CAT": "1000CAT",
+    "CHEEMS": "1000CHEEMS", "WHY": "1000WHY", "X": "1000X",
+}
+_FUTURES_SYMBOL_REVERSE: dict[str, str] = {v: k for k, v in _FUTURES_SYMBOL_MAP.items()}
+
+
+def to_futures_ticker(sym: str) -> str:
+    """Map logical symbol to Binance futures base (e.g. PEPE → 1000PEPE)."""
+    return _FUTURES_SYMBOL_MAP.get(sym, sym)
+
+
+def from_futures_ticker(base: str) -> str:
+    """Map Binance futures base back to logical symbol (e.g. 1000PEPE → PEPE)."""
+    return _FUTURES_SYMBOL_REVERSE.get(base, base)
+
 
 def normalize_binance_base(base: str) -> str:
     """Normalize Binance base asset (e.g. 1000PEPE -> PEPE, 1MBABYDOGE -> BABYDOGE)."""

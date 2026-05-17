@@ -187,7 +187,12 @@ class RalliV1_NTStrategy(
             len(self._states), sum(1 for _ in self._registry.items()),
         )
 
-        if self.cfg.db_path:
+        # Phase 3c PG-2: trigger if PG marketdata DSN is configured (live /
+        # paper mode) OR a point-in-time backtest replay is requested via
+        # db_path + preload_end_ts_ns. Both empty -> skip (unit tests).
+        if self.cfg.pg_marketdata_dsn or (
+            self.cfg.preload_end_ts_ns and self.cfg.db_path
+        ):
             self._run_cold_start_preload()
 
     def on_stop(self) -> None:
@@ -219,21 +224,37 @@ class RalliV1_NTStrategy(
         )
 
     def _run_cold_start_preload(self) -> None:
-        from strategies.shared.cold_start_preload import (
-            preload_indicators_from_sqlite,
-        )
+        """Replay historical bars to warm indicators before live trading.
+
+        Phase 3c PG-2: PG-primary with SQLite fallback for backtest
+        point-in-time replay. Mirrors SL-11 ElliotV5HO_30m_NT.py:506-557.
+        """
         from strategies.shared.indicator_health import verify_all_initialized
 
         self._preloading = True
         try:
             specs = self._required_preload_bar_specs()
-            counts = preload_indicators_from_sqlite(
-                db_path=self.cfg.db_path,
-                bar_specs=specs,
-                bar_callback=self._preload_bar_callback,
-                end_ts_ns=self.cfg.preload_end_ts_ns or None,
-                timeout_sec=600,
-            )
+            if self.cfg.preload_end_ts_ns:
+                from strategies.shared.cold_start_preload import (
+                    preload_indicators_from_sqlite,
+                )
+                counts = preload_indicators_from_sqlite(
+                    db_path=self.cfg.db_path,
+                    bar_specs=specs,
+                    bar_callback=self._preload_bar_callback,
+                    end_ts_ns=self.cfg.preload_end_ts_ns,
+                    timeout_sec=600,
+                )
+            else:
+                from strategies.shared.pg_cold_start_preload import (
+                    preload_indicators_from_pg,
+                )
+                counts = preload_indicators_from_pg(
+                    dsn=self.cfg.pg_marketdata_dsn,
+                    bar_specs=specs,
+                    bar_callback=self._preload_bar_callback,
+                    timeout_sec=600,
+                )
             log.info("[SL-08] preload counts: %s", counts)
         finally:
             self._preloading = False

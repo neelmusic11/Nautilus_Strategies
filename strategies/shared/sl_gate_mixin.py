@@ -467,7 +467,7 @@ class SLGateMixin:
 
         cfg = self.cfg  # type: ignore[attr-defined]
         stake = getattr(cfg, "initial_equity", 10_000.0) / getattr(cfg, "max_open_trades", 10)
-        liq_mult = 10.0
+        liq_mult = getattr(self.cfg, "g9_liq_mult", 10.0)
         avg_notional = sum(list(vol_not)[-5:]) / 5.0
         return avg_notional >= stake * liq_mult
 
@@ -508,7 +508,7 @@ class SLGateMixin:
         count_less = bisect.bisect_left(sorted_mirror, current_atr)
         last_idx = len(atr_hist) - 1
         pct_rank = count_less / max(last_idx, 1)
-        is_stable = pct_rank < 0.40
+        is_stable = pct_rank < getattr(self.cfg, "regime_vol_threshold", 0.40)
 
         if is_bull and is_stable:
             return "A", 1.00, 1.00
@@ -538,8 +538,8 @@ class SLGateMixin:
     def _sl_g2_ho_mult(self, canon: str) -> float:
         """G2-HO carry size scaler. Returns 0.7/1.0/1.3."""
         funding = self._sl_funding.get(canon, [])
-        carry_roll = 168
-        carry_lag = 8
+        carry_roll = getattr(self.cfg, "carry_roll", 168)
+        carry_lag = 8  # Binance funding API constant, not user-tunable
         needed = carry_roll + carry_lag
         if len(funding) < needed:
             return 1.0
@@ -552,8 +552,10 @@ class SLGateMixin:
         pct_rank = sum(1 for v in sorted_window if v < current_rate) / n
         building = current_rate > lagged_rate
 
-        carry_lo, carry_hi = 0.40, 0.80
-        carry_up, carry_dn = 1.30, 0.70
+        carry_lo = getattr(self.cfg, "carry_lo", 0.40)
+        carry_hi = getattr(self.cfg, "carry_hi", 0.80)
+        carry_up = getattr(self.cfg, "carry_up", 1.30)
+        carry_dn = getattr(self.cfg, "carry_dn", 0.70)
 
         if pct_rank >= carry_hi:
             return carry_dn

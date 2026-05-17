@@ -656,9 +656,9 @@ Same as SL-05.
 
 #### Checklist (G7)
 
-- [ ] **G7-1** Add `OrderLifecycleMixin` to MRO at front: `[OrderLifecycleMixin, PositionMetadataMixin, Strategy]`. Update `tests/test_mixin_mro.py` `EXPECTED_MROS` to add S1 V1C.
-- [ ] **G7-2** Call `self._init_order_lifecycle()` at top of `on_start()`.
-- [ ] **G7-3** Replace multi-SQLite warmup with `sdk.pg_marketdata.load_candles_s1*` (already exists) + `load_funding_rates_s1`. Update config to add `pg_dsn` / `pg_marketdata_dsn`; deprecate `db_path` / `funding_db_path`.
+- [x] **G7-1** Add `OrderLifecycleMixin` to MRO at front: `[OrderLifecycleMixin, PositionMetadataMixin, Strategy]`. Update `tests/test_mixin_mro.py` `EXPECTED_MROS` to add S1 V1C. _(commit `90d48f5` 2026-05-17)_
+- [x] **G7-2** Call `self._init_order_lifecycle()` at top of `on_start()`. _(commit `90d48f5` 2026-05-17)_
+- [x] **G7-3** Replace multi-SQLite warmup with `sdk.pg_marketdata.load_candles_s1*` (already exists) + `load_funding_rates_s1`. Update config to add `pg_dsn` / `pg_marketdata_dsn`; deprecate `db_path` / `funding_db_path`. _(pre-existing: both `_load_historical_data` and `_load_funding_rates` already PG-primary via `_read_pg_dsn()`)_
 - [ ] **G7-4** Paper-mode soak: 48 hours with `dry_run: true` against PG-only warmup. Verify trade count + Sharpe within ±5% of baseline.
 - [ ] **G7-5** Production cutover after soak.
 
@@ -668,9 +668,9 @@ Same as SL-05.
 
 #### Checklist (G7)
 
-- [ ] **G7-1** Add `OrderLifecycleMixin` + `PositionMetadataMixin` to MRO: `[OrderLifecycleMixin, PositionMetadataMixin, Strategy]`. Test update.
-- [ ] **G7-2** Call `self._init_order_lifecycle()` + `self._init_metadata_mixin()` at on_start.
-- [ ] **G7-3** Replace SQLite warmup with `sdk.pg_marketdata.load_candles_s1*`.
+- [x] **G7-1** Add `OrderLifecycleMixin` + `PositionMetadataMixin` to MRO: `[OrderLifecycleMixin, PositionMetadataMixin, Strategy]`. Test update. _(commit `3241553` 2026-05-17)_
+- [x] **G7-2** Call `self._init_order_lifecycle()` + `self._init_metadata_mixin()` at on_start. _(commit `3241553` 2026-05-17)_
+- [x] **G7-3** Replace SQLite warmup with `sdk.pg_marketdata.load_candles_s1*`. _(pre-existing: `_load_historical_data` and `_load_funding_rates` both PG-primary via `_read_pg_dsn()`)_
 - [ ] **G7-4** Paper-mode soak 48 hours.
 - [ ] **G7-5** Cutover.
 
@@ -680,9 +680,9 @@ Same as SL-05.
 
 #### Checklist (G7)
 
-- [ ] **G7-1** Add `OrderLifecycleMixin` at front of MRO.
-- [ ] **G7-2** Init OLM at on_start.
-- [ ] **G7-3** Replace `binance_master_data.sqlite` reads with `sdk.pg_marketdata.load_candles_warmup`. Verify all SQLite call sites covered.
+- [x] **G7-1** Add `OrderLifecycleMixin` at front of MRO. _(commit `4b02463` 2026-05-17)_
+- [x] **G7-2** Init OLM at on_start. _(commit `4b02463` 2026-05-17)_
+- [x] **G7-3** Replace `binance_master_data.sqlite` reads with `sdk.pg_marketdata.load_candles_warmup`. Verify all SQLite call sites covered. _(pre-existing: `_load_historical_data` PG-primary via `load_candles_warmup`; `_load_funding_rates` PG-primary via `pg_marketdata.load_funding_rates`; `db_path` param vestigial)_
 - [ ] **G7-4** Paper-mode soak 48 hours.
 - [ ] **G7-5** Cutover.
 
@@ -692,9 +692,9 @@ Same as SL-05.
 
 #### Checklist (G7)
 
-- [ ] **G7-1** Add `OrderLifecycleMixin` to MRO. Note: OLM uses per-event method overrides (`on_order_filled` etc.) and `super().on_order_*`. S11 uses `on_event` dispatch. The two patterns coexist — `on_event` is the Actor-level dispatcher; per-event hooks are downstream of it. Test update to verify both patterns work together.
-- [ ] **G7-2** Init OLM at on_start.
-- [ ] **G7-3** Replace SQLite warmup with `sdk.pg_marketdata.load_candles_s11_*` (already exists, named after this strategy).
+- [x] **G7-1** Add `OrderLifecycleMixin` to MRO. Note: OLM uses per-event method overrides (`on_order_filled` etc.) and `super().on_order_*`. S11 uses `on_event` dispatch. The two patterns coexist — `on_event` is the Actor-level dispatcher; per-event hooks are downstream of it. Test update to verify both patterns work together. _(commit `aa6cea8` 2026-05-17; 6/6 MRO tests + 404/404 total green)_
+- [x] **G7-2** Init OLM at on_start. _(commit `aa6cea8` 2026-05-17)_
+- [x] **G7-3** Replace SQLite warmup with `sdk.pg_marketdata.load_candles_s11_*` (already exists, named after this strategy). _(pre-existing: warmup uses `load_candles_s11_btc_1h`, `load_candles_s11_1h_pair`, `load_candles_s11_5m_pair`)_
 - [ ] **G7-4** Paper-mode soak 48 hours.
 - [ ] **G7-5** Cutover.
 

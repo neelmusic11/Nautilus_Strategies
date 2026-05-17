@@ -1,14 +1,14 @@
 """Phase 3c — SL-08 PG-8: PG-primary daily-kill equity.
 
 Mirrors strategies/S5/.../tests/test_daily_kill_pg_primary.py with
-SL-08 class names and [SL-08] log tags.
+SL-08 class names. Uses monkeypatch.setattr on the strategy module (not
+the source module) so the local binding is patched correctly.
 
 Per SLBT plan §5.1 PG-8 + STRATEGY_DEVELOPMENT_GUIDE.md §6.
 """
 from __future__ import annotations
 
 import inspect
-from types import SimpleNamespace
 
 import pytest
 
@@ -16,80 +16,43 @@ from strategies.S4.S4_RalliV1_Binance.core.config import RalliV1_NTConfig
 from strategies.S4.S4_RalliV1_Binance.RalliV1_NT import RalliV1_NTStrategy
 
 
-def _cfg(**kw):
-    return RalliV1_NTConfig(strategy_id="S4-test", initial_equity=10_000.0, **kw)
+def _build_stub(**kw):
+    kw.setdefault("initial_equity", 10_000.0)
+    cfg = RalliV1_NTConfig(strategy_id="S4-pg8-test", **kw)
+    s = RalliV1_NTStrategy.__new__(RalliV1_NTStrategy)
+    s.cfg = cfg
+    return s
 
 
 # ---------------------------------------------------------------------------
 # _daily_kill_equity — functional
 # ---------------------------------------------------------------------------
 
-class _FakeConn:
-    def __init__(self):
-        self.rollback_calls = 0
-
-    def rollback(self):
-        self.rollback_calls += 1
-
-
-class _FakeCursor:
-    def __init__(self, rows):
-        self._rows = rows
-
-    def execute(self, *a, **kw):
-        pass
-
-    def fetchone(self):
-        return self._rows[0] if self._rows else None
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        pass
-
-
-class _FakePg:
-    def __init__(self, pnl):
-        self.connected = True
-        self._conn = _FakeConn()
-        self._pnl = pnl
-
-    def cursor(self):
-        return _FakeCursor([(self._pnl,)])
-
-
-def test_daily_kill_equity_adds_realized_pnl_to_initial_equity():
+def test_daily_kill_equity_adds_realized_pnl_to_initial_equity(monkeypatch):
     """_daily_kill_equity() = initial_equity + today_realized_pnl."""
-    s = RalliV1_NTStrategy.__new__(RalliV1_NTStrategy)
-    s.cfg = _cfg(initial_equity=10_000.0)
-    s._pg = _FakePg(pnl=500.0)
-    s._states = {}
+    import strategies.S4.S4_RalliV1_Binance.RalliV1_NT as mod
 
-    from unittest.mock import patch
-    with patch(
-        "strategies.shared.daily_kill.get_strategy_realized_pnl_today",
-        return_value=500.0,
-    ):
-        result = s._daily_kill_equity()
+    def fake_pnl(strategy, pg=None, **kw):
+        return 500.0
 
+    monkeypatch.setattr(mod, "get_strategy_realized_pnl_today", fake_pnl)
+    s = _build_stub(initial_equity=10_000.0)
+    s._pg = object()
+    result = s._daily_kill_equity()
     assert result == pytest.approx(10_500.0)
 
 
-def test_daily_kill_equity_falls_back_to_initial_on_error():
+def test_daily_kill_equity_falls_back_to_initial_on_error(monkeypatch):
     """On exception from get_strategy_realized_pnl_today, return initial_equity."""
-    s = RalliV1_NTStrategy.__new__(RalliV1_NTStrategy)
-    s.cfg = _cfg(initial_equity=10_000.0)
+    import strategies.S4.S4_RalliV1_Binance.RalliV1_NT as mod
+
+    def fake_pnl_raises(strategy, pg=None, **kw):
+        raise RuntimeError("PG unavailable")
+
+    monkeypatch.setattr(mod, "get_strategy_realized_pnl_today", fake_pnl_raises)
+    s = _build_stub(initial_equity=10_000.0)
     s._pg = None
-    s._states = {}
-
-    from unittest.mock import patch
-    with patch(
-        "strategies.shared.daily_kill.get_strategy_realized_pnl_today",
-        side_effect=RuntimeError("PG unavailable"),
-    ):
-        result = s._daily_kill_equity()
-
+    result = s._daily_kill_equity()
     assert result == pytest.approx(10_000.0)
 
 

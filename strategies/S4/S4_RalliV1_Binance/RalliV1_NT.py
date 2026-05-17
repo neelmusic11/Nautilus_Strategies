@@ -130,8 +130,8 @@ class RalliV1_NTStrategy(
         self._btc_bar_type_1h: Optional[BarType] = None
         self._preloading: bool = False
 
-        # Strategy-local equity state (G3 pattern).
-        self._realized_pnl_tally: float = 0.0
+        # Phase 3c PG-8: PG-primary get_strategy_realized_pnl_today is the
+        # durable source for daily-kill equity; the volatile tally is gone.
         self._latest_mark: dict = {}
 
         # G1 / G9 / RC1 state.
@@ -274,6 +274,27 @@ class RalliV1_NTStrategy(
         log.info("[SL-08] preload complete; %d indicators verified",
                  sum(1 for _ in self._registry.items()))
 
+    # ── Phase 3c PG-8: PG-primary realized-PnL gate for daily-kill ────────
+
+    def _daily_kill_equity(self) -> float:
+        """current_equity = initial_equity + today_realized_pnl (PG-primary).
+
+        Mirrors SL-11 ElliotV5HO_30m_NT.py:408-450. Falls back to
+        initial_equity on PG outage or any exception so a broken
+        realized-PnL read never crashes the entry path.
+        """
+        try:
+            today_realized = get_strategy_realized_pnl_today(
+                self, getattr(self, "_pg", None),
+            )
+        except Exception as exc:
+            log.warning(
+                "[SL-08] _daily_kill_equity: realized-PnL read failed "
+                "(%s); falling back to initial_equity floor", exc,
+            )
+            today_realized = 0.0
+        return float(self.cfg.initial_equity) + float(today_realized)
+
     # ── Phase 3c PG-6: HI-5 preflight + L3 SDK bootstrap ──────────────────
 
     def _fetch_bnb_burn_status(self) -> dict:
@@ -356,7 +377,8 @@ class RalliV1_NTStrategy(
     def on_bar(self, bar: Bar) -> None:
         _heartbeat()
         self._sl_current_bar_ts_ns = bar.ts_event
-        self._daily_pnl_kill_check_reset(current_equity=get_strategy_equity(self))
+        # PG-8: PG-primary realized PnL source (durable across restarts).
+        self._daily_pnl_kill_check_reset(current_equity=self._daily_kill_equity())
 
         bt = bar.bar_type
         if self._btc_bar_type_1h is not None and bt == self._btc_bar_type_1h:
@@ -476,7 +498,7 @@ class RalliV1_NTStrategy(
         if blocked:
             log.debug("[SL-08] %s entry blocked: %s", canon, reason)
             return
-        if self._daily_pnl_kill_blocks_entry(get_strategy_equity(self)):
+        if self._daily_pnl_kill_blocks_entry(self._daily_kill_equity()):
             return
         if self._count_open_positions() >= self.cfg.max_open_trades:
             return
@@ -606,8 +628,6 @@ class RalliV1_NTStrategy(
         if st.entry_price is None:
             return
         pnl_pct = (exit_price - st.entry_price) / st.entry_price
-        notional = self.cfg.initial_equity / max(self.cfg.max_open_trades, 1)
-        self._realized_pnl_tally += notional * pnl_pct
         log.info(
             "[SL-08] %s CLOSE reason=%s entry=%.6f exit=%.6f pnl=%.3f%% bars=%d",
             canon, reason, st.entry_price, exit_price, pnl_pct * 100,

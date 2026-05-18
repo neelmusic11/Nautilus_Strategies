@@ -832,7 +832,7 @@ class VisionDonchianV1_2_Chand_NTStrategy(
         self._ts_buffers[sym].append(bar_ts)
 
         # SLBT (Item 7 + 13): feed per-symbol session-VWAP / VSCORE buffers.
-        self._sl_observe_bar(sym, c, v)
+        self._sl_observe_close(sym, c)
 
         # Update per-pair EMA for F1 short trend gate
         if sym != "BTC" and self._cfg.short_pair_sma_gate:
@@ -2038,7 +2038,7 @@ class VisionDonchianV1_2_Chand_NTStrategy(
                         tr = max(h - l_, abs(h - prev_c), abs(l_ - prev_c))
                         self._update_wilder_atr(sym, tr)
                         # Item 13 (F-A17)
-                        self._sl_observe_bar(sym, c, v)
+                        self._sl_observe_close(sym, c)
                     loaded += 1
                 except Exception as exc:
                     log.warning(f"[V1.2][SLBT] Failed to load {sym}: {exc}")

@@ -639,7 +639,7 @@ class ElliotV5HO_NT(
                     self._update_indicators(self._st[canon], cl, hi, lo, vl)
                     self._st[canon].bar_count += 1
                     # Item 13 (F-A17): seed G-VWAP + VSCORE buffers from preload
-                    self._sl_observe_bar(canon, float(cl), float(vl))
+                    self._sl_observe_close(canon, float(cl))
                 total += len(rows)
             con.close()
             log.info("[SL-04] preload complete: %d rows", total)

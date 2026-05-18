@@ -1214,7 +1214,7 @@ class MacheteV8b_NT(
                     # Item 13 (F-A17): seed VSCORE + basket buffers from preload.
                     # SL-05 doesn't currently consume DEV/WIDTH but the basket
                     # accumulators (Item 12) and VSCORE close buffer benefit.
-                    self._sl_observe_bar(canon, float(cl), float(vl))
+                    self._sl_observe_close(canon, float(cl))
                 if rows_15m:
                     total_15m += 1
 

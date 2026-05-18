@@ -1,6 +1,6 @@
 # Strategy Architecture — Three-Layer Reference
 
-> **Status:** living document • **Updated:** 2026-05-16 (Phases 1.1–1.3 covered) • **Audience:** strategy authors, NT-V3 platform engineers, anyone porting an SLBT backtest into production • **Companion docs:** [STRATEGY_DEVELOPMENT_GUIDE.md](../docs/STRATEGY_DEVELOPMENT_GUIDE.md), [MIXIN_ORDER.md](shared/MIXIN_ORDER.md), [OPS_GATE_CHECKLIST.md](OPS_GATE_CHECKLIST.md), [docs/SLBT_GATE3_REMEDIATION_2026-05-15.md](../docs/SLBT_GATE3_REMEDIATION_2026-05-15.md), [NT-V3 ARCHITECTURE.md §11](../../NT-V3/docs/sys_docs/ARCHITECTURE.md)
+> **Status:** living document • **Updated:** 2026-05-18 (Phases 1.1–1.6 + Dynamic Universe 2026-05-18) • **Audience:** strategy authors, NT-V3 platform engineers, anyone porting an SLBT backtest into production • **Companion docs:** [STRATEGY_DEVELOPMENT_GUIDE.md](../docs/STRATEGY_DEVELOPMENT_GUIDE.md), [MIXIN_ORDER.md](shared/MIXIN_ORDER.md), [OPS_GATE_CHECKLIST.md](OPS_GATE_CHECKLIST.md), [docs/SLBT_GATE3_REMEDIATION_2026-05-15.md](../docs/SLBT_GATE3_REMEDIATION_2026-05-15.md), [NT-V3 ARCHITECTURE.md §11](../../NT-V3/docs/sys_docs/ARCHITECTURE.md)
 
 This document describes the **production strategy stack** that lives in `/home/neelesh/Nautilus_Strategies/strategies/`. It complements:
 
@@ -21,6 +21,7 @@ Every claim here is cited to a `file:line` that was read at writing time. Sectio
    - 3.2 [`daily_kill.py`](#32-daily_killpy-phase-13) (Phase 1.3)
    - 3.3 [`boot_checks.py`](#33-boot_checkspy-phase-14) (Phase 1.4)
    - 3.4 [`pg_cold_start_preload.py`](#34-pg_cold_start_preloadpy-phase-15) (Phase 1.5)
+   - 3.5 [`universe_discovery.py`](#35-universe_discoverypy-dynamic-universe-2026-05-18) (Dynamic Universe 2026-05-18)
 4. [L3: SDK wiring helpers](#4-l3-sdk-wiring-helpers) (Phase 1.6)
 5. [Test infrastructure](#5-test-infrastructure-phase-11) (Phase 1.1)
 6. [Cross-cutting contracts](#6-cross-cutting-contracts)
@@ -57,11 +58,14 @@ Every claim here is cited to a `file:line` that was read at writing time. Sectio
 │            get_strategy_realized_pnl_today (PG primary / cache fallback)│
 │        • boot_checks.py          (Phase 1.4 — pending)                 │
 │        • pg_cold_start_preload.py (Phase 1.5 — pending)                │
+│        • universe_discovery.py   (Dynamic Universe 2026-05-18 — §3.5)    │
+│            discover_symbols_from_pg / filter_by_rc1                    │
 │        • Existing helpers:                                             │
 │            hard_floor_stop.py    (catastrophic stop submit/cancel)     │
 │            trade_logging.py      (record_open wrapper)                 │
 │            position_id.py        (HEDGING PositionId minting)          │
-│            sl_gate_mixin.py      (SL gate-stack)                       │
+│            sl_gate_mixin.py      (SL gate-stack: G1/G9/G7/REG-V11)    │
+│              _sl_on_btc_bar(high, low) — 2 args only                   │
 │            order_lifecycle_mixin.py (16-event super()-chain logger)    │
 │            position_metadata_mixin.py (metadata keyed by PositionId)   │
 │            daily_pnl_kill_mixin.py (threshold-check arithmetic)        │
@@ -812,6 +816,103 @@ except ImportError:
 
 ---
 
+### 3.5 `universe_discovery.py` (Dynamic Universe 2026-05-18)
+
+**File:** [shared/universe_discovery.py](shared/universe_discovery.py)
+**Tests:** [shared/tests/test_universe_discovery.py](shared/tests/test_universe_discovery.py) (5 tests)
+**Plan doc:** `WIKI/deployment/DYNAMIC_UNIVERSE_PLAN_2026-05-18.md`
+**Reference:** [shared/UNIVERSE_DISCOVERY.md](shared/UNIVERSE_DISCOVERY.md)
+
+#### 3.5.1 What it replaces
+
+Removes per-strategy `_discover_universe_from_db()` methods (e.g. the one in S7).
+All futures strategies now call the shared module from `on_start`. S11 (SPOT)
+cannot use PG discovery — PG candles table covers FUTURES only.
+
+#### 3.5.2 Public surface
+
+```
+read_pg_dsn() -> str
+    DSN resolution: /run/secrets/pg_strategy_dsn → POSTGRES_DSN_FILE env → POSTGRES_DSN env.
+    Returns "" if nothing configured.    (universe_discovery.py:31)
+
+discover_symbols_from_pg(dsn="", venue="BINANCE", timeframe="1h") -> set[str]
+    Queries PG candles hypertable (FUTURES only) for distinct active symbols.
+    Removes hard blacklist: {"LUNA", "LUNC", "USTC"}.
+    Returns empty set on ImportError (sdk unavailable) or PG failure.
+    sdk import guarded try/except → None (same as pg_cold_start_preload.py).
+                                         (universe_discovery.py:68)
+
+filter_by_rc1(dsn, symbols, min_history_months, ...) -> list[str]
+    Phase 2 stub — no-op when min_history_months <= 0 (all strategies: rc1_enabled=false).
+    Full RC1 filter deferred: requires instrument_listing_dates PG table not yet built.
+    Fail-open on PG failure.             (universe_discovery.py:112)
+```
+
+#### 3.5.3 on_start integration pattern
+
+```python
+# Pattern from S2:ZvwapStrategy_NT.py:356 / S3:MacheteV8b_NT.py:357 (identical shape)
+if not self.cfg.universe:
+    from strategies.shared.universe_discovery import discover_symbols_from_pg, filter_by_rc1
+    _raw = discover_symbols_from_pg()                        # PG-backed; fail-open → empty set
+    if not _raw:
+        raise RuntimeError("[SX] Universe discovery returned 0 symbols — aborting on_start")
+    if self.cfg.rc1_enabled and self.cfg.min_history_months > 0:
+        syms = filter_by_rc1(dsn, sorted(_raw), self.cfg.min_history_months)
+    else:
+        syms = sorted(_raw)
+else:
+    syms = list(self.cfg.universe)       # non-empty YAML list bypasses PG discovery
+```
+
+`universe: []` in the YAML → PG-discovered. Non-empty → explicit list. Explicit list
+is the debug/override escape hatch.
+
+#### 3.5.4 Data source constraint
+
+PG candles table covers **Binance FUTURES only**. `discover_symbols_from_pg` must
+never be called in a SPOT strategy's `on_start`. S11 resolves its universe from
+`core/config.py UNIVERSE` list (`Newstrategy4dcaCTL_NT.py:560–564`).
+
+#### 3.5.5 Hard blacklist
+
+```python
+_HARD_BLACKLIST = frozenset({"LUNA", "LUNC", "USTC"})  # universe_discovery.py:55
+```
+
+Unconditional pre-filter. Protects against stale PG rows or misconfigured G9
+thresholds for collapsed/depegged tokens.
+
+#### 3.5.6 Per-strategy G9 calibration
+
+G9 is applied per-entry at bar time (not at startup discovery). The discovery step
+returns all FUTURES symbols; G9 gates low-volume symbols dynamically.
+
+| Strategy | Slot | Timeframe | G9 threshold | Calibrated universe |
+|---|---|---|---|---|
+| VisionDonchianChand | S7 | 1h | **$2M/day** | ~291 symbols |
+| MacheteV8b | S3 | 15m+1h | **$5M/day** | ~185 symbols |
+| ZvwapStrategy | S2 | 5m | **$5M/day** | ~185 symbols |
+| ElliotV5HO-5m | S8 | 5m | **$5M/day** | ~185 symbols |
+| ns4dca CTL | S11 | 5m SPOT | $1M/day (runtime only) | explicit list |
+
+Calibration date: 2026-05-18.
+
+G9 fail-open during warmup: all strategies return `True` (allow entry) when volume
+buffer has < 1 full day of bars (`ZvwapStrategy_NT.py:785`, `MacheteV8b_NT.py:1114`,
+`VisionDonchianChand_NT.py:1445`, `ElliotV5HO_5m_NT.py:571`).
+
+#### 3.5.7 G7 sort key — per-strategy difference
+
+G7 signal queue: signals are queued per bar and flushed next bar sorted by volume
+descending. Sort key differs by strategy:
+
+- **S7**: raw base-currency volume `v` (`VisionDonchianChand_NT.py:806`)
+- **S2/S3/S8**: `close × volume` (USDT notional) — cross-symbol comparability
+
+---
+
 ## 4. L3: SDK wiring helpers
 
 **File:** [shared/nui_pg_wiring.py](shared/nui_pg_wiring.py) (commit `de3ecb2`, 256 LoC)
@@ -1117,6 +1218,34 @@ Per [hard_floor_stop.py](shared/hard_floor_stop.py):
 - `cancel_hard_floor_stop(strategy, position_key)` — looks up the tracked order, cancels it.
 - L1 strategies don't call these directly; L2 fill_handlers manages submit on entry, cancel on exit.
 
+### 6.4 `_sl_on_btc_bar` signature (2 args only)
+
+`SLGateMixin._sl_on_btc_bar(self, high: float, low: float) -> None` takes exactly
+**2 positional args** after `self`. Do not pass `volume` or `ts_event`.
+
+Pre-2026-05-18, S2/S3/S7/S8 all passed 4 args `(high, low, volume, ts_event)`.
+This was silently accepted in some call sites but is incorrect per the mixin
+signature. Fixed at all four call sites on 2026-05-18:
+
+- `ZvwapStrategy_NT.py:405`
+- `MacheteV8b_NT.py:438`
+- `VisionDonchianChand_NT.py:856`
+- `ElliotV5HO_5m_NT.py:307`
+
+### 6.5 Universe config contract
+
+| Config value | Behaviour |
+|---|---|
+| `universe: []` (empty list) | PG-discovered via `discover_symbols_from_pg()` in `on_start` |
+| `universe: [BTC, ETH, ...]` (non-empty) | Explicit list — PG discovery is bypassed entirely |
+
+Non-empty list is the debug/forced-subset escape hatch. All futures strategies
+(S2/S3/S7/S8) ship with `universe: []` as of 2026-05-18.
+
+S11 keeps a non-empty `universe:` list in its YAML because PG candles cover
+**FUTURES only** — there is no SPOT data in the candles hypertable. S11 resolves
+its universe from `core/config.py UNIVERSE` (`Newstrategy4dcaCTL_NT.py:560–564`).
+
 ---
 
 ## 7. Audit-driven design history
@@ -1176,4 +1305,4 @@ All `file:line` citations in §1-§7 trace to:
 
 ---
 
-_— End of STRATEGY_ARCHITECTURE.md as of 2026-05-16. **Phase 1 COMPLETE** (1.1–1.6 all shipped). Next workstreams: Phase 2 (NEW-1 PG unique partial index on live_trades) + Phase 3 (per-strategy retrofits SL-08, SL-11, SL-05, SL-06, SL-16). —_
+_— End of STRATEGY_ARCHITECTURE.md as of 2026-05-18. **Phase 1 COMPLETE** (1.1–1.6 all shipped) + **Dynamic Universe shipped** (§3.5). Next workstreams: Phase 2 (NEW-1 PG unique partial index on live_trades) + Phase 3 (per-strategy retrofits SL-08, SL-11, SL-05, SL-06, SL-16) + RC1 Phase 2 (instrument_listing_dates table). —_

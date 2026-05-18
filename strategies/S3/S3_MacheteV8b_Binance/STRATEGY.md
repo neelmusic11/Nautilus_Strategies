@@ -1,6 +1,6 @@
 # SL-05 MacheteV8b — Strategy Reference
 
-Last updated: 2026-05-17
+Last updated: 2026-05-18
 
 ---
 
@@ -10,7 +10,7 @@ Last updated: 2026-05-17
 - Source path: `strategies/S3/S3_MacheteV8b_Binance/`
 - Compose overlay: `NT-V3/strategies.d/s3-machete-v8b.yml`
 - Account: futures (Binance USDT-M Perps). OMS: `HEDGING`. Long-only.
-- Phase status: **Phase C1 port complete**. Pre-live gates pending (T12 smoke, Gate-3 sign-off).
+- Phase status: **Phase C1 port complete + Dynamic Universe applied (2026-05-18)**. Pre-live gates pending (T12 smoke, Gate-3 sign-off).
 
 ---
 
@@ -48,14 +48,19 @@ SSL params (1h): length=10, ATR(14) Wilder.
 
 ## 3. Risk controls
 
-| Control | Default |
+| Control | Value / Status |
 | --- | --- |
 | Hard stop | 10% (`cfg.stoploss`) |
 | Daily PnL kill | `daily_kill_threshold = 0.08` |
 | Hard-floor | 12% via `shared.hard_floor_stop` |
-| G9 volume | `min_daily_notional_usdt = 2_000_000` (ON) |
-| RC1 history age | `min_history_months = 12` (ON) |
-| Other SLGate | all OFF by default |
+| G1 BTC SMA | `g1_enabled: true` — entry block + force-exit open longs when BTC < SMA(4800×1h) |
+| G9 volume | `min_daily_notional_usdt: 5_000_000` ($5M/day, ~185 symbols) — ON |
+| G7 signal sort | `g7_volume_sort: true` — signals sorted by `close × volume` desc per bar |
+| REG-V11 | `reg_v11_enabled: true` — ON |
+| RC1 history | `rc1_enabled: false` — DEFERRED (instrument_listing_dates table not ready) |
+| Universe | `universe: []` — dynamic, PG-discovered via `shared/universe_discovery.py` |
+
+**Bug fixed 2026-05-18:** `_sl_on_btc_bar` call site was passing 4 args `(high, low, volume, ts_event)`. Mixin signature takes only `(self, high, low)`. Fixed at `MacheteV8b_NT.py:438`.
 
 ---
 
@@ -63,7 +68,7 @@ SSL params (1h): length=10, ATR(14) Wilder.
 
 - [ ] T12 smoke: 30-day dry_run replay; trade count within ±5% of SLBT W9
 - [ ] Cold-start preload latency logged; within 600s budget
-- [ ] `universe` baked into `strategy_config.yaml`
+- [ ] `universe: []` (dynamic — PG-discovered); verify non-empty at startup log
 - [ ] `initial_equity` baked into `strategy_config.yaml`
 - [ ] NUI bridge logs trade open + close events (`nui_strategy_id = s3_machete_v8b_binance_nt`)
 - [ ] PG `live_trades` row written on open + close
@@ -83,5 +88,6 @@ the signed-off table into the deployment PR description.
 | Date | Phase | Outcome |
 | --- | --- | --- |
 | 2026-05-17 | C1 port | Production wiring applied (imports, MRO, bootstrap, event hooks) |
+| 2026-05-18 | Dynamic Universe | G9($5M)/G1/G7/REG-V11 wired; `universe:[]`→PG-discovered; `_sl_on_btc_bar` 4-arg bug fixed |
 | _TBD_ | T12 smoke | trade count vs SLBT W9 |
 | _TBD_ | Gate 3 | operator sign-off |

@@ -1,5 +1,5 @@
 # S11 ns4dca CTL — Consolidated Strategy Reference
-_Last updated: 2026-03-27_
+_Last updated: 2026-05-18_
 
 ---
 
@@ -52,8 +52,11 @@ Only the highest-priority signal fires per bar. Maximum 1 entry per pair per bar
 
 | Gate | Condition | Effect |
 |------|-----------|--------|
+| **G1** | BTC 1h close < SMA(4800×1h) | Block all entries (`g1_enabled: true`, 2026-05-18); **no force-exit Phase 1** |
 | **S13** | BTC 1h close < BTC 1h EMA200 | Suppress `clucha_signal` entries |
 | **S14** | BTC 1h EMA200 24-bar slope <= 0 | Suppress `nfix29` entries |
+
+G1 is an entry-block-only gate for Phase 1 (no force-exit). `_btc_1h_close` buffer raised to `max(300, btc_sma_bars + 100)` = 4900 bars when `g1_enabled` (`Newstrategy4dcaCTL_NT.py:1728`).
 
 S13 eliminates the clucha regime flip (IS: +$957, OOS without gate: -$143). S14 prevents nfix29 from entering during BTC downtrends.
 
@@ -83,6 +86,20 @@ When multiple entries fire at the same timestamp and the cap is reached:
 - Sort by: `(entry_time ASC, signal_priority DESC, volume_quintile DESC)`
 - Signal priority: nfi_7=9 > nfi_37=8 > nfi_44=7 > vwap=6 > local_uptrend=5 > nfix29=4 > nfix39=3 > clucha=1 > break=2 > dip=0
 - Volume quintile: 1-5 buckets from per-window volume analysis
+
+### Risk controls summary (Dynamic Universe 2026-05-18)
+
+| Control | Value / Status |
+|---|---|
+| Hard stop | 12% (`STOPLOSS_FLOOR`) |
+| G1 BTC SMA | `g1_enabled: true` — entry block only; no force-exit (Phase 1 decision) |
+| G9 volume | `min_daily_notional_usdt: 1_000_000` ($1M/day) — rolling per-entry on live 5m buffers |
+| G7 signal sort | disabled — not wired for S11 |
+| REG-V11 | disabled — not wired for S11 |
+| RC1 history | disabled — not applicable (SPOT; no PG coverage) |
+| Universe | **explicit list** — kept in `core/config.py UNIVERSE`; PG discovery blocked (SPOT: no futures candles) |
+
+**Bug fixed 2026-05-18:** `_sl_on_btc_bar` call — S11 does not call `_sl_on_btc_bar` (no `SLGateMixin` in MRO); this fix applied to S2/S3/S7/S8 only.
 
 ---
 
@@ -474,6 +491,7 @@ Docker compose: `user_data/docker/deployments/ns4dca_ctl_binance_nt.docker-compo
 | **S13** | Clucha bear gate (BTC 1h < EMA200 suppresses clucha) | Eliminates -$364 WF drag | **Production** |
 | **S14** | nfix29 slope gate (BTC 1h EMA200 slope <= 0 suppresses nfix29) | Minor improvement | Retained |
 | **NT Port** | NautilusTrader Strategy subclass, event-driven execution | 99.8% VBT parity | **Current** |
+| **Dynamic Universe (2026-05-18)** | G1 entry block (no force-exit Phase 1); G9 $1M rolling per-entry on live buffers; `_btc_1h_close` depth raised to `max(300, btc_sma_bars+100)`; universe kept explicit (SPOT blocker) | G1 adds BTC bear suppression | **Production** |
 
 ---
 

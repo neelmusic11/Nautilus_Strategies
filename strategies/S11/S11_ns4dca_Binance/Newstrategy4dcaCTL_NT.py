@@ -242,6 +242,19 @@ class Newstrategy4dcaCTL_NTConfig(StrategyConfig, frozen=True):
     # UPNL" bug family that shows zero uPnL between bar boundaries.
     quote_tick_enabled: bool = True
 
+    # ── G1: BTC SMA-200d fleet-wide entry gate ───────────────────────────
+    # Phase 1: entry block only. Force-exit deferred to Phase 2 pending
+    # backtest comparison. btc_sma_bars=4800 requires _btc_1h_close maxlen≥5000.
+    g1_enabled:    bool  = False
+    btc_sma_bars:  int   = 4800   # 200 days × 24h at 1h bars
+
+    # ── G9: Volume gate (rolling per-entry, SPOT $1M threshold) ─────────
+    # PG candles is FUTURES only — no startup universe filter for S11.
+    # Applied at _check_entry() time from live 5m close×volume buffers.
+    g9_enabled:              bool  = False
+    min_daily_notional_usdt: float = 1_000_000.0  # $1M/day (VBT-validated threshold)
+    volume_lookback_days:    int   = 30
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # SECTION C — Constants
@@ -432,7 +445,7 @@ class Newstrategy4dcaCTL_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, 
         self._gc_counter:      int = 0  # tracks calls since last explicit GC
 
         # ── BTC 1h buffers (for S13/S14 gates) ──────────────────────────
-        self._btc_1h_close:  deque[float] = deque(maxlen=300)
+        self._btc_1h_close:  deque[float] = deque(maxlen=5000)  # 4800 for G1 SMA + headroom
         self._btc_1h_ts:     deque[int]   = deque(maxlen=300)
         self._btc_bar_type_1h: Optional[BarType] = None
 
@@ -451,6 +464,8 @@ class Newstrategy4dcaCTL_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, 
         # ── BTC gate state ──────────────────────────────────────────────
         self._btc_ema200_bull:      bool = True   # S13: BTC close > EMA200
         self._btc_ema200_slope_pos: bool = True   # S14: EMA200 slope > 0
+        self._btc_g1_bull:          bool = True   # G1: BTC close > SMA(4800 × 1h)
+        self._btc_sma200d:          float = float("nan")  # cached SMA(4800) value
 
         # ── Open positions (RR-W1-001) ─────────────────────────────────
         # Live: NT cache is canonical truth. Mixin stores metadata only.
@@ -844,6 +859,25 @@ class Newstrategy4dcaCTL_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, 
         """Compute indicators and evaluate entry signals for one pair."""
         if len(self._close_buffers.get(sym, [])) < WARMUP_BARS:
             return
+
+        # G1: Fleet-wide BTC SMA-200d entry block (Phase 1 — entry block only)
+        if self._cfg.g1_enabled and not self._btc_g1_bull:
+            return
+
+        # G9: Rolling 30d per-entry volume gate (SPOT $1M/day threshold)
+        if self._cfg.g9_enabled:
+            vol_buf = self._volume_buffers.get(sym)
+            close_buf = self._close_buffers.get(sym)
+            if vol_buf and close_buf:
+                lookback = self._cfg.volume_lookback_days * 288  # 5m bars/day
+                n_g9 = min(len(vol_buf), len(close_buf), lookback)
+                if n_g9 >= 288:  # at least 1 full day of data
+                    total_notional = sum(
+                        c * v for c, v in zip(list(close_buf)[-n_g9:], list(vol_buf)[-n_g9:])
+                    )
+                    avg_daily = (total_notional / n_g9) * 288
+                    if avg_daily < self._cfg.min_daily_notional_usdt:
+                        return
 
         # Use cached indicators — recomputed only when a new bar was appended
         ind5m = self._get_5m_indicators(sym)
@@ -1588,10 +1622,11 @@ class Newstrategy4dcaCTL_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, 
     # ═══════════════════════════════════════════════════════════════════
 
     def _update_btc_gates(self) -> None:
-        """Update S13/S14 gate state from BTC 1h buffer."""
+        """Update S13/S14 gate state and G1 SMA gate from BTC 1h buffer."""
         if len(self._btc_1h_close) < 210:
             self._btc_ema200_bull = True
             self._btc_ema200_slope_pos = True
+            self._btc_g1_bull = True  # fail-open during warmup
             return
 
         btc_arr = np.array(self._btc_1h_close)
@@ -1607,6 +1642,14 @@ class Newstrategy4dcaCTL_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, 
             )
         else:
             self._btc_ema200_slope_pos = True
+
+        # G1: BTC close > SMA(4800 × 1h) — fleet-wide entry gate
+        if self._cfg.g1_enabled:
+            if len(btc_arr) >= self._cfg.btc_sma_bars:
+                self._btc_sma200d = float(btc_arr[-self._cfg.btc_sma_bars:].mean())
+                self._btc_g1_bull = bool(btc_arr[-1] > self._btc_sma200d)
+            else:
+                self._btc_g1_bull = True  # insufficient history → fail-open
 
     # ═══════════════════════════════════════════════════════════════════
     # Array building + data loading
@@ -1659,7 +1702,7 @@ class Newstrategy4dcaCTL_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, 
 
         For warmup:
           - 5m data: loaded from PG if available, otherwise warmup from live bars (~18h)
-          - BTC 1h: loaded for S13/S14 gates (needs 210 bars)
+          - BTC 1h: loaded for S13/S14 gates (needs 210 bars); 4900 bars when g1_enabled (G1 SMA-200d)
         """
         sys.path.insert(0, "/app/sdk")
         try:
@@ -1682,7 +1725,8 @@ class Newstrategy4dcaCTL_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, 
             # Load BTC 1h candles for S13/S14 gates
             btc_1h_loaded = 0
             try:
-                btc_rows = _pg_btc_1h(dsn, limit=300)
+                _btc_1h_limit = max(300, self._cfg.btc_sma_bars + 100) if self._cfg.g1_enabled else 300
+                btc_rows = _pg_btc_1h(dsn, limit=_btc_1h_limit)
                 for ts_ns, c in btc_rows:
                     self._btc_1h_close.append(float(c))
                     self._btc_1h_ts.append(int(ts_ns))

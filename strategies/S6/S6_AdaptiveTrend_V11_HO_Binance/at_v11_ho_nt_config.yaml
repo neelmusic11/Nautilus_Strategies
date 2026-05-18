@@ -114,7 +114,7 @@ strategy:
   # DB: marketdata + trades both in PostgreSQL (DBV3 canonical).
   # trades_db_path removed — PG is authoritative; NUI audit_log writes to NUI DB only.
 
-  initial_equity: 1500.0    # Binance futures wallet shared across S1 V1C + V1.2 + S6 (net $5k cap)
+  initial_equity: 400.0
   dry_run: false  # Demo mode — submits paper orders to Binance demo environment
 
   # AJ carry gate params (immutable — validated via CCV, Sharpe 0.931)

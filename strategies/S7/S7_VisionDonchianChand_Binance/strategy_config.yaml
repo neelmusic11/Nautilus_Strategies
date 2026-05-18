@@ -32,51 +32,28 @@ nt:
   data_engine:
     time_bars_skip_first_non_full_bar: true
   message_bus:
+    heartbeat_interval_secs: 30
     database:
       type: redis
       host: nt-v3-redis
       port: 6379
+    encoding: msgpack
+    autotrim_mins: 60
+    use_trader_prefix: true
+    use_instance_id: false
+    streams_prefix: nautilus_msgbus
+    stream_per_topic: false
 
 # ── Strategy config ───────────────────────────────────────────────────────
-config:
-  universe:
-    - BTC
-    - ETH
-    - XRP
-    - SOL
-    - BNB
-    - ADA
-    - DOGE
-    - AVAX
-    - DOT
-    - LINK
-    - POL
-    - UNI
-    - ATOM
-    - LTC
-    - NEAR
-    - FIL
-    - APT
-    - ARB
-    - OP
-    - SUI
-    - SEI
-    - AAVE
-    - ETC
-    - BCH
-    - FET
-    - INJ
-    - TIA
-    - PEPE
-    - WIF
-    - JUP
+strategy:
+  universe: []   # dynamic: PG-discovered via shared/universe_discovery.py (G9 $2M filter)
   venue: BINANCE
   timeframe: "1h"
   dry_run: false
 
   db_path: "/mnt/data/master_data.sqlite"
   preload_end_ts_ns: 0
-  initial_equity: 450.0
+  initial_equity: 400.0
   fee: 0.0005
 
   # Donchian signal params (WF validated — DO NOT modify)
@@ -112,11 +89,13 @@ config:
   btc_sma_bars: 4800
   g2_enabled: false
   g9_enabled: true
-  min_daily_notional_usdt: 1000000.0
+  min_daily_notional_usdt: 2000000.0   # $2M/day → ~291 symbols (1h tolerates wider universe)
+  volume_lookback_days: 30
   rc1_enabled: false
-  min_history_months: 12
+  min_history_months: 0   # RC1 deferred to Phase 2 (instrument_listing_dates table not ready)
   g9_liq_enabled: false
-  reg_v11_enabled: false
+  reg_v11_enabled: true
+  g7_volume_sort: true
   g2_ho_enabled: false
   s13_enabled: false
   s14_enabled: false

@@ -564,6 +564,14 @@ class SLGateMixin:
         else:
             return 1.0
 
+    def _sl_observe_close(self, canon: str, close: float) -> None:
+        """Called every bar to feed close into mixin state.
+
+        No-op when vscore_enabled=False (the default). When vscore is enabled,
+        _sl_vscore() reads closes via the strategy's own _sym/_s state directly,
+        so no separate mixin buffer is needed here.
+        """
+
     def _sl_vscore(self, canon: str) -> float:
         """VSCORE: Per-symbol realised-vol size scaler. Returns 0.0-1.0."""
         # Access per-symbol closes from the symbol state

@@ -628,12 +628,15 @@ class VisionDonchianV1_2_Chand_NTStrategy(
             universe = [s for s in self._cfg.universe if s not in BLACKLIST]
             self._nui_log("INFO", f"  Config universe: {len(universe)} symbols")
         else:
-            universe = self._discover_universe_from_db()
-            self._nui_log("INFO", f"  Auto-discovered: {len(universe)} symbols from DB")
-
-        if self._cfg.min_history_months > 0:
-            universe = self._filter_universe_by_history(universe)
-            self._nui_log("INFO", f"  RC1 history filter ({self._cfg.min_history_months}m): {len(universe)} retained")
+            from strategies.shared.universe_discovery import discover_symbols_from_pg, filter_by_rc1
+            dsn = _read_pg_dsn()
+            _raw = discover_symbols_from_pg(dsn)
+            if not _raw:
+                raise RuntimeError("[S7] Universe discovery returned 0 symbols — aborting on_start")
+            if self._cfg.rc1_enabled and self._cfg.min_history_months > 0:
+                _raw = set(filter_by_rc1(dsn, sorted(_raw), self._cfg.min_history_months))
+            universe = sorted(s for s in _raw if s not in BLACKLIST)
+            self._nui_log("INFO", f"[S7] Dynamic universe: {len(universe)} symbols after RC1+blacklist")
 
         if "BTC" in universe:
             universe.remove("BTC")
@@ -1929,63 +1932,6 @@ class VisionDonchianV1_2_Chand_NTStrategy(
         return True
 
     # ═══════════════════════════════════════════════════════════════════
-    # Universe Discovery
-    # ═══════════════════════════════════════════════════════════════════
-
-    def _discover_universe_from_db(self) -> list[str]:
-        sys.path.insert(0, "/app/sdk")
-        try:
-            from pg_marketdata import load_candles_s1 as _pg_s1
-        except ImportError:
-            return []
-
-        dsn = _read_pg_dsn()
-        if not dsn:
-            return []
-
-        try:
-            all_syms_set, _ = _pg_s1(dsn, self._cfg.db_path, max_bars=0)
-            all_syms = sorted(all_syms_set)
-        except Exception:
-            return []
-
-        return [s for s in all_syms if s not in BLACKLIST]
-
-    def _filter_universe_by_history(self, universe: list[str]) -> list[str]:
-        min_months = self._cfg.min_history_months
-        if min_months <= 0:
-            return universe
-        ref_dt = self.clock.utc_now()
-        cutoff = pd.Timestamp(ref_dt).tz_convert("UTC") - pd.DateOffset(months=min_months)
-
-        sys.path.insert(0, "/app/sdk")
-        try:
-            from pg_marketdata import load_first_bar_per_symbol_s1 as _pg_first
-        except ImportError:
-            return universe
-
-        dsn = _read_pg_dsn()
-        if not dsn:
-            return universe
-
-        try:
-            first_ts_ns_map = _pg_first(dsn, venue="BINANCE", timeframe="1h")
-        except Exception:
-            return universe
-
-        first_bar: dict[str, pd.Timestamp] = {
-            sym: pd.Timestamp(ns, unit="ns", tz="UTC")
-            for sym, ns in first_ts_ns_map.items()
-        }
-        kept = []
-        for sym in universe:
-            db_sym = _FUTURES_SYMBOL_MAP.get(sym, sym)
-            first = first_bar.get(sym) or first_bar.get(db_sym)
-            if first is not None and first <= cutoff:
-                kept.append(sym)
-        return kept
-
-    # ═══════════════════════════════════════════════════════════════════
     # Historical Data Loading
     # ═══════════════════════════════════════════════════════════════════
 
@@ -2155,6 +2101,25 @@ class VisionDonchianV1_2_Chand_NTStrategy(
         sym, kind = self._resolve_order_sym_and_kind(event)
         log.info(f"[V1.2] Order {oid} expired: {sym} kind={kind}")
         self._cleanup_pending_for_kind(sym, kind)
+
+    def _fetch_bnb_burn_status(self) -> dict:
+        """Signed GET /sapi/v1/bnbBurn/status — HI-5 BNB-burn preflight.
+        Returns a safe stub (burn disabled) for demo/testnet mode — Binance
+        SAPI endpoints are not accessible with demo credentials. In live mode
+        makes a real signed request via strategies/shared/signing.py.
+        """
+        import os
+        if os.environ.get("STRATEGY_MODE", "demo") != "live":
+            return {"spotBNBBurn": False, "interestBNBBurn": False}
+        import requests
+        from strategies.shared.signing import binance_headers, sign_query
+        api_key = _Path("/run/secrets/binance_api_key").read_text().strip()
+        api_secret = _Path("/run/secrets/binance_api_secret").read_text().strip()
+        qs = sign_query({}, api_secret)
+        url = f"https://api.binance.com/sapi/v1/bnbBurn/status?{qs}"
+        resp = requests.get(url, headers=binance_headers(api_key), timeout=10)
+        resp.raise_for_status()
+        return resp.json()
 
     def _run_pg6_bootstrap(self) -> None:
         assert_bnb_burn_disabled(

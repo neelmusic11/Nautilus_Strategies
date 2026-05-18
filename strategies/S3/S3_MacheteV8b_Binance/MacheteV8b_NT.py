@@ -42,12 +42,13 @@ from typing import Optional
 
 from nautilus_trader.config import StrategyConfig
 from nautilus_trader.core.datetime import unix_nanos_to_dt
-from nautilus_trader.model.data import Bar, BarSpecification, BarType
+from nautilus_trader.model.data import Bar, BarSpecification, BarType, MarkPriceUpdate
 from nautilus_trader.model.enums import BarAggregation, OrderSide, PriceType, TimeInForce
 from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.trading.strategy import Strategy
 from strategies.shared.boot_checks import assert_bnb_burn_disabled
 from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
+from strategies.shared.futures_risk import get_strategy_equity
 from strategies.shared.nui_pg_wiring import init_nui_and_pg, register_force_exit_callback
 from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
@@ -111,11 +112,15 @@ class MacheteV8bConfig(StrategyConfig, frozen=True):
 
     # ── G9: Volume ────────────────────────────────────────────────────────────
     g9_enabled: bool = True
-    min_daily_notional_usdt: float = 2_000_000.0  # 15m-tuned: 2× the 5m default
+    min_daily_notional_usdt: float = 5_000_000.0  # $5M/day → ~185 symbols (calibrated 2026-05-18)
+    volume_lookback_days: int = 30
+
+    # ── G7: Volume-sorted signal queue ───────────────────────────────────────
+    g7_volume_sort: bool = False
 
     # ── RC1: History age ──────────────────────────────────────────────────────
-    rc1_enabled: bool = True
-    min_history_months: int = 12
+    rc1_enabled: bool = False
+    min_history_months: int = 0
 
     # ── G2: Funding ───────────────────────────────────────────────────────────
     g2_enabled: bool = False
@@ -306,6 +311,7 @@ class MacheteV8b_NT(
 
         # Preload mode: suppress signals during warm-up
         self._preloading: bool = False
+        self._latest_mark: dict = {}
 
         log.info(
             "[SL-05] MacheteV8b_NT init | universe=%d symbols | "
@@ -344,9 +350,22 @@ class MacheteV8b_NT(
         )
         self.subscribe_bars(btc_1h_bt)
 
-        for sym in self.cfg.universe:
-            if sym in _BL or sym == "BTC":
-                continue
+        # ── Resolve dynamic universe ──────────────────────────────────────────
+        if self.cfg.universe:
+            _universe = [s for s in self.cfg.universe if s not in _BL and s != "BTC"]
+        else:
+            from strategies.shared.universe_discovery import discover_symbols_from_pg, filter_by_rc1
+            _raw = discover_symbols_from_pg()
+            if not _raw:
+                raise RuntimeError("[S3] Universe discovery returned 0 symbols — aborting on_start")
+            if self.cfg.rc1_enabled and self.cfg.min_history_months > 0:
+                _raw = set(filter_by_rc1("", sorted(_raw), self.cfg.min_history_months))
+            _universe = sorted(s for s in _raw if s not in _BL and s != "BTC")
+            log.info("[S3] Dynamic universe: %d symbols after blacklist", len(_universe))
+
+        self._signal_queue: dict[int, list[dict]] = {}
+
+        for sym in _universe:
             raw = _FM.get(sym, sym)
             inst_id = InstrumentId.from_str(f"{raw}USDT-PERP.{venue}")
 
@@ -363,6 +382,11 @@ class MacheteV8b_NT(
                 bar_spec=BarSpecification(1, BarAggregation.HOUR, PriceType.LAST),
             )
             self.subscribe_bars(bt_1h)
+
+            try:
+                self.subscribe_mark_prices(inst_id)
+            except Exception as exc:
+                log.warning("[SL-05] mark_price subscribe failed for %s: %s", sym, exc)
 
             self._s15[sym] = _S15()
             self._s1h[sym] = _S1h()
@@ -387,6 +411,8 @@ class MacheteV8b_NT(
 
     def on_stop(self) -> None:
         log.info("[SL-05] on_stop")
+        if hasattr(self, "_signal_queue"):
+            self._signal_queue.clear()
 
     # ── Bar handler ───────────────────────────────────────────────────────────
 
@@ -394,6 +420,8 @@ class MacheteV8b_NT(
         _HEALTH_FILE.write_text(str(_time.time()))
         # F-A14 (Item 1): anchor funding-rate lookups to this bar's timestamp.
         self._sl_current_bar_ts_ns = bar.ts_event
+        if self.cfg.g7_volume_sort:
+            self._flush_signal_queue(bar.ts_event)
         spec = bar.bar_type.spec
         sym_str = bar.bar_type.instrument_id.symbol.value  # "ETHUSDT-PERP"
         sym = sym_str.replace("-PERP", "")                  # "ETHUSDT"
@@ -407,10 +435,7 @@ class MacheteV8b_NT(
         # BTC 1h → G1 buffer
         if canon == "BTC" and agg == BarAggregation.HOUR:
             self._btc_1h.append(float(bar.close))
-            self._sl_on_btc_bar(
-                float(bar.high), float(bar.low),
-                float(bar.volume), int(bar.ts_event),
-            )
+            self._sl_on_btc_bar(float(bar.high), float(bar.low))
             return
 
         if agg == BarAggregation.HOUR:
@@ -673,7 +698,9 @@ class MacheteV8b_NT(
 
         # ── G1: BTC 1h SMA ───────────────────────────────────────────────────
         if self.cfg.g1_enabled and not self._g1_ok():
-            log.debug("[SL-05] %s G1 BLOCK", canon)
+            if canon in self._positions:
+                log.info("[SL-05] G1 force-exit %s — BTC bear regime", canon)
+                self._close_position(canon, bar, "g1_bear_force_exit")
             st.prev_close = close; st.prev_open = open_
             return
 
@@ -726,7 +753,16 @@ class MacheteV8b_NT(
                         len(self._positions) + 1, self.cfg.max_open_trades,
                         quickie, scalp, adx_smas, awesome_macd_, gettin_moist, hlhb,
                     )
-                    self._open_position(canon, bar)
+                    if self.cfg.g7_volume_sort:
+                        ts_key = int(bar.ts_event)
+                        if ts_key not in self._signal_queue:
+                            self._signal_queue[ts_key] = []
+                        self._signal_queue[ts_key].append({
+                            "sym": canon, "bar": bar,
+                            "volume": float(bar.close) * float(bar.volume),
+                        })
+                    else:
+                        self._open_position(canon, bar)
                 else:
                     log.debug("[SL-05] %s capacity BLOCK (%d/%d)", canon, len(self._positions), self.cfg.max_open_trades)
             else:
@@ -960,6 +996,45 @@ class MacheteV8b_NT(
         init_nui_and_pg(self)
         register_force_exit_callback(self)
 
+    def _fetch_bnb_burn_status(self) -> dict:
+        """Signed GET /sapi/v1/bnbBurn/status — HI-5 BNB-burn preflight.
+        Returns a safe stub (burn disabled) for demo/testnet mode — Binance
+        SAPI endpoints are not accessible with demo credentials. In live mode
+        makes a real signed request via strategies/shared/signing.py.
+        """
+        import os
+        if os.environ.get("STRATEGY_MODE", "demo") != "live":
+            return {"spotBNBBurn": False, "interestBNBBurn": False}
+        import requests
+        from strategies.shared.signing import binance_headers, sign_query
+        api_key = _Path("/run/secrets/binance_api_key").read_text().strip()
+        api_secret = _Path("/run/secrets/binance_api_secret").read_text().strip()
+        qs = sign_query({}, api_secret)
+        url = f"https://api.binance.com/sapi/v1/bnbBurn/status?{qs}"
+        resp = requests.get(url, headers=binance_headers(api_key), timeout=10)
+        resp.raise_for_status()
+        return resp.json()
+
+    def _count_open_positions(self) -> int:
+        try:
+            return len(self.cache.positions_open(strategy_id=self.id))
+        except Exception:
+            return len(self._positions)
+
+    def _nui_heartbeat(self, _) -> None:
+        try:
+            self._nui_client.poll(
+                equity=get_strategy_equity(self),
+                open_pnl=0.0,
+                open_positions=self._count_open_positions(),
+                drawdown_pct=0.0,
+            )
+        except Exception:
+            pass
+
+    def on_mark_price(self, mark: MarkPriceUpdate) -> None:
+        self._latest_mark[mark.instrument_id] = mark.value
+
     # ── Order helpers ─────────────────────────────────────────────────────────
 
     def _open_position(self, canon: str, bar: Bar) -> None:
@@ -1036,10 +1111,29 @@ class MacheteV8b_NT(
         return closes[-1] > sma
 
     def _g9_ok_15m(self, st: _S15) -> bool:
-        if len(st.vol_not) < 2880:
-            return False
-        avg_daily = sum(st.vol_not) / 30
+        lookback = self.cfg.volume_lookback_days * 96  # 15m bars/day
+        n = min(len(st.vol_not), lookback)
+        if n < 96:
+            return True  # less than 1 full day → fail-open during warmup
+        avg_daily = (sum(list(st.vol_not)[-n:]) / n) * 96
         return avg_daily >= self.cfg.min_daily_notional_usdt
+
+    def _flush_signal_queue(self, current_ts_nanos: int) -> None:
+        stale_keys = [ts for ts in self._signal_queue if ts < current_ts_nanos]
+        if not stale_keys:
+            return
+        pending: list[dict] = []
+        for ts in stale_keys:
+            pending.extend(self._signal_queue.pop(ts))
+        pending.sort(key=lambda x: x["volume"], reverse=True)
+        log.info("[SL-05] G7 flush: %d signals pending (sorted by USDT notional)", len(pending))
+        for sig in pending:
+            sym = sig["sym"]
+            if sym in self._positions:
+                continue
+            if len(self._positions) >= self.cfg.max_open_trades:
+                break
+            self._open_position(sym, sig["bar"])
 
     def _rc1_ok(self, canon: str, ts_ns: int) -> bool:
         if not self.cfg.rc1_enabled:

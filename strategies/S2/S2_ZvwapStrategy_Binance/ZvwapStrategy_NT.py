@@ -64,12 +64,13 @@ from pathlib import Path as _Path
 from typing import Optional
 
 from nautilus_trader.config import StrategyConfig
-from nautilus_trader.model.data import Bar, BarType
+from nautilus_trader.model.data import Bar, BarType, MarkPriceUpdate
 from nautilus_trader.model.enums import BarAggregation, OrderSide, TimeInForce
 from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.trading.strategy import Strategy
 from strategies.shared.boot_checks import assert_bnb_burn_disabled
 from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
+from strategies.shared.futures_risk import get_strategy_equity
 from strategies.shared.nui_pg_wiring import init_nui_and_pg, register_force_exit_callback
 from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
@@ -190,9 +191,11 @@ class ZvwapStrategyConfig(StrategyConfig, frozen=True):
     g1_enabled: bool = False
     btc_sma_bars: int = 4800
     g9_enabled: bool = False
-    min_daily_notional_usdt: float = 1_000_000.0
+    min_daily_notional_usdt: float = 5_000_000.0  # $5M/day → ~185 symbols (calibrated 2026-05-18)
+    volume_lookback_days: int = 30
+    g7_volume_sort: bool = False
     rc1_enabled: bool = False
-    min_history_months: int = 6
+    min_history_months: int = 0
 
     g2_enabled: bool = False
     g2_thresholds: dict = field(default_factory=dict)
@@ -321,6 +324,7 @@ class ZvwapStrategy_NT(
         self._pending_exit_ctx: dict = {}
         self._preloading: bool = False
         self._first_bar_ts: dict[str, int] = {}
+        self._latest_mark: dict = {}
 
         self._a13  = 2.0 / 14
         self._a55  = 2.0 / 56
@@ -345,14 +349,33 @@ class ZvwapStrategy_NT(
         init_nui_and_pg(self)
         register_force_exit_callback(self)
 
-        syms = [s for s in self.cfg.universe if s not in _BL]
+        # ── Resolve dynamic universe ──────────────────────────────────────────
+        if self.cfg.universe:
+            syms = [s for s in self.cfg.universe if s not in _BL]
+        else:
+            from strategies.shared.universe_discovery import discover_symbols_from_pg, filter_by_rc1
+            _raw = discover_symbols_from_pg()
+            if not _raw:
+                raise RuntimeError("[S2] Universe discovery returned 0 symbols — aborting on_start")
+            if self.cfg.rc1_enabled and self.cfg.min_history_months > 0:
+                _raw = set(filter_by_rc1("", sorted(_raw), self.cfg.min_history_months))
+            syms = sorted(s for s in _raw if s not in _BL)
+            log.info("[S2] Dynamic universe: %d symbols after blacklist", len(syms))
+
+        self._signal_queue: dict[int, list[dict]] = {}
+
         for canon in syms:
             raw = _FM.get(canon, canon)
             self._st[canon] = _S5m()
             self.subscribe_bars(BarType.from_str(
                 f"{raw}USDT-PERP.{self.cfg.venue}-5-MINUTE-LAST-EXTERNAL"
             ))
-        if self.cfg.g1_enabled:
+            iid = InstrumentId.from_str(f"{raw}USDT-PERP.{self.cfg.venue}")
+            try:
+                self.subscribe_mark_prices(iid)
+            except Exception as exc:
+                log.warning("[SL-06] mark_price subscribe failed for %s: %s", canon, exc)
+        if self.cfg.g1_enabled or self.cfg.reg_v11_enabled:
             self.subscribe_bars(BarType.from_str(
                 f"BTCUSDT-PERP.{self.cfg.venue}-1-HOUR-LAST-EXTERNAL"
             ))
@@ -366,6 +389,8 @@ class ZvwapStrategy_NT(
         _HEALTH_FILE.write_text(str(_time.time()))
         # F-A14 (Item 1): anchor funding-rate lookups to this bar's timestamp.
         self._sl_current_bar_ts_ns = bar.ts_event
+        if self.cfg.g7_volume_sort:
+            self._flush_signal_queue(bar.ts_event)
         symbol_str = bar.bar_type.instrument_id.symbol.value
         sym = symbol_str.replace("-PERP", "")
         if not sym.endswith("USDT"):
@@ -388,6 +413,11 @@ class ZvwapStrategy_NT(
         if canon not in self._st:
             return
         self._process_5m(canon, bar)
+
+    def on_stop(self) -> None:
+        log.info("[SL-06] on_stop")
+        if hasattr(self, "_signal_queue"):
+            self._signal_queue.clear()
 
     def _process_5m(self, canon: str, bar: Bar) -> None:
         st     = self._st[canon]
@@ -445,6 +475,9 @@ class ZvwapStrategy_NT(
 
         # ── Gates ─────────────────────────────────────────────────────────────
         if self.cfg.g1_enabled and not self._g1_ok():
+            if canon in self._positions:
+                log.info("[SL-06] G1 force-exit %s — BTC bear regime", canon)
+                self._close_position(canon, bar, "g1_bear_force_exit")
             return
         if self.cfg.g9_enabled and not self._g9_ok(st):
             return
@@ -520,7 +553,16 @@ class ZvwapStrategy_NT(
                         tcp4, st.rsi_val,
                         len(self._positions) + 1, self.cfg.max_open_trades,
                     )
-                    self._open_position(canon, bar)
+                    if self.cfg.g7_volume_sort:
+                        ts_key = int(bar.ts_event)
+                        if ts_key not in self._signal_queue:
+                            self._signal_queue[ts_key] = []
+                        self._signal_queue[ts_key].append({
+                            "sym": canon, "bar": bar,
+                            "volume": close * float(bar.volume),
+                        })
+                    else:
+                        self._open_position(canon, bar)
 
     def _update_indicators(self, st: _S5m, close: float, high: float,
                            low: float, open_: float, volume: float) -> None:
@@ -662,6 +704,45 @@ class ZvwapStrategy_NT(
         init_nui_and_pg(self)
         register_force_exit_callback(self)
 
+    def _fetch_bnb_burn_status(self) -> dict:
+        """Signed GET /sapi/v1/bnbBurn/status — HI-5 BNB-burn preflight.
+        Returns a safe stub (burn disabled) for demo/testnet mode — Binance
+        SAPI endpoints are not accessible with demo credentials. In live mode
+        makes a real signed request via strategies/shared/signing.py.
+        """
+        import os
+        if os.environ.get("STRATEGY_MODE", "demo") != "live":
+            return {"spotBNBBurn": False, "interestBNBBurn": False}
+        import requests
+        from strategies.shared.signing import binance_headers, sign_query
+        api_key = _Path("/run/secrets/binance_api_key").read_text().strip()
+        api_secret = _Path("/run/secrets/binance_api_secret").read_text().strip()
+        qs = sign_query({}, api_secret)
+        url = f"https://api.binance.com/sapi/v1/bnbBurn/status?{qs}"
+        resp = requests.get(url, headers=binance_headers(api_key), timeout=10)
+        resp.raise_for_status()
+        return resp.json()
+
+    def _count_open_positions(self) -> int:
+        try:
+            return len(self.cache.positions_open(strategy_id=self.id))
+        except Exception:
+            return len(self._positions)
+
+    def _nui_heartbeat(self, _) -> None:
+        try:
+            self._nui_client.poll(
+                equity=get_strategy_equity(self),
+                open_pnl=0.0,
+                open_positions=self._count_open_positions(),
+                drawdown_pct=0.0,
+            )
+        except Exception:
+            pass
+
+    def on_mark_price(self, mark: MarkPriceUpdate) -> None:
+        self._latest_mark[mark.instrument_id] = mark.value
+
     # ── Position tracking helpers ─────────────────────────────────────────
 
     def _open_position(self, canon: str, bar: Bar) -> None:
@@ -704,8 +785,29 @@ class ZvwapStrategy_NT(
         return self._btc_sma_buf[-1] > self._btc_sma
 
     def _g9_ok(self, st: _S5m) -> bool:
-        if len(st.vol_not) < 288: return True
-        return (sum(st.vol_not) / (len(st.vol_not) / 288.0)) >= self.cfg.min_daily_notional_usdt
+        lookback = self.cfg.volume_lookback_days * 288  # 5m bars/day
+        n = min(len(st.vol_not), lookback)
+        if n < 288:
+            return True  # less than 1 full day → fail-open during warmup
+        avg_daily = (sum(list(st.vol_not)[-n:]) / n) * 288
+        return avg_daily >= self.cfg.min_daily_notional_usdt
+
+    def _flush_signal_queue(self, current_ts_nanos: int) -> None:
+        stale_keys = [ts for ts in self._signal_queue if ts < current_ts_nanos]
+        if not stale_keys:
+            return
+        pending: list[dict] = []
+        for ts in stale_keys:
+            pending.extend(self._signal_queue.pop(ts))
+        pending.sort(key=lambda x: x["volume"], reverse=True)
+        log.info("[SL-06] G7 flush: %d signals pending (sorted by USDT notional)", len(pending))
+        for sig in pending:
+            sym = sig["sym"]
+            if sym in self._positions:
+                continue
+            if len(self._positions) >= self.cfg.max_open_trades:
+                break
+            self._open_position(sym, sig["bar"])
 
     def _rc1_ok(self, canon: str, ts_ns: int) -> bool:
         first = self._first_bar_ts.get(canon)

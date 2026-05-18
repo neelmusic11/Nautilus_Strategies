@@ -97,7 +97,7 @@ strategy:
   # trades_db_path removed — PG is authoritative; NUI audit_log writes to NUI DB only.
 
   # Execution
-  initial_equity: 4097.0    # Binance spot wallet (net $5k cap)
+  initial_equity: 400.0
   dry_run: false  # Demo mode — submits paper orders to Binance demo environment
   max_open_trades: 15
   fee: 0.001            # 0.10% per side (Binance spot)
@@ -271,6 +271,18 @@ strategy:
   # does not reset the drawdown HWM baseline. Default false → additive,
   # rollback by flipping to false and restarting.
   risk_state_persistence_enabled: false
+
+  # ── G1: BTC SMA-200d regime gate (entry block only — Phase 1) ───────────
+  # Force-exit deferred to Phase 2 pending backtest validation.
+  g1_enabled: true
+  btc_sma_bars: 4800          # 200d × 24h 1h bars
+
+  # ── G9: Volume gate (rolling 30d per-entry, SPOT threshold) ─────────────
+  # PG candles table is FUTURES only — startup filter skipped.
+  # G9 is applied at _check_entry() time using live 5m bar buffers.
+  g9_enabled: true
+  min_daily_notional_usdt: 1000000.0   # $1M/day (matches VBT backtest threshold in core/config.py:81)
+  volume_lookback_days: 30
 
 nui:
   db_path: /app/nui_db/nautilus_ui.sqlite

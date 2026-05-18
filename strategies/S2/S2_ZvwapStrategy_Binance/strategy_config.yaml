@@ -31,50 +31,31 @@ nt:
   data_engine:
     time_bars_skip_first_non_full_bar: true
   message_bus:
+    heartbeat_interval_secs: 30
     database:
       type: redis
       host: nt-v3-redis
       port: 6379
+    encoding: msgpack
+    autotrim_mins: 60
+    use_trader_prefix: true
+    use_instance_id: false
+    streams_prefix: nautilus_msgbus
+    stream_per_topic: false
+
+# ── Symbol map (exchange ticker overrides) ───────────────────────────────
+symbol_map:
+  PEPE: 1000PEPE
 
 # ── Strategy config ───────────────────────────────────────────────────────
-config:
-  universe:
-    - BTC
-    - ETH
-    - XRP
-    - SOL
-    - BNB
-    - ADA
-    - DOGE
-    - AVAX
-    - DOT
-    - LINK
-    - POL
-    - UNI
-    - ATOM
-    - LTC
-    - NEAR
-    - FIL
-    - APT
-    - ARB
-    - OP
-    - SUI
-    - SEI
-    - AAVE
-    - ETC
-    - BCH
-    - FET
-    - INJ
-    - TIA
-    - PEPE
-    - WIF
-    - JUP
+strategy:
+  universe: []   # dynamic: PG-discovered via shared/universe_discovery.py (G9 $5M filter)
   venue: BINANCE
   dry_run: false
 
   db_path: "/mnt/data/master_data.sqlite"
   preload_end_ts_ns: 0
-  initial_equity: 450.0
+  initial_equity: 400.0
   max_open_trades: 10
   fee: 0.0005
 
@@ -96,15 +77,17 @@ config:
   profit_exit_min: 0.05
 
   # SLGate / shared-gate configs — leave OFF; flip via NUI at Gate 3.
-  g1_enabled: false
+  g1_enabled: true
   btc_sma_bars: 4800
-  g9_enabled: false
-  min_daily_notional_usdt: 1000000.0
+  g9_enabled: true
+  min_daily_notional_usdt: 5000000.0   # $5M/day → ~185 symbols (calibrated 2026-05-18)
+  volume_lookback_days: 30
   rc1_enabled: false
-  min_history_months: 6
+  min_history_months: 0
   g2_enabled: false
   g9_liq_enabled: false
-  reg_v11_enabled: false
+  reg_v11_enabled: true
+  g7_volume_sort: true
   g2_ho_enabled: false
   s13_enabled: false
   s14_enabled: false
@@ -119,8 +102,9 @@ config:
 
 # ── NUI integration ───────────────────────────────────────────────────────
 nui:
-  db_path:       /app/nui_db/nautilus_ui.sqlite
-  strategy_id:   s2_zvwap_binance_nt
-  display_name:  "S2 ZvwapStrategy"
-  version:       "1.0.0"
+  db_path:              /app/nui_db/nautilus_ui.sqlite
+  strategy_id:          s2_zvwap_binance_nt
+  display_name:         "S2 ZvwapStrategy"
+  version:              "1.0.0"
   heartbeat_interval_m: 3
+  upnl_stream_enabled:  true

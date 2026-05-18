@@ -103,7 +103,7 @@ strategy:
   # DB: marketdata + trades both in PostgreSQL (DBV3 canonical).
   # trades_db_path removed — PG is authoritative; NUI audit_log writes to NUI DB only.
 
-  initial_equity: 1000.0    # Binance futures wallet shared across S1 V1C + V1.2 + S6 (net $5k cap)
+  initial_equity: 400.0
   dry_run: false
   # AL-P3-CFG-006: UUID4 client order ids avoid collisions across instances
   use_uuid_client_order_ids: true

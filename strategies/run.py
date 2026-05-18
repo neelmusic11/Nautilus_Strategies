@@ -50,6 +50,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from strategies.shared.symbol_normalization import to_futures_ticker
 
 # ---------------------------------------------------------------------------
 # Logging — matches existing strategy runner format
@@ -462,14 +463,14 @@ def _build_external_order_claims(cfg: dict) -> list[str]:
     # Source 1: YAML universe (static seed — may be empty for dynamic strategies)
     claims: set[str] = set()
     for sym in strat_cfg.get("universe", []) or []:
-        base = str(symbol_map.get(sym, sym))
+        base = str(symbol_map.get(sym, to_futures_ticker(sym)))
         claims.add(f"{base}{suffix}.{venue}")
 
     # Source 2: PG live_trades (authoritative per-strategy ownership ledger)
     nui_strategy_id = str((cfg.get("nui", {}) or {}).get("strategy_id", "") or "")
     if nui_strategy_id:
         for sym in _pg_claim_symbols_for_strategy(nui_strategy_id):
-            base = str(symbol_map.get(sym, sym))
+            base = str(symbol_map.get(sym, to_futures_ticker(sym)))
             claims.add(f"{base}{suffix}.{venue}")
 
     return sorted(claims)
@@ -1008,16 +1009,7 @@ def _build_data_clients(
         fut_http = binance_futures_http("demo")
 
     if account == "futures":
-        if universe:
-            ids = frozenset(
-                InstrumentId.from_str(
-                    f"{symbol_map.get(s, s)}USDT-PERP.BINANCE"
-                )
-                for s in universe
-            )
-            provider = InstrumentProviderConfig(load_ids=ids)
-        else:
-            provider = InstrumentProviderConfig(load_all=True)
+        provider = InstrumentProviderConfig(load_all=True)
 
         clients["BINANCE"] = BinanceDataClientConfig(
             api_key=api_key,
@@ -1029,14 +1021,7 @@ def _build_data_clients(
         )
 
     elif account == "spot":
-        if universe:
-            ids = frozenset(
-                InstrumentId.from_str(f"{symbol_map.get(s, s)}USDT.BINANCE")
-                for s in universe
-            )
-            provider = InstrumentProviderConfig(load_ids=ids)
-        else:
-            provider = InstrumentProviderConfig(load_all=True)
+        provider = InstrumentProviderConfig(load_all=True)
 
         clients["BINANCE"] = BinanceDataClientConfig(
             api_key=api_key,
@@ -1048,14 +1033,7 @@ def _build_data_clients(
 
     elif account == "dual":
         # Spot venue
-        if universe:
-            spot_ids = frozenset(
-                InstrumentId.from_str(f"{s}USDT.BINANCE_SPOT")
-                for s in universe
-            )
-            spot_provider = InstrumentProviderConfig(load_ids=spot_ids)
-        else:
-            spot_provider = InstrumentProviderConfig(load_all=True)
+        spot_provider = InstrumentProviderConfig(load_all=True)
 
         clients["BINANCE_SPOT"] = BinanceDataClientConfig(
             api_key=api_key,
@@ -1067,14 +1045,7 @@ def _build_data_clients(
         )
 
         # Futures venue
-        if universe:
-            fut_ids = frozenset(
-                InstrumentId.from_str(f"{s}USDT-PERP.BINANCE_FUTURES")
-                for s in universe
-            )
-            fut_provider = InstrumentProviderConfig(load_ids=fut_ids)
-        else:
-            fut_provider = InstrumentProviderConfig(load_all=True)
+        fut_provider = InstrumentProviderConfig(load_all=True)
 
         clients["BINANCE_FUTURES"] = BinanceDataClientConfig(
             api_key=api_key,

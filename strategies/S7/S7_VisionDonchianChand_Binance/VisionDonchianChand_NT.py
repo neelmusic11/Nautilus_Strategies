@@ -853,7 +853,7 @@ class VisionDonchianV1_2_Chand_NTStrategy(
         if sym == "BTC":
             self._update_btc_regime(c, bar_ts)
             # SLBT (Item 7): feed BTC bar into SLGateMixin.
-            self._sl_on_btc_bar(h, lo, v, int(bar.ts_event))
+            self._sl_on_btc_bar(h, lo)
             heartbeat()
 
         # ═══════════════════════════════════════════════════════════════

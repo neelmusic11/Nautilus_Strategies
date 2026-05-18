@@ -402,10 +402,7 @@ class ZvwapStrategy_NT(
         # NT BarAggregation.HOUR has int value 13 — string check was broken
         if canon == "BTC" and spec.aggregation == BarAggregation.HOUR:
             self._btc_sma_buf.append(float(bar.close))
-            self._sl_on_btc_bar(
-                float(bar.high), float(bar.low),
-                float(bar.volume), int(bar.ts_event),
-            )
+            self._sl_on_btc_bar(float(bar.high), float(bar.low))
             if len(self._btc_sma_buf) >= self.cfg.btc_sma_bars:
                 self._btc_sma = sum(self._btc_sma_buf) / self.cfg.btc_sma_bars
             return

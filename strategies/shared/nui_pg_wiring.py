@@ -221,7 +221,7 @@ def init_nui_and_pg(strategy) -> None:
         strategy_id=cfg.nui_strategy_id,
         display_name=cfg.nui_display_name,
         version=cfg.nui_version,
-        mode=("dry" if cfg.dry_run else "live"),
+        mode=("dry" if cfg.dry_run else getattr(cfg, "nui_mode", "live")),
         venue=DEFAULT_VENUE,
         initial_equity=cfg.initial_equity,
         account_type=DEFAULT_ACCOUNT_TYPE,

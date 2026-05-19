@@ -198,7 +198,7 @@ class ZvwapStrategyConfig(StrategyConfig, frozen=True):
     min_history_months: int = 0
 
     g2_enabled: bool = False
-    g2_thresholds: dict = field(default_factory=dict)
+    g2_thresholds: dict = {}  # NOTE: msgspec.Struct — field() stores descriptor, not dict
     g9_liq_enabled: bool = False
     reg_v11_enabled: bool = False
     g2_ho_enabled: bool = False
@@ -389,6 +389,8 @@ class ZvwapStrategy_NT(
         _HEALTH_FILE.write_text(str(_time.time()))
         # F-A14 (Item 1): anchor funding-rate lookups to this bar's timestamp.
         self._sl_current_bar_ts_ns = bar.ts_event
+        # Daily kill — reset baseline at 00:00 UTC (must run every bar).
+        self._daily_pnl_kill_check_reset(current_equity=get_strategy_equity(self))
         if self.cfg.g7_volume_sort:
             self._flush_signal_queue(bar.ts_event)
         symbol_str = bar.bar_type.instrument_id.symbol.value
@@ -477,6 +479,11 @@ class ZvwapStrategy_NT(
                 self._close_position(canon, bar, "g1_bear_force_exit")
             return
         if self.cfg.g9_enabled and not self._g9_ok(st):
+            return
+
+        # ── Daily kill check ──────────────────────────────────────────────────
+        if self._daily_pnl_kill_blocks_entry(current_equity=get_strategy_equity(self)):
+            log.debug("[SL-06] %s daily kill BLOCK", canon)
             return
 
         # ── Extended gates (S13/S14/G2/G9-LIQ/GAMMA via mixin) ──────────────

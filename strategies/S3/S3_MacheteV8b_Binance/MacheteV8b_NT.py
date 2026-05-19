@@ -124,7 +124,7 @@ class MacheteV8bConfig(StrategyConfig, frozen=True):
 
     # ── G2: Funding ───────────────────────────────────────────────────────────
     g2_enabled: bool = False
-    g2_thresholds: dict = field(default_factory=dict)
+    g2_thresholds: dict = {}  # NOTE: msgspec.Struct — field() stores descriptor, not dict
 
     # ── Runner-compat (unused gate toggles) ──────────────────────────────────
     g9_liq_enabled: bool = False
@@ -420,6 +420,8 @@ class MacheteV8b_NT(
         _HEALTH_FILE.write_text(str(_time.time()))
         # F-A14 (Item 1): anchor funding-rate lookups to this bar's timestamp.
         self._sl_current_bar_ts_ns = bar.ts_event
+        # Daily kill — reset baseline at 00:00 UTC (must run every bar).
+        self._daily_pnl_kill_check_reset(current_equity=get_strategy_equity(self))
         if self.cfg.g7_volume_sort:
             self._flush_signal_queue(bar.ts_event)
         spec = bar.bar_type.spec
@@ -707,6 +709,12 @@ class MacheteV8b_NT(
         # ── G9: Volume ────────────────────────────────────────────────────────
         if self.cfg.g9_enabled and not self._g9_ok_15m(st):
             log.debug("[SL-05] %s G9 BLOCK", canon)
+            st.prev_close = close; st.prev_open = open_
+            return
+
+        # ── Daily kill check ──────────────────────────────────────────────────
+        if self._daily_pnl_kill_blocks_entry(current_equity=get_strategy_equity(self)):
+            log.debug("[SL-05] %s daily kill BLOCK", canon)
             st.prev_close = close; st.prev_open = open_
             return
 

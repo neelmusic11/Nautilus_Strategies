@@ -802,6 +802,8 @@ class VisionDonchianV1_2_Chand_NTStrategy(
         """
         # SLBT (F-A14 / Item 1): anchor SLGateMixin funding-rate lookups.
         self._sl_current_bar_ts_ns = bar.ts_event
+        # Daily kill — reset baseline at 00:00 UTC (must run every bar).
+        self._daily_pnl_kill_check_reset(current_equity=get_strategy_equity(self))
 
         if self._cfg.g7_volume_sort:
             self._flush_signal_queue(bar.ts_event)
@@ -918,6 +920,10 @@ class VisionDonchianV1_2_Chand_NTStrategy(
             if self._is_funding_crowded_long(sym, bar_ts):
                 return
 
+            # Daily kill check
+            if self._daily_pnl_kill_blocks_entry(current_equity=get_strategy_equity(self)):
+                return
+
             # SLBT: SLGateMixin entry stack (G-VWAP / S13/S14 / REG / VSCORE)
             _blocked, _gate_reason = self._sl_entry_blocked(sym)
             if _blocked:
@@ -1005,6 +1011,10 @@ class VisionDonchianV1_2_Chand_NTStrategy(
 
             # G2: funding crowding (short side — block when funding very negative)
             if self._is_funding_crowded_short(sym, bar_ts):
+                return
+
+            # Daily kill check
+            if self._daily_pnl_kill_blocks_entry(current_equity=get_strategy_equity(self)):
                 return
 
             # SLBT: SLGateMixin entry stack (G-VWAP / S13/S14 / REG / VSCORE).

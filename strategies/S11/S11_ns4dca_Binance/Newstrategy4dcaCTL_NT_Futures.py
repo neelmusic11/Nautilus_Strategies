@@ -2217,7 +2217,7 @@ class Newstrategy4dcaCTL_NTFuturesStrategy(PositionMetadataMixin, Strategy):
                 raw_tid,
                 order_type=order_type,
                 limit_price=limit_price,
-                reduce_only=True,  # Perp: reduce_only=True on operator force-exit
+                # reduce_only omitted — S11 is SPOT, Binance SPOT rejects reduce_only orders (N-24)
             )
         except Exception as exc:
             self._nui_log("ERROR", f"[CMD] force_exit {raw_tid} failed: {exc}")

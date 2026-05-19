@@ -354,12 +354,12 @@ class MacheteV8b_NT(
         if self.cfg.universe:
             _universe = [s for s in self.cfg.universe if s not in _BL and s != "BTC"]
         else:
-            from strategies.shared.universe_discovery import discover_symbols_from_pg, filter_by_rc1
+            from strategies.shared.universe_discovery import discover_symbols_from_pg, filter_by_rc1, read_pg_dsn
             _raw = discover_symbols_from_pg()
             if not _raw:
                 raise RuntimeError("[S3] Universe discovery returned 0 symbols — aborting on_start")
             if self.cfg.rc1_enabled and self.cfg.min_history_months > 0:
-                _raw = set(filter_by_rc1("", sorted(_raw), self.cfg.min_history_months))
+                _raw = set(filter_by_rc1(read_pg_dsn(), sorted(_raw), self.cfg.min_history_months))
             _universe = sorted(s for s in _raw if s not in _BL and s != "BTC")
             log.info("[S3] Dynamic universe: %d symbols after blacklist", len(_universe))
 

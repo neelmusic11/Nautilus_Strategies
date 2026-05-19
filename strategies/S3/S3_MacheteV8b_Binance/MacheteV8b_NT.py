@@ -735,6 +735,10 @@ class MacheteV8b_NT(
 
         entry_signal = quickie or scalp or adx_smas or awesome_macd_ or gettin_moist or hlhb
 
+        # N-01: persist AO for next bar; MUST stay after signal eval or zero-crossing breaks.
+        if ao is not None:
+            st.prev_ao = ao
+
         log.debug(
             "[SL-05] %s bar#%d signals: quickie=%s scalp=%s adx_smas=%s "
             "aw_macd=%s g_moist=%s hlhb=%s → entry=%s in_pos=%s",

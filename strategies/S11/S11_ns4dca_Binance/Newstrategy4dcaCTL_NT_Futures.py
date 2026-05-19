@@ -712,7 +712,10 @@ class Newstrategy4dcaCTL_NTFuturesStrategy(PositionMetadataMixin, Strategy):
             self._check_exit(sym, float(bar.close))
 
         # ── CHECK ENTRY for this symbol ────────────────────────────────
-        if not self._has_open_position(sym):
+        # N-09: also block if an entry order is in-flight for this sym;
+        # _has_open_position reads NT cache which lags fill events.
+        if (not self._has_open_position(sym)
+                and sym not in self._pending_entries.values()):
             if self._get_open_count() < self._cfg.max_open_trades:
                 self._check_entry(sym)
 

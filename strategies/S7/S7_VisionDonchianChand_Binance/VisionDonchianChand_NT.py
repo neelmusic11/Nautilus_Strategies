@@ -1491,6 +1491,20 @@ class VisionDonchianV1_2_Chand_NTStrategy(
                 long_count = sum(1 for p in self._open_positions.values() if p.direction == "long")
                 if long_count >= self._cfg.max_open_trades:
                     break
+
+                # N-02: queue flush must re-run the same safety gates as the direct entry
+                # path. Without these, G7-deferred signals bypass daily kill + G9 + SLBT.
+                if self._daily_pnl_kill_blocks_entry(current_equity=get_strategy_equity(self)):
+                    log.debug("[SL-G7] %s daily kill BLOCK (flush)", sym)
+                    continue
+                if not self._passes_volume_gate(sym, sig["price"]):
+                    log.debug("[SL-G7] %s G9 volume BLOCK long (flush)", sym)
+                    continue
+                _blocked, _reason = self._sl_entry_blocked(sym)
+                if _blocked:
+                    log.debug("[SL-G7] %s _sl_entry_blocked BLOCK (flush): %s", sym, _reason)
+                    continue
+
                 self._enter_long(sig["sym"], sig["price"], sig["ts"], sig["stop_frac"])
             else:
                 if self._btc_is_bull:
@@ -1500,6 +1514,19 @@ class VisionDonchianV1_2_Chand_NTStrategy(
                 short_count = sum(1 for p in self._open_positions.values() if p.direction == "short")
                 if short_count >= self._cfg.max_short_trades:
                     break
+
+                # N-02: mirror the long-side gate stack for short flush.
+                if self._daily_pnl_kill_blocks_entry(current_equity=get_strategy_equity(self)):
+                    log.debug("[SL-G7] %s daily kill BLOCK (flush)", sym)
+                    continue
+                if not self._passes_short_volume_gate(sym, sig["price"]):
+                    log.debug("[SL-G7] %s G9 volume BLOCK short (flush)", sym)
+                    continue
+                _blocked, _reason = self._sl_entry_blocked(sym)
+                if _blocked:
+                    log.debug("[SL-G7] %s _sl_entry_blocked BLOCK (flush): %s", sym, _reason)
+                    continue
+
                 self._enter_short(sig["sym"], sig["price"], sig["ts"], sig["stop_frac"])
 
     # ═══════════════════════════════════════════════════════════════════

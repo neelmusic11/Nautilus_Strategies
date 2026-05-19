@@ -3283,17 +3283,16 @@ class AdaptiveTrendV11_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, St
             # when make_qty ROUNDED UP past raw_qty — it didn't catch
             # the case where size_precision != size_increment. Helper
             # always rounds DOWN — never sells more than NT thinks we own.
-            ref_price = 0.0
-            try:
-                if entry_price is not None:
-                    ref_price = float(entry_price)
-            except Exception:
-                ref_price = 0.0
+            ref_price = (
+                float(meta.entry_price)
+                if meta is not None and meta.entry_price is not None
+                else float(exit_price)
+            )
             qty = quantize_qty_to_step(raw_qty, instrument, price=ref_price)
             if qty is None:
                 log.warning(
-                    f"[EXIT] {symbol} skipped — raw_qty={raw_qty:.8f} doesn't "
-                    f"satisfy LOT_SIZE/min_quantity/min_notional"
+                    f"[EXIT] {sym} skipped — LOT_SIZE rounding returned None "
+                    f"(raw_qty={raw_qty:.8f}, ref_price={ref_price})"
                 )
                 return False
             qty_value = float(qty.as_double()) if hasattr(qty, "as_double") else float(qty or 0.0)

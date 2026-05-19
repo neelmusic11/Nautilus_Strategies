@@ -1333,6 +1333,7 @@ class Newstrategy4dcaCTL_NTFuturesStrategy(PositionMetadataMixin, Strategy):
                 )
 
                 # AL-P1-ORD-001: Submit exchange-level hard floor stop (catastrophic protection)
+                # S11 is SPOT (N-23): dispatched to stop_limit, reduce_only ignored.
                 if self._cfg.hard_floor_pct > 0:
                     submit_hard_floor_stop(
                         strategy=self,
@@ -1342,7 +1343,7 @@ class Newstrategy4dcaCTL_NTFuturesStrategy(PositionMetadataMixin, Strategy):
                         quantity=float(event.last_qty),
                         position_key=sym,
                         floor_pct=self._cfg.hard_floor_pct,
-                        reduce_only=True,  # Perp: reduce_only=True so the stop never opens a short
+                        account_type="spot",
                     )
 
             elif coid in self._pending_exits:

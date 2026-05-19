@@ -75,8 +75,18 @@ def submit_hard_floor_stop(
     floor_pct: float = 0.20,
     reduce_only: bool = True,
     trigger_type: TriggerType = TriggerType.LAST_PRICE,
+    account_type: str = "futures",
+    spot_slippage_pct: float = 0.005,
 ) -> None:
-    """Submit a StopMarketOrder as a catastrophic hard floor on the exchange.
+    """Submit a catastrophic hard floor stop on the exchange.
+
+    Dispatches by ``account_type``:
+      * ``futures`` (default): StopMarketOrder with reduce_only honored.
+      * ``spot``: StopLimitOrder (Binance SPOT does not support STOP_MARKET).
+        Limit price = trigger * (1 - spot_slippage_pct) for long-side SELL
+        and trigger * (1 + spot_slippage_pct) for short-side BUY. The
+        ``reduce_only`` parameter is silently ignored on SPOT (not supported
+        by the venue).
 
     The stop is tracked in ``strategy._hard_floor_stops[position_key]`` so it
     can be canceled when the position closes normally.  If a stop already exists
@@ -114,16 +124,40 @@ def submit_hard_floor_stop(
     # Round quantity to instrument precision
     qty = instrument.make_qty(quantity)
 
-    stop = strategy.order_factory.stop_market(
-        instrument_id=instrument_id,
-        order_side=order_side,
-        quantity=qty,
-        trigger_price=trigger_price,
-        trigger_type=trigger_type,
-        time_in_force=TimeInForce.GTC,
-        reduce_only=reduce_only,
-        tags=["hard_floor"],
-    )
+    account_type_lc = (account_type or "futures").strip().lower()
+
+    if account_type_lc == "spot":
+        # Binance SPOT rejects STOP_MARKET (N-23). Use STOP_LIMIT with a
+        # protective limit price set on the unfavourable side of the trigger
+        # to maximise fill probability in a fast-moving market.
+        if direction == "long":
+            limit_raw = floor_price * (1.0 - spot_slippage_pct)
+        else:
+            limit_raw = floor_price * (1.0 + spot_slippage_pct)
+        limit_price = instrument.make_price(limit_raw)
+
+        stop = strategy.order_factory.stop_limit(
+            instrument_id=instrument_id,
+            order_side=order_side,
+            quantity=qty,
+            price=limit_price,
+            trigger_price=trigger_price,
+            trigger_type=trigger_type,
+            time_in_force=TimeInForce.GTC,
+            # reduce_only omitted — Binance SPOT does not support it
+            tags=["hard_floor"],
+        )
+    else:
+        stop = strategy.order_factory.stop_market(
+            instrument_id=instrument_id,
+            order_side=order_side,
+            quantity=qty,
+            trigger_price=trigger_price,
+            trigger_type=trigger_type,
+            time_in_force=TimeInForce.GTC,
+            reduce_only=reduce_only,
+            tags=["hard_floor"],
+        )
 
     # Track the stop
     strategy._hard_floor_stops[position_key] = stop.client_order_id
@@ -134,11 +168,18 @@ def submit_hard_floor_stop(
     else:
         strategy.submit_order(stop)
 
-    strategy.log.info(
-        f"[HARD_FLOOR] submitted {order_side.name} stop for {position_key} "
-        f"trigger={trigger_price} floor_pct={floor_pct:.0%} "
-        f"coid={stop.client_order_id}"
-    )
+    if account_type_lc == "spot":
+        strategy.log.info(
+            f"[HARD_FLOOR] submitted SPOT {order_side.name} stop_limit for "
+            f"{position_key} trigger={trigger_price} limit={limit_price} "
+            f"floor_pct={floor_pct:.0%} coid={stop.client_order_id}"
+        )
+    else:
+        strategy.log.info(
+            f"[HARD_FLOOR] submitted {order_side.name} stop for {position_key} "
+            f"trigger={trigger_price} floor_pct={floor_pct:.0%} "
+            f"coid={stop.client_order_id}"
+        )
 
 
 def cancel_hard_floor_stop(

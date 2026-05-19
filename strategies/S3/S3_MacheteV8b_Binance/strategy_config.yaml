@@ -63,7 +63,10 @@ strategy:
   startup_bars_15m: 500
   stoploss: 0.10
 
-  # SLGate / shared-gate configs — leave OFF; flip via NUI at Gate 3.
+  # ── SLBT GATE STACK (canonical schema — see strategies/GATE_REGISTRY.md) ──
+  # S3 is one of the SLGateMixin-wired strategies. Toggles set true below are
+  # live; toggles set false are wired-but-off. New strategies should copy this
+  # block verbatim from demo_strategy/strategy_config.yaml.
   g1_enabled: true
   btc_sma_bars: 4800
   g9_enabled: true
@@ -80,6 +83,10 @@ strategy:
   s14_enabled: false
   vscore_enabled: false
   gamma_enabled: false
+  # G-VWAP gates (3 layers — unwired in S3 today; see strategies/GATE_REGISTRY.md)
+  gvwap_macro_enabled: false
+  gvwap_dev_enabled:   false
+  gvwap_width_enabled: false
 
   # Port-time runtime
   daily_kill_threshold: 0.08

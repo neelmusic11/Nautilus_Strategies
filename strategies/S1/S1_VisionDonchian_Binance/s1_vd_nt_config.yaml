@@ -171,6 +171,27 @@ strategy:
   regime_vol_threshold: 0.40    # < 40th pctl = "stable"
   regime_atr_hist_bars: 8760    # 1 year at 1h
 
+  # ── SLBT GATE STACK ───────────────────────────────────────────────────
+  # Canonical schema (16 toggles + 1 threshold). Most toggles are no-ops in
+  # V1C — listed for fleet-uniform NUI menu. See strategies/GATE_REGISTRY.md
+  # for the wired-status matrix.
+  g1_enabled:           false   # NO-OP in V1C (G1 is hardcoded inline via _btc_is_bull)
+  g2_enabled:           false   # NO-OP in V1C (uses funding_pct/funding_persist directly)
+  g9_enabled:           false   # NO-OP in V1C (G9 hardcoded via g9_mode + min_daily_notional_usdt)
+  g9_liq_enabled:       false
+  g7_volume_sort:       false   # LIVE in V1C — set true to enable volume-sorted entry queue
+  rc1_enabled:          false   # NO-OP — V1C uses min_history_months threshold directly
+  reg_v11_enabled:      false
+  s13_enabled:          false
+  s14_enabled:          false
+  vscore_enabled:       false
+  gamma_enabled:        false
+  g2_ho_enabled:        false
+  gvwap_macro_enabled:  false
+  gvwap_dev_enabled:    false
+  gvwap_width_enabled:  false
+  daily_kill_threshold: 0.08
+
 nui:
   db_path:       /app/nui_db/nautilus_ui.sqlite
   strategy_id:   s1_vd_binance_nt

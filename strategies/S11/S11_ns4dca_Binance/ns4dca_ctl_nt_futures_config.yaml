@@ -1,0 +1,89 @@
+# S11 ns4dca CTL — NautilusTrader config (Binance USD-M Perpetual Futures)
+# Engine: NautilusTrader TradingNode (BacktestEngine for the comparison run)
+# Runner: python run.py --config <this file> --demo
+#
+# EXPERIMENTAL: futures variant for spot-vs-futures-1x comparison backtest.
+# Strategy: Long-only perp DCA, 5m bars, same 152-pair universe as spot.
+# Capital: $4,000 USD | Stake: $100/position | Max open: 15 | Leverage: 1.0x
+# Gates: clucha bear gate + nfix29 slope gate (identical to spot)
+#
+# Funding: accrues every 8h on open positions, settled in USDT collateral.
+# The BacktestEngine futures instrument spec MUST include the historical
+# funding rate series for each symbol — comparison vs spot is meaningless
+# without funding accrual.
+
+# ── Runner fields (universal runner) ─────────────────────────────────────
+strategy_path: "Newstrategy4dcaCTL_NT_Futures:Newstrategy4dcaCTL_NTFuturesStrategy"
+config_path:   "Newstrategy4dcaCTL_NT_Futures:Newstrategy4dcaCTL_NTFuturesConfig"
+account:       usdt_futures
+
+nt:
+  oms_type: NETTING
+  capabilities:
+    - native_stop             # AL-P1-CFG-001: manage_stop=True for graceful shutdown position flattening
+    - external_order_claims   # NT-native strategy_id attribution for venue-reconciled positions
+  # AL-P1-ADPT-001: map Binance EXPIRED → NT CANCELED for cleanup safety
+  adapter:
+    treat_expired_as_canceled: true
+  exec_engine:
+    reconciliation: true
+    open_check_interval_secs: 5.0
+    position_check_interval_secs: 300.0
+    # Perp account is dedicated — no cross-process filtering needed for comparison run.
+    filter_position_reports: false
+    own_books_audit_interval_secs: 30
+    reconciliation_lookback_mins: 0
+    position_check_lookback_mins: 14400
+  risk_engine:
+    bypass: false
+    max_order_submit_rate: "5/00:00:01"
+  # AL-P1-CFG-003: Skip partial startup bar to prevent false signals
+  data_engine:
+    time_bars_skip_first_non_full_bar: true
+
+strategy:
+  venue: binance
+  timeframe: 5m
+
+  # Execution
+  initial_equity: 4097.0    # Same starting capital as spot baseline for like-for-like
+  dry_run: false
+  max_open_trades: 15
+  fee: 0.0004               # 0.04% taker (Binance USD-M perp). Maker would be 0.0002.
+  leverage: 1.0             # 1× — apples-to-apples vs spot. Do NOT change for comparison run.
+
+  # Universe — empty = auto-discover from core/config.py UNIVERSE
+  # MUST match the spot universe for a valid comparison.
+  universe: []
+
+  risk_state_persistence_enabled: false
+
+  # ── SLBT GATE STACK ───────────────────────────────────────────────────
+  # Canonical schema (16 toggles + 1 threshold). ALL toggles are no-ops
+  # in S11 FUTURES today — this is an experimental spot-vs-futures-1x
+  # comparison backtest config. Listed for fleet-uniform NUI menu and
+  # so the B4-03 mixin retrofit can flip them on without a schema change.
+  # See strategies/GATE_REGISTRY.md for the wired-status matrix.
+  g1_enabled:           false
+  g2_enabled:           false
+  g9_enabled:           false
+  g9_liq_enabled:       false
+  g7_volume_sort:       false
+  rc1_enabled:          false
+  reg_v11_enabled:      false
+  s13_enabled:          false
+  s14_enabled:          false
+  vscore_enabled:       false
+  gamma_enabled:        false
+  g2_ho_enabled:        false
+  gvwap_macro_enabled:  false
+  gvwap_dev_enabled:    false
+  gvwap_width_enabled:  false
+  daily_kill_threshold: 0.08
+
+nui:
+  db_path: /app/nui_db/nautilus_ui.sqlite
+  strategy_id: ns4dca_ctl_binance_nt_futures
+  display_name: "ns4dca CTL (NT Futures)"
+  version: "1.0.0-futures"
+  heartbeat_interval_m: 3

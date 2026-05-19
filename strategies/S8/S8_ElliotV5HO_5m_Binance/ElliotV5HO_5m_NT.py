@@ -141,6 +141,10 @@ class ElliotV5HOConfig(StrategyConfig, frozen=True):
     s14_enabled: bool = False
     vscore_enabled: bool = False
     gamma_enabled: bool = False
+    # G-VWAP gates (3 layers — see strategies/GATE_REGISTRY.md). Unwired in S8 today.
+    gvwap_macro_enabled: bool = False
+    gvwap_dev_enabled:   bool = False
+    gvwap_width_enabled: bool = False
     nui_db_path: str = ""
     nui_strategy_id: str = "s8_elliotv5ho_5m_binance_nt"
     nui_mode: str = "live"

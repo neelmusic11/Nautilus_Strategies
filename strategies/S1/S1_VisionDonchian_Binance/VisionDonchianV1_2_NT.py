@@ -194,6 +194,32 @@ class VisionDonchianV1_2_NTConfig(StrategyConfig, frozen=True):
     # flag-gated per-strategy for independent canaries.
     risk_state_persistence_enabled: bool = False
 
+    # ── SLBT Gate Stack (canonical schema — see strategies/GATE_REGISTRY.md) ──
+    # Schema is fleet-uniform; presence ≠ wired. In V1.2 today:
+    #   - g7_volume_sort: live (defined above at L134, wired at L747/852).
+    #   - g1/g9 hardcoded inline (same as V1C); g1_enabled/g9_enabled toggles
+    #     below are fleet aliases and do not affect the inline implementations.
+    #   - rc1 effective via min_history_months > 0; rc1_enabled toggle below
+    #     is the fleet alias. Setting it does nothing unless V1.2 is later
+    #     refactored to consult the boolean.
+    #   - All other *_enabled toggles: unwired in V1.2 — fields present so
+    #     NUI sees the same toggle menu as the SLGateMixin strategies.
+    g1_enabled:          bool = False
+    g2_enabled:          bool = False
+    g9_enabled:          bool = False
+    g9_liq_enabled:      bool = False
+    rc1_enabled:         bool = False
+    reg_v11_enabled:     bool = False
+    s13_enabled:         bool = False
+    s14_enabled:         bool = False
+    vscore_enabled:      bool = False
+    gamma_enabled:       bool = False
+    g2_ho_enabled:       bool = False
+    gvwap_macro_enabled: bool = False
+    gvwap_dev_enabled:   bool = False
+    gvwap_width_enabled: bool = False
+    daily_kill_threshold: float = 0.08
+
     # ── NautilusUI ───────────────────────────────────────────────────────
     nui_db_path:      str = ""
     nui_strategy_id:  str = "s1_vd_v12_binance_nt"

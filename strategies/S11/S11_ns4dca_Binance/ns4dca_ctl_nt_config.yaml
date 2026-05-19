@@ -284,6 +284,25 @@ strategy:
   min_daily_notional_usdt: 1000000.0   # $1M/day (matches VBT backtest threshold in core/config.py:81)
   volume_lookback_days: 30
 
+  # ── SLBT GATE STACK (additional toggles) ──────────────────────────────
+  # Canonical schema — see strategies/GATE_REGISTRY.md. g1_enabled and
+  # g9_enabled are wired in S11 (above). The toggles below are unwired
+  # in S11 today but are listed for fleet-uniform NUI menu.
+  g2_enabled:           false
+  g9_liq_enabled:       false
+  g7_volume_sort:       false
+  rc1_enabled:          false
+  reg_v11_enabled:      false
+  s13_enabled:          false
+  s14_enabled:          false
+  vscore_enabled:       false
+  gamma_enabled:        false
+  g2_ho_enabled:        false
+  gvwap_macro_enabled:  false
+  gvwap_dev_enabled:    false
+  gvwap_width_enabled:  false
+  daily_kill_threshold: 0.08   # NO-OP in S11 today
+
 nui:
   db_path: /app/nui_db/nautilus_ui.sqlite
   strategy_id: ns4dca_ctl_binance_nt

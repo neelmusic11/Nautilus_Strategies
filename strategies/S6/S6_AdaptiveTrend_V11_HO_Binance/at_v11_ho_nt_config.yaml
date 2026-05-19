@@ -127,6 +127,29 @@ strategy:
   max_long_trades: 10
   max_short_trades: 5
 
+  # ── SLBT GATE STACK ───────────────────────────────────────────────────
+  # Canonical schema (16 toggles + 1 threshold). ALL toggles are no-ops
+  # in S6 today — S6 has its own custom 4-state regime + AJ carry gate
+  # rather than the SLBT mixin stack. Listed for fleet-uniform NUI menu.
+  # See strategies/GATE_REGISTRY.md for the wired-status matrix and
+  # B4-03 in FLEET_FIX_PLAN_2026_05_19.md for the planned mixin retrofit.
+  g1_enabled:           false
+  g2_enabled:           false
+  g9_enabled:           false
+  g9_liq_enabled:       false
+  g7_volume_sort:       false
+  rc1_enabled:          false
+  reg_v11_enabled:      false
+  s13_enabled:          false
+  s14_enabled:          false
+  vscore_enabled:       false
+  gamma_enabled:        false
+  g2_ho_enabled:        false
+  gvwap_macro_enabled:  false
+  gvwap_dev_enabled:    false
+  gvwap_width_enabled:  false
+  daily_kill_threshold: 0.08   # NO-OP in S6 — S6 uses a -25% circuit breaker
+
 nui:
   db_path:       /app/nui_db/nautilus_ui.sqlite
   strategy_id:   at_v11_ho_binance_nt

@@ -251,6 +251,32 @@ class Newstrategy4dcaCTL_NTFuturesConfig(StrategyConfig, frozen=True):
     # too — keep enabled so uPnL updates between 5m bars.
     quote_tick_enabled: bool = True
 
+    # ── SLBT Gate Stack (canonical schema — see strategies/GATE_REGISTRY.md) ──
+    # Schema is fleet-uniform; presence ≠ wired. S11 FUTURES is an experimental
+    # backtest variant of S11 SPOT — ALL toggles below are no-ops today. Fields
+    # kept so NUI sees the same toggle menu as the SLGateMixin strategies and
+    # so the B4-03 mixin retrofit can flip them on without a schema change.
+    g1_enabled:          bool = False
+    g2_enabled:          bool = False
+    g9_enabled:          bool = False
+    g9_liq_enabled:      bool = False
+    g7_volume_sort:      bool = False
+    rc1_enabled:         bool = False
+    reg_v11_enabled:     bool = False
+    s13_enabled:         bool = False
+    s14_enabled:         bool = False
+    vscore_enabled:      bool = False
+    gamma_enabled:       bool = False
+    g2_ho_enabled:       bool = False
+    gvwap_macro_enabled: bool = False
+    gvwap_dev_enabled:   bool = False
+    gvwap_width_enabled: bool = False
+    btc_sma_bars:        int = 4800
+    min_history_months:  int = 0
+    min_daily_notional_usdt: float = 1_000_000.0
+    volume_lookback_days:    int = 30
+    daily_kill_threshold: float = 0.08
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # SECTION C — Constants

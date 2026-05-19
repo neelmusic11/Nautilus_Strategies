@@ -255,6 +255,28 @@ class Newstrategy4dcaCTL_NTConfig(StrategyConfig, frozen=True):
     min_daily_notional_usdt: float = 1_000_000.0  # $1M/day (VBT-validated threshold)
     volume_lookback_days:    int   = 30
 
+    # ── SLBT Gate Stack (canonical schema — see strategies/GATE_REGISTRY.md) ──
+    # Schema is fleet-uniform; presence ≠ wired. In S11 SPOT today:
+    #   - g1_enabled: live (defined above at L248, consumed at L864/1647/1728).
+    #   - g9_enabled: live (defined above at L254, consumed at L868).
+    #   - All other *_enabled toggles below: unwired in S11 — fields present
+    #     so NUI sees the same toggle menu as the SLGateMixin strategies and
+    #     so the B4-03 mixin retrofit can flip them on without a schema change.
+    g2_enabled:          bool = False
+    g9_liq_enabled:      bool = False
+    g7_volume_sort:      bool = False
+    rc1_enabled:         bool = False
+    reg_v11_enabled:     bool = False
+    s13_enabled:         bool = False
+    s14_enabled:         bool = False
+    vscore_enabled:      bool = False
+    gamma_enabled:       bool = False
+    g2_ho_enabled:       bool = False
+    gvwap_macro_enabled: bool = False
+    gvwap_dev_enabled:   bool = False
+    gvwap_width_enabled: bool = False
+    daily_kill_threshold: float = 0.08   # NO-OP in S11 today (no daily-kill mixin wired)
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # SECTION C — Constants

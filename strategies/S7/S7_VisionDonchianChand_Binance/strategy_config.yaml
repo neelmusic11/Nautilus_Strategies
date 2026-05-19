@@ -84,7 +84,9 @@ strategy:
   # Bear persistence
   bear_persist_days: 14
 
-  # SLGate / shared-gate configs — leave OFF; flip via NUI at Gate 3.
+  # ── SLBT GATE STACK (canonical schema — see strategies/GATE_REGISTRY.md) ──
+  # S7 is one of the SLGateMixin-wired strategies. All toggles below are live;
+  # values reflect the production gate configuration.
   g1_enabled: true
   btc_sma_bars: 4800
   g2_enabled: false

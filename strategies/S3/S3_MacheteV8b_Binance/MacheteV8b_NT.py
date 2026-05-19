@@ -134,6 +134,10 @@ class MacheteV8bConfig(StrategyConfig, frozen=True):
     s14_enabled: bool = False
     vscore_enabled: bool = False
     gamma_enabled: bool = False
+    # G-VWAP gates (3 layers — see strategies/GATE_REGISTRY.md). Unwired in S3 today.
+    gvwap_macro_enabled: bool = False
+    gvwap_dev_enabled:   bool = False
+    gvwap_width_enabled: bool = False
 
     # ── NUI (no-op in backtest) ───────────────────────────────────────────────
     nui_db_path: str = ""

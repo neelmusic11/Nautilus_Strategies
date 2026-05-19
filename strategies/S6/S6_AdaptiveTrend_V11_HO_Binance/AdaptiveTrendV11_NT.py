@@ -96,6 +96,31 @@ class AdaptiveTrendV11_NTConfig(StrategyConfig, frozen=True):
     # so the feature is additive and flag-rollback is possible per-strategy.
     risk_state_persistence_enabled: bool = False
 
+    # ── SLBT Gate Stack (canonical schema — see strategies/GATE_REGISTRY.md) ──
+    # Schema is fleet-uniform; presence ≠ wired. S6 uses its own custom
+    # 4-state regime + carry gate (above) instead of the SLBT mixin stack —
+    # ALL toggles below are no-ops in S6 today. Fields kept here so NUI sees
+    # the same toggle menu as the SLGateMixin strategies, and so a future
+    # retrofit to SLGateMixin (B4-03) can flip them on without a schema
+    # change. daily_kill_threshold is also unwired in S6 — S6 has its own
+    # circuit breaker at -25% equity drawdown.
+    g1_enabled:          bool = False
+    g2_enabled:          bool = False
+    g9_enabled:          bool = False
+    g9_liq_enabled:      bool = False
+    g7_volume_sort:      bool = False
+    rc1_enabled:         bool = False
+    reg_v11_enabled:     bool = False
+    s13_enabled:         bool = False
+    s14_enabled:         bool = False
+    vscore_enabled:      bool = False
+    gamma_enabled:       bool = False
+    g2_ho_enabled:       bool = False
+    gvwap_macro_enabled: bool = False
+    gvwap_dev_enabled:   bool = False
+    gvwap_width_enabled: bool = False
+    daily_kill_threshold: float = 0.08
+
     # ── NautilusUI ───────────────────────────────────────────────────────
     nui_db_path:      str = ""
     nui_strategy_id:  str = "at_v11_ho_binance_nt"

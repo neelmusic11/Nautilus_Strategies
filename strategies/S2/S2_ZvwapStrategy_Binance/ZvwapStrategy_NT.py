@@ -206,6 +206,10 @@ class ZvwapStrategyConfig(StrategyConfig, frozen=True):
     s14_enabled: bool = False
     vscore_enabled: bool = False
     gamma_enabled: bool = False
+    # G-VWAP gates (3 layers — see strategies/GATE_REGISTRY.md). Unwired in S2 today.
+    gvwap_macro_enabled: bool = False
+    gvwap_dev_enabled:   bool = False
+    gvwap_width_enabled: bool = False
     nui_db_path: str = ""
     nui_strategy_id: str = "s2_zvwap_binance_nt"
     nui_mode: str = "live"

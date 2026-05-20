@@ -46,6 +46,7 @@ uses direct assignment, replacing any prior callback.)
 """
 from __future__ import annotations
 
+import os
 from datetime import timedelta
 from typing import Any, Callable, Optional
 
@@ -69,6 +70,44 @@ from strategies.shared.hard_floor_stop import cancel_hard_floor_stop
 DEFAULT_HEARTBEAT_INTERVAL_SECS = 180
 DEFAULT_VENUE = "BINANCE"
 DEFAULT_ACCOUNT_TYPE = "futures"  # SLBT ports are HEDGING futures
+
+
+def _resolve_nui_mode(cfg: Any) -> str:
+    """N-21: resolve the NUI display mode string honoring runtime env over
+    cfg-level static state.
+
+    Hierarchy (highest precedence wins):
+      1. ``cfg.dry_run=True`` → ``"dry"`` (yaml safety flag — no real orders)
+      2. ``STRATEGY_MODE`` env var (compose-set inside strategy containers
+         per ``NT-V3/strategies.d/*.yml`` overlays, value
+         ``${BINANCE_MODE:-demo}``) → use verbatim
+      3. ``BINANCE_MODE`` env var (host-level / non-compose fallback) → use
+         verbatim
+      4. ``"live"`` default
+
+    Replaces the previous ``getattr(cfg, "nui_mode", "live")`` fallback.
+    ``run.py:665`` injects ``nui_mode`` into the strategy config dict, but
+    production strategy config dataclasses don't declare ``nui_mode`` as a
+    field, so the value is silently dropped during dataclass hydration —
+    the L224 wiring site has been falling through to ``"live"`` regardless
+    of the actual venue mode since day one. Reading ``STRATEGY_MODE``
+    directly aligns the NUI display with what ``shared/venue_binance.py``
+    already uses for endpoint selection and what the S2/S7/S8 live-mode
+    guards already check (``os.environ.get("STRATEGY_MODE", "demo") !=
+    "live"``).
+
+    Returns whatever the env var holds verbatim (after strip+lower), so
+    ``BinanceEnvironment.{DEMO,LIVE,TESTNET}`` all flow through. Empty /
+    whitespace-only env values are treated as unset.
+    """
+    if getattr(cfg, "dry_run", False):
+        return "dry"
+    env_mode = (
+        os.environ.get("STRATEGY_MODE")
+        or os.environ.get("BINANCE_MODE")
+        or ""
+    ).strip().lower()
+    return env_mode or "live"
 
 
 def _is_numeric_tradeid(value: Any) -> bool:
@@ -221,7 +260,7 @@ def init_nui_and_pg(strategy) -> None:
         strategy_id=cfg.nui_strategy_id,
         display_name=cfg.nui_display_name,
         version=cfg.nui_version,
-        mode=("dry" if cfg.dry_run else getattr(cfg, "nui_mode", "live")),
+        mode=_resolve_nui_mode(cfg),
         venue=DEFAULT_VENUE,
         initial_equity=cfg.initial_equity,
         account_type=DEFAULT_ACCOUNT_TYPE,

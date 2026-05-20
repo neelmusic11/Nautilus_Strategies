@@ -128,8 +128,15 @@ def test_init_nui_and_pg_creates_pg_writer_and_connects(patched_sdk):
     assert s._pg.connected_called is True
 
 
-def test_init_nui_and_pg_creates_nui_client_with_cfg_values(patched_sdk):
+def test_init_nui_and_pg_creates_nui_client_with_cfg_values(
+    patched_sdk, monkeypatch
+):
     """NautilusUIClient is constructed with values from strategy.cfg."""
+    # N-21 hardening: clear env so the mode default is exercised, not
+    # whatever the developer has in their shell.
+    monkeypatch.delenv("STRATEGY_MODE", raising=False)
+    monkeypatch.delenv("BINANCE_MODE", raising=False)
+
     s = _make_strategy_for_wiring(
         nui_strategy_id="sx_test",
         nui_display_name="SX Test Strategy",
@@ -145,19 +152,124 @@ def test_init_nui_and_pg_creates_nui_client_with_cfg_values(patched_sdk):
     assert kw["strategy_id"] == "sx_test"
     assert kw["display_name"] == "SX Test Strategy"
     assert kw["version"] == "2.1.0"
-    assert kw["mode"] == "live"  # dry_run=False
+    assert kw["mode"] == "live"  # dry_run=False, no STRATEGY_MODE/BINANCE_MODE
     assert kw["venue"] == "BINANCE"
     assert kw["initial_equity"] == 5000.0
     assert kw["account_type"] == "futures"  # SLBT-port default
 
 
-def test_init_nui_and_pg_dry_run_mode_propagates(patched_sdk):
-    """cfg.dry_run=True → NuiClient mode="dry"."""
+def test_init_nui_and_pg_dry_run_mode_propagates(patched_sdk, monkeypatch):
+    """cfg.dry_run=True → NuiClient mode="dry" (overrides any env)."""
+    monkeypatch.setenv("STRATEGY_MODE", "live")  # dry_run must still win
     s = _make_strategy_for_wiring(dry_run=True)
 
     nui_pg_wiring.init_nui_and_pg(s)
 
     assert s._nui_client.init_kwargs["mode"] == "dry"
+
+
+# -----------------------------------------------------------------------------
+# N-21: STRATEGY_MODE / BINANCE_MODE env-var resolution
+# -----------------------------------------------------------------------------
+
+def test_n21_strategy_mode_env_demo_displays_as_demo(patched_sdk, monkeypatch):
+    """N-21: live container with STRATEGY_MODE=demo (compose default) must
+    pass mode="demo" to NUI so the dashboard shows DEMO, not LIVE."""
+    monkeypatch.setenv("STRATEGY_MODE", "demo")
+    monkeypatch.delenv("BINANCE_MODE", raising=False)
+    s = _make_strategy_for_wiring(dry_run=False)
+
+    nui_pg_wiring.init_nui_and_pg(s)
+
+    assert s._nui_client.init_kwargs["mode"] == "demo"
+
+
+def test_n21_strategy_mode_env_live_displays_as_live(patched_sdk, monkeypatch):
+    """N-21: STRATEGY_MODE=live → mode="live"."""
+    monkeypatch.setenv("STRATEGY_MODE", "live")
+    monkeypatch.delenv("BINANCE_MODE", raising=False)
+    s = _make_strategy_for_wiring(dry_run=False)
+
+    nui_pg_wiring.init_nui_and_pg(s)
+
+    assert s._nui_client.init_kwargs["mode"] == "live"
+
+
+def test_n21_strategy_mode_env_testnet_passes_through(patched_sdk, monkeypatch):
+    """N-21: BinanceEnvironment supports DEMO/LIVE/TESTNET — STRATEGY_MODE
+    flows through verbatim. NUI client accepts any string."""
+    monkeypatch.setenv("STRATEGY_MODE", "testnet")
+    monkeypatch.delenv("BINANCE_MODE", raising=False)
+    s = _make_strategy_for_wiring(dry_run=False)
+
+    nui_pg_wiring.init_nui_and_pg(s)
+
+    assert s._nui_client.init_kwargs["mode"] == "testnet"
+
+
+def test_n21_binance_mode_env_used_when_strategy_mode_unset(
+    patched_sdk, monkeypatch,
+):
+    """N-21: non-compose deployments may set BINANCE_MODE directly (no
+    overlay to remap to STRATEGY_MODE). Resolver falls back to it."""
+    monkeypatch.delenv("STRATEGY_MODE", raising=False)
+    monkeypatch.setenv("BINANCE_MODE", "demo")
+    s = _make_strategy_for_wiring(dry_run=False)
+
+    nui_pg_wiring.init_nui_and_pg(s)
+
+    assert s._nui_client.init_kwargs["mode"] == "demo"
+
+
+def test_n21_strategy_mode_wins_over_binance_mode_when_both_set(
+    patched_sdk, monkeypatch,
+):
+    """N-21: STRATEGY_MODE is the container-canonical name (set by compose
+    overlay); BINANCE_MODE is the host fallback. When both are set,
+    STRATEGY_MODE wins."""
+    monkeypatch.setenv("STRATEGY_MODE", "live")
+    monkeypatch.setenv("BINANCE_MODE", "demo")
+    s = _make_strategy_for_wiring(dry_run=False)
+
+    nui_pg_wiring.init_nui_and_pg(s)
+
+    assert s._nui_client.init_kwargs["mode"] == "live"
+
+
+def test_n21_no_env_no_dry_run_falls_back_to_live(patched_sdk, monkeypatch):
+    """N-21: when neither env var is set and dry_run=False, the default is
+    "live" — preserves backward compatibility for any caller that
+    bypasses compose."""
+    monkeypatch.delenv("STRATEGY_MODE", raising=False)
+    monkeypatch.delenv("BINANCE_MODE", raising=False)
+    s = _make_strategy_for_wiring(dry_run=False)
+
+    nui_pg_wiring.init_nui_and_pg(s)
+
+    assert s._nui_client.init_kwargs["mode"] == "live"
+
+
+def test_n21_env_value_normalized_strip_and_lower(patched_sdk, monkeypatch):
+    """N-21: env values are stripped of whitespace and lowercased before
+    matching, so the resolver tolerates compose interpolation artefacts."""
+    monkeypatch.setenv("STRATEGY_MODE", "  DEMO  ")
+    s = _make_strategy_for_wiring(dry_run=False)
+
+    nui_pg_wiring.init_nui_and_pg(s)
+
+    assert s._nui_client.init_kwargs["mode"] == "demo"
+
+
+def test_n21_empty_env_value_treated_as_unset(patched_sdk, monkeypatch):
+    """N-21: STRATEGY_MODE="" must NOT short-circuit to an empty string —
+    treat as unset and fall through to BINANCE_MODE / default."""
+    monkeypatch.setenv("STRATEGY_MODE", "")
+    monkeypatch.setenv("BINANCE_MODE", "demo")
+    s = _make_strategy_for_wiring(dry_run=False)
+
+    nui_pg_wiring.init_nui_and_pg(s)
+
+    assert s._nui_client.init_kwargs["mode"] == "demo"
 
 
 def test_init_nui_and_pg_registers_force_exit_callback_BEFORE_register(patched_sdk):

@@ -474,6 +474,8 @@ class NUIBridgeActor(Actor):
         # AL-P1-SAFE-002/003: separate PG connection for LISTEN (non-autocommit)
         self._pg_listen_conn = None
         self._pg_listen_available = False
+        # N-22: monotonic time (seconds) after which the next reconnect attempt is allowed
+        self._pg_listen_reconnect_at: float = 0.0
         # AL-P1-DATA-001/002: track which instruments have mark/funding subscriptions
         self._mark_subscribed: set = set()
         self._funding_subscribed: set = set()
@@ -677,6 +679,15 @@ class NUIBridgeActor(Actor):
         # Actor polls the LISTEN connection every 100ms via clock timer.
         self._setup_pg_listen()
 
+        # N-22 defense-in-depth: 30s polling fallback for kill_switch/force_exit
+        # commands in PG nui_commands. Executes commands even when PG LISTEN is
+        # unavailable (e.g., after a PG crash before the LISTEN reconnects).
+        self.clock.set_timer(
+            name="nui_bridge_cmd_fallback_poll",
+            interval=timedelta(seconds=30),
+            callback=self._poll_pending_nui_commands,
+        )
+
         # AL-P2-ACCT-002: periodic purge of account events to bound memory
         self.clock.set_timer(
             name="nui_bridge_purge_account_events",
@@ -854,6 +865,7 @@ class NUIBridgeActor(Actor):
             "nui_bridge_queue_monitor",
             "nui_bridge_seed_mark_subs",
             "nui_bridge_recon_adopt_poll",
+            "nui_bridge_cmd_fallback_poll",
         ):
             try:
                 self.clock.cancel_timer(_timer_name)
@@ -1019,9 +1031,45 @@ class NUIBridgeActor(Actor):
             self.log.warning(f"[NUIBridge] PG LISTEN setup failed: {exc}")
             self._pg_listen_available = False
 
+    def _reconnect_pg_listen(self) -> None:
+        """Re-open the PG LISTEN connection without touching the polling timer.
+
+        Called by _poll_pg_listen when _pg_listen_available is False and the
+        30s reconnect cooldown has elapsed (N-22 fix).
+        """
+        if self._pg_listen_conn is not None:
+            try:
+                self._pg_listen_conn.close()
+            except Exception:
+                pass
+            self._pg_listen_conn = None
+        self._pg_listen_available = False
+        try:
+            import psycopg2
+            _read_dsn = _import_read_dsn()
+            dsn = self._pg_conn_dsn or (_read_dsn() if _read_dsn else None)
+            if not dsn:
+                return
+            self._pg_listen_conn = psycopg2.connect(dsn, connect_timeout=3)
+            self._pg_listen_conn.autocommit = True
+            with self._pg_listen_conn.cursor() as cur:
+                cur.execute("LISTEN kill_switch")
+                cur.execute("LISTEN force_exit")
+            self._pg_listen_available = True
+            self.log.info("[NUIBridge] PG LISTEN reconnected (kill_switch, force_exit)")
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] PG LISTEN reconnect failed — will retry in 30s: {exc}")
+            self._pg_listen_available = False
+
     def _poll_pg_listen(self, event) -> None:
         """Timer callback: check for PG LISTEN notifications."""
         if not self._pg_listen_available:
+            # N-22 fix: attempt reconnect after 30s cooldown
+            import time as _time
+            now = _time.monotonic()
+            if now >= self._pg_listen_reconnect_at:
+                self._pg_listen_reconnect_at = now + 30.0
+                self._reconnect_pg_listen()
             return
         try:
             import select
@@ -1035,6 +1083,8 @@ class NUIBridgeActor(Actor):
         except Exception as exc:
             self.log.warning(f"[NUIBridge] PG LISTEN poll error: {exc}")
             self._pg_listen_available = False
+            import time as _time
+            self._pg_listen_reconnect_at = _time.monotonic() + 30.0
 
     def _handle_pg_command(self, channel: str, payload: str) -> None:
         """Dispatch a PG NOTIFY command from the NUI Manager."""
@@ -4497,6 +4547,57 @@ class NUIBridgeActor(Actor):
             except Exception:
                 payload = {}
             self._execute_recon_adopt(command_id, payload)
+
+    def _poll_pending_nui_commands(self, event=None) -> None:
+        """30s fallback: claim and dispatch kill_switch/force_exit from PG nui_commands.
+
+        Defense-in-depth (N-22): activates when PG LISTEN drops. Atomically
+        claims rows with UPDATE...RETURNING to prevent double-execution even
+        if LISTEN is also active.
+        """
+        if not self._pg_available:
+            return
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE nui_commands
+                       SET status = 'processing'
+                     WHERE strategy_id = %s
+                       AND command IN ('kill_switch', 'force_exit')
+                       AND status = 'pending'
+                    RETURNING id, command, payload
+                    """,
+                    (self._strategy_id,),
+                )
+                rows = cur.fetchall()
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] nui_commands fallback poll failed: {exc}")
+            self._reconnect_pg()
+            return
+
+        for row in rows:
+            command_id, command, payload_raw = int(row[0]), str(row[1]), row[2]
+            try:
+                payload_str = (
+                    payload_raw if isinstance(payload_raw, str)
+                    else json.dumps(payload_raw or {})
+                )
+                self.log.info(
+                    f"[NUIBridge] Fallback poll dispatching: command={command} id={command_id}"
+                )
+                self._handle_pg_command(command, payload_str)
+                self._mark_command_done(
+                    command_id, success=True, result="executed_via_fallback_poll"
+                )
+            except Exception as exc:
+                self.log.warning(
+                    f"[NUIBridge] Fallback poll dispatch failed command_id={command_id}: {exc}"
+                )
+                try:
+                    self._mark_command_done(command_id, success=False, error=str(exc))
+                except Exception:
+                    pass
 
     def _execute_recon_adopt(self, command_id: int, payload: dict) -> None:
         """Inject a Position into NT cache from recon_adopt payload."""

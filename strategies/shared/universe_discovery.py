@@ -79,6 +79,11 @@ try:
 except ImportError:
     _load_market_caps = None  # type: ignore[assignment]
 
+try:
+    from sdk.pg_marketdata import load_instrument_listing_dates as _load_instrument_listing_dates  # type: ignore[import-not-found]
+except ImportError:
+    _load_instrument_listing_dates = None  # type: ignore[assignment]
+
 
 def discover_symbols_from_pg(
     dsn: str = "",
@@ -224,14 +229,15 @@ def filter_by_rc1(
     When min_history_months <= 0 the function is a no-op and returns the
     input list unchanged.
 
-    ``account_type``:
-      * "futures" — uses ``load_first_bar_per_symbol_s1`` on ``candles`` 1h
-        (existing path; the ``instruments.listing_date`` table is still empty
-        upstream so the candles MIN(ts) is used as the listing-date proxy).
-      * "spot" — uses ``load_first_bar_per_symbol_s1_spot`` on ``candles_5m``.
-        Binance SPOT exchangeInfo lacks onboardDate, so candles MIN(ts) is
-        the canonical age source for SPOT until Phase 3 adds a dedicated
-        ``instruments.listing_date`` populator.
+    Age source priority (N-08 Phase 3):
+      1. ``instruments.listing_date`` table (populated weekly by
+         ``ops/binance-data-updater/scripts/fetch_listing_dates.py`` from
+         Binance Futures ``onboardDate``). Authoritative when present.
+      2. Fallback per ``account_type``:
+         - "futures": ``load_first_bar_per_symbol_s1`` on ``candles`` 1h.
+         - "spot":    ``load_first_bar_per_symbol_s1_spot`` on ``candles_5m``.
+         Used for symbols not present in ``instruments`` (e.g. a SPOT pair
+         without a USDT-perp listing).
 
     On any PG failure the function logs a WARNING and returns the input list
     unchanged (fail-open — better to over-subscribe than to blank the universe).
@@ -241,13 +247,13 @@ def filter_by_rc1(
 
     account_type_lc = (account_type or "futures").strip().lower()
     if account_type_lc == "spot":
-        loader = _load_first_bar_spot
-        loader_args = (dsn, venue)
+        fallback_loader = _load_first_bar_spot
+        fallback_args = (dsn, venue)
     else:
-        loader = _load_first_bar
-        loader_args = (dsn, venue, timeframe)
+        fallback_loader = _load_first_bar
+        fallback_args = (dsn, venue, timeframe)
 
-    if loader is None:
+    if fallback_loader is None and _load_instrument_listing_dates is None:
         log.warning(
             "[universe_discovery] filter_by_rc1: sdk.pg_marketdata not available — "
             "returning all %d symbols unchanged",
@@ -258,7 +264,24 @@ def filter_by_rc1(
     try:
         import pandas as pd  # noqa: PLC0415
 
-        first_ts_ns_map: dict[str, int] = loader(*loader_args)
+        # Primary: instruments.listing_date (Phase 3).
+        listing_map: dict[str, int] = {}
+        if _load_instrument_listing_dates is not None:
+            try:
+                listing_map = _load_instrument_listing_dates(dsn, venue)
+            except Exception as exc:
+                log.warning(
+                    "[universe_discovery] filter_by_rc1: instruments.listing_date read failed: %s — "
+                    "falling back to candles MIN(ts) for all symbols", exc,
+                )
+                listing_map = {}
+
+        # Fallback: candles MIN(ts) per account_type. Only loaded if we'll need it.
+        fallback_map: dict[str, int] = {}
+        need_fallback = any(s not in listing_map for s in symbols)
+        if need_fallback and fallback_loader is not None:
+            fallback_map = fallback_loader(*fallback_args)
+
         if now_dt is None:
             import datetime as _dt
             now_dt = _dt.datetime.now(_dt.timezone.utc)
@@ -266,24 +289,36 @@ def filter_by_rc1(
 
         kept: list[str] = []
         fm = futures_symbol_map or {}
+        n_via_instruments = 0
+        n_via_candles = 0
         for sym in symbols:
             db_sym = fm.get(sym, sym)
-            ts_ns = first_ts_ns_map.get(sym) or first_ts_ns_map.get(db_sym)
+            ts_ns = listing_map.get(sym) or listing_map.get(db_sym)
+            via_instruments = ts_ns is not None
+            if ts_ns is None:
+                ts_ns = fallback_map.get(sym) or fallback_map.get(db_sym)
             if ts_ns is None:
                 log.debug("[universe_discovery] RC1: %s not in PG — dropping", sym)
                 continue
             first_bar = pd.Timestamp(ts_ns, unit="ns", tz="UTC")
             if first_bar <= cutoff:
                 kept.append(sym)
+                if via_instruments:
+                    n_via_instruments += 1
+                else:
+                    n_via_candles += 1
             else:
                 log.debug(
-                    "[universe_discovery] RC1: %s first_bar=%s > cutoff=%s — dropping",
+                    "[universe_discovery] RC1: %s listing=%s > cutoff=%s — dropping (via %s)",
                     sym, first_bar.date(), cutoff.date(),
+                    "instruments" if via_instruments else "candles",
                 )
 
         log.info(
-            "[universe_discovery] RC1 filter: %d → %d symbols (min_history=%d months)",
+            "[universe_discovery] RC1 filter: %d → %d symbols "
+            "(min_history=%d months; %d via instruments, %d via candles)",
             len(symbols), len(kept), min_history_months,
+            n_via_instruments, n_via_candles,
         )
         return kept
 

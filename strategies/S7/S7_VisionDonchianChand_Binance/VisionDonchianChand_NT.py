@@ -802,8 +802,12 @@ class VisionDonchianV1_2_Chand_NTStrategy(
         """
         # SLBT (F-A14 / Item 1): anchor SLGateMixin funding-rate lookups.
         self._sl_current_bar_ts_ns = bar.ts_event
+        # N-12: capture equity once per bar so reset + all blocks_entry call
+        # sites (direct + queue-flush) see the same snapshot even if a fill
+        # arrives between the calls.
+        self._equity_snap = get_strategy_equity(self)
         # Daily kill — reset baseline at 00:00 UTC (must run every bar).
-        self._daily_pnl_kill_check_reset(current_equity=get_strategy_equity(self))
+        self._daily_pnl_kill_check_reset(current_equity=self._equity_snap)
 
         if self._cfg.g7_volume_sort:
             self._flush_signal_queue(bar.ts_event)
@@ -920,8 +924,8 @@ class VisionDonchianV1_2_Chand_NTStrategy(
             if self._is_funding_crowded_long(sym, bar_ts):
                 return
 
-            # Daily kill check
-            if self._daily_pnl_kill_blocks_entry(current_equity=get_strategy_equity(self)):
+            # Daily kill check  (N-12: reuse on_bar snapshot)
+            if self._daily_pnl_kill_blocks_entry(current_equity=self._equity_snap):
                 return
 
             # SLBT: SLGateMixin entry stack (G-VWAP / S13/S14 / REG / VSCORE)
@@ -1013,8 +1017,8 @@ class VisionDonchianV1_2_Chand_NTStrategy(
             if self._is_funding_crowded_short(sym, bar_ts):
                 return
 
-            # Daily kill check
-            if self._daily_pnl_kill_blocks_entry(current_equity=get_strategy_equity(self)):
+            # Daily kill check  (N-12: reuse on_bar snapshot)
+            if self._daily_pnl_kill_blocks_entry(current_equity=self._equity_snap):
                 return
 
             # SLBT: SLGateMixin entry stack (G-VWAP / S13/S14 / REG / VSCORE).
@@ -1494,7 +1498,8 @@ class VisionDonchianV1_2_Chand_NTStrategy(
 
                 # N-02: queue flush must re-run the same safety gates as the direct entry
                 # path. Without these, G7-deferred signals bypass daily kill + G9 + SLBT.
-                if self._daily_pnl_kill_blocks_entry(current_equity=get_strategy_equity(self)):
+                # N-12: reuse on_bar snapshot — flush runs inside the same bar.
+                if self._daily_pnl_kill_blocks_entry(current_equity=self._equity_snap):
                     log.debug("[SL-G7] %s daily kill BLOCK (flush)", sym)
                     continue
                 if not self._passes_volume_gate(sym, sig["price"]):
@@ -1516,7 +1521,8 @@ class VisionDonchianV1_2_Chand_NTStrategy(
                     break
 
                 # N-02: mirror the long-side gate stack for short flush.
-                if self._daily_pnl_kill_blocks_entry(current_equity=get_strategy_equity(self)):
+                # N-12: reuse on_bar snapshot — flush runs inside the same bar.
+                if self._daily_pnl_kill_blocks_entry(current_equity=self._equity_snap):
                     log.debug("[SL-G7] %s daily kill BLOCK (flush)", sym)
                     continue
                 if not self._passes_short_volume_gate(sym, sig["price"]):

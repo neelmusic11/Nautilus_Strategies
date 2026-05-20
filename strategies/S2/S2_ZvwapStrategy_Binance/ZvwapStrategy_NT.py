@@ -393,8 +393,11 @@ class ZvwapStrategy_NT(
         _HEALTH_FILE.write_text(str(_time.time()))
         # F-A14 (Item 1): anchor funding-rate lookups to this bar's timestamp.
         self._sl_current_bar_ts_ns = bar.ts_event
+        # N-12: capture equity once per bar so reset + blocks_entry see the
+        # same snapshot even if a fill arrives between the two mixin calls.
+        self._equity_snap = get_strategy_equity(self)
         # Daily kill — reset baseline at 00:00 UTC (must run every bar).
-        self._daily_pnl_kill_check_reset(current_equity=get_strategy_equity(self))
+        self._daily_pnl_kill_check_reset(current_equity=self._equity_snap)
         if self.cfg.g7_volume_sort:
             self._flush_signal_queue(bar.ts_event)
         symbol_str = bar.bar_type.instrument_id.symbol.value
@@ -486,7 +489,8 @@ class ZvwapStrategy_NT(
             return
 
         # ── Daily kill check ──────────────────────────────────────────────────
-        if self._daily_pnl_kill_blocks_entry(current_equity=get_strategy_equity(self)):
+        # N-12: reuse the snapshot captured at on_bar top.
+        if self._daily_pnl_kill_blocks_entry(current_equity=self._equity_snap):
             log.debug("[SL-06] %s daily kill BLOCK", canon)
             return
 

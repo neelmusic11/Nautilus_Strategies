@@ -130,3 +130,8 @@ nui:
   display_name:  "SL-11 ElliotV5HO 30m"
   version:       "1.0.0"
   heartbeat_interval_m: 3
+  # UPL-1 stream opt-out: this strategy does not subscribe to mark_prices
+  # or quote_ticks, so the live-marks UPNL_TICK stream would backfill to
+  # stale data. Explicit opt-out keeps the strategy bootable; re-enable
+  # only after wiring subscribe_mark_prices(inst_id) in on_start().
+  upnl_stream_enabled: false

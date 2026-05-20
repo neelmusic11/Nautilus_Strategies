@@ -60,15 +60,31 @@ except ImportError:
     _load_candles_s1 = None  # type: ignore[assignment]
 
 try:
+    from sdk.pg_marketdata import load_candles_s1_spot as _load_candles_s1_spot  # type: ignore[import-not-found]
+except ImportError:
+    _load_candles_s1_spot = None  # type: ignore[assignment]
+
+try:
     from sdk.pg_marketdata import load_first_bar_per_symbol_s1 as _load_first_bar  # type: ignore[import-not-found]
 except ImportError:
     _load_first_bar = None  # type: ignore[assignment]
+
+try:
+    from sdk.pg_marketdata import load_first_bar_per_symbol_s1_spot as _load_first_bar_spot  # type: ignore[import-not-found]
+except ImportError:
+    _load_first_bar_spot = None  # type: ignore[assignment]
+
+try:
+    from sdk.pg_marketdata import load_latest_market_caps as _load_market_caps  # type: ignore[import-not-found]
+except ImportError:
+    _load_market_caps = None  # type: ignore[assignment]
 
 
 def discover_symbols_from_pg(
     dsn: str = "",
     venue: str = "BINANCE",
     timeframe: str = "1h",
+    account_type: str = "futures",
 ) -> set[str]:
     """Return the set of active symbols from the PG candles table.
 
@@ -77,22 +93,39 @@ def discover_symbols_from_pg(
     failure; the caller is responsible for deciding whether to abort or
     fall back to a config-file universe.
 
-    The `venue` and `timeframe` parameters are accepted for API clarity but
-    load_candles_s1 currently hardcodes WHERE timeframe='1h' AND venue='BINANCE'.
-    They will be forwarded in Phase 2 when a parameterised query is added.
+    ``account_type``:
+      * "futures" (default) — queries the ``candles`` table at 1h (existing
+        S2/S3/S7/S8 path). The ``venue`` and ``timeframe`` parameters are
+        accepted for API clarity but ``load_candles_s1`` currently hardcodes
+        WHERE timeframe='1h' AND venue='BINANCE'.
+      * "spot" — queries the ``candles_5m`` table (N-08 / S11 ns4dca). The
+        ``timeframe`` parameter is ignored for SPOT (5m only). Universe is
+        whatever has bars in the last 60d via load_candles_s1_spot.
     """
-    if _load_candles_s1 is None:
-        log.warning(
-            "[universe_discovery] sdk.pg_marketdata not available — "
-            "discover_symbols_from_pg returning empty set"
-        )
-        return set()
+    account_type_lc = (account_type or "futures").strip().lower()
+
+    if account_type_lc == "spot":
+        if _load_candles_s1_spot is None:
+            log.warning(
+                "[universe_discovery] sdk.pg_marketdata.load_candles_s1_spot not available — "
+                "SPOT discovery returning empty set"
+            )
+            return set()
+        loader = _load_candles_s1_spot
+    else:
+        if _load_candles_s1 is None:
+            log.warning(
+                "[universe_discovery] sdk.pg_marketdata not available — "
+                "discover_symbols_from_pg returning empty set"
+            )
+            return set()
+        loader = _load_candles_s1
 
     if not dsn:
         dsn = read_pg_dsn()
 
     try:
-        syms_set, _ = _load_candles_s1(dsn, "", max_bars=0)
+        syms_set, _ = loader(dsn, "", max_bars=0)
     except Exception as exc:
         log.warning("[universe_discovery] PG symbol discovery failed: %s — returning empty set", exc)
         return set()
@@ -102,11 +135,78 @@ def discover_symbols_from_pg(
     after = len(syms_set)
 
     log.info(
-        "[universe_discovery] Discovered %d symbols from PG (venue=%s tf=%s); "
+        "[universe_discovery] Discovered %d symbols from PG (account=%s venue=%s tf=%s); "
         "%d removed by hard blacklist → %d symbols",
-        before, venue, timeframe, before - after, after,
+        before, account_type_lc, venue, timeframe, before - after, after,
     )
     return syms_set
+
+
+def filter_by_market_cap(
+    dsn: str,
+    symbols: list[str],
+    min_market_cap_usd: int,
+    max_age_days: int = 14,
+) -> list[str]:
+    """N-08 market-cap filter for universe selection.
+
+    Drops symbols whose latest ``market_caps.market_cap_usd`` is below
+    ``min_market_cap_usd``, or whose most recent row is older than
+    ``max_age_days``, or which have no row at all (almost always means the
+    coin is too new or too obscure for CMC/CG coverage).
+
+    Fail-open behaviour: on any PG / SDK failure returns ``symbols`` unchanged
+    with a WARNING. Better to over-subscribe than to blank the universe.
+    """
+    if min_market_cap_usd <= 0:
+        return list(symbols)
+
+    if _load_market_caps is None:
+        log.warning(
+            "[universe_discovery] filter_by_market_cap: sdk.pg_marketdata not available — "
+            "returning all %d symbols unchanged",
+            len(symbols),
+        )
+        return list(symbols)
+
+    if not dsn:
+        dsn = read_pg_dsn()
+
+    try:
+        mcap_map = _load_market_caps(dsn, list(symbols), max_age_days=max_age_days)
+    except Exception as exc:
+        log.warning(
+            "[universe_discovery] filter_by_market_cap failed: %s — returning all %d symbols unchanged",
+            exc, len(symbols),
+        )
+        return list(symbols)
+
+    kept: list[str] = []
+    dropped_low: list[str] = []
+    dropped_missing: list[str] = []
+    for sym in symbols:
+        mcap = mcap_map.get(sym)
+        if mcap is None:
+            dropped_missing.append(sym)
+            continue
+        if mcap < min_market_cap_usd:
+            dropped_low.append(sym)
+            continue
+        kept.append(sym)
+
+    log.info(
+        "[universe_discovery] market_cap filter: %d → %d symbols "
+        "(min=$%s, max_age=%dd; dropped %d low-cap, %d missing)",
+        len(symbols), len(kept), f"{min_market_cap_usd:,}", max_age_days,
+        len(dropped_low), len(dropped_missing),
+    )
+    if dropped_low:
+        log.debug("[universe_discovery] market_cap dropped (low): %s", dropped_low)
+    if dropped_missing:
+        log.debug("[universe_discovery] market_cap dropped (missing): %s", dropped_missing)
+    return kept
+
+
 
 
 def filter_by_rc1(
@@ -117,15 +217,21 @@ def filter_by_rc1(
     venue: str = "BINANCE",
     timeframe: str = "1h",
     futures_symbol_map: Optional[dict[str, str]] = None,
+    account_type: str = "futures",
 ) -> list[str]:
-    """Phase 2 stub: RC1 first-listing-date filter.
+    """RC1 first-listing-date filter — fail-open.
 
     When min_history_months <= 0 the function is a no-op and returns the
     input list unchanged.
 
-    Full RC1 filtering requires a new `instrument_listing_dates` PG table
-    (from Binance /fapi/v1/exchangeInfo onboardDate) which does not yet
-    exist.  Phase 2 will populate that table and activate this filter.
+    ``account_type``:
+      * "futures" — uses ``load_first_bar_per_symbol_s1`` on ``candles`` 1h
+        (existing path; the ``instruments.listing_date`` table is still empty
+        upstream so the candles MIN(ts) is used as the listing-date proxy).
+      * "spot" — uses ``load_first_bar_per_symbol_s1_spot`` on ``candles_5m``.
+        Binance SPOT exchangeInfo lacks onboardDate, so candles MIN(ts) is
+        the canonical age source for SPOT until Phase 3 adds a dedicated
+        ``instruments.listing_date`` populator.
 
     On any PG failure the function logs a WARNING and returns the input list
     unchanged (fail-open — better to over-subscribe than to blank the universe).
@@ -133,7 +239,15 @@ def filter_by_rc1(
     if min_history_months <= 0:
         return list(symbols)
 
-    if _load_first_bar is None:
+    account_type_lc = (account_type or "futures").strip().lower()
+    if account_type_lc == "spot":
+        loader = _load_first_bar_spot
+        loader_args = (dsn, venue)
+    else:
+        loader = _load_first_bar
+        loader_args = (dsn, venue, timeframe)
+
+    if loader is None:
         log.warning(
             "[universe_discovery] filter_by_rc1: sdk.pg_marketdata not available — "
             "returning all %d symbols unchanged",
@@ -144,7 +258,7 @@ def filter_by_rc1(
     try:
         import pandas as pd  # noqa: PLC0415
 
-        first_ts_ns_map: dict[str, int] = _load_first_bar(dsn, venue, timeframe)
+        first_ts_ns_map: dict[str, int] = loader(*loader_args)
         if now_dt is None:
             import datetime as _dt
             now_dt = _dt.datetime.now(_dt.timezone.utc)

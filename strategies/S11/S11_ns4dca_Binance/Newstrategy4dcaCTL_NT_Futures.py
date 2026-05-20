@@ -277,6 +277,17 @@ class Newstrategy4dcaCTL_NTFuturesConfig(StrategyConfig, frozen=True):
     volume_lookback_days:    int = 30
     daily_kill_threshold: float = 0.08
 
+    # ── N-08 Dynamic universe (SPOT, candles_5m-backed) ──────────────────
+    # Activated when ``universe: []`` in YAML. Otherwise the explicit list is
+    # used (current behaviour). When activated, the chain is:
+    #   discover_symbols_from_pg(account_type="spot")
+    #   → filter_by_rc1(min_history_months)            (if rc1_enabled)
+    #   → filter_by_market_cap(min_market_cap_usd)     (if min_market_cap_usd > 0)
+    #   → filter_by_blacklist(meme_blacklist)          (if meme_blacklist)
+    min_market_cap_usd:  int  = 0          # 0 = disabled
+    mcap_max_age_days:   int  = 14         # how stale a market_caps row may be
+    meme_blacklist: tuple[str, ...] = ()   # uppercase bases, e.g. ("PEPE", "DOGE")
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # SECTION C — Constants
@@ -554,11 +565,54 @@ class Newstrategy4dcaCTL_NTFuturesStrategy(PositionMetadataMixin, Strategy):
         self._init_trades_db()
 
         # ── Resolve universe ────────────────────────────────────────────
+        # N-08: three modes
+        #   (1) YAML universe non-empty → explicit list (current default)
+        #   (2) YAML universe == [] AND PG discovery succeeds → dynamic SPOT
+        #       discovery via shared/universe_discovery (candles_5m), with
+        #       optional rc1 / market-cap / meme-blacklist filters
+        #   (3) Discovery fails or returns 0 → fall back to core/config.UNIVERSE
         if self._cfg.universe:
             universe = [s for s in self._cfg.universe if s not in BLACKLIST]
         else:
-            # Use config.py UNIVERSE minus blacklist
-            universe = [s.replace("/USDT", "") for s in UNIVERSE if s not in UNIVERSE_BLACKLIST]
+            try:
+                from strategies.shared.universe_discovery import (
+                    discover_symbols_from_pg,
+                    filter_by_rc1,
+                    filter_by_market_cap,
+                    read_pg_dsn,
+                )
+            except ImportError as exc:
+                self._nui_log("WARN", f"[universe] discovery import failed: {exc} — falling back to config.py UNIVERSE")
+                universe = [s.replace("/USDT", "") for s in UNIVERSE if s not in UNIVERSE_BLACKLIST]
+            else:
+                discovered = discover_symbols_from_pg(account_type="spot")
+                if not discovered:
+                    self._nui_log("WARN", "[universe] SPOT discovery returned 0 symbols — falling back to config.py UNIVERSE")
+                    universe = [s.replace("/USDT", "") for s in UNIVERSE if s not in UNIVERSE_BLACKLIST]
+                else:
+                    # Apply the same hard-blacklist pattern used by
+                    # discover_symbols_from_pg for LUNA/LUNC/USTC, then the
+                    # strategy-local UNIVERSE_BLACKLIST (catastrophic events).
+                    syms_set = discovered - set(UNIVERSE_BLACKLIST)
+                    # Strategy-configured meme blacklist — same inline pattern
+                    # as _HARD_BLACKLIST. Case-insensitive.
+                    if self._cfg.meme_blacklist:
+                        _meme = {b.upper() for b in self._cfg.meme_blacklist}
+                        syms_set -= _meme
+                    syms = sorted(syms_set)
+                    pg_dsn = read_pg_dsn()
+                    if self._cfg.rc1_enabled and self._cfg.min_history_months > 0:
+                        syms = filter_by_rc1(
+                            pg_dsn, syms, self._cfg.min_history_months,
+                            account_type="spot",
+                        )
+                    if self._cfg.min_market_cap_usd > 0:
+                        syms = filter_by_market_cap(
+                            pg_dsn, syms, self._cfg.min_market_cap_usd,
+                            max_age_days=self._cfg.mcap_max_age_days,
+                        )
+                    universe = syms
+                    self._nui_log("INFO", f"[universe] dynamic SPOT discovery: {len(universe)} symbols after filters")
 
         # Ensure BTC is in universe (needed for gates)
         if "BTC" not in universe:

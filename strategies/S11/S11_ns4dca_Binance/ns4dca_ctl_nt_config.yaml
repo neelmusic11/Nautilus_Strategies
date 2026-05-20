@@ -303,6 +303,32 @@ strategy:
   gvwap_width_enabled:  false
   daily_kill_threshold: 0.08   # NO-OP in S11 today
 
+  # ── N-08 Dynamic universe config (INACTIVE until backtest validation) ──
+  # To activate dynamic SPOT discovery: empty the `universe:` list above
+  # AND set rc1_enabled: true + min_history_months: 12. The chain is then:
+  #   discover_symbols_from_pg(account_type="spot")
+  #   → filter_by_rc1(min_history_months=12)
+  #   → filter_by_market_cap(min_market_cap_usd=75_000_000)
+  #   → minus meme_blacklist
+  # All values below are parsed by the config dataclass regardless of
+  # whether dynamic mode is active — they are no-ops while `universe:` is
+  # populated explicitly. min_history_months is declared above (under SLBT
+  # gate stack); set to 12 when activating dynamic discovery.
+  min_market_cap_usd:  75000000      # $75M
+  mcap_max_age_days:   14
+  meme_blacklist:                    # case-insensitive base symbols
+    - DOGE
+    - SHIB
+    - PEPE
+    - BONK
+    - FLOKI
+    - WIF
+    - MEME
+    - TURBO
+    - PENGU
+    - BABY
+    - TRUMP
+
 nui:
   db_path: /app/nui_db/nautilus_ui.sqlite
   strategy_id: ns4dca_ctl_binance_nt

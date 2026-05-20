@@ -421,6 +421,115 @@ def test_handle_cancel_or_expire_handles_expired(notify_rejection_recorder):
 
 
 # -----------------------------------------------------------------------------
+# N-13: rejected/canceled entry must clear strategy._positions[canon]
+# -----------------------------------------------------------------------------
+
+from dataclasses import dataclass as _dataclass
+
+
+@_dataclass
+class _EntryMetaWithCanon:
+    """Mirrors S2/S3/S8 ``_EntryMeta(canon: str, entry_price: float)``."""
+    canon: str
+    entry_price: float = 50_000.00
+
+
+def test_n13_rejection_clears_stuck_positions_canon_on_entry_rejection(
+    notify_rejection_recorder,
+):
+    """N-13: an entry order that gets rejected must clear the strategy's
+    ``_positions[canon]`` shadow tracker. Otherwise the entry-gate condition
+    ``if canon not in self._positions`` blocks all future signals for that
+    symbol until either operator force-exit or a phantom hard-stop triggers
+    (which can take days, or never)."""
+    event = make_order_rejected(reason="MARGIN_INSUFFICIENT")
+    strategy = make_strategy_stub()
+    strategy._positions = {"BTC": 50_000.00, "ETH": 3_000.00}  # noqa: SLF001
+    coid = event.client_order_id.value
+    strategy.register_pending_entry(coid, _EntryMetaWithCanon(canon="BTC"))
+
+    fill_handlers.handle_rejection(strategy, event)
+
+    # BTC popped, ETH untouched, pending context cleared.
+    assert strategy._positions == {"ETH": 3_000.00}
+    assert strategy._pending_entry_ctx == {}
+
+
+def test_n13_rejection_does_not_touch_positions_on_exit_rejection(
+    notify_rejection_recorder,
+):
+    """N-13 negative case: an EXIT order rejection must leave
+    ``_positions[canon]`` intact — the live position still exists, the
+    strategy just couldn't close it on this attempt."""
+    event = make_order_rejected(reason="REDUCE_ONLY_REJECTED")
+    strategy = make_strategy_stub()
+    strategy._positions = {"BTC": 50_000.00}  # noqa: SLF001
+    coid = event.client_order_id.value
+    # Register as EXIT, not entry. Entry context stays empty -> no canon
+    # lookup -> no shadow-dict cleanup.
+    strategy.register_pending_exit(coid, "BTCUSDT")
+
+    fill_handlers.handle_rejection(strategy, event)
+
+    assert strategy._positions == {"BTC": 50_000.00}  # unchanged
+
+
+def test_n13_cancel_or_expire_clears_stuck_positions_on_entry_cancel(
+    notify_rejection_recorder,
+):
+    """N-13: same cleanup applies to cancel/expire — an entry order that
+    cancels or expires before fill must clear ``_positions[canon]``."""
+    event = make_order_canceled()
+    strategy = make_strategy_stub()
+    strategy._positions = {"BTC": 50_000.00}  # noqa: SLF001
+    coid = event.client_order_id.value
+    strategy.register_pending_entry(coid, _EntryMetaWithCanon(canon="BTC"))
+
+    fill_handlers.handle_cancel_or_expire(strategy, event)
+
+    assert strategy._positions == {}
+    assert strategy._pending_entry_ctx == {}
+
+
+def test_n13_silent_noop_when_strategy_has_no_positions_attr(
+    notify_rejection_recorder,
+):
+    """N-13 defensive: strategies that don't have a ``_positions`` shadow
+    dict (e.g. RR-W1-001-migrated strategies relying on NT cache) must not
+    crash. Helper is a silent no-op."""
+    event = make_order_rejected(reason="ANY")
+    strategy = make_strategy_stub()  # no _positions attr
+    coid = event.client_order_id.value
+    strategy.register_pending_entry(coid, _EntryMetaWithCanon(canon="BTC"))
+
+    # Should not raise.
+    fill_handlers.handle_rejection(strategy, event)
+
+    assert strategy._pending_entry_ctx == {}
+    assert not hasattr(strategy, "_positions")
+
+
+def test_n13_silent_noop_when_metadata_lacks_canon(
+    notify_rejection_recorder,
+):
+    """N-13 defensive: if the entry metadata doesn't have a ``canon``
+    attribute (e.g. an older strategy version), the helper must not crash
+    and must not touch ``_positions``."""
+    event = make_order_rejected(reason="ANY")
+    strategy = make_strategy_stub()
+    strategy._positions = {"BTC": 50_000.00}  # noqa: SLF001
+    coid = event.client_order_id.value
+    # StubEntryMetadata has no canon field.
+    strategy.register_pending_entry(coid, StubEntryMetadata())
+
+    fill_handlers.handle_rejection(strategy, event)
+
+    # _positions untouched because no canon was resolvable.
+    assert strategy._positions == {"BTC": 50_000.00}
+    assert strategy._pending_entry_ctx == {}
+
+
+# -----------------------------------------------------------------------------
 # Audit-driven additions (Phase 1.2 lens C: untested branches + Lens A/B fixes)
 # -----------------------------------------------------------------------------
 

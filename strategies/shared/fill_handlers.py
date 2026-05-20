@@ -265,6 +265,56 @@ def handle_exit_fill(
     return pnl, source
 
 
+def _cleanup_rejected_entry_position(strategy, coid: str) -> None:
+    """N-13: clean strategy-side ``_positions[canon]`` shadow tracker for a
+    rejected or canceled ENTRY order.
+
+    SL-port strategies (S2 / S3 / S8 / demo template) set
+    ``self._positions[canon] = price`` immediately after ``submit_order`` to
+    serve as an in-process lock against duplicate entries during the
+    rejection window. If the order is later rejected or canceled before any
+    fill, the shadow dict is left stuck and the
+    ``if canon not in self._positions:`` entry gate blocks future signals on
+    the same symbol until either an operator force-exit or a phantom
+    hard-stop eventually fires (which requires price to drift -stoploss%
+    below the never-filled "entry" price — can take days, or never).
+
+    This helper PEEKS at ``_pending_entry_ctx`` (no pop — the caller is
+    still responsible for ``clear_pending_order``), so it does NOT fire for
+    EXIT rejections where the live position should remain tracked.
+
+    Defensive: silent no-op for strategies that don't store ``_positions``
+    (e.g. RR-W1-001-migrated strategies relying on NT cache directly),
+    that don't store ``_pending_entry_ctx``, or whose entry metadata
+    doesn't expose a ``canon`` attribute.
+
+    Long-term direction: ``position_metadata_mixin.py`` L1-L16 documents
+    RR-W1-001 — strategy shadow dicts are being replaced with NT-cache
+    reads via ``self.portfolio.is_flat()`` / ``self.cache.positions_open()``.
+    Once SL strategies migrate, this helper becomes a permanent no-op and
+    can be removed.
+    """
+    pending_entry = getattr(strategy, "_pending_entry_ctx", None)
+    if not isinstance(pending_entry, dict):
+        return
+    meta = pending_entry.get(coid)
+    if meta is None:
+        return
+    canon = getattr(meta, "canon", None)
+    if not canon:
+        return
+    positions = getattr(strategy, "_positions", None)
+    if not isinstance(positions, dict):
+        return
+    if canon not in positions:
+        return
+    positions.pop(canon, None)
+    strategy.log.info(
+        f"[N-13] cleared stuck _positions[{canon}] after rejected/canceled "
+        f"entry client_order_id={coid}"
+    )
+
+
 def handle_rejection(strategy, event: Union[OrderRejected, OrderDenied]) -> None:
     """L2 handler for OrderRejected and OrderDenied.
 
@@ -279,6 +329,7 @@ def handle_rejection(strategy, event: Union[OrderRejected, OrderDenied]) -> None
     strategy.log.warning(
         f"[{type(event).__name__.upper()}] {coid} reason={reason}"
     )
+    _cleanup_rejected_entry_position(strategy, coid)
     strategy.clear_pending_order(coid)
 
     # Lazy import — mirrors S6 ATV11 pattern. Import error here is fatal at
@@ -300,4 +351,5 @@ def handle_cancel_or_expire(
     """
     coid = event.client_order_id.value
     strategy.log.info(f"[{type(event).__name__.upper()}] {coid}")
+    _cleanup_rejected_entry_position(strategy, coid)
     strategy.clear_pending_order(coid)

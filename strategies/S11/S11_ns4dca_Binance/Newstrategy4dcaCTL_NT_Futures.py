@@ -554,7 +554,7 @@ class Newstrategy4dcaCTL_NTFuturesStrategy(PositionMetadataMixin, Strategy):
 
         self._init_nui()
         self._nui_log("INFO", "━━━ STARTUP BEGIN ━━━")
-        self._nui_log("INFO", f"Strategy: ns4dca CTL (NT Spot) v{self._cfg.nui_version}")
+        self._nui_log("INFO", f"Strategy: {self._cfg.nui_display_name} v{self._cfg.nui_version}")
         self._nui_log("INFO", f"Mode: {self._cfg.nui_mode.upper()} | Venue: {self._cfg.venue} | TF: {self._cfg.timeframe}")
         self._nui_log("INFO", f"Initial equity: ${self._cfg.initial_equity:,.0f}")
 

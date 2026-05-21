@@ -1660,38 +1660,120 @@ safety net. Eliminates the class of silent command loss that N-22 caused.
 
 ---
 
-## PART 11.5 — Out-of-canonical-fleet fixes shipped 2026-05-20
+## PART 11.5 — Out-of-canonical-fleet fixes shipped 2026-05-20/21
 
-### S4 / S5 UPL-1 preflight crash loop
+Neither S4 (`s4-ralli-v1`, SL-08 RalliV1) nor S5 (`s5-elliot-v5ho-30m`, SL-11 ElliotV5HO 30m) is in the canonical 8-strategy live fleet per `HANDOVER_2026_05_20.md` §1. Both are unfinished SLBT ports that crashed on the 2026-05-20 fleet restart. Investigation surfaced **two distinct defects** that compounded — the second was masked by the first until the first was fixed.
 
-**Symptom:** On the 2026-05-20 fleet restart, S4 (`s4-ralli-v1`) and S5 (`s5-elliot-v5ho-30m`) entered a restart loop with:
+### Defect 1 — UPL-1 preflight crash loop (fixed via YAML opt-out, commit `1ccd787`)
+
+**Symptom:**
 
 ```text
 [UPL-1 preflight] UPL-1 preflight failed: nui.upnl_stream_enabled=true
 but {S4/S5}_NT.py contains zero subscribe_mark_prices() or
-subscribe_quote_ticks() call sites. Without live marks the UPNL_TICK
-stream would backfill to stale data. Wire the subscriptions (see
-template/MyStrategy_NT.py UPL-1 guide) or set upnl_stream_enabled=false
+subscribe_quote_ticks() call sites. ... or set upnl_stream_enabled=false
 to opt out explicitly.
 ```
 
-**Context:** Neither S4 nor S5 is in the canonical 8-strategy live fleet (per `HANDOVER_2026_05_20.md` §1: `ns4dca-ctl, s1-vd, s1-vd-v12-bidir, at-v11-ho, s2-zvwap-strategy, s3-machete-v8b, s7-visiondonchand, s8-elliotv5ho-5m`). They appear to be unfinished SLBT ports (SL-08 RalliV1 + SL-11 ElliotV5HO 30m) that never wired the `subscribe_mark_prices(inst_id)` calls required by `shared/upnl_preflight.py:73`.
+**Cause:** Neither strategy wired the `subscribe_mark_prices(inst_id)` calls required by `shared/upnl_preflight.py:73`. `nui.upnl_stream_enabled` defaults to True; preflight fires fatally.
 
-**Fix:** Added the documented explicit opt-out to both YAMLs:
+**Fix:** Added `upnl_stream_enabled: false` opt-out to both YAMLs with an inline comment explaining the contract.
 
-```yaml
-nui:
-  ...
-  # UPL-1 stream opt-out: this strategy does not subscribe to mark_prices
-  # or quote_ticks, so the live-marks UPNL_TICK stream would backfill to
-  # stale data. Explicit opt-out keeps the strategy bootable; re-enable
-  # only after wiring subscribe_mark_prices(inst_id) in on_start().
-  upnl_stream_enabled: false
+### Defect 2 — `_fetch_bnb_burn_status` raises NotImplementedError in demo (real fix shipped 2026-05-21, code change local to S4/S5; uncommitted at session end)
+
+**Symptom (after Defect 1 fixed):**
+
+```text
+NotImplementedError(SL-08/SL-11 live Binance HTTP client not wired yet —
+Phase 3.1.17 epic retires strategies/shared/signing.py for NT-core's
+BinanceHttpClient. Implement signed GET /sapi/v1/bnbBurn/status before
+flipping dry_run=False AND paper_mode=False.)
 ```
 
-After restart both strategies progressed past UPL-1, then past the bnb-burn check (dry_run=True returns the safe stub at `RalliV1_NT.py:313` / `ElliotV5HO_30m_NT.py:320`), and reached `READY` → `RUNNING` state cleanly.
+**Cause (verified against the runner code):** S4 / S5 `_fetch_bnb_burn_status` guards solely on `self.cfg.dry_run or self.cfg.paper_mode`. The yaml has `dry_run: true`, but `run.py:660` does `strategy_config_dict["dry_run"] = dry_run` — the CLI flag value, which `strategies.d/*.yml` overlays do NOT pass (only `--demo`). So `cfg.dry_run` is **always False** at runtime in demo containers regardless of the yaml. The guard never fires; the NotImplementedError raises.
 
-**Followup if S4/S5 are promoted to the canonical fleet:** wire `subscribe_mark_prices(inst_id)` for each symbol in `on_start()`, then flip `upnl_stream_enabled: true`. Pattern reference: `demo_strategy/DemoStrategy_NT.py` UPL-1 guide.
+S3 / S2 / S8 do not have this bug because S3's `_fetch_bnb_burn_status` at `MacheteV8b_NT.py:1026` checks `os.environ.get("STRATEGY_MODE", "demo") != "live"` first — the env-var path (set by every compose overlay as `STRATEGY_MODE: ${BINANCE_MODE:-demo}`) is the canonical demo discriminator inside containers.
+
+**Fix:** Ported the S3 pattern into S4 (`RalliV1_NT.py:306-320`) and S5 (`ElliotV5HO_30m_NT.py:298-327`). Both files now check `STRATEGY_MODE != "live"` first and only fall through to the `cfg.dry_run / paper_mode` guard as a belt-and-braces fallback for non-compose invocations. After restart both reached `RUNNING` state with `RestartCount=0`.
+
+**Wider implication (worth a feedback memory):** any future SLBT-port strategy that gates demo-vs-live on `cfg.dry_run` alone will crash on container restart. The canonical demo discriminator is `STRATEGY_MODE` env (set by the compose overlay), not `cfg.dry_run` (overridden by the runner from a CLI flag that the overlay does not pass).
+
+### Followup if S4 / S5 are promoted to the canonical fleet
+
+- Wire `subscribe_mark_prices(inst_id)` for each subscribed symbol in `on_start()` per `demo_strategy/DemoStrategy_NT.py` UPL-1 guide. Then flip `upnl_stream_enabled: true`.
+- When Phase 3.1.17 wires NT-core's `BinanceHttpClient`, replace the NotImplementedError fallback with a real signed `GET /sapi/v1/bnbBurn/status` call (mirror S3's `MacheteV8b_NT.py:1028-1036`).
+
+---
+
+## PART 11.6 — DB pipeline gaps discovered during the 2026-05-20/21 fleet restart
+
+The fleet restart on 2026-05-20 surfaced three operational gaps in the DB / backup pipeline. Two fixed, one diagnosed-not-fixed.
+
+### Gap 1 — Data-updater has no startup catch-up (DIAGNOSED; not fixed)
+
+**Symptom:** After the fleet was down for ~16h, every strategy refused to start with:
+
+```text
+[DBV3] DECISION=BLOCK_START issues=6h candles stale beyond grace window;
+       1h candles stale (older than 4h); 5m candles stale (older than 4h)
+```
+
+**Why:** `ops/binance-data-updater/scripts/binance_data_refresh_loop.sh:131-136` self-documents the gap:
+
+> *"Catch-up note: on container restart mid-hour, this loop sleeps until the next HH:00 before firing anything. The next HH:10 / HH:15 runs will pull all candles since the last successful fetch (within fetch_data.py's --days window), so no permanent data gap results. The trade-off is up to ~50 min of extra staleness on a startup that lands just after HH:00."*
+
+The script runs `initial_historical_backfill.py` exactly once at first-deploy (sentinel-protected; permanent no-op afterwards), then enters the hourly loop. There is **no recent-data catch-up between the two stages**. For a normal restart this lands ≤50 min of staleness — tolerable. For a multi-hour outage like ours, the DBV3 safety check (4h grace on 1h candles) blocks every strategy until the next hourly cycle catches up — could be 60+ min.
+
+**Manual workaround this session** — ran the same commands the hourly loop fires:
+
+```bash
+docker exec nt-v3-binance-data-updater python scripts/fetch_data.py candles --venue binance -t 1h --all      # ~2 min, 7860 rows
+docker exec nt-v3-binance-data-updater python scripts/fetch_data.py candles --venue binance -t 6h --all      # ~2 min, 1572 rows
+docker exec nt-v3-binance-data-updater python scripts/fetch_data.py candles --venue binance -t 5m --type spot --all --days 30   # ~2 min, 81648 rows
+```
+
+After these, all strategies passed DBV3 and started cleanly.
+
+**Proposed fix sketch:** in `binance_data_refresh_loop.sh`, between the `initial_historical_backfill.py` block (around L120) and the `while true` main loop (L138), add a **startup catch-up block** that runs the same `fetch_data.py` invocations the hourly loop fires at HH:10 / HH:15 / HH:30 plus funding rates. Make it idempotent (the fetcher already uses ON CONFLICT) and idempotent-skippable when the candles tables are already fresh enough (timestamp delta < some threshold). Estimated effort: 30-60 min + container restart test.
+
+### Gap 2 — Manager `pg_backup` endpoint 500 from auth-payload shadowing (FIXED; NT-V3 `a77f9d8`)
+
+**Symptom:** Hourly + daily backup jobs failed every cycle from at least 2026-05-14 with:
+
+```text
+[hourly] ERROR: backup endpoint returned no path. Response: Internal Server Error
+```
+
+**Cause:** `manager.py:4665` had `_, err = p.communicate(timeout=1800)` — a tuple-unpack that accidentally shadowed the function parameter `_` (the `Depends(_require_authed)` auth payload). The subprocess stdout `_` was None (stdout was redirected to a file). The post-dump audit at L4691 called `_.get("sub", "web_ui")` and crashed with `AttributeError: 'NoneType' object has no attribute 'get'`, which Starlette bubbled up as 500.
+
+**Important nuance:** the pg_dump itself ran fine BEFORE the audit crash. The dumps were being written to `/backups/nautilus_pg_<ts>.dump` (host-mounted) on every cycle — they just never got rotated into `hourly/` / `daily/` / `weekly/` subdirs because the script saw 500 and bailed. So **data was being captured** the whole time; the failure was retention + the script's success path.
+
+**Fix:** renamed the tuple-unpack to `_stdout, err = p.communicate(…)`. Added a multi-line comment so this doesn't regress. Rebuilt the `nt-v3-manager` image and restarted the container.
+
+### Gap 3 — `pg_restore --list -` incompatible with PostgreSQL 16 (FIXED; same commit `a77f9d8`)
+
+**Symptom (revealed after Gap 2 fixed):** the post-dump smoke-test in `pg-backup.sh` started failing with:
+
+```text
+[hourly] ERROR: pg_restore --list failed — dump is corrupt or truncated; aborting rotation
+```
+
+(Manual trace showed: `pg_restore: error: could not open input file "-": No such file or directory`)
+
+**Cause:** PostgreSQL 16's `pg_restore` no longer accepts `-` as the positional-arg-for-stdin sentinel — it treats `-` as a literal filename. `pg_restore` reads stdin by default when no positional arg is given.
+
+**Fix:** dropped the trailing `-` from `scripts/pg-backup.sh:110`. End-to-end test passed:
+
+```text
+2026-05-20T20:40:14Z [hourly] ok: 281037294 bytes → /opt/nt-v3/backups/hourly/hourly_20260520_204014.dump
+2026-05-20T20:40:14Z [hourly] smoke: dump TOC verified via nt-v3-postgres
+```
+
+### Outstanding hygiene items (NOT fixed this session)
+
+- **Flat-dir dump accumulation:** because rotation was skipped from 2026-05-14 to 2026-05-21 (~7 days), ~30 `nautilus_pg_*.dump` files (~3 GB) sit unrotated in `backups/` root. Not a correctness issue; disk-pressure risk only. Can be moved into `backups/hourly/` or deleted once the next clean retention cycle catches up.
+- **Backup-freshness Telegram alert:** `docs/sys_docs/NUI_ADVERSARIAL_AUDIT_2026-05-09.md:24` notes this is a stub — *"backup-freshness Telegram alert is a stub (silent backup outage paged to nobody)"*. Filed as `INT-AUDIT-013` / `R-17` in the NUI fix plan. Likely the reason the broken backup wasn't detected on May 14-21. Worth bringing forward.
+- **S4 / S5 bnb-burn STRATEGY_MODE fix:** the code edits to `RalliV1_NT.py` and `ElliotV5HO_30m_NT.py` are live on disk (bind-mounted into containers; both now `RUNNING`) but **uncommitted** at session end. User-deferred per the "ship just the backup fix" choice. Commit before next fleet restart so they survive container recreation.
 
 ---
 

@@ -306,10 +306,23 @@ class RalliV1_NTStrategy(
     def _fetch_bnb_burn_status(self) -> dict:
         """Zero-arg fetcher for HI-5 boot_checks preflight.
 
-        In dry_run or paper_mode returns the safe-default stub.
-        In live mode raises NotImplementedError until Phase 3.1.17 wires
-        a signed Binance HTTP client. Mirrors SL-11 pattern.
+        In demo/testnet mode (STRATEGY_MODE != "live") returns the safe
+        stub — Binance SAPI endpoints are unreachable with demo
+        credentials anyway. Also returns the stub if cfg.dry_run /
+        cfg.paper_mode is set (belt-and-braces for non-compose runs
+        without STRATEGY_MODE). In live mode (STRATEGY_MODE=live and
+        neither yaml-level flag set) raises NotImplementedError until
+        Phase 3.1.17 wires NT-core's signed BinanceHttpClient. Pattern
+        mirrors S3 (MacheteV8b_NT.py:1019-1036).
+
+        Note: cfg.dry_run alone is unreliable here because run.py:660
+        overrides strategy_config_dict["dry_run"] with the CLI --dry-run
+        flag, which the compose overlays do NOT pass (only --demo).
+        STRATEGY_MODE is the canonical container-side discriminator.
         """
+        import os
+        if os.environ.get("STRATEGY_MODE", "demo") != "live":
+            return {"spotBNBBurn": False, "interestBNBBurn": False}
         if self.cfg.dry_run or self.cfg.paper_mode:
             return {"spotBNBBurn": False, "interestBNBBurn": False}
         raise NotImplementedError(

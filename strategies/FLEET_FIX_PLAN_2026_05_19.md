@@ -1769,11 +1769,48 @@ After these, all strategies passed DBV3 and started cleanly.
 2026-05-20T20:40:14Z [hourly] smoke: dump TOC verified via nt-v3-postgres
 ```
 
+### Gap 4 — Fleet-wide Binance -1003 storm via NUIBridgeActor recon timer (FIXED; NS `0db8aaa`)
+
+**Symptom (observed 2026-05-21 ~04:20 UTC, ~8h after fleet restart):** all 8 futures strategies (S1, S1-V12, S2, S3, S7, S8, AT-V11-HO, plus S4/S5) continuously logging:
+
+```text
+[ERROR] ExecClient-BINANCE: Cannot generate OrderStatusReport:
+  {'code': -1003, 'msg': 'Too many requests; current limit of
+  IP(92.96.40.138) is 6000 requests per minute. Please use the
+  websocket for live updates to avoid polling the API.'}
+```
+
+Combined rate: **166 hits / 5 min fleet-wide** (15-29 per strategy). S11 (SPOT, different endpoint) was clean. No containers in crash loop — the strategies were healthy with `online` heartbeats — but the constant red ERROR text in `docker logs` was easy to mistake for crash-looping (and that was the user's initial report).
+
+**Root cause:** `shared/nui_bridge_actor.py:737` schedules `nui_bridge_reconciliation` as `set_timer(interval=60s)`. Each fire dispatches a `GenerateExecutionMassStatus`, which NT-core's Binance Futures adapter (`nautilus_trader/adapters/binance/futures/execution.py:286`) expands into per-instrument `query_futures_position_risk(symbol)` REST calls (5 weight each against `/fapi/v2/positionRisk`).
+
+- 8 futures containers × ~50-150 claimed instruments × every 60s = far over 6000 weight/min on the shared external IP.
+- All containers booted at the same moment so their 60s timers fired in **lockstep** — second-zero of every minute saw a coordinated burst from all 8 strategies that blew the IP limit cleanly. Same root cause as the WebSocket reconnect storm noted in handover S2657 obs 10093, manifesting through the recon-timer path.
+
+**Fix (`0db8aaa`):** two changes in `nui_bridge_actor.py`:
+
+1. Default `recon_interval_secs` 60 → 300 (5x base-rate reduction; position reconciliation freshness drops 60s → 5min, still inside the bounds of a 30m / 1h / 6h trading cadence).
+2. Stagger the first timer fire via `set_timer(start_time=…)` with offset `abs(hash(strategy_id)) % recon_interval` seconds. Bursts spread across the interval instead of clustering at second-zero. Deterministic-by-strategy_id so a restart lands the same strategy in the same slot (debuggable).
+3. New INFO log on bridge start: `[NUIBridge] recon timer scheduled: interval=300s, first-fire-offset=<N>s (stagger by hash(<strategy_id>))`.
+
+**Verification (post-restart, all 9 futures strategies):**
+
+- Distinct offsets confirmed via grep: `S5=41s, S8=12s, S4=62s, …`.
+- Timer cadence: S5 fires at `04:30:40 → 04:36:18` = **338s gap** (was 60s pre-fix).
+- Fleet -1003 rate: **166/5min → 41/5min** (4x reduction). Residual hits are from other Binance REST paths (individual order status, live position queries on entry/exit) outside the recon timer.
+
+**Followups (NOT in `0db8aaa`):**
+
+- If -1003 reappears under heavy live trading, the canonical solution is switching order-status updates to Binance's user-data WebSocket stream (the `-1003` message itself recommends this — NT-core's `BinanceWebSocketClient` has the subscription primitives but NUIBridgeActor doesn't use them today).
+- Expose `recon_interval_secs` as a yaml field on each strategy so per-strategy tuning is possible without code edits.
+
 ### Outstanding hygiene items (NOT fixed this session)
 
 - **Flat-dir dump accumulation:** because rotation was skipped from 2026-05-14 to 2026-05-21 (~7 days), ~30 `nautilus_pg_*.dump` files (~3 GB) sit unrotated in `backups/` root. Not a correctness issue; disk-pressure risk only. Can be moved into `backups/hourly/` or deleted once the next clean retention cycle catches up.
 - **Backup-freshness Telegram alert:** `docs/sys_docs/NUI_ADVERSARIAL_AUDIT_2026-05-09.md:24` notes this is a stub — *"backup-freshness Telegram alert is a stub (silent backup outage paged to nobody)"*. Filed as `INT-AUDIT-013` / `R-17` in the NUI fix plan. Likely the reason the broken backup wasn't detected on May 14-21. Worth bringing forward.
-- **S4 / S5 bnb-burn STRATEGY_MODE fix:** the code edits to `RalliV1_NT.py` and `ElliotV5HO_30m_NT.py` are live on disk (bind-mounted into containers; both now `RUNNING`) but **uncommitted** at session end. User-deferred per the "ship just the backup fix" choice. Commit before next fleet restart so they survive container recreation.
+- **Data-updater startup catch-up (Gap 1):** still not implemented. Recommended fix is to add `fetch_data.py` calls for 1h/5m/6h candles + funding rates immediately after the `initial_historical_backfill.py` block in `binance_data_refresh_loop.sh`, before the main `while true` loop. Idempotent (ON CONFLICT in the fetcher), and bounded to ~5 min wall-clock.
+- **Non-recon -1003 sources:** the residual ~41 hits/5min after the recon fix points to other Binance REST polling paths. Worth a focused audit if it's not tolerable under live trading.
+- **S4 / S5 bnb-burn STRATEGY_MODE fix:** code edits to `RalliV1_NT.py` and `ElliotV5HO_30m_NT.py` (port the S3 `STRATEGY_MODE != "live"` pattern) — committed alongside this doc update.
 
 ---
 

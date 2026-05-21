@@ -317,6 +317,16 @@ class ElliotV5HO_30m_NTStrategy(
         a fabricated stub against a real account would silently defeat
         the HI-5 commission-currency invariant.
         """
+        # N-A03: demo containers receive `--demo` (not `--dry-run`) and
+        # run.py:660 overrides strategy_config_dict["dry_run"] from the
+        # CLI flag — so cfg.dry_run is False in demo runs regardless of
+        # the yaml default. STRATEGY_MODE env (set by compose overlay) is
+        # the canonical discriminator; mirror the S3 MacheteV8b_NT.py:1026
+        # pattern. The cfg.dry_run/paper_mode check below remains as a
+        # belt-and-braces fallback for non-compose direct invocations.
+        import os
+        if os.environ.get("STRATEGY_MODE", "demo") != "live":
+            return {"spotBNBBurn": False, "interestBNBBurn": False}
         if self.cfg.dry_run or self.cfg.paper_mode:
             return {"spotBNBBurn": False, "interestBNBBurn": False}
         raise NotImplementedError(

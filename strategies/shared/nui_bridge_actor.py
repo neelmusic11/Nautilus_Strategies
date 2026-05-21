@@ -25,7 +25,7 @@ import logging
 import os
 import time
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping, Optional
 
@@ -423,7 +423,7 @@ class NUIBridgeConfig(ActorConfig, frozen=True):
     heartbeat_timeout_secs: int = 90       # AL-P2-DENG-004: alert if no heartbeat for this many seconds
     heartbeat_startup_grace_secs: int = 300  # P3-7: suppress stale alert for first N secs after actor start so publisher can boot
     recon_enabled: bool = True             # AL-P1-RECON-002: Binance/NT/PG reconciliation
-    recon_interval_secs: int = 60          # run outside hot path on timer
+    recon_interval_secs: int = 300         # was 60 — fleet hit Binance 6000/min IP limit (-1003) with 8 futures strategies all firing every 60s. 300s reduces base rate 5x; staggered per-strategy via hash(strategy_id) offset below.
     recon_qty_tolerance: str = "0.00000001"
     recon_price_tolerance: str = "0.00000001"
     binance_base_url: str = ""             # optional override; fetcher infers demo/live when empty
@@ -734,11 +734,34 @@ class NUIBridgeActor(Actor):
 
         # AL-P1-RECON-002: venue-truth reconciliation runs outside hot paths.
         if self._reconciliation_runtime_enabled():
-            recon_interval = max(30, int(getattr(self.config, "recon_interval_secs", 60) or 60))
+            recon_interval = max(30, int(getattr(self.config, "recon_interval_secs", 300) or 300))
+            # 2026-05-21: stagger the first timer fire across strategies. When
+            # every futures container in a single-IP fleet booted at the same
+            # moment, all `nui_bridge_reconciliation` timers fired in lockstep
+            # every `recon_interval` seconds. Each fire dispatches a
+            # GenerateExecutionMassStatus that NT-core's Binance adapter
+            # expands into per-instrument `query_futures_position_risk(symbol)`
+            # REST calls (5 weight each). 8 strategies × ~50-150 claims fired
+            # in the same second blew through Binance's 6000 weight/min IP cap
+            # → fleet-wide -1003 storm on `92.96.40.138`. We deterministically
+            # offset the first fire by `hash(strategy_id) % recon_interval`
+            # seconds so the bursts spread across the interval instead of
+            # clustering. Deterministic so a restart lands the same strategy
+            # in the same slot — easier to reason about / debug.
+            offset_secs = abs(hash(self._strategy_id)) % max(1, recon_interval)
+            start_dt = datetime.fromtimestamp(
+                self.clock.timestamp_ns() / 1e9 + offset_secs,
+                tz=timezone.utc,
+            )
             self.clock.set_timer(
                 name="nui_bridge_reconciliation",
                 interval=timedelta(seconds=recon_interval),
+                start_time=start_dt,
                 callback=self._run_reconciliation_cycle,
+            )
+            self.log.info(
+                f"[NUIBridge] recon timer scheduled: interval={recon_interval}s, "
+                f"first-fire-offset={offset_secs}s (stagger by hash({self._strategy_id}))",
             )
             if bool(getattr(self.config, "recon_replay_on_start", True)):
                 self._run_reconciliation_history_replay(reason="startup")

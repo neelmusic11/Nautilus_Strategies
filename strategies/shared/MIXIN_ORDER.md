@@ -1,6 +1,6 @@
 # MIXIN_ORDER — Canonical Strategy MRO
 
-_Last updated: 2026-05-15. Addresses SLBT remediation findings HI-10 + HI-11._
+_Last updated: 2026-05-22 (A1.T6 / AUD-006 + AUD-047 PR1). Addresses SLBT remediation findings HI-10 + HI-11 and the canonical-MRO + signature-snapshot CI gates._
 
 ## Purpose
 
@@ -11,8 +11,23 @@ Order (MRO) via Python's C3 linearization. Mixins that override event hooks
 on this order being correct.
 
 This document is the **single source of truth** for the canonical mixin
-order across the strategy fleet. A regression test at
-`strategies/shared/tests/test_mixin_mro.py` enforces it.
+order across the strategy fleet. Two complementary regression tests
+enforce it:
+
+- `strategies/shared/tests/test_mixin_mro.py` (this repo) — "no regression
+  from the per-strategy MRO recorded today." Accepts the 4 outliers as
+  current state; flags accidental drift.
+- `NT-V3/tests/test_mixin_mro_canonical.py` (A1.T6 PR1) — **strict canonical
+  check**: every strategy must match the full 4-mixin chain
+  `OrderLifecycleMixin + PositionMetadataMixin + SLGateMixin +
+  DailyPnLKillMixin + Strategy`. The 4 outliers (S1V1C / S1V12 / S6 / S11)
+  are in an explicit `PR2_RETROFIT_ALLOWLIST` documenting the pending
+  retrofit; PR2 progressively empties the allowlist.
+- `NT-V3/tests/test_shared_mixin_signatures.py` (A1.T6 PR1) — snapshot
+  of every contract method's signature on every shared mixin
+  (`_sl_*`, `_pnl_*`, `_olm_*`, `_pmm_*`, `_daily_pnl_kill_*` prefixes
+  plus undecorated public methods). Catches the FM-11 class of bug at
+  write-time — see `docs/lifecycle_complexity_2026_05_20/02_failure_modes_history.md` L287.
 
 ## Canonical order
 
@@ -84,19 +99,22 @@ test together when adding/removing mixins.
 | `S2 (SL-06 port — TBD)` | `S2/...` | _Same as above when ported._ |
 | `S7 (SL-16 port — TBD)` | `S7/...` | _Same as above when ported._ |
 
-### Live strategies (existing — OLM pending G7 workstream)
+### Live strategies (existing — A1.T6 PR2 retrofit pending)
 
-The 4 live strategies do NOT yet include `OrderLifecycleMixin`. Adding it
-requires paper-mode verification per the operating-standards "rebuild /
-restart containers before pushing" rule, so the retrofit is scoped under
-the G7 existing-strategies workstream — NOT in the SLBT port path.
+All 4 live strategies gained `OrderLifecycleMixin` in the G7-1 retrofit
+(2026-05-17 — see commit log). The remaining gap, surfaced by A1.T6
+PR1's strict canonical gate, is **`SLGateMixin` + `DailyPnLKillMixin`**.
+These will be added in A1.T6 PR2 per the canonical plan §4.2.3 LD-36
+sweep; the retrofit requires per-strategy method-name collision audit
+and container restart verification per the operating-standards
+"rebuild / restart containers before pushing" rule.
 
-| Class | File | Current MRO | Target MRO (G7) |
+| Class | File | Current MRO (2026-05-22) | Target MRO (A1.T6 PR2 canonical) |
 |---|---|---|---|
-| `VisionDonchianV1C_NTStrategy` | `S1/S1_VisionDonchian_Binance/VisionDonchianV1C_NT.py` | `[PositionMetadataMixin, Strategy]` | `[OrderLifecycleMixin, PositionMetadataMixin, Strategy]` |
-| `VisionDonchianV1_2_NTStrategy` | `S1/S1_VisionDonchian_Binance/VisionDonchianV1_2_NT.py` | `[Strategy]` | `[OrderLifecycleMixin, PositionMetadataMixin, Strategy]` _(also gains PMM)_ |
-| `AdaptiveTrendV11_NTStrategy` | `S6/S6_AdaptiveTrend_V11_HO_Binance/AdaptiveTrendV11_NT.py` | `[PositionMetadataMixin, Strategy]` | `[OrderLifecycleMixin, PositionMetadataMixin, Strategy]` |
-| `Newstrategy4dcaCTL_NTStrategy` | `S11/S11_ns4dca_Binance/Newstrategy4dcaCTL_NT.py` | `[PositionMetadataMixin, Strategy]` | `[OrderLifecycleMixin, PositionMetadataMixin, Strategy]` |
+| `VisionDonchianV1C_NTStrategy` | `S1/S1_VisionDonchian_Binance/VisionDonchianV1C_NT.py` | `[OrderLifecycleMixin, PositionMetadataMixin, Strategy]` | `[OrderLifecycleMixin, PositionMetadataMixin, SLGateMixin, DailyPnLKillMixin, Strategy]` |
+| `VisionDonchianV1_2_NTStrategy` | `S1/S1_VisionDonchian_Binance/VisionDonchianV1_2_NT.py` | `[OrderLifecycleMixin, PositionMetadataMixin, Strategy]` | `[OrderLifecycleMixin, PositionMetadataMixin, SLGateMixin, DailyPnLKillMixin, Strategy]` |
+| `AdaptiveTrendV11_NTStrategy` | `S6/S6_AdaptiveTrend_V11_HO_Binance/AdaptiveTrendV11_NT.py` | `[OrderLifecycleMixin, PositionMetadataMixin, Strategy]` | `[OrderLifecycleMixin, PositionMetadataMixin, SLGateMixin, DailyPnLKillMixin, Strategy]` |
+| `Newstrategy4dcaCTL_NTStrategy` | `S11/S11_ns4dca_Binance/Newstrategy4dcaCTL_NT.py` | `[OrderLifecycleMixin, PositionMetadataMixin, Strategy]` | `[OrderLifecycleMixin, PositionMetadataMixin, SLGateMixin, DailyPnLKillMixin, Strategy]` |
 
 ## Adding a new mixin
 

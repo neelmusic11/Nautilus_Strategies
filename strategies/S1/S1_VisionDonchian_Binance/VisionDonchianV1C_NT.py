@@ -2479,6 +2479,11 @@ class VisionDonchianV1C_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, S
                     # force_exit default.
                     self._nui_client.register(actor=self)
                     self._nui_client.set_command_callback("force_exit", self._handle_force_exit_command)
+                    # AUD-009 / W1.T3: seed the 6 canonical config_* metadata
+                    # keys so telegram-relay /strategy_config returns a 7-key
+                    # reply (was {} due to dead-code YAML reparse).
+                    from strategies.shared.nui_pg_wiring import seed_strategy_config_metadata
+                    seed_strategy_config_metadata(self._nui_client, self._cfg)
                     self._nui_client.set_metadata("cap_force_exit_all", "true")
                     self._nui_client.set_metadata("cap_pause_entries", "true")
                     # NT-V3 item 51-C/a: KILL SWITCH cap.

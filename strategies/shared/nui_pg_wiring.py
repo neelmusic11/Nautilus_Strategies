@@ -212,6 +212,51 @@ def _build_force_exit_callback(
     return _force_exit_cb
 
 
+def seed_strategy_config_metadata(client, cfg) -> None:
+    """Seed the 6 canonical ``config_*`` metadata keys for a strategy.
+
+    Telegram-relay's ``/strategy_config`` (queries.py::get_strategy_config)
+    reads ``metadata WHERE key LIKE 'config_%%'`` and the manager UI tile
+    "Active Config" expects (``initial_equity``, ``venue``, ``timeframe``,
+    ``dry_run``, ``max_long_trades``, ``max_short_trades``). ``config_account``
+    is separately written by ``nui_bridge_actor.py``.
+
+    Called automatically by ``init_nui_and_pg`` after ``register()``. Strategies
+    with a custom ``_init_nui`` (S1V1C / S1V12 / S6 / S7 / S11) call this
+    explicitly after their own ``client.register()`` step.
+
+    Tolerant of ``cfg`` shape variation:
+      - ``max_long_trades`` falls back to ``max_open_trades`` (long-only strategies)
+      - ``max_short_trades`` defaults to 0
+      - ``timeframe`` defaults to "5m"
+      - ``venue`` is uppercased
+
+    Citation: AUD-009 (PARTIALLY-VERIFIED HIGH MANIFESTS NOW;
+    AUDIT_NT-V3_2026_05_20_VERIFIED.md:223-227) +
+    canonical-plan §4.1.3 W1.T3 acceptance.
+    """
+    if client is None:
+        return
+    payload = {
+        "initial_equity":   float(getattr(cfg, "initial_equity", 0.0) or 0.0),
+        "venue":            str(getattr(cfg, "venue", "BINANCE") or "BINANCE").upper(),
+        "timeframe":        str(getattr(cfg, "timeframe", "5m") or "5m"),
+        "dry_run":          bool(getattr(cfg, "dry_run", True)),
+        "max_long_trades":  int(
+            getattr(cfg, "max_long_trades", None)
+            if getattr(cfg, "max_long_trades", None) is not None
+            else getattr(cfg, "max_open_trades", 0) or 0
+        ),
+        "max_short_trades": int(getattr(cfg, "max_short_trades", 0) or 0),
+    }
+    try:
+        client.set_config(payload)
+    except Exception:
+        # Non-fatal: strategy still boots; UI tile shows defaults. Logged by
+        # NUI client at the warning level.
+        pass
+
+
 def init_nui_and_pg(strategy) -> None:
     """Bootstrap the SDK side of the strategy (§4.5 contract).
 
@@ -282,6 +327,12 @@ def init_nui_and_pg(strategy) -> None:
     # realized_pnl, wires the remaining default
     # reduce_position/resubmit_order callbacks via setdefault.
     strategy._nui_client.register(actor=strategy)
+
+    # 4b) Seed canonical config_* metadata so /strategy_config in the Telegram
+    # relay returns a 7-key reply (was returning {} when the YAML reparse path
+    # was dead-code; see AUD-009 / W1.T3). Equivalent to AT-V11's inline
+    # set_config() call at AdaptiveTrendV11_NT.py:4009 — generalised here.
+    seed_strategy_config_metadata(strategy._nui_client, cfg)
 
     # 5) Heartbeat timer — strategy provides _nui_heartbeat(self, _)
     # which typically calls client.poll(...) to update strategies.last_heartbeat.

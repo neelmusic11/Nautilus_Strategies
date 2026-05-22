@@ -2312,6 +2312,9 @@ class VisionDonchianV1_2_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, 
                     # force_exit default.
                     self._nui_client.register(actor=self)
                     self._nui_client.set_command_callback("force_exit", self._handle_force_exit_command)
+                    # AUD-009 / W1.T3: seed canonical config_* metadata.
+                    from strategies.shared.nui_pg_wiring import seed_strategy_config_metadata
+                    seed_strategy_config_metadata(self._nui_client, self._cfg)
                     self._nui_client.set_metadata("cap_force_exit_all", "true")
                     # CAP-FLAG-RESTORE 2026-04-26: cap_pause_entries was set
                     # in V2; cutover dropped it → NUI Pause-Entries button

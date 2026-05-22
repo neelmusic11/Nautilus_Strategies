@@ -1897,6 +1897,9 @@ class Newstrategy4dcaCTL_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, 
             # is required (limit-priced exits, PG correlation hints).
             self._nui_client.register(actor=self)
             self._nui_client.set_command_callback("force_exit", self._handle_force_exit_command)
+            # AUD-009 / W1.T3: seed canonical config_* metadata.
+            from strategies.shared.nui_pg_wiring import seed_strategy_config_metadata
+            seed_strategy_config_metadata(self._nui_client, self._cfg)
             self._nui_client.set_metadata("cap_force_exit_all", "true")
             # CAP-FLAG-RESTORE 2026-04-26: V2 advertised cap_pause_entries; V3
             # cutover dropped it → NUI Pause-Entries button greyed out.

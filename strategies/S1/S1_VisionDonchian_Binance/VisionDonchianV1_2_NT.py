@@ -227,6 +227,11 @@ class VisionDonchianV1_2_NTConfig(StrategyConfig, frozen=True, forbid_unknown_fi
     nui_version:      str = "1.2.0"
     nui_mode:         str = "dry"
     nui_heartbeat_interval_m: int = 3
+    # AUD-035 fleet remediation 2026-05-22: run.py:667-672 unconditionally
+    # injects these from the YAML's `nui:` block; declare them so
+    # forbid_unknown_fields=True doesn't crash boot.
+    nui_upnl_stream_interval_ms: int = 5000
+    nui_upnl_stream_enabled: bool = True
 
     # ── UPL-1 + B2 dynamic leverage + NTI-F1 HEDGING PID ────────────────
     # mark_price_enabled: subscribe to @markPrice@1s stream and prefer the

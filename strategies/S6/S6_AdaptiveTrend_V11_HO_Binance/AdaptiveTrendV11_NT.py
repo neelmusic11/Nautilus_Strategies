@@ -127,6 +127,12 @@ class AdaptiveTrendV11_NTConfig(StrategyConfig, frozen=True, forbid_unknown_fiel
     nui_display_name: str = "AdaptiveTrend V11 HO (NT)"
     nui_version:      str = "1.0.0"
     nui_mode:         str = "dry"
+    # AUD-035 fleet remediation 2026-05-22: run.py:666-672 unconditionally
+    # injects these from the YAML's `nui:` block; declare them so
+    # forbid_unknown_fields=True doesn't crash boot.
+    nui_heartbeat_interval_m: int = 3
+    nui_upnl_stream_interval_ms: int = 5000
+    nui_upnl_stream_enabled: bool = True
 
     # ── UPL-1 push-driven mark-price streaming ───────────────────────────
     # When True, subscribe to Binance USDT-M @markPrice@1s streams and

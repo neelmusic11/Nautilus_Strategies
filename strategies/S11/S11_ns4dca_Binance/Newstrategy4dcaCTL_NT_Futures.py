@@ -246,6 +246,11 @@ class Newstrategy4dcaCTL_NTFuturesConfig(StrategyConfig, frozen=True, forbid_unk
     nui_version:      str = "1.0.0-futures"
     nui_mode:         str = "dry"
     nui_heartbeat_interval_m: int = 3
+    # AUD-035 fleet remediation 2026-05-22: run.py:667-672 unconditionally
+    # injects these from the YAML's `nui:` block; declare them so
+    # forbid_unknown_fields=True doesn't crash boot.
+    nui_upnl_stream_interval_ms: int = 5000
+    nui_upnl_stream_enabled: bool = True
 
     # ── UPL-1: push-driven uPnL via mark-price stream ────────────────────
     # Binance USD-M perp exposes @markPrice (mark-to-market truth) and

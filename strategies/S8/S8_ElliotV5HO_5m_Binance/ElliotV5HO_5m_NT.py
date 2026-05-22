@@ -157,6 +157,12 @@ class ElliotV5HOConfig(StrategyConfig, frozen=True, forbid_unknown_fields=True):
     pg_marketdata_dsn: str = ""
     nui_display_name: str = "S8 ElliotV5HO-5m"
     nui_version: str = "1.0.0"
+    # AUD-035 fleet remediation 2026-05-22: run.py:666-672 unconditionally
+    # injects these from the YAML's `nui:` block; declare them so
+    # forbid_unknown_fields=True doesn't crash boot.
+    nui_heartbeat_interval_m: int = 3
+    nui_upnl_stream_interval_ms: int = 5000
+    nui_upnl_stream_enabled: bool = True
     heartbeat_interval_secs: int = 180
     allow_bnb_discount: bool = False
     settlement_currency: str = "USDT"

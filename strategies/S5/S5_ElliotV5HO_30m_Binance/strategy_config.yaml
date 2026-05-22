@@ -108,11 +108,16 @@ config:
   g2_enabled: false
   g9_liq_enabled: false
   reg_v11_enabled: false
+  g7_volume_sort: false              # A1.T5: uniformity backfill (unwired in S5)
   g2_ho_enabled: false
   s13_enabled: false
   s14_enabled: false
   vscore_enabled: false
   gamma_enabled: false
+  # G-VWAP regime gates (A1.T5: uniformity backfill; unwired in S5 until calibrated for 30m universe)
+  gvwap_macro_enabled: false
+  gvwap_dev_enabled: false
+  gvwap_width_enabled: false
   vscore_lookback_bars: 30
   vscore_bars_per_year: 17520
   vscore_score_floor: 0.5

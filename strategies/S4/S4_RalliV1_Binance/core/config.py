@@ -60,6 +60,7 @@ class RalliV1_NTConfig(StrategyConfig, frozen=True, forbid_unknown_fields=True):
     g2_enabled: bool = False
     g9_liq_enabled: bool = False
     reg_v11_enabled: bool = False
+    g7_volume_sort: bool = False
     g2_ho_enabled: bool = False
     s13_enabled: bool = False
     s14_enabled: bool = False

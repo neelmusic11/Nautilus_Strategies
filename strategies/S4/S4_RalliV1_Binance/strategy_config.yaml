@@ -86,6 +86,7 @@ config:
   g2_enabled: false
   g9_liq_enabled: false
   reg_v11_enabled: false
+  g7_volume_sort: false              # A1.T5: uniformity backfill (unwired in S4; default false preserves behaviour)
   g2_ho_enabled: false
   s13_enabled: false
   s14_enabled: false

@@ -70,6 +70,7 @@ class ElliotV5HO_30m_NTConfig(StrategyConfig, frozen=True, forbid_unknown_fields
     g2_enabled: bool = False
     g9_liq_enabled: bool = False
     reg_v11_enabled: bool = False
+    g7_volume_sort: bool = False
     g2_ho_enabled: bool = False
     s13_enabled: bool = False
     s14_enabled: bool = False
@@ -78,6 +79,17 @@ class ElliotV5HO_30m_NTConfig(StrategyConfig, frozen=True, forbid_unknown_fields
     vscore_lookback_bars: int = 30
     vscore_bars_per_year: int = 17_520
     vscore_score_floor: float = 0.5
+
+    # --- G-VWAP regime gates (A1.T5 / AUD-036 uniformity backfill) ---
+    # Unwired in S5 until calibrated for the 30m universe; defaults mirror
+    # S4's 5m settings to keep the dataclass menu uniform.
+    gvwap_macro_enabled: bool = False
+    gvwap_dev_enabled: bool = False
+    gvwap_width_enabled: bool = False
+    vwap_roll_bars: int = 288
+    vwap_dev_min_sigma: float = 0.35
+    vwap_width_min_pct: float = 0.005
+    vwap_macro_declining_sessions: int = 3
 
     # --- Port-time runtime / observability ---
     daily_kill_threshold: float = 0.08

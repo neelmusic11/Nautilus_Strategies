@@ -1,7 +1,7 @@
 # Gate Registry — Canonical Schema for the NT-V3 Strategy Fleet
 
-**Last updated:** 2026-05-19
-**Status:** authoritative — every strategy YAML must list every gate in this registry. Where a gate is unwired in a given strategy, the YAML key is informational only.
+**Last updated:** 2026-05-22 (A1.T5 / AUD-036)
+**Status:** authoritative — every strategy YAML must list every gate in this registry. Where a gate is unwired in a given strategy, the YAML key is informational only. **CI-enforced** by `NT-V3/tests/test_w_gate_registry_uniformity.py` (A1.T5) — a missing canonical toggle now fails CI on the offending YAML.
 
 ---
 
@@ -18,7 +18,9 @@ The registry guarantees a **uniform menu of gates** across every strategy. Opera
 
 ---
 
-## Canonical gate stack (16 toggles + 2 risk thresholds + supporting params)
+## Canonical gate stack (15 toggles + 2 risk thresholds + supporting params)
+
+> **AUD-036 reconciliation (2026-05-22):** the prior "16 toggles" header double-counted `upnl_stream_enabled` — that key is a UI streaming toggle, NOT a gate, and is intentionally absent from this table. The verified canonical gate count is **15**, enforced by `tests/test_w_gate_registry_uniformity.py` (A1.T5). Pre-A1.T5 state: S5 declared only 11 of 15 gate toggles and S4 declared 14 of 15; the 5-key A1.T5 backfill (`g7_volume_sort` to both, plus `gvwap_macro/dev/width_enabled` to S5) brings every production YAML to the canonical 15.
 
 | Gate | Field | Default | What it does | Consumer |
 |------|-------|---------|--------------|----------|
@@ -64,29 +66,31 @@ The registry guarantees a **uniform menu of gates** across every strategy. Opera
 `unwired` = field present in class/YAML for schema uniformity but never read by this strategy (no-op).
 `hardcoded` = the strategy has its own implementation of an equivalent gate, independent of the toggle.
 
-| Gate | demo | S1-V1C | S1-V1.2 | S2 | S3 | S6 | S7 | S8 | S11-spot | S11-fut |
-|------|:----:|:------:|:-------:|:--:|:--:|:--:|:--:|:--:|:--------:|:-------:|
-| g1_enabled | live | hardcoded* | hardcoded* | live | live | unwired | live | live | live | unwired |
-| g2_enabled | live | unwired | unwired | live | live | unwired | live | live | unwired | unwired |
-| g9_enabled | live | hardcoded* | hardcoded* | live | live | unwired | live | live | live | unwired |
-| g9_liq_enabled | live | unwired | unwired | live | live | unwired | live | live | unwired | unwired |
-| g7_volume_sort | live | unwired | unwired | live | live | unwired | live | live | unwired | unwired |
-| rc1_enabled | live | live | live | live | live | unwired | live | live | unwired | unwired |
-| reg_v11_enabled | live | unwired | unwired | live | live | unwired | live | live | unwired | unwired |
-| s13_enabled | live | unwired | unwired | live | live | unwired | live | live | unwired | unwired |
-| s14_enabled | live | unwired | unwired | live | live | unwired | live | live | unwired | unwired |
-| vscore_enabled | live | unwired | unwired | live | live | unwired | live | live | unwired | unwired |
-| gamma_enabled | live | unwired | unwired | live | live | unwired | live | live | unwired | unwired |
-| g2_ho_enabled | live | unwired | unwired | live | live | unwired | live | live | unwired | unwired |
-| gvwap_macro_enabled | live | unwired | unwired | unwired | unwired | unwired | live | unwired | unwired | unwired |
-| gvwap_dev_enabled | live | unwired | unwired | unwired | unwired | unwired | live | unwired | unwired | unwired |
-| gvwap_width_enabled | live | unwired | unwired | unwired | unwired | unwired | live | unwired | unwired | unwired |
-| daily_kill_threshold | live | unwired | unwired | live | live | unwired | live | live | unwired | unwired |
-| hard_floor_pct | live | unwired | unwired | live | live | unwired | live | live | unwired | unwired |
+| Gate | demo | S1-V1C | S1-V1.2 | S2 | S3 | S4 | S5 | S6 | S7 | S8 | S11-spot | S11-fut |
+|------|:----:|:------:|:-------:|:--:|:--:|:--:|:--:|:--:|:--:|:--:|:--------:|:-------:|
+| g1_enabled | live | hardcoded* | hardcoded* | live | live | unwired† | unwired† | unwired | live | live | live | unwired |
+| g2_enabled | live | unwired | unwired | live | live | unwired† | unwired† | unwired | live | live | unwired | unwired |
+| g9_enabled | live | hardcoded* | hardcoded* | live | live | unwired† | unwired† | unwired | live | live | live | unwired |
+| g9_liq_enabled | live | unwired | unwired | live | live | unwired† | unwired† | unwired | live | live | unwired | unwired |
+| g7_volume_sort | live | unwired | unwired | live | live | unwired† | unwired† | unwired | live | live | unwired | unwired |
+| rc1_enabled | live | live | live | live | live | unwired† | unwired† | unwired | live | live | unwired | unwired |
+| reg_v11_enabled | live | unwired | unwired | live | live | unwired† | unwired† | unwired | live | live | unwired | unwired |
+| s13_enabled | live | unwired | unwired | live | live | unwired† | unwired† | unwired | live | live | unwired | unwired |
+| s14_enabled | live | unwired | unwired | live | live | unwired† | unwired† | unwired | live | live | unwired | unwired |
+| vscore_enabled | live | unwired | unwired | live | live | unwired† | unwired† | unwired | live | live | unwired | unwired |
+| gamma_enabled | live | unwired | unwired | live | live | unwired† | unwired† | unwired | live | live | unwired | unwired |
+| g2_ho_enabled | live | unwired | unwired | live | live | unwired† | unwired† | unwired | live | live | unwired | unwired |
+| gvwap_macro_enabled | live | unwired | unwired | unwired | unwired | unwired† | unwired† | unwired | live | unwired | unwired | unwired |
+| gvwap_dev_enabled | live | unwired | unwired | unwired | unwired | unwired† | unwired† | unwired | live | unwired | unwired | unwired |
+| gvwap_width_enabled | live | unwired | unwired | unwired | unwired | unwired† | unwired† | unwired | live | unwired | unwired | unwired |
+| daily_kill_threshold | live | unwired | unwired | live | live | live | live | unwired | live | live | unwired | unwired |
+| hard_floor_pct | live | unwired | unwired | live | live | live | live | unwired | live | live | unwired | unwired |
 
 \* **hardcoded** notes:
 - **S1-V1C / S1-V1.2 G1:** the V1 family implements its own BTC SMA-200d regime gate inline via `_btc_is_bull` rather than through `SLGateMixin`. Adding `g1_enabled: false` to a V1 YAML has no effect on the inline gate.
 - **S1-V1C / S1-V1.2 G9:** the V1 family computes its own rolling/monthly volume universe via `g9_mode` and `min_daily_notional_usdt`. The `g9_enabled` boolean is not consulted.
+
+† **A1.T5 backfill — S4 / S5 columns added 2026-05-22.** Both strategies inherit `SLGateMixin` so the gate methods exist on `self`, but per-gate **call-site classification (live vs unwired)** for S4 and S5 is deferred to **A1.T6** (mixin MRO + signature snapshot — canonical plan §4.2.3). The current `unwired†` markings are the safe default until A1.T6 audits each gate's call sites; some cells will likely flip to `live` after that audit. `daily_kill_threshold` and `hard_floor_pct` are marked `live` for S4/S5 because both strategies use `DailyPnLKillMixin`-equivalent inline logic.
 
 ---
 

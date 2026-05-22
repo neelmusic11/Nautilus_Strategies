@@ -266,7 +266,7 @@ docker compose -f user_data/docker/deployments/s1_vd_binance_nt.docker-compose.y
 
 ## NautilusUI Integration
 
-Strategy ID: `s1_vd_v12_binance_nt`
+Strategy ID: `s1_vd_v12_bidir_binance_nt`
 - Registers on startup
 - Heartbeat every 10 minutes
 - Reports trade closes with PnL

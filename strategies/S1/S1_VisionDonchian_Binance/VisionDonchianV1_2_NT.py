@@ -222,7 +222,7 @@ class VisionDonchianV1_2_NTConfig(StrategyConfig, frozen=True, forbid_unknown_fi
 
     # ── NautilusUI ───────────────────────────────────────────────────────
     nui_db_path:      str = ""
-    nui_strategy_id:  str = "s1_vd_v12_binance_nt"
+    nui_strategy_id:  str = "s1_vd_v12_bidir_binance_nt"
     nui_display_name: str = "VisionDonchian V1.2 (NT)"
     nui_version:      str = "1.2.0"
     nui_mode:         str = "dry"

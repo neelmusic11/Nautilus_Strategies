@@ -99,7 +99,7 @@ def _wilder_rsi(prev_g: float, prev_l: float,
 # Config
 # ═══════════════════════════════════════════════════════════════════════════════
 
-class ElliotV5HOConfig(StrategyConfig, frozen=True):
+class ElliotV5HOConfig(StrategyConfig, frozen=True, forbid_unknown_fields=True):
     universe: tuple[str, ...] = ()
     venue: str = "BINANCE"
     db_path: str = ""

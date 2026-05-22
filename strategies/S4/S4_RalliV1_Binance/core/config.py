@@ -1,10 +1,12 @@
 """Config + entry metadata for SL-08 RalliV1 (slot S4)."""
+from __future__ import annotations
+
 from dataclasses import asdict, dataclass
 
 from nautilus_trader.config import StrategyConfig
 
 
-class RalliV1_NTConfig(StrategyConfig, frozen=True):
+class RalliV1_NTConfig(StrategyConfig, frozen=True, forbid_unknown_fields=True):
     """SL-08 strategy configuration.
 
     Defaults match SLBT RalliV1_NT.py:100-152 verbatim. Port-time additions

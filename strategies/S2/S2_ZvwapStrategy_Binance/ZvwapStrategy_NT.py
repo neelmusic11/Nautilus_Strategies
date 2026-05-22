@@ -162,7 +162,7 @@ def _wilder_rsi(g: float, l_: float, gain: float, loss: float,
 # Config
 # ═══════════════════════════════════════════════════════════════════════════════
 
-class ZvwapStrategyConfig(StrategyConfig, frozen=True):
+class ZvwapStrategyConfig(StrategyConfig, frozen=True, forbid_unknown_fields=True):
     universe: tuple[str, ...] = ()
     venue: str = "BINANCE"
     db_path: str = ""

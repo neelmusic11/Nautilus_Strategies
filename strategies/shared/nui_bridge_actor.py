@@ -396,7 +396,7 @@ def _collect_portfolio_analyzer_stats(
     return stats, pnl_stats_by_currency, skipped
 
 
-class NUIBridgeConfig(ActorConfig, frozen=True):
+class NUIBridgeConfig(ActorConfig, frozen=True, forbid_unknown_fields=True):
     """Configuration for NUIBridgeActor.
 
     Parameters

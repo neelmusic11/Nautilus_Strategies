@@ -42,6 +42,8 @@ DO NOT CHANGE without full WF revalidation:
 # ═══════════════════════════════════════════════════════════════════════════
 # SECTION A — Health
 # ═══════════════════════════════════════════════════════════════════════════
+from __future__ import annotations
+
 import time as _time
 from pathlib import Path as _Path
 
@@ -197,13 +199,23 @@ class _NullNUIClient:
         return None
 
 
-class Newstrategy4dcaCTL_NTConfig(StrategyConfig, frozen=True):
+class Newstrategy4dcaCTL_NTConfig(StrategyConfig, frozen=True, forbid_unknown_fields=True):
     """Configuration for ns4dca CTL on NautilusTrader (Binance Spot)."""
 
     # ── Universe ─────────────────────────────────────────────────────────
     universe: tuple[str, ...] = ()     # empty = auto-discover from DB
     venue:    str = "binance"
     timeframe: str = "5m"
+
+    # ── Dynamic-universe filters (INACTIVE on spot — see project_dynamic_universe_plan.md)
+    # Fields declared here so the live YAML can supply forward-look values; the
+    # spot strategy code does NOT read them yet. Defaults match the Futures variant
+    # disabled state. Activation pending backtest validation per memory note
+    # "S11 dynamic chain ready but INACTIVE — needs backtest validation".
+    # Added 2026-05-21 as W1.T1 Option-A drift fix (AUD-035 sweep finding).
+    min_market_cap_usd:  int                = 0          # 0 = filter disabled
+    mcap_max_age_days:   int                = 14         # how stale a market_caps row may be
+    meme_blacklist:      tuple[str, ...]    = ()         # uppercase bases, e.g. ("PEPE", "DOGE")
 
     # ── DB paths ─────────────────────────────────────────────────────────
     db_path:        str = ""    # binance_master_data.sqlite (5m candles)

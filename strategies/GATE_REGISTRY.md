@@ -12,7 +12,7 @@ Two layers must align for a gate to take effect inside a running strategy:
 1. **Config CLASS** — the `msgspec.Struct(frozen=True)` field. Defines what attributes the strategy can read (`self.cfg.g1_enabled`).
 2. **YAML key** — provides a value that overrides the class default at runtime.
 
-`msgspec.Struct(frozen=True)` **silently drops unknown YAML keys**. So a YAML key without a matching class field is parseable but inert. A class field without a YAML key uses its default. A class field that the strategy code never reads is also inert.
+**As of W1.T1 / AUD-035 (2026-05-21):** every Config class declares `forbid_unknown_fields=True` alongside `frozen=True`, so `msgspec.Struct` now **raises `msgspec.ValidationError` on unknown YAML keys** with the offending key named in the error message — replacing the prior silent-drop behaviour. This is enforced fleet-wide by `tests/test_forbid_unknown_fields_coverage.py` and exercised end-to-end by `tests/test_yaml_typo_loud_fail.py`. A YAML key without a matching Config field now fails strategy boot loudly. A Config field without a YAML key still uses its default. A Config field the strategy code never reads is still inert.
 
 The registry guarantees a **uniform menu of gates** across every strategy. Operators can read any strategy's YAML and see the full set of available knobs. Each strategy's "wired status" column below documents whether the gate is actually consulted by that strategy's code.
 

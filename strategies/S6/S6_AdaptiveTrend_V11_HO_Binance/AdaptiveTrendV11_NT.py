@@ -57,7 +57,7 @@ def is_alive() -> bool:
 from nautilus_trader.config import StrategyConfig
 
 
-class AdaptiveTrendV11_NTConfig(StrategyConfig, frozen=True):
+class AdaptiveTrendV11_NTConfig(StrategyConfig, frozen=True, forbid_unknown_fields=True):
     """
     Configuration for AdaptiveTrend V11 HO on NautilusTrader.
 

@@ -96,7 +96,7 @@ from dataclasses import field
 from nautilus_trader.config import StrategyConfig
 
 
-class VisionDonchianV1C_NTConfig(StrategyConfig, frozen=True):
+class VisionDonchianV1C_NTConfig(StrategyConfig, frozen=True, forbid_unknown_fields=True):
     """
     Configuration for VisionDonchian V1C on NautilusTrader.
     All fields map to s1_vd_nt_config.yaml.

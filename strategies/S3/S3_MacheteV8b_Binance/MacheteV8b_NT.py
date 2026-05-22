@@ -87,7 +87,7 @@ _W14 = 1.0 / 14   # Wilder(14): ATR, ADX, RSI
 # Config
 # ═══════════════════════════════════════════════════════════════════════════════
 
-class MacheteV8bConfig(StrategyConfig, frozen=True):
+class MacheteV8bConfig(StrategyConfig, frozen=True, forbid_unknown_fields=True):
     # ── Universe ──────────────────────────────────────────────────────────────
     universe: tuple[str, ...] = ()
     venue: str = "BINANCE"

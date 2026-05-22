@@ -92,7 +92,7 @@ from dataclasses import field
 from nautilus_trader.config import StrategyConfig
 
 
-class VisionDonchianV1_2_Chand_NTConfig(StrategyConfig, frozen=True):
+class VisionDonchianV1_2_Chand_NTConfig(StrategyConfig, frozen=True, forbid_unknown_fields=True):
     """
     Configuration for VisionDonchian V1.2 — Long + Short (bear regime).
     Extends V1C config with short-specific parameters.

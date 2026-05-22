@@ -59,6 +59,8 @@ DO NOT CHANGE without full WF revalidation:
 # ═══════════════════════════════════════════════════════════════════════════
 # SECTION A — Health
 # ═══════════════════════════════════════════════════════════════════════════
+from __future__ import annotations
+
 import time as _time
 from pathlib import Path as _Path
 
@@ -202,7 +204,7 @@ class _NullNUIClient:
         return None
 
 
-class Newstrategy4dcaCTL_NTFuturesConfig(StrategyConfig, frozen=True):
+class Newstrategy4dcaCTL_NTFuturesConfig(StrategyConfig, frozen=True, forbid_unknown_fields=True):
     """Configuration for ns4dca CTL on NautilusTrader (Binance USD-M Perpetual Futures)."""
 
     # ── Universe ─────────────────────────────────────────────────────────

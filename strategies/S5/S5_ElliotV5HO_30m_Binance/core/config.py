@@ -1,10 +1,12 @@
 """Config + entry metadata for SL-11 ElliotV5HO_30m (slot S5)."""
+from __future__ import annotations
+
 from dataclasses import asdict, dataclass
 
 from nautilus_trader.config import StrategyConfig
 
 
-class ElliotV5HO_30m_NTConfig(StrategyConfig, frozen=True):
+class ElliotV5HO_30m_NTConfig(StrategyConfig, frozen=True, forbid_unknown_fields=True):
     """SL-11 strategy configuration.
 
     Defaults match SLBT ElliotV5HO_30m_NT.py:95-165 verbatim. Port-time

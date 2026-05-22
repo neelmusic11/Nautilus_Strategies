@@ -1246,6 +1246,26 @@ S11 keeps a non-empty `universe:` list in its YAML because PG candles cover
 **FUTURES only** — there is no SPOT data in the candles hypertable. S11 resolves
 its universe from `core/config.py UNIVERSE` (`Newstrategy4dcaCTL_NT.py:560–564`).
 
+### 6.6 Config validation contract (`forbid_unknown_fields=True`)
+
+**Shipped 2026-05-21 (W1.T1 / AUD-035).** Every msgspec.Struct Config across the fleet declares `forbid_unknown_fields=True` alongside `frozen=True`. A YAML override key that does not match a declared Config field raises `msgspec.ValidationError` at strategy boot with the offending key named in the message, instead of being silently dropped.
+
+| Aspect | Pre-W1.T1 (silent-drop) | Post-W1.T1 (loud-fail) |
+|---|---|---|
+| YAML typo (e.g. `g1_enable: true` for `g1_enabled`) | parsed; field stays at dataclass default; behaviour silently diverges from operator intent | `msgspec.ValidationError: Object contains unknown field 'g1_enable'`; container exits in `on_start` |
+| Detection lag | hours-to-days (only surfaces when missed code path executes) | 0 — boot fails immediately |
+| Test coverage | none | `tests/test_yaml_typo_loud_fail.py` (decode-path) + `tests/test_forbid_unknown_fields_coverage.py` (class-attr) |
+
+**Sweep tool.** `strategies/shared/validate_yamls.py` walks every live YAML, resolves `config_path:` → Config class, and reports unknown keys without booting the strategy. Invocation: `cd /home/neelesh/Nautilus_Strategies && python -m strategies.shared.validate_yamls --strict`. Used as the LD-36 pre-flag-flip sweep step and as a local-dev pre-commit check.
+
+**Configs covered (12 classes).** 10 live strategy Configs (S1V1C, S1V12, S2, S3, S4, S5, S6, S7, S8, S11 main) + 1 dormant variant (S11 Futures) + 1 shared `NUIBridgeConfig` (`strategies/shared/nui_bridge_actor.py`).
+
+**Rollback granularity (per LD-31).** The flag can be reverted on any single Config class if a latent YAML typo creates a real behaviour change. Per-Config revert preserves the rest of the fleet's loud-fail posture.
+
+**Doc dependencies updated in the same PR (LD-37).** `GATE_REGISTRY.md` "silent-drop acknowledgement" copy was rewritten to "loud-fail enforced".
+
+**Authoring contract.** New strategy Configs MUST be declared as `class FooConfig(StrategyConfig, frozen=True, forbid_unknown_fields=True)` (or `ActorConfig` for shared actors). `tests/test_forbid_unknown_fields_coverage.py` will fail in CI for any new Config that omits the flag.
+
 ---
 
 ## 7. Audit-driven design history

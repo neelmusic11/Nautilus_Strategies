@@ -61,7 +61,16 @@ nt:
   # boot. Set them on the docker-compose service (strategies.d/ns4dca-ctl.yml).
   # No password — Redis is on the internal nautilus-net only.
   #
-  # autotrim_mins: 60 caps stream length so disk growth is bounded.
+  # autotrim_mins: 15 caps stream length so disk growth is bounded.
+  # S11 controller subscribes to subscribe_quote_ticks() for the entire
+  # universe (Newstrategy4dcaCTL_NT_Futures.py:661) at ~233 ticks/sec,
+  # producing ~150 MiB/15min of stream entries (was ~600 MiB/60min at
+  # the original setting which tripped the health-monitor 512 MiB WARN
+  # threshold). Quote ticks are only used for on_quote_tick() midpoint
+  # updates in the current UPL cycle (Newstrategy4dcaCTL_NT_Futures.py:1530,
+  # 1621) — no consumer needs 60min of quote history. Other strategies
+  # use bars and don't have this pressure (their msgbus streams sit
+  # at <7k entries).
   # encoding: msgpack matches the upstream default (translator decodes msgpack).
   # use_trader_prefix: true scopes streams per trader (one stream per strategy).
   # WS-3 Option E (2026-05-03): publish all NT-core MessageBus events
@@ -75,7 +84,7 @@ nt:
       host: nt-v3-redis
       port: 6379
     encoding: msgpack
-    autotrim_mins: 60
+    autotrim_mins: 15
     use_trader_prefix: true
     use_instance_id: false
     streams_prefix: nautilus_msgbus

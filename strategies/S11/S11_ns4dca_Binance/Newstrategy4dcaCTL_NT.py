@@ -112,7 +112,9 @@ from strategies.shared.log_truth import (
 # an AT-V11 or S1 cache position that happens to carry a generic prefix).
 _STRATEGY_PREFIX_TOKENS = frozenset({"NS4DCA-", "NEWSTRATEGY", "-EXTERNAL"})
 
+from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
 from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
+from strategies.shared.sl_gate_mixin import SLGateMixin
 from strategies.shared.order_sizing import quantize_qty_to_step
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.risk_state import load_peak, save_peak
@@ -355,7 +357,13 @@ class _S11EntryMetadata:
 # SECTION D — NautilusTrader Strategy
 # ═══════════════════════════════════════════════════════════════════════════
 
-class Newstrategy4dcaCTL_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, Strategy):
+class Newstrategy4dcaCTL_NTStrategy(
+    OrderLifecycleMixin,
+    PositionMetadataMixin,
+    SLGateMixin,         # A1.T6 PR2 retrofit: dormant; gates default false (LD-36)
+    DailyPnLKillMixin,   # A1.T6 PR2 retrofit: dormant until _daily_pnl_kill_reset_baseline() is called
+    Strategy,
+):
     """
     NautilusTrader execution for ns4dca CTL on Binance Spot.
 

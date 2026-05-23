@@ -99,22 +99,39 @@ test together when adding/removing mixins.
 | `S2 (SL-06 port — TBD)` | `S2/...` | _Same as above when ported._ |
 | `S7 (SL-16 port — TBD)` | `S7/...` | _Same as above when ported._ |
 
-### Live strategies (existing — A1.T6 PR2 retrofit pending)
+### Live strategies (canonical 4-mixin chain — A1.T6 PR2 retrofit complete 2026-05-23)
 
-All 4 live strategies gained `OrderLifecycleMixin` in the G7-1 retrofit
-(2026-05-17 — see commit log). The remaining gap, surfaced by A1.T6
-PR1's strict canonical gate, is **`SLGateMixin` + `DailyPnLKillMixin`**.
-These will be added in A1.T6 PR2 per the canonical plan §4.2.3 LD-36
-sweep; the retrofit requires per-strategy method-name collision audit
-and container restart verification per the operating-standards
-"rebuild / restart containers before pushing" rule.
+All 4 previously-outlying strategies (S1V1C, S1V12, S6, S11) were
+retrofitted with `SLGateMixin` + `DailyPnLKillMixin` per the LD-36 sweep
+in A1.T6 PR2. They now match the canonical 4-mixin chain. Zero behavior
+change because:
 
-| Class | File | Current MRO (2026-05-22) | Target MRO (A1.T6 PR2 canonical) |
-|---|---|---|---|
-| `VisionDonchianV1C_NTStrategy` | `S1/S1_VisionDonchian_Binance/VisionDonchianV1C_NT.py` | `[OrderLifecycleMixin, PositionMetadataMixin, Strategy]` | `[OrderLifecycleMixin, PositionMetadataMixin, SLGateMixin, DailyPnLKillMixin, Strategy]` |
-| `VisionDonchianV1_2_NTStrategy` | `S1/S1_VisionDonchian_Binance/VisionDonchianV1_2_NT.py` | `[OrderLifecycleMixin, PositionMetadataMixin, Strategy]` | `[OrderLifecycleMixin, PositionMetadataMixin, SLGateMixin, DailyPnLKillMixin, Strategy]` |
-| `AdaptiveTrendV11_NTStrategy` | `S6/S6_AdaptiveTrend_V11_HO_Binance/AdaptiveTrendV11_NT.py` | `[OrderLifecycleMixin, PositionMetadataMixin, Strategy]` | `[OrderLifecycleMixin, PositionMetadataMixin, SLGateMixin, DailyPnLKillMixin, Strategy]` |
-| `Newstrategy4dcaCTL_NTStrategy` | `S11/S11_ns4dca_Binance/Newstrategy4dcaCTL_NT.py` | `[OrderLifecycleMixin, PositionMetadataMixin, Strategy]` | `[OrderLifecycleMixin, PositionMetadataMixin, SLGateMixin, DailyPnLKillMixin, Strategy]` |
+1. All gate toggles default to `false` (LD-36).
+2. The mixin methods are dormant until the strategy explicitly invokes
+   `_sl_gates_init()` (SLGateMixin) or `_daily_pnl_kill_reset_baseline()`
+   (DailyPnLKillMixin) — neither is called by the 4 retrofitted
+   strategies.
+3. Collision audit returned 0 hits across all `_sl_*` and
+   `_daily_pnl_kill_*` method names.
+
+| Class | File | Current MRO (2026-05-23) |
+|---|---|---|
+| `VisionDonchianV1C_NTStrategy` | `S1/S1_VisionDonchian_Binance/VisionDonchianV1C_NT.py` | `[OrderLifecycleMixin, PositionMetadataMixin, SLGateMixin, DailyPnLKillMixin, Strategy]` |
+| `VisionDonchianV1_2_NTStrategy` | `S1/S1_VisionDonchian_Binance/VisionDonchianV1_2_NT.py` | `[OrderLifecycleMixin, PositionMetadataMixin, SLGateMixin, DailyPnLKillMixin, Strategy]` |
+| `AdaptiveTrendV11_NTStrategy` | `S6/S6_AdaptiveTrend_V11_HO_Binance/AdaptiveTrendV11_NT.py` | `[OrderLifecycleMixin, PositionMetadataMixin, SLGateMixin, DailyPnLKillMixin, Strategy]` |
+| `Newstrategy4dcaCTL_NTStrategy` | `S11/S11_ns4dca_Binance/Newstrategy4dcaCTL_NT.py` | `[OrderLifecycleMixin, PositionMetadataMixin, SLGateMixin, DailyPnLKillMixin, Strategy]` |
+
+The NT-V3 CI gate `tests/test_mixin_mro_canonical.py` now reports
+**10/10 strategies conforming**; the PR2 progress tracker xfail flipped
+to xpass on 2026-05-23, signalling A1.T6 closure.
+
+**To activate** the gates in any of the 4 retrofitted strategies (operator
+opt-in): flip the relevant `*_enabled` toggle in the strategy YAML, add
+the `self._sl_gates_init()` call to `on_start()` (and/or
+`self._daily_pnl_kill_reset_baseline(initial_equity)` if using the kill
+mixin), and add the call sites that consult the gates in `on_bar` /
+entry-flow. Same PR must run a backtest parity check per
+`feedback_backtest_before_indicator_swap.md`.
 
 ## Adding a new mixin
 

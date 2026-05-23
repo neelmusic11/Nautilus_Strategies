@@ -298,7 +298,9 @@ from strategies.shared.log_truth import (
 # AT-V11 or ns4dca cache position that happens to carry a generic prefix).
 _STRATEGY_PREFIX_TOKENS = frozenset({"S1-", "S1V12-", "VISION", "-EXTERNAL"})
 
+from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
 from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
+from strategies.shared.sl_gate_mixin import SLGateMixin
 from strategies.shared.order_sizing import quantize_qty_to_step
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.futures_risk import (
@@ -470,7 +472,13 @@ class _V12EntryMetadata:
 # SECTION D — NautilusTrader Strategy
 # ═══════════════════════════════════════════════════════════════════════════
 
-class VisionDonchianV1_2_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, Strategy):
+class VisionDonchianV1_2_NTStrategy(
+    OrderLifecycleMixin,
+    PositionMetadataMixin,
+    SLGateMixin,         # A1.T6 PR2 retrofit: dormant; gates default false (LD-36)
+    DailyPnLKillMixin,   # A1.T6 PR2 retrofit: dormant until _daily_pnl_kill_reset_baseline() is called
+    Strategy,
+):
     """
     VisionDonchian V1.2 — Donchian Breakout with Bear-Regime Short Leg.
 

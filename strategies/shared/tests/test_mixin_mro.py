@@ -94,6 +94,8 @@ EXPECTED_MROS: dict[str, tuple[str, list[str]]] = {
         [
             "OrderLifecycleMixin",
             "PositionMetadataMixin",
+            "SLGateMixin",
+            "DailyPnLKillMixin",
             "Strategy",
         ],
     ),
@@ -102,6 +104,8 @@ EXPECTED_MROS: dict[str, tuple[str, list[str]]] = {
         [
             "OrderLifecycleMixin",
             "PositionMetadataMixin",
+            "SLGateMixin",
+            "DailyPnLKillMixin",
             "Strategy",
         ],
     ),
@@ -110,6 +114,8 @@ EXPECTED_MROS: dict[str, tuple[str, list[str]]] = {
         [
             "OrderLifecycleMixin",
             "PositionMetadataMixin",
+            "SLGateMixin",
+            "DailyPnLKillMixin",
             "Strategy",
         ],
     ),
@@ -118,6 +124,8 @@ EXPECTED_MROS: dict[str, tuple[str, list[str]]] = {
         [
             "OrderLifecycleMixin",
             "PositionMetadataMixin",
+            "SLGateMixin",
+            "DailyPnLKillMixin",
             "Strategy",
         ],
     ),

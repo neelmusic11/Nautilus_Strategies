@@ -310,8 +310,10 @@ from strategies.shared.log_truth import (
 _STRATEGY_PREFIX_TOKENS = frozenset({"S1-", "VISION", "-EXTERNAL"})
 
 from strategies.shared.order_sizing import quantize_qty_to_step
+from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
 from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
+from strategies.shared.sl_gate_mixin import SLGateMixin
 from strategies.shared.futures_risk import (
     FuturesRiskError,
     configure as _fr_configure,
@@ -514,7 +516,13 @@ _PERSISTED_STATE_KEYS = frozenset(
 # SECTION D — NautilusTrader Strategy
 # ═══════════════════════════════════════════════════════════════════════════
 
-class VisionDonchianV1C_NTStrategy(OrderLifecycleMixin, PositionMetadataMixin, Strategy):
+class VisionDonchianV1C_NTStrategy(
+    OrderLifecycleMixin,
+    PositionMetadataMixin,
+    SLGateMixin,         # A1.T6 PR2 retrofit: dormant; gates default false (LD-36)
+    DailyPnLKillMixin,   # A1.T6 PR2 retrofit: dormant until _daily_pnl_kill_reset_baseline() is called
+    Strategy,
+):
     """
     NautilusTrader execution for S1 VisionDonchian V1.
 

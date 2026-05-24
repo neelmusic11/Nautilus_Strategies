@@ -396,13 +396,38 @@ def get_rate_stats() -> dict:
 
 # ── Test support ─────────────────────────────────────────────────────────────
 
+def _assert_test_context() -> None:
+    """Refuse to override the engine binding outside an explicit test context.
+
+    Production callers should use bind_risk_engine() with a real engine. The
+    test helpers below would otherwise let any code swap in a fake engine
+    silently. We gate on PYTEST_CURRENT_TEST (set by pytest for every test)
+    and CIRCUIT_BREAKER_ALLOW_TEST_BIND (manual escape hatch for non-pytest
+    harnesses). Propagated 2026-05-24 from NT-V3 orphan tree during the
+    A2.T1.3 verify-before-destroy review (see
+    `feedback_audit_pure_duplicate_framing.md`).
+    """
+    import os
+    if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get(
+        "CIRCUIT_BREAKER_ALLOW_TEST_BIND"
+    ):
+        return
+    raise RuntimeError(
+        "circuit_breaker._bind_for_test / _unbind are test-only. "
+        "Set CIRCUIT_BREAKER_ALLOW_TEST_BIND=1 if you really need to call "
+        "from a non-pytest harness."
+    )
+
+
 def _bind_for_test(fake_engine: Any) -> None:
     """Replace the bound engine with a fake for testing. Not for production."""
+    _assert_test_context()
     global _risk_engine
     _risk_engine = fake_engine
 
 
 def _unbind() -> None:
     """Remove the engine binding. Used in test teardown."""
+    _assert_test_context()
     global _risk_engine
     _risk_engine = None

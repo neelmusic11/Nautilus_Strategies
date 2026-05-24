@@ -240,6 +240,10 @@ class FuturesRiskClient:
     def _post_signed(self, path: str, params: dict) -> dict:
         url = f"{self._base_url}{path}"
         headers = binance_headers(self._api_key)
+        # Binance SIGNED POST endpoints expect URL-encoded form payloads.
+        # Without explicit content-type some gateways parse an empty payload
+        # and return `code=-1022` ("signature not valid") even for valid HMAC.
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
 
         last_exc: Optional[FuturesRiskError] = None
         for attempt in range(self._max_retries + 1):

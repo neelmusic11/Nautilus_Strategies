@@ -9,6 +9,13 @@ account:       futures
 
 nt:
   oms_type: HEDGING
+  # Default `timeout_connection=120s` fires before NT-core's ExecClient
+  # recovers from Binance -1003 rate-limit windows (the 2026-05-26 chronic
+  # at-v11-ho boot-failure pattern). When the timeout fires, TradingNode
+  # marks RUNNING without firing Strategy.on_start, so the heartbeat path
+  # never runs and the container reports `unhealthy` indefinitely. Raised
+  # to 300s to cover the -1003 backoff window during heavy-boot reconciliation.
+  timeout_connection: 300
   capabilities:
     - native_stop
     - native_trailing_stop

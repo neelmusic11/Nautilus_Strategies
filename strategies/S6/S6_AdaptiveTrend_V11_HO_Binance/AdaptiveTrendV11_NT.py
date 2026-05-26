@@ -2102,20 +2102,13 @@ class AdaptiveTrendV11_NTStrategy(
             )
 
         # Set up NUI heartbeat timer (configurable, default 3 min)
-        # NT5 set_timer(callback=...) dispatches the timer event directly,
-        # bypassing the on_event(TimeEvent) path which was unreliable during
-        # partial-boot states (ExecClient -1003 hang) — see 2026-05-26
-        # ns4dca-ctl + at-v11-ho heartbeat-file-never-written incident. The
-        # on_event branch below is kept as a safety fallback (debounced 5s).
         _hb_m = getattr(self._cfg, 'nui_heartbeat_interval_m', 3)
         self.clock.set_timer(
             name="nui_heartbeat",
             interval=pd.Timedelta(minutes=_hb_m),
-            callback=self._on_heartbeat_tick,
         )
 
         # Force initial heartbeat so NUI shows green immediately
-        heartbeat()            # immediate first heartbeat file write (Docker HC)
         self._nui_heartbeat()
 
         log.info(
@@ -2579,11 +2572,8 @@ class AdaptiveTrendV11_NTStrategy(
         """Handle timer events (NUI heartbeat)."""
         if isinstance(event, TimeEvent):
             if event.name == "nui_heartbeat":
-                # Legacy on_event dispatch path — NT5 normally fires the
-                # set_timer(callback=...) directly, but this branch stays as
-                # a safety fallback in case NT also dispatches the TimeEvent
-                # here. _on_heartbeat_tick is debounced 5s to handle that.
-                self._on_heartbeat_tick(event)
+                self._nui_heartbeat()
+                heartbeat()
 
     # ── on_save / on_load — persist open-position state across restarts ──
 
@@ -4051,27 +4041,6 @@ class AdaptiveTrendV11_NTStrategy(
         except Exception as exc:
             log.warning(f"[NT][PG] Init failed: {exc} — trade writer disabled")
             self._pg = None
-
-    def _on_heartbeat_tick(self, event) -> None:
-        """Timer callback for the 3-min heartbeat — writes Docker HC file +
-        delegates to _nui_heartbeat for the dashboard poll.
-
-        Wired via clock.set_timer(callback=self._on_heartbeat_tick) so that
-        timer ticks fire even when the strategy is in a partial-boot state
-        where on_event(TimeEvent) wouldn't be reached (the 2026-05-26
-        at-v11-ho heartbeat-file-never-written incident).
-
-        Debounced 5s to handle the case where NT5 also dispatches the legacy
-        on_event(TimeEvent) — the on_event branch routes here, so a true
-        double-fire would otherwise run the body twice.
-        """
-        now = _time.time()
-        if now - getattr(self, "_last_heartbeat_tick_ts", 0.0) < 5.0:
-            return
-        self._last_heartbeat_tick_ts = now
-
-        heartbeat()           # Docker HEALTHCHECK file
-        self._nui_heartbeat()
 
     def _nui_heartbeat(self) -> None:
         """Send heartbeat + equity + poll log to NautilusUI via SDK poll()."""

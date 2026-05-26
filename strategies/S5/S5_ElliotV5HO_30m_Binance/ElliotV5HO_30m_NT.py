@@ -357,6 +357,10 @@ class ElliotV5HO_30m_NTStrategy(
         event loop; a raised heartbeat would crash the strategy. Per
         STRATEGY_DEVELOPMENT_GUIDE.md §9.4 canonical shape.
         """
+        # Liveness file write — decoupled from bar flow so the 1500s container
+        # healthcheck stays green even when universe is empty and only BTC 1h
+        # bars (3600s interval) reach on_bar.
+        _heartbeat()
         try:
             self._nui_client.poll(
                 equity=get_strategy_equity(self),

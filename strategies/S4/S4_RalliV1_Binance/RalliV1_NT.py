@@ -338,6 +338,10 @@ class RalliV1_NTStrategy(
         Reports equity / open PnL / position count / drawdown to NUI.
         Exceptions are swallowed — heartbeat crash would kill the strategy.
         """
+        # Liveness file write — decoupled from bar flow so the 600s container
+        # healthcheck stays green even when universe is empty and only BTC 1h
+        # bars (3600s interval) reach on_bar.
+        _heartbeat()
         try:
             self._nui_client.poll(
                 equity=get_strategy_equity(self),

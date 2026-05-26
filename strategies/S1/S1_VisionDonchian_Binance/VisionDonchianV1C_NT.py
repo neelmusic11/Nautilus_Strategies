@@ -328,33 +328,17 @@ log = logging.getLogger(__name__)
 
 
 def _read_pg_dsn() -> str:
-    """
-    Resolve PostgreSQL DSN for strategy data reads.
+    """Delegates to canonical sdk.dsn.resolve_dsn_or_none("strategy") (AUD-025).
 
-    Resolution order:
-      1. Docker secret /run/secrets/pg_strategy_dsn
-      2. Env var POSTGRES_DSN_FILE → read file contents
-      3. Env var POSTGRES_DSN
-    Returns "" if nothing found.
+    Bind-mounted at /app/sdk via ./nui/sdk:/app/sdk:ro per strategies.d/*.yml.
+    Returns "" on ImportError (host test harness) or miss — call-sites treat
+    empty as PG-unavailable and skip silently.
     """
-    from pathlib import Path as _Path2
-    secret = _Path2("/run/secrets/pg_strategy_dsn")
-    if secret.exists():
-        try:
-            val = secret.read_text().strip()
-            if val:
-                return val
-        except (OSError, PermissionError):
-            pass
-    dsn_file = os.environ.get("POSTGRES_DSN_FILE", "")
-    if dsn_file:
-        try:
-            val = _Path2(dsn_file).read_text().strip()
-            if val:
-                return val
-        except OSError:
-            pass
-    return os.environ.get("POSTGRES_DSN", "")
+    try:
+        from sdk.dsn import resolve_dsn_or_none  # type: ignore[import-not-found]
+    except ImportError:
+        return ""
+    return resolve_dsn_or_none("strategy") or ""
 
 
 def _read_binance_credentials() -> tuple[str, str, str]:

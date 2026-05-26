@@ -1021,7 +1021,23 @@ def _build_data_clients(
         )
 
     elif account == "spot":
-        provider = InstrumentProviderConfig(load_all=True)
+        # Mirror the exec-client SPOT branch (_build_exec_clients): when the
+        # strategy provides a static `universe:`, restrict the data client's
+        # instrument provider to those IDs only. Otherwise NT loads ALL
+        # Binance SPOT instruments (~3590), which takes 8-9 min on the demo
+        # cluster and routinely races NT5's `timeout_connection`, causing
+        # `Strategy.on_start` to never fire (the 2026-05-26 ns4dca-ctl chronic
+        # `unhealthy` regression). `load_all=True` is preserved only when the
+        # strategy declares an empty universe for dynamic discovery at runtime.
+        _sym_map = symbol_map or {}
+        if universe:
+            _spot_data_ids = frozenset(
+                InstrumentId.from_str(f"{_sym_map.get(s, s)}USDT.BINANCE")
+                for s in universe
+            )
+            provider = InstrumentProviderConfig(load_ids=_spot_data_ids)
+        else:
+            provider = InstrumentProviderConfig(load_all=True)
 
         clients["BINANCE"] = BinanceDataClientConfig(
             api_key=api_key,

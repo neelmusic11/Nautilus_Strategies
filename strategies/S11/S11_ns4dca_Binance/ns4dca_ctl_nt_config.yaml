@@ -13,13 +13,15 @@ account:       spot
 
 nt:
   oms_type: NETTING
-  # Binance Spot instrument provider loads 3590 instruments. Measured load
-  # time in production is ~8-9 min (e.g. 10:46:19 → 10:54:47 on 2026-05-26),
-  # well past the original 300s budget — NT5 hits its `timeout_connection`,
-  # marks TradingNode RUNNING without firing Strategy.on_start, so the
-  # heartbeat path never runs and the container reports `unhealthy`
-  # indefinitely. Raised 300 → 900 to give the load a safe ~50% margin.
-  timeout_connection: 900
+  # SPOT instrument-provider load: the runner's _build_data_clients now
+  # passes the explicit `universe:` list below as `load_ids` to the data
+  # client (matches the exec client's behaviour). That cuts the load from
+  # ~3590 instruments / ~8-9 min down to ~155 instruments / ~30s, so the
+  # original 300s budget is now comfortably ample. Keeping the override
+  # rather than reverting to NT's 120s default in case future operators
+  # ever flip the universe to a much larger static list (or, eventually,
+  # back to load_all for dynamic-universe discovery).
+  timeout_connection: 300
   capabilities:
     - native_stop             # AL-P1-CFG-001: manage_stop=True for graceful shutdown position flattening
     - external_order_claims   # NT-native strategy_id attribution for venue-reconciled positions

@@ -689,7 +689,18 @@ class Newstrategy4dcaCTL_NTStrategy(
         # ── Heartbeat timer ─────────────────────────────────────────────
         hb_m = self._cfg.nui_heartbeat_interval_m
         self._nui_log("INFO", f"[5/5] Starting heartbeat ({hb_m}min)...")
-        self.clock.set_timer(name="ns4dca_heartbeat", interval=pd.Timedelta(minutes=hb_m))
+        # NT5 set_timer(callback=...) dispatches the timer event directly to
+        # the callback, bypassing the on_event(TimeEvent) path which was
+        # unreliable during partial-boot states (instrument-provider stall,
+        # ExecClient -1003 hang) — see 2026-05-26 ns4dca-ctl + at-v11-ho
+        # heartbeat-file-never-written incident. The on_event branch below
+        # is kept as a safety fallback (debounced 5s inside the callback).
+        self.clock.set_timer(
+            name="ns4dca_heartbeat",
+            interval=pd.Timedelta(minutes=hb_m),
+            callback=self._on_heartbeat_tick,
+        )
+        heartbeat()            # immediate first heartbeat file write (Docker HC)
         self._nui_heartbeat()  # immediate first heartbeat → UI shows online
 
         # ── Startup complete ────────────────────────────────────────────
@@ -1473,22 +1484,11 @@ class Newstrategy4dcaCTL_NTStrategy(
             log.info(f"[ORDER {label}] {coid}: sym={sym}")
 
         elif isinstance(event, TimeEvent) and event.name == "ns4dca_heartbeat":
-            heartbeat()                # Docker HEALTHCHECK file
-            # RR-W1-003: refresh equity from NT cache before reporting
-            equity = self._current_equity()
-            self._nui_heartbeat()      # NautilusUI dashboard
-            n_open = self._get_open_count()
-            log.info(
-                f"[HEARTBEAT] equity=${equity:.2f} open={n_open}/{self._cfg.max_open_trades} "
-                f"bars={self._bars_processed} btc_bull={self._btc_ema200_bull}"
-            )
-            # Scheduled GC: collect generation-2 garbage between candle closes
-            # (heartbeat fires every 3 min, well outside the 5m candle burst window).
-            # This prevents Python's automatic gen-2 GC from firing mid-burst and
-            # causing the periodic ~3.5h CPU spikes observed in production.
-            self._gc_counter += 1
-            if self._gc_counter % 4 == 0:   # every ~12 min
-                gc.collect()
+            # Legacy on_event dispatch path — NT5 normally fires the
+            # set_timer(callback=...) directly, but this branch stays as a
+            # safety fallback in case NT also dispatches the TimeEvent here.
+            # _on_heartbeat_tick is debounced 5s to handle the double-dispatch.
+            self._on_heartbeat_tick(event)
 
     def _sym_from_instrument_id(self, instrument_id) -> str | None:
         """Resolve a logical S11 symbol from a NT instrument_id.
@@ -2330,6 +2330,39 @@ class Newstrategy4dcaCTL_NTStrategy(
                 )
             except Exception as e:
                 log.warning(f"[NUI] heartbeat failed: {e}")
+
+    def _on_heartbeat_tick(self, event) -> None:
+        """Timer callback for the 3-min heartbeat — writes Docker HC file +
+        NUI dashboard poll + heartbeat log line + scheduled GC tick.
+
+        Wired via clock.set_timer(callback=self._on_heartbeat_tick) so that
+        timer ticks fire even when the strategy is in a partial-boot or
+        quiet-universe state where on_event(TimeEvent) wouldn't be reached
+        (the 2026-05-26 ns4dca-ctl + at-v11-ho liveness regression).
+
+        Debounced 5s to handle the case where NT5 also dispatches the legacy
+        on_event(TimeEvent) — the on_event branch routes here, so a true
+        double-fire would otherwise run the body twice.
+        """
+        now = _time.time()
+        if now - getattr(self, "_last_heartbeat_tick_ts", 0.0) < 5.0:
+            return
+        self._last_heartbeat_tick_ts = now
+
+        heartbeat()                # Docker HEALTHCHECK file
+        # RR-W1-003: refresh equity from NT cache before reporting
+        equity = self._current_equity()
+        self._nui_heartbeat()      # NautilusUI dashboard
+        n_open = self._get_open_count()
+        log.info(
+            f"[HEARTBEAT] equity=${equity:.2f} open={n_open}/{self._cfg.max_open_trades} "
+            f"bars={self._bars_processed} btc_bull={self._btc_ema200_bull}"
+        )
+        # Scheduled GC: collect generation-2 garbage between candle closes
+        # (heartbeat fires every 3 min, well outside the 5m candle burst window).
+        self._gc_counter += 1
+        if self._gc_counter % 4 == 0:   # every ~12 min
+            gc.collect()
 
     def _nui_log(self, level: str, msg: str) -> None:
         """Log to both Python logger and NautilusUI."""

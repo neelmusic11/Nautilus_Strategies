@@ -21,36 +21,28 @@ at module level without crashing on import.
 from __future__ import annotations
 
 import logging
-import os
-from pathlib import Path
 from typing import Optional
 
 log = logging.getLogger(__name__)
 
 
 def read_pg_dsn() -> str:
-    """Resolve the PG DSN from Docker secrets → env file → env var.
+    """Resolve the PG DSN via canonical sdk.dsn (AUD-025).
 
-    Same resolution chain as strategies/S7/VisionDonchianChand_NT._read_pg_dsn().
-    Returns "" if nothing is configured (caller must decide whether to abort).
+    Delegates to sdk.dsn.resolve_dsn_or_none("strategy"), which is the
+    single source of truth for DSN resolution across NT-V3 + NS. Reachable
+    in strategy containers via the ./nui/sdk:/app/sdk:ro bind-mount declared
+    in every strategies.d/*.yml overlay.
+
+    Returns "" if sdk.dsn is not importable (host test harness without the
+    bind-mount on sys.path) OR if no DSN is configured — caller must decide
+    whether to abort. Preserves the pre-AUD-025 graceful-degrade contract.
     """
-    secret = Path("/run/secrets/pg_strategy_dsn")
-    if secret.exists():
-        try:
-            val = secret.read_text().strip()
-            if val:
-                return val
-        except (OSError, PermissionError):
-            pass
-    dsn_file = os.environ.get("POSTGRES_DSN_FILE", "")
-    if dsn_file:
-        try:
-            val = Path(dsn_file).read_text().strip()
-            if val:
-                return val
-        except OSError:
-            pass
-    return os.environ.get("POSTGRES_DSN", "")
+    try:
+        from sdk.dsn import resolve_dsn_or_none  # type: ignore[import-not-found]
+    except ImportError:
+        return ""
+    return resolve_dsn_or_none("strategy") or ""
 
 _HARD_BLACKLIST: frozenset[str] = frozenset({"LUNA", "LUNC", "USTC"})
 

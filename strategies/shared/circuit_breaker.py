@@ -264,23 +264,19 @@ def get_trading_state_str() -> str:
 
 
 def _resolve_pg_dsn() -> str:
-    """Item 51-A: V3 cutover migrated metadata storage SQLite → PostgreSQL.
+    """Delegates to canonical sdk.dsn.resolve_dsn_or_none("strategy") (AUD-025).
 
-    The runner exports POSTGRES_DSN_FILE (a Docker secret path); fall back
-    to POSTGRES_DSN env if that's not set. Returns empty string when
-    neither is available so callers can skip silently.
+    Item 51-A: V3 cutover migrated metadata storage SQLite → PostgreSQL.
+    Pre-AUD-025 this read POSTGRES_DSN / POSTGRES_DSN_FILE directly; now
+    the resolution chain lives in sdk.dsn (bind-mounted at /app/sdk per
+    strategies.d/*.yml). Returns "" on import failure or miss — callers
+    skip silently.
     """
-    dsn = (os.environ.get("POSTGRES_DSN") or "").strip()
-    if dsn:
-        return dsn
-    secret = (os.environ.get("POSTGRES_DSN_FILE") or "").strip()
-    if secret:
-        try:
-            with open(secret) as fh:
-                return fh.read().strip()
-        except OSError:
-            pass
-    return ""
+    try:
+        from sdk.dsn import resolve_dsn_or_none  # type: ignore[import-not-found]
+    except ImportError:
+        return ""
+    return resolve_dsn_or_none("strategy") or ""
 
 
 def publish_risk_state() -> None:

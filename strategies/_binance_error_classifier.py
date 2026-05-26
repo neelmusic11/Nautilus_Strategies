@@ -11,7 +11,6 @@ import logging
 import re
 import time
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 log = logging.getLogger(__name__)
@@ -130,27 +129,16 @@ def _event_client_order_id(event: Any) -> str:
 
 
 def _resolve_dsn() -> str:
-    for path in ("/run/secrets/trading_ops_dsn", "/run/secrets/pg_strategy_dsn"):
-        try:
-            value = Path(path).read_text().strip()
-            if value:
-                return value
-        except (OSError, PermissionError):
-            pass
+    """Delegates to canonical sdk.dsn.resolve_dsn_or_none("trading_ops") (AUD-025).
 
-    import os
-
-    dsn_file = os.environ.get("TRADING_OPS_DSN_FILE") or os.environ.get(
-        "POSTGRES_DSN_FILE",
-    )
-    if dsn_file:
-        try:
-            value = Path(dsn_file).read_text().strip()
-            if value:
-                return value
-        except (OSError, PermissionError):
-            pass
-    return os.environ.get("TRADING_OPS_DSN", os.environ.get("POSTGRES_DSN", "")).strip()
+    Returns "" on import failure or miss — caller (_get_pg_conn) treats
+    empty as PG-unavailable and skips the error-classifier insert.
+    """
+    try:
+        from sdk.dsn import resolve_dsn_or_none  # type: ignore[import-not-found]
+    except ImportError:
+        return ""
+    return resolve_dsn_or_none("trading_ops") or ""
 
 
 def _get_pg_conn() -> Any:

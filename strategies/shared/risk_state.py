@@ -81,10 +81,8 @@ used by ``pg_events.py`` so no new infra wiring is required.
 from __future__ import annotations
 
 import logging
-import os
 import threading
 import time
-from pathlib import Path
 from typing import Any
 
 log = logging.getLogger(__name__)
@@ -106,24 +104,20 @@ _UPSERT_HALTED_SQL = (
 )
 
 
-# ── PG DSN resolution (mirrors pg_events._resolve_pg_dsn) ───────────────────
+# ── PG DSN resolution (delegates to canonical sdk.dsn — AUD-025) ────────────
 
 def _resolve_pg_dsn() -> str:
-    for secret_path in (
-        "/run/secrets/trading_ops_dsn",
-        "/run/secrets/pg_strategy_dsn",
-    ):
-        try:
-            text = Path(secret_path).read_text().strip()
-            if text:
-                return text
-        except (OSError, PermissionError):
-            pass
-    for env_var in ("TRADING_OPS_DSN", "POSTGRES_DSN"):
-        val = os.environ.get(env_var, "").strip()
-        if val:
-            return val
-    return ""
+    """Delegates to canonical sdk.dsn.resolve_dsn_or_none("trading_ops").
+
+    Risk state writes are part of the platform write path, so this uses the
+    "trading_ops" kind. Returns "" on import failure or miss — caller
+    (_get_conn) treats empty DSN as PG-unavailable and skips silently.
+    """
+    try:
+        from sdk.dsn import resolve_dsn_or_none  # type: ignore[import-not-found]
+    except ImportError:
+        return ""
+    return resolve_dsn_or_none("trading_ops") or ""
 
 
 # ── Process-wide lazy connection ─────────────────────────────────────────────

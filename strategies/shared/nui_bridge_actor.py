@@ -3291,21 +3291,102 @@ class NUIBridgeActor(Actor):
                 # strategy was running).
                 if cache_index:
                     self._has_observed_populated_cache = True
+
                 if (
                     not cache_index
                     and pg_open
                     and not self._has_observed_populated_cache
                 ):
-                    self.log.warning(
-                        f"[NUIBridge] orphan-close skipped (cold-start guard): "
-                        f"no admitted cache rows but {len(pg_open)} PG rows "
-                        f"open for {self._strategy_id} (raw cache had "
-                        f"{len(cache_positions)} entries, all filtered out by "
-                        f"stablecoin/log-truth gates) -- no admitted-cache "
-                        f"observation yet; will retry next cycle"
+                    # Time-based escape from the cold-start guard.
+                    #
+                    # Background: the original WS-2.1 guard refuses to flip
+                    # `_has_observed_populated_cache` until `cache_index` (the
+                    # *admitted* set, post stablecoin/log-truth filter) is
+                    # non-empty. That's correct for the early-lifecycle race
+                    # against NT-core's `_check_positions_consistency` (~10s
+                    # window), but it self-locks forever for any strategy
+                    # whose admit filter rejects every entry — e.g. ns4dca-ctl
+                    # on SPOT, where the stablecoin filter drops everything
+                    # AND the demo account may genuinely hold zero positions
+                    # so even raw `cache_positions` is empty. Incident
+                    # 2026-05-26: 5 stale orphan-open rows from
+                    # 2026-05-17/18/20 had to be cleaned by the
+                    # TROUBLESHOOTING §18 manual UPDATE runbook.
+                    #
+                    # Escape condition: BOTH of the following are true.
+                    #   (a) actor has been running for ≥ heartbeat_startup_grace_secs
+                    #       (default 300s = 5 min). Well past NT-core's
+                    #       10s `_check_positions_consistency` window — any
+                    #       cold-start race would have resolved itself by
+                    #       now.
+                    #   (b) NT-core has executed at least one
+                    #       `ExecutionMassStatus` reconciliation against the
+                    #       venue (signal: `_native_mass_status_ts_ns > 0`,
+                    #       set in `_capture_native_mass_status` at the
+                    #       moment NT receives a venue mass-status report).
+                    #       This is venue-truth confirmation — strictly
+                    #       stronger than "we've seen an event" because it
+                    #       proves NT actually queried the exchange and
+                    #       got an authoritative answer about what
+                    #       positions exist. Importantly this fires even
+                    #       when the venue is flat (the response is
+                    #       "no positions") and even when our strategy has
+                    #       never traded, so it cleanly handles the
+                    #       ns4dca-flat case.
+                    #
+                    # An earlier draft tried Path (2) — `if cache_index
+                    # or cache_positions` — and was rejected in audit
+                    # because `cache_positions` can legitimately contain
+                    # peer-strategy phantoms on a shared NT runtime,
+                    # which would falsely flip the flag and let the
+                    # downstream orphan-close loop nuke all our PG-open
+                    # rows. A second draft tried `_last_seen_nt_strategy_id`
+                    # as the precondition and was rejected because (i)
+                    # `_capture_nt_strategy_id` accepts any hyphenated
+                    # peer StrategyId without verifying it matches ours,
+                    # and (ii) a genuinely-flat strategy with zero
+                    # lifetime trades would never emit an OrderEvent or
+                    # PositionEvent so the gate would self-lock forever
+                    # — exactly the failure mode the time-escape is
+                    # meant to fix. The mass-status signal closes both
+                    # gaps.
+                    now_ns = self.clock.timestamp_ns()
+                    since_start_ns = (
+                        now_ns - self._actor_start_ns
+                        if self._actor_start_ns > 0
+                        else 0
                     )
-                    self._pg_conn.commit() if hasattr(self._pg_conn, "commit") else None
-                    return summary
+                    grace_elapsed = (
+                        self._actor_start_ns > 0
+                        and since_start_ns >= self._heartbeat_grace_ns
+                    )
+                    venue_synced = self._native_mass_status_ts_ns > 0
+                    if grace_elapsed and venue_synced:
+                        self.log.info(
+                            f"[NUIBridge] cold-start guard released after grace "
+                            f"(elapsed={since_start_ns / 1e9:.0f}s "
+                            f">= {self._heartbeat_grace_ns / 1e9:.0f}s, "
+                            f"venue mass-status reconciled at "
+                            f"ts_ns={self._native_mass_status_ts_ns}); "
+                            f"admit-set empty and venue confirmed flat — "
+                            f"proceeding with orphan-close for {len(pg_open)} "
+                            f"PG row(s) on {self._strategy_id}"
+                        )
+                        self._has_observed_populated_cache = True
+                        # Fall through to orphan-close pass below.
+                    else:
+                        self.log.warning(
+                            f"[NUIBridge] orphan-close skipped (cold-start guard): "
+                            f"no admitted cache rows but {len(pg_open)} PG rows "
+                            f"open for {self._strategy_id} (raw cache had "
+                            f"{len(cache_positions)} entries, all filtered out by "
+                            f"stablecoin/log-truth gates) -- elapsed="
+                            f"{since_start_ns / 1e9:.0f}s vs grace="
+                            f"{self._heartbeat_grace_ns / 1e9:.0f}s, "
+                            f"venue_synced={venue_synced}; will retry next cycle"
+                        )
+                        self._pg_conn.commit() if hasattr(self._pg_conn, "commit") else None
+                        return summary
                 for key, pg_rows in pg_index.items():
                     if key in cache_index:
                         continue

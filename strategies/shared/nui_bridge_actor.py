@@ -471,11 +471,6 @@ class NUIBridgeActor(Actor):
         self._notify_channel = config.notify_channel
         self._pg_conn = None
         self._pg_available = False
-        # AL-P1-SAFE-002/003: separate PG connection for LISTEN (non-autocommit)
-        self._pg_listen_conn = None
-        self._pg_listen_available = False
-        # N-22: monotonic time (seconds) after which the next reconnect attempt is allowed
-        self._pg_listen_reconnect_at: float = 0.0
         # AL-P1-DATA-001/002: track which instruments have mark/funding subscriptions
         self._mark_subscribed: set = set()
         self._funding_subscribed: set = set()
@@ -673,15 +668,13 @@ class NUIBridgeActor(Actor):
         # Kill switch signal (AL-P1-SAFE-002) — in-process delivery
         self.subscribe_signal("kill_switch")
 
-        # AL-P1-SAFE-002/003: PG LISTEN for cross-process commands from NUI Manager.
-        # Manager sends: NOTIFY kill_switch, '{"reason": "manual"}' or
-        #                NOTIFY force_exit, '{"symbol": "BTCUSDT"}'
-        # Actor polls the LISTEN connection every 100ms via clock timer.
-        self._setup_pg_listen()
-
-        # N-22 defense-in-depth: 30s polling fallback for kill_switch/force_exit
-        # commands in PG nui_commands. Executes commands even when PG LISTEN is
-        # unavailable (e.g., after a PG crash before the LISTEN reconnects).
+        # Bridge-side dispatch for kill_switch / force_exit rows in the durable
+        # nui_commands queue. Other command types (set_risk_state, modify_param,
+        # etc.) flow through _on_nui_command via MessageBus. Originally framed as
+        # an N-22 PG-LISTEN fallback; LISTEN had no producer and was removed, so
+        # this 30s poll is now the sole bridge-side channel for these two cmds.
+        # Actual position close still happens in the strategy's SDK callback
+        # (NautilusUIClient.set_command_callback) — the bridge only emits ACKs.
         self.clock.set_timer(
             name="nui_bridge_cmd_fallback_poll",
             interval=timedelta(seconds=30),
@@ -826,8 +819,7 @@ class NUIBridgeActor(Actor):
 
         self.log.info(
             f"NUIBridgeActor started: strategy_id={self._strategy_id}, "
-            f"pg={'connected' if self._pg_available else 'unavailable'}, "
-            f"listen={'connected' if self._pg_listen_available else 'unavailable'}",
+            f"pg={'connected' if self._pg_available else 'unavailable'}",
         )
 
     def on_stop(self) -> None:
@@ -902,7 +894,6 @@ class NUIBridgeActor(Actor):
                 pass
         self._status_subscribed.clear()
         self._close_pg()
-        self._close_pg_listen()
         self.log.info("NUIBridgeActor stopped.")
 
     def _seed_mark_price_subscriptions(self, event=None) -> None:
@@ -1021,96 +1012,16 @@ class NUIBridgeActor(Actor):
         except Exception:
             pass
 
-    # ── PG LISTEN (cross-process commands) ──────────────────────────────
-
-    def _setup_pg_listen(self) -> None:
-        """Open a second PG connection for LISTEN and start polling timer."""
-        try:
-            import psycopg2
-        except ImportError:
-            return
-
-        _read_dsn = _import_read_dsn()
-
-        dsn = self._pg_conn_dsn or (_read_dsn() if _read_dsn else None)
-        if not dsn:
-            return
-
-        try:
-            self._pg_listen_conn = psycopg2.connect(dsn, connect_timeout=3)
-            self._pg_listen_conn.autocommit = True
-            with self._pg_listen_conn.cursor() as cur:
-                cur.execute("LISTEN kill_switch")
-                cur.execute("LISTEN force_exit")
-            self._pg_listen_available = True
-            # Poll for LISTEN notifications every 100ms
-            self.clock.set_timer(
-                name="nui_bridge_pg_listen",
-                interval=timedelta(milliseconds=100),
-                callback=self._poll_pg_listen,
-            )
-            self.log.info("[NUIBridge] PG LISTEN connected (kill_switch, force_exit)")
-        except Exception as exc:
-            self.log.warning(f"[NUIBridge] PG LISTEN setup failed: {exc}")
-            self._pg_listen_available = False
-
-    def _reconnect_pg_listen(self) -> None:
-        """Re-open the PG LISTEN connection without touching the polling timer.
-
-        Called by _poll_pg_listen when _pg_listen_available is False and the
-        30s reconnect cooldown has elapsed (N-22 fix).
-        """
-        if self._pg_listen_conn is not None:
-            try:
-                self._pg_listen_conn.close()
-            except Exception:
-                pass
-            self._pg_listen_conn = None
-        self._pg_listen_available = False
-        try:
-            import psycopg2
-            _read_dsn = _import_read_dsn()
-            dsn = self._pg_conn_dsn or (_read_dsn() if _read_dsn else None)
-            if not dsn:
-                return
-            self._pg_listen_conn = psycopg2.connect(dsn, connect_timeout=3)
-            self._pg_listen_conn.autocommit = True
-            with self._pg_listen_conn.cursor() as cur:
-                cur.execute("LISTEN kill_switch")
-                cur.execute("LISTEN force_exit")
-            self._pg_listen_available = True
-            self.log.info("[NUIBridge] PG LISTEN reconnected (kill_switch, force_exit)")
-        except Exception as exc:
-            self.log.warning(f"[NUIBridge] PG LISTEN reconnect failed — will retry in 30s: {exc}")
-            self._pg_listen_available = False
-
-    def _poll_pg_listen(self, event) -> None:
-        """Timer callback: check for PG LISTEN notifications."""
-        if not self._pg_listen_available:
-            # N-22 fix: attempt reconnect after 30s cooldown
-            import time as _time
-            now = _time.monotonic()
-            if now >= self._pg_listen_reconnect_at:
-                self._pg_listen_reconnect_at = now + 30.0
-                self._reconnect_pg_listen()
-            return
-        try:
-            import select
-            # Non-blocking poll: check if data is ready on the connection
-            if select.select([self._pg_listen_conn], [], [], 0) == ([], [], []):
-                return
-            self._pg_listen_conn.poll()
-            while self._pg_listen_conn.notifies:
-                notify = self._pg_listen_conn.notifies.pop(0)
-                self._handle_pg_command(notify.channel, notify.payload)
-        except Exception as exc:
-            self.log.warning(f"[NUIBridge] PG LISTEN poll error: {exc}")
-            self._pg_listen_available = False
-            import time as _time
-            self._pg_listen_reconnect_at = _time.monotonic() + 30.0
+    # ── Command dispatch (called from _poll_pending_nui_commands) ───────
 
     def _handle_pg_command(self, channel: str, payload: str) -> None:
-        """Dispatch a PG NOTIFY command from the NUI Manager."""
+        """Dispatch a kill_switch / force_exit row claimed from nui_commands.
+
+        Called by ``_poll_pending_nui_commands`` after it atomically claims a
+        pending row. ``channel`` is the ``nui_commands.command`` column value
+        (the legacy parameter name dates back to the PG LISTEN era, which has
+        since been removed — see commit removing _setup_pg_listen / _poll_pg_listen).
+        """
         try:
             data = json.loads(payload) if payload else {}
         except json.JSONDecodeError:
@@ -1118,7 +1029,7 @@ class NUIBridgeActor(Actor):
 
         if channel == "kill_switch":
             self.log.warning(
-                f"KILL SWITCH via PG NOTIFY: {data.get('reason', 'unknown')}"
+                f"KILL SWITCH from nui_commands: {data.get('reason', 'unknown')}"
             )
             # Flatten all positions by canceling all orders then closing
             for order in self.cache.orders_open():
@@ -1131,29 +1042,16 @@ class NUIBridgeActor(Actor):
                     pass
             self._pg_notify("KILL_SWITCH_ACK", {
                 "strategy_id": self._strategy_id,
-                "reason": data.get("reason", "pg_notify"),
+                "reason": data.get("reason", "nui_commands"),
             })
 
         elif channel == "force_exit":
             symbol = data.get("symbol", "")
-            self.log.warning(f"FORCE EXIT via PG NOTIFY: symbol={symbol} | strategy_id={self._strategy_id} error_code=FORCE_EXIT_PG_NOTIFY component=NUIBridgeActor severity=WARNING")
+            self.log.warning(f"FORCE EXIT from nui_commands: symbol={symbol} | strategy_id={self._strategy_id} error_code=FORCE_EXIT_NUI_COMMANDS component=NUIBridgeActor severity=WARNING")
             self._pg_notify("FORCE_EXIT_ACK", {
                 "strategy_id": self._strategy_id,
                 "symbol": symbol,
             })
-
-    def _close_pg_listen(self) -> None:
-        if self._pg_listen_conn is not None:
-            try:
-                self.clock.cancel_timer("nui_bridge_pg_listen")
-            except Exception:
-                pass
-            try:
-                self._pg_listen_conn.close()
-            except Exception:
-                pass
-            self._pg_listen_conn = None
-            self._pg_listen_available = False
 
     # ── Order Events ────────────────────────────────────────────────────
 
@@ -4711,11 +4609,12 @@ class NUIBridgeActor(Actor):
             self._execute_recon_adopt(command_id, payload)
 
     def _poll_pending_nui_commands(self, event=None) -> None:
-        """30s fallback: claim and dispatch kill_switch/force_exit from PG nui_commands.
+        """30s timer: claim and dispatch kill_switch/force_exit from PG nui_commands.
 
-        Defense-in-depth (N-22): activates when PG LISTEN drops. Atomically
-        claims rows with UPDATE...RETURNING to prevent double-execution even
-        if LISTEN is also active.
+        Originally framed as N-22 defense-in-depth backing up PG LISTEN, this is
+        now the sole bridge-side dispatch channel for these two commands — the
+        LISTEN path had no producer and was removed. Rows are claimed atomically
+        with UPDATE...RETURNING so concurrent dispatchers cannot double-execute.
         """
         if not self._pg_available:
             return

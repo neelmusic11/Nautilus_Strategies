@@ -1024,7 +1024,13 @@ class NUIBridgeActor(Actor):
     # ── PG LISTEN (cross-process commands) ──────────────────────────────
 
     def _setup_pg_listen(self) -> None:
-        """Open a second PG connection for LISTEN and start polling timer."""
+        """Open a second PG connection for LISTEN and start polling timer.
+
+        A3.T5-γ: subscribes to a single channel ``nui_cmd_pending``. Producers
+        ``SELECT pg_notify('nui_cmd_pending', strategy_id)`` in the same
+        transaction as the INSERT, so the bridge wakes within ~100ms and
+        drains via the existing claim path (no separate dispatch surface).
+        """
         try:
             import psycopg2
         except ImportError:
@@ -1040,8 +1046,7 @@ class NUIBridgeActor(Actor):
             self._pg_listen_conn = psycopg2.connect(dsn, connect_timeout=3)
             self._pg_listen_conn.autocommit = True
             with self._pg_listen_conn.cursor() as cur:
-                cur.execute("LISTEN kill_switch")
-                cur.execute("LISTEN force_exit")
+                cur.execute("LISTEN nui_cmd_pending")
             self._pg_listen_available = True
             # Poll for LISTEN notifications every 100ms
             self.clock.set_timer(
@@ -1049,7 +1054,7 @@ class NUIBridgeActor(Actor):
                 interval=timedelta(milliseconds=100),
                 callback=self._poll_pg_listen,
             )
-            self.log.info("[NUIBridge] PG LISTEN connected (kill_switch, force_exit)")
+            self.log.info("[NUIBridge] PG LISTEN connected (nui_cmd_pending)")
         except Exception as exc:
             self.log.warning(f"[NUIBridge] PG LISTEN setup failed: {exc}")
             self._pg_listen_available = False
@@ -1076,16 +1081,31 @@ class NUIBridgeActor(Actor):
             self._pg_listen_conn = psycopg2.connect(dsn, connect_timeout=3)
             self._pg_listen_conn.autocommit = True
             with self._pg_listen_conn.cursor() as cur:
-                cur.execute("LISTEN kill_switch")
-                cur.execute("LISTEN force_exit")
+                cur.execute("LISTEN nui_cmd_pending")
             self._pg_listen_available = True
-            self.log.info("[NUIBridge] PG LISTEN reconnected (kill_switch, force_exit)")
+            # On reconnect, drain any rows that may have arrived during the
+            # outage window. Without this the strategy is silent until the
+            # 30s safety poll fires.
+            try:
+                self._poll_pending_nui_commands(None)
+                self._poll_recon_adopt_commands(None)
+            except Exception as drain_exc:
+                self.log.warning(
+                    f"[NUIBridge] post-reconnect drain failed: {drain_exc}"
+                )
+            self.log.info("[NUIBridge] PG LISTEN reconnected (nui_cmd_pending)")
         except Exception as exc:
             self.log.warning(f"[NUIBridge] PG LISTEN reconnect failed — will retry in 30s: {exc}")
             self._pg_listen_available = False
 
     def _poll_pg_listen(self, event) -> None:
-        """Timer callback: check for PG LISTEN notifications."""
+        """Timer callback: check for PG LISTEN notifications and drain.
+
+        A3.T5-γ: payload is the originating strategy_id; only the strategy
+        that owns the row drains. Drain calls the same claim paths used by
+        the 30s safety polls so notify and poll-fallback share one code path
+        (UPDATE…RETURNING is the source of truth — double-firing is safe).
+        """
         if not self._pg_listen_available:
             # N-22 fix: attempt reconnect after 30s cooldown
             import time as _time
@@ -1100,9 +1120,19 @@ class NUIBridgeActor(Actor):
             if select.select([self._pg_listen_conn], [], [], 0) == ([], [], []):
                 return
             self._pg_listen_conn.poll()
+            wake_for_self = False
             while self._pg_listen_conn.notifies:
                 notify = self._pg_listen_conn.notifies.pop(0)
-                self._handle_pg_command(notify.channel, notify.payload)
+                if notify.channel != "nui_cmd_pending":
+                    continue
+                if (notify.payload or "") == self._strategy_id:
+                    wake_for_self = True
+            if wake_for_self:
+                # Drain both kill_switch/force_exit and recon_adopt queues.
+                # The atomic UPDATE…RETURNING in _poll_pending_nui_commands
+                # guards against double-claim from the safety poll race.
+                self._poll_pending_nui_commands(None)
+                self._poll_recon_adopt_commands(None)
         except Exception as exc:
             self.log.warning(f"[NUIBridge] PG LISTEN poll error: {exc}")
             self._pg_listen_available = False
@@ -1110,7 +1140,13 @@ class NUIBridgeActor(Actor):
             self._pg_listen_reconnect_at = _time.monotonic() + 30.0
 
     def _handle_pg_command(self, channel: str, payload: str) -> None:
-        """Dispatch a PG NOTIFY command from the NUI Manager."""
+        """Dispatch a claimed kill_switch / force_exit row.
+
+        Called from ``_poll_pending_nui_commands`` after the row has been
+        atomically claimed via UPDATE…RETURNING. ``channel`` is the value
+        of the ``command`` column ('kill_switch' or 'force_exit'); the row
+        ack and state-machine completion happen in the caller.
+        """
         try:
             data = json.loads(payload) if payload else {}
         except json.JSONDecodeError:
@@ -1118,9 +1154,8 @@ class NUIBridgeActor(Actor):
 
         if channel == "kill_switch":
             self.log.warning(
-                f"KILL SWITCH via PG NOTIFY: {data.get('reason', 'unknown')}"
+                f"KILL SWITCH via nui_commands: {data.get('reason', 'unknown')}"
             )
-            # Flatten all positions by canceling all orders then closing
             for order in self.cache.orders_open():
                 try:
                     self._msgbus.publish(
@@ -1131,12 +1166,16 @@ class NUIBridgeActor(Actor):
                     pass
             self._pg_notify("KILL_SWITCH_ACK", {
                 "strategy_id": self._strategy_id,
-                "reason": data.get("reason", "pg_notify"),
+                "reason": data.get("reason", "nui_commands"),
             })
-
         elif channel == "force_exit":
             symbol = data.get("symbol", "")
-            self.log.warning(f"FORCE EXIT via PG NOTIFY: symbol={symbol} | strategy_id={self._strategy_id} error_code=FORCE_EXIT_PG_NOTIFY component=NUIBridgeActor severity=WARNING")
+            self.log.warning(
+                f"FORCE EXIT via nui_commands: symbol={symbol} | "
+                f"strategy_id={self._strategy_id} "
+                f"error_code=FORCE_EXIT_NUI_COMMANDS "
+                f"component=NUIBridgeActor severity=WARNING"
+            )
             self._pg_notify("FORCE_EXIT_ACK", {
                 "strategy_id": self._strategy_id,
                 "symbol": symbol,

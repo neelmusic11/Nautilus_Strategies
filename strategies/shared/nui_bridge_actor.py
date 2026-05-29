@@ -4763,21 +4763,41 @@ class NUIBridgeActor(Actor):
         """
         if not self._pg_available:
             return
+        # A3.T5-β.1 (PR_STACK_REVIEW_2026_05_28.md findings #2 + #4):
+        #
+        #  - finding #2: 'force_exit' removed from the bridge claim filter.
+        #    The bridge handler for force_exit was ACK-only (no order close);
+        #    the real implementation is the strategy-registered
+        #    _default_force_exit callback dispatched by the SDK. Letting the
+        #    bridge claim force_exit caused PENDING rows to flip to DONE
+        #    with positions still open whenever the bridge won the race.
+        #    Bridge now owns ONLY kill_switch (which it can execute via
+        #    self.cache + msgbus). The matching NT-V3 SDK β.1 fix removes
+        #    'force_exit' from the SDK exclusion list so the SDK becomes
+        #    the sole claimer.
+        #
+        #  - finding #4: lease_id is now minted Python-side via
+        #    uuid.uuid4().hex[:16] (matches SDK client.py:1145). Previously
+        #    used substring(replace(gen_random_uuid()::text,...)) which
+        #    depends on the pgcrypto extension — fine on fresh clusters
+        #    (init 35 enables it) but silently breaks on any prod cluster
+        #    that pre-dates init 35.
+        lease_id_mint = uuid.uuid4().hex[:16]
         try:
             with self._pg_conn.cursor() as cur:
                 cur.execute(
                     """
                     UPDATE nui_commands
                        SET status = 'processing',
-                           lease_id = substring(replace(gen_random_uuid()::text, '-', '') FROM 1 FOR 16),
+                           lease_id = %s,
                            lease_expires_ts = EXTRACT(EPOCH FROM NOW()) + 120,
                            acked_at = EXTRACT(EPOCH FROM NOW())
                      WHERE strategy_id = %s
-                       AND command IN ('kill_switch', 'force_exit')
+                       AND command = 'kill_switch'
                        AND status = 'pending'
                     RETURNING id, command, payload, lease_id
                     """,
-                    (self._strategy_id,),
+                    (lease_id_mint, self._strategy_id),
                 )
                 rows = cur.fetchall()
         except Exception as exc:

@@ -4716,6 +4716,11 @@ class NUIBridgeActor(Actor):
         Defense-in-depth (N-22): activates when PG LISTEN drops. Atomically
         claims rows with UPDATE...RETURNING to prevent double-execution even
         if LISTEN is also active.
+
+        A3.T5-β: claim mints a per-row lease_id + 120s lease_expires_ts so the
+        manager's command reaper can recover stuck PROCESSING rows after a
+        bridge crash, and so the completion UPDATE in _mark_command_done can
+        guard against clobbering a row the reaper has already re-claimed.
         """
         if not self._pg_available:
             return
@@ -4724,11 +4729,14 @@ class NUIBridgeActor(Actor):
                 cur.execute(
                     """
                     UPDATE nui_commands
-                       SET status = 'processing'
+                       SET status = 'processing',
+                           lease_id = substring(replace(gen_random_uuid()::text, '-', '') FROM 1 FOR 16),
+                           lease_expires_ts = EXTRACT(EPOCH FROM NOW()) + 120,
+                           acked_at = EXTRACT(EPOCH FROM NOW())
                      WHERE strategy_id = %s
                        AND command IN ('kill_switch', 'force_exit')
                        AND status = 'pending'
-                    RETURNING id, command, payload
+                    RETURNING id, command, payload, lease_id
                     """,
                     (self._strategy_id,),
                 )
@@ -4739,7 +4747,9 @@ class NUIBridgeActor(Actor):
             return
 
         for row in rows:
-            command_id, command, payload_raw = int(row[0]), str(row[1]), row[2]
+            command_id, command, payload_raw, lease_id = (
+                int(row[0]), str(row[1]), row[2], str(row[3]) if row[3] is not None else None,
+            )
             try:
                 payload_str = (
                     payload_raw if isinstance(payload_raw, str)
@@ -4750,14 +4760,17 @@ class NUIBridgeActor(Actor):
                 )
                 self._handle_pg_command(command, payload_str)
                 self._mark_command_done(
-                    command_id, success=True, result="executed_via_fallback_poll"
+                    command_id, success=True, result="executed_via_fallback_poll",
+                    lease_id=lease_id,
                 )
             except Exception as exc:
                 self.log.warning(
                     f"[NUIBridge] Fallback poll dispatch failed command_id={command_id}: {exc}"
                 )
                 try:
-                    self._mark_command_done(command_id, success=False, error=str(exc))
+                    self._mark_command_done(
+                        command_id, success=False, error=str(exc), lease_id=lease_id,
+                    )
                 except Exception:
                     pass
 
@@ -5043,23 +5056,51 @@ class NUIBridgeActor(Actor):
 
     def _mark_command_done(self, command_id: int, success: bool,
                            result: Optional[str] = None,
-                           error: Optional[str] = None) -> None:
-        """Mark a nui_commands row as done/failed."""
+                           error: Optional[str] = None,
+                           lease_id: Optional[str] = None) -> None:
+        """Mark a nui_commands row as done/failed.
+
+        A3.T5-β: when ``lease_id`` is provided the WHERE clause guards on it
+        so a delayed completion write cannot clobber a row the manager reaper
+        has already bumped back to PENDING (and possibly re-claimed by a fresh
+        poll). 0 rows affected in that case is logged but non-fatal — the new
+        claim now owns the row (mirrors sdk/client.py::complete_command).
+        """
         if not self._pg_available:
             return
+        status_value = "done" if success else "failed"
+        detail = error or result
         try:
             with self._pg_conn.cursor() as cur:
-                cur.execute(
-                    """
-                    UPDATE nui_commands
-                       SET status = %s,
-                           completed_at = EXTRACT(EPOCH FROM now()),
-                           acked_at = COALESCE(acked_at, EXTRACT(EPOCH FROM now())),
-                           error_detail = %s
-                     WHERE id = %s
-                    """,
-                    ("done" if success else "failed", error or result, command_id),
-                )
+                if lease_id is not None:
+                    cur.execute(
+                        """
+                        UPDATE nui_commands
+                           SET status = %s,
+                               completed_at = EXTRACT(EPOCH FROM now()),
+                               acked_at = COALESCE(acked_at, EXTRACT(EPOCH FROM now())),
+                               error_detail = %s
+                         WHERE id = %s AND lease_id = %s
+                        """,
+                        (status_value, detail, command_id, lease_id),
+                    )
+                    if cur.rowcount == 0:
+                        self.log.warning(
+                            f"[NUIBridge] lease lost for cmd_id={command_id} "
+                            f"(reaper re-claimed); completion not written"
+                        )
+                else:
+                    cur.execute(
+                        """
+                        UPDATE nui_commands
+                           SET status = %s,
+                               completed_at = EXTRACT(EPOCH FROM now()),
+                               acked_at = COALESCE(acked_at, EXTRACT(EPOCH FROM now())),
+                               error_detail = %s
+                         WHERE id = %s
+                        """,
+                        (status_value, detail, command_id),
+                    )
         except Exception as exc:
             self.log.warning(f"[NUIBridge] mark_command_done failed (command_id={command_id}): {exc}")
             self._reconnect_pg()

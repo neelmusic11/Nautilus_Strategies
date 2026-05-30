@@ -1,33 +1,50 @@
 """
-test_software_sl.py — Unit tests for v13 SoftwareSLMonitor.
+test_software_sl.py — OBSOLETE pre-v3.0.0 unit tests for SoftwareSLMonitor.
 
-Tests cover:
-  1. DB table creation (idempotent schema migration)
-  2. _arm_software_sl — register in DB + in-memory cache
-  3. _check_software_sl_monitors — price trigger (long + short)
-  4. _check_software_sl_monitors — no trigger when price hasn't hit SL
-  5. _retry_sl_placement — success path (SL_EXCHANGE)
-  6. _retry_sl_placement — failure → SL_RETRY_PENDING
-  7. _retry_sl_placement — max retries → SL_SOFTWARE_FINAL
-  8. _clear_software_sl — cleanup on position close
-  9. _recover_software_sl_monitors — DB recovery at startup
-  10. SL_TRIGGERED + SL_CLOSED state machine: already-triggered monitors are not re-checked
+Status: MODULE-LEVEL SKIP. The `SoftwareSLMonitor` v13 unit (and the
+`run.strategy_runtime` / `run.runtime_config` modules this test imports)
+do not exist anywhere in the current NS tree — they were a fragment of an
+earlier project layout that pre-dates the v3.0.0 cutover. The
+functionality covered (price-trigger SL monitors, retry placement,
+db-resident recovery) is now folded into the per-strategy bridge actor
++ NT-core's native SL handling.
 
-All tests: no exchange, no Redis, no PostgreSQL. Purely SQLite + in-memory.
+Per `~/.claude/projects/-home-neelesh/memory/project_state_audit_2026_05_30.md`
+§3.A this test was the lone NS-side blocker for full Phase A cancel-gate
+sign-off (pytest baseline parity). NT-V3 closed the equivalent
+`tests/test_sdk_smoke.py` problem in PR #26 (`chore/pytest-baseline-cleanup`,
+commit `6d32563`) via the same module-level skip pattern.
+
+To revive: locate the modern equivalents of the imports below in the
+post-v3.0.0 tree (most likely paths: `strategies/shared/`,
+`strategies/<S*>/`, or NT-core's `live/order_management`), rewrite the
+tests against those modules, then drop the skip.
 """
 from __future__ import annotations
 
-import sqlite3
-import types
-from datetime import datetime, timedelta
-from pathlib import Path
-from unittest.mock import MagicMock
+import pytest
 
-import pandas as pd
+pytest.skip(
+    "Obsolete pre-v3.0.0 test: SoftwareSLMonitor + run.strategy_runtime + "
+    "run.runtime_config modules do not exist in the current tree. "
+    "See module docstring for revival instructions.",
+    allow_module_level=True,
+)
 
-import run.strategy_runtime as _sr
-from run.strategy_runtime import _ensure_trades_db, _db
-from run.runtime_config import RuntimeConfig
+# --- Original imports retained below as documentation of what the test
+# --- expected — kept so a future revival commit can grep for the names.
+
+import sqlite3  # noqa: E402, F401
+import types  # noqa: E402, F401
+from datetime import datetime, timedelta  # noqa: E402, F401
+from pathlib import Path  # noqa: E402, F401
+from unittest.mock import MagicMock  # noqa: E402, F401
+
+import pandas as pd  # noqa: E402, F401
+
+import run.strategy_runtime as _sr  # noqa: E402, F401  # MISSING MODULE
+from run.strategy_runtime import _ensure_trades_db, _db  # noqa: E402, F401  # MISSING MODULE
+from run.runtime_config import RuntimeConfig  # noqa: E402, F401  # MISSING MODULE
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 

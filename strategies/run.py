@@ -40,12 +40,15 @@ Docker:
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import logging
 import os
 import sqlite3
 import sys
+import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -1198,6 +1201,162 @@ def _build_exec_clients(
 
 
 # ---------------------------------------------------------------------------
+# A4.T6 — RX-6 in-container supervisor wrapper
+# ---------------------------------------------------------------------------
+# NautilusTrader's TradingNode can call Strategy.on_start more than once
+# during a single container life (re-entry after recoverable errors). When
+# this happens silently, `docker inspect RestartCount` stays at 0 and the
+# external health-monitor sees a "healthy" container that is in fact
+# repeatedly crashing inside. Per COMPLEXITY_REDESIGN_PLAN_A_B_BPLUS_2026_05_20
+# §4.5.6 (A4.T6 / IMP-4 / RX-6), wrap on_start to:
+#   (a) emit a structured log line counting attempts in a sliding 60s window
+#       so an external scanner (NT-V3 ops/health-monitor) can detect the
+#       hidden retry storm,
+#   (b) os._exit(2) after the 3rd attempt in a 60s window so docker's
+#       RestartCount finally reflects truth and the existing external
+#       restart-alert path fires.
+#
+# Substrate note: the canonical plan specifies a Prometheus counter, but
+# this fleet has no Prometheus stack — the structured log line is the
+# Phase-A-compatible substitute. See HANDOVER_2026_05_30_POLISH_BATCH.md
+# next-session pickup decision.
+_SUPERVISOR_WINDOW_SECS = 60.0
+_SUPERVISOR_MAX_ATTEMPTS_IN_WINDOW = 3
+_SUPERVISOR_LOG_PREFIX = "[supervisor]"
+
+
+def _supervisor_record_attempt(
+    attempts: deque,
+    lock: threading.Lock,
+    now: float,
+) -> int:
+    """Append `now` to the sliding window, drop entries older than the
+    window, and return the count currently in-window. Thread-safe via the
+    caller-supplied lock."""
+    with lock:
+        attempts.append(now)
+        cutoff = now - _SUPERVISOR_WINDOW_SECS
+        while attempts and attempts[0] < cutoff:
+            attempts.popleft()
+        return len(attempts)
+
+
+def _supervisor_exit(code: int = 2) -> None:
+    """Force-terminate the container. Uses os._exit to bypass NT cleanup
+    so the strategy framework cannot recover and reschedule on_start."""
+    os._exit(code)
+
+
+def wrap_strategy_on_start_with_supervisor(
+    cls,
+    alias: str,
+    *,
+    exit_hook=None,
+    log_hook=None,
+) -> None:
+    """Monkeypatch `cls.on_start` to count attempts and exit on storm.
+
+    Parameters
+    ----------
+    cls : type
+        Strategy class (a NautilusTrader Strategy subclass).
+    alias : str
+        Stable identifier used by the external scanner to attribute
+        attempts to a specific strategy. Should equal nui.strategy_id.
+    exit_hook : callable, optional
+        Override for the exit primitive. Defaults to _supervisor_exit.
+        Tests inject a counter instead of terminating the process.
+    log_hook : callable, optional
+        Override for the log emitter. Defaults to the module logger's
+        info / critical methods. Tests inject a list collector to assert
+        line format.
+
+    Notes
+    -----
+    The decorator is idempotent: wrapping a class twice is a no-op.
+    """
+    if getattr(cls, "_supervisor_wrapped", False):
+        return
+
+    original_on_start = cls.on_start
+    attempts: deque[float] = deque()
+    lock = threading.Lock()
+
+    def emit_info(line: str) -> None:
+        if log_hook is not None:
+            log_hook("info", line)
+        else:
+            log.info(line)
+
+    def emit_critical(line: str) -> None:
+        if log_hook is not None:
+            log_hook("critical", line)
+        else:
+            log.critical(line)
+
+    def supervised_on_start(self, *args, **kwargs):
+        now = time.time()
+        count = _supervisor_record_attempt(attempts, lock, now)
+        emit_info(
+            f"{_SUPERVISOR_LOG_PREFIX} strategy={alias} on_start_attempt={count} "
+            f"within_60s={count}"
+        )
+        if count >= _SUPERVISOR_MAX_ATTEMPTS_IN_WINDOW:
+            emit_critical(
+                f"{_SUPERVISOR_LOG_PREFIX} strategy={alias} RX-6 trip "
+                f"({count} attempts in {_SUPERVISOR_WINDOW_SECS:.0f}s) — "
+                f"exiting container so docker RestartCount reflects truth"
+            )
+            (exit_hook or _supervisor_exit)(2)
+        return original_on_start(self, *args, **kwargs)
+
+    supervised_on_start.__name__ = original_on_start.__name__
+    supervised_on_start.__qualname__ = original_on_start.__qualname__
+    cls.on_start = supervised_on_start
+    cls._supervisor_wrapped = True
+    cls._supervisor_attempts = attempts
+    cls._supervisor_lock = lock
+
+
+def install_supervisor_wrapper(strategy_path: str, alias: str) -> bool:
+    """Load `module:Class` and wrap its on_start. Returns True on success."""
+    if ":" not in strategy_path:
+        log.warning(
+            "%s skipped wrapping %r: strategy_path missing ':Class' suffix",
+            _SUPERVISOR_LOG_PREFIX,
+            strategy_path,
+        )
+        return False
+    module_name, _, class_name = strategy_path.partition(":")
+    try:
+        module = importlib.import_module(module_name)
+        cls = getattr(module, class_name)
+    except (ImportError, AttributeError) as exc:
+        log.warning(
+            "%s skipped wrapping %s: %s",
+            _SUPERVISOR_LOG_PREFIX,
+            strategy_path,
+            exc,
+        )
+        return False
+    if not hasattr(cls, "on_start"):
+        log.warning(
+            "%s skipped wrapping %s: no on_start attribute",
+            _SUPERVISOR_LOG_PREFIX,
+            strategy_path,
+        )
+        return False
+    wrap_strategy_on_start_with_supervisor(cls, alias)
+    log.info(
+        "%s installed for strategy=%s class=%s",
+        _SUPERVISOR_LOG_PREFIX,
+        alias,
+        strategy_path,
+    )
+    return True
+
+
+# ---------------------------------------------------------------------------
 # TradingNode builder
 # ---------------------------------------------------------------------------
 def build_trading_node(
@@ -1889,6 +2048,17 @@ def main() -> None:
         log.warning("LIVE TRADING — real orders will be placed (REAL MONEY)")
         log.warning("Press Ctrl+C within 10 seconds to abort...")
         time.sleep(10)
+
+    # ── A4.T6: RX-6 supervisor wrapper around Strategy.on_start ──────────
+    # Wraps the strategy class so each on_start invocation emits a counter
+    # log line and the container exits after 3 attempts in 60s. See
+    # COMPLEXITY_REDESIGN_PLAN_A_B_BPLUS_2026_05_20 §4.5.6 (A4.T6 / RX-6).
+    supervisor_alias = (
+        str(nui_cfg.get("strategy_id", "") or "").strip()
+        or str(display_name or "").strip()
+        or "unknown"
+    )
+    install_supervisor_wrapper(cfg["strategy_path"], supervisor_alias)
 
     # ── Build and run TradingNode ─────────────────────────────────────────
     node = build_trading_node(cfg, dry_run, demo, testnet)

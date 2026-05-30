@@ -126,6 +126,17 @@ _ALLOWED_MESSAGE_BUS_KEYS = frozenset({
     "buffer_interval_ms",                  # MessageBusConfig: buffer events before publishing
     "autotrim_mins",                       # MessageBusConfig: auto-trim stream length
     "timestamps_as_iso8601",               # MessageBusConfig: ISO 8601 timestamp encoding
+    # WS-3 Option E (2026-05-03): wire MessageBus to a Redis backend so
+    # NT-core's RedisMessageBusDatabase publishes every domain event to a
+    # stream the CDC translator can consume. See docs/WS3_OPTION_E_PLAN.md.
+    "database",                            # MessageBusConfig.database: DatabaseConfig | None
+    "encoding",                            # MessageBusConfig.encoding: 'msgpack' | 'json'
+    "use_trader_prefix",                   # MessageBusConfig: trader-<id> stream key prefix
+    "use_instance_id",                     # MessageBusConfig: append instance_id to stream key
+    "use_trader_id",                       # MessageBusConfig: include trader_id in stream key
+    "streams_prefix",                      # MessageBusConfig: top-level stream prefix
+    "types_filter",                        # MessageBusConfig: optional event-type allowlist
+    "stream_per_topic",                    # MessageBusConfig: one stream per topic vs one shared
 })
 _SINGLE_ACCOUNT_OMS_TYPES = {
     "futures": "HEDGING",
@@ -362,6 +373,33 @@ def build_exec_engine_config_values(
     values.setdefault("position_check_interval_secs", 30.0)
     values.setdefault("reconciliation_lookback_mins", 120)
 
+    # Scope NT-core's continuous position-check loop to instruments this
+    # strategy actually trades or holds. Without this, NT-core's Path B
+    # (_process_venue_reported_positions, live/execution_engine.py:1091)
+    # walks every venue position every position_check_interval_secs and
+    # synthesizes inferred fills for cross-strategy holdings, producing
+    # "Position discrepancy unresolved", "Order overfill rejected", and
+    # "rounded to zero" error storms on multi-strategy single-account
+    # setups. Path B skips the is_within_single_unit_tolerance check
+    # (live/reconciliation.py:51) so dust deltas trip it indefinitely.
+    # See NT-core docs: live/config.py:91 — "include list of instrument
+    # IDs for execution reconciliation; if None or empty all are
+    # reconciled".
+    #
+    # Universal fix: every strategy gets either scoped continuous checks
+    # or none. When the include-list is non-empty, use it. When it's
+    # empty (dynamic-universe strategies with no current positions, or
+    # cold-boot before any fills), disable the continuous loop entirely
+    # — there are no managed positions for it to protect anyway, and any
+    # holdings it might see are by definition cross-strategy noise. The
+    # other safety nets remain active: startup reconciliation, in-flight
+    # checks (open_check_interval_secs), and own-books audits.
+    recon_ids = _build_reconciliation_instrument_ids(cfg)
+    if recon_ids:
+        values["reconciliation_instrument_ids"] = recon_ids
+    else:
+        values["position_check_interval_secs"] = None
+
     return values
 
 
@@ -440,9 +478,53 @@ def _build_external_order_claims(cfg: dict) -> list[str]:
 def _pg_claim_symbols_for_strategy(strategy_id: str) -> list[str]:
     """Return symbols that should be boot-time-claimed for ``strategy_id``.
 
-    Sources:
-    - open ``live_trades`` rows with positive quantity
-    - recent ``reconciled_closed`` rows (24h lookback)
+    Sources (each row must have a managed-format ``nt_position_id`` —
+    i.e. NOT ending in ``-EXTERNAL`` and NOT empty):
+
+    - **status='open'** with ``qty > 0``: the managed-format
+      ``nt_position_id`` is itself sufficient proof of ownership.
+      NT-core constructs ``PositionId`` as ``f"{instrument_id}-{strategy_id}"``
+      and the bridge actor cannot fabricate that string — it can only
+      copy what NT-core created from a real fill event. So a row with
+      ``…-Newstrategy4dcaCTL_NTStrategy-000`` (or any non-EXTERNAL
+      suffix) and an open positive qty represents a position the
+      strategy should manage.
+
+    - **status='reconciled_closed'** within a 24h lookback: requires
+      additional audit-trail evidence (``reason='fill'`` OR
+      ``entry_tag<>''`` OR ``opening_order_id<>''`` OR
+      ``trade_id<>''`` OR ``venue_order_id<>''``) in the row's history.
+      This defends against re-claiming a row that was conservatively
+      closed by reconciliation but never had real ownership (e.g. an
+      EXTERNAL row that was upgraded to managed format briefly, then
+      closed). For closed rows we cannot trust nt_position_id format
+      alone since they no longer have a venue side to verify against.
+
+    History
+    -------
+    The 24h ``reconciled_closed`` lookback was added in 89746a7
+    (2026-04-30, "Heal startup ownership drift") to fix Failure
+    Mode 3 — bridge conservatively closes rows post-reconciliation
+    while the venue position survives.
+
+    The same commit added an ``EXISTS`` audit-trail requirement to
+    BOTH branches as protection against re-claiming "unproven managed
+    rows the venue has cleared" (Failure Mode 2). That requirement was
+    too strict for the open-row branch: the bridge's
+    ``_project_cache_to_pg`` UPSERTs overwrite the original entry-fill
+    row's ``reason``/``entry_tag``/``opening_order_id`` fields with
+    ``reason='WS-2 Stage 3b cache projection'`` and empty audit
+    fields. After enough projection cycles, no proof rows remain in
+    history, and the strategy can never re-claim the position on
+    next boot — the position falls into permanent EXTERNAL
+    classification (BABY/LA case, surfaced 2026-05-04).
+
+    The fix preserves the ``EXISTS`` requirement for the
+    ``reconciled_closed`` branch (where format alone isn't trustworthy
+    because there's no live venue side to verify against) and uses
+    format-based proof for the ``open`` branch (where the position
+    physically exists right now and the managed nt_position_id encodes
+    NT-core's own ownership decision).
 
     Best-effort: returns [] on any failure (missing DSN, table absent,
     connection error). Callers must be resilient to an empty result.
@@ -461,28 +543,36 @@ def _pg_claim_symbols_for_strategy(strategy_id: str) -> list[str]:
                 SELECT DISTINCT symbol
                 FROM live_trades
                 WHERE strategy_id = %s
+                  AND COALESCE(nt_position_id, '') <> ''
                   AND COALESCE(nt_position_id, '') NOT LIKE '%%-EXTERNAL'
-                  AND EXISTS (
-                    SELECT 1
-                    FROM live_trades AS proven
-                    WHERE proven.strategy_id = live_trades.strategy_id
-                      AND proven.symbol = live_trades.symbol
-                      AND COALESCE(proven.pos_dir, 1) = COALESCE(live_trades.pos_dir, 1)
-                      AND COALESCE(proven.nt_position_id, '') NOT LIKE '%%-EXTERNAL'
-                      AND (
-                        COALESCE(proven.reason, '') = 'fill'
-                        OR COALESCE(proven.entry_tag, '') <> ''
-                        OR COALESCE(proven.opening_order_id, '') <> ''
-                        OR COALESCE(proven.trade_id, '') <> ''
-                        OR COALESCE(proven.venue_order_id, '') <> ''
-                      )
-                  )
                   AND (
+                    -- Currently-open managed position: format is sufficient proof.
+                    -- NT-core's PositionId construction (f"{instrument_id}-{strategy_id}")
+                    -- means a non-EXTERNAL suffix is by definition NT-core's own
+                    -- ownership claim from a real fill event.
                     (status = 'open' AND qty IS NOT NULL AND qty > 0)
                     OR (
+                        -- Recently-closed managed position: need audit-trail
+                        -- evidence to defend against reclaiming a row that was
+                        -- conservatively closed but never had real ownership.
                         status = 'reconciled_closed'
                         AND recon_status = 'reconciled_closed'
                         AND COALESCE(exit_ts, recon_ts, created_ts) >= now() - interval '24 hours'
+                        AND EXISTS (
+                          SELECT 1
+                          FROM live_trades AS proven
+                          WHERE proven.strategy_id = live_trades.strategy_id
+                            AND proven.symbol = live_trades.symbol
+                            AND COALESCE(proven.pos_dir, 1) = COALESCE(live_trades.pos_dir, 1)
+                            AND COALESCE(proven.nt_position_id, '') NOT LIKE '%%-EXTERNAL'
+                            AND (
+                              COALESCE(proven.reason, '') = 'fill'
+                              OR COALESCE(proven.entry_tag, '') <> ''
+                              OR COALESCE(proven.opening_order_id, '') <> ''
+                              OR COALESCE(proven.trade_id, '') <> ''
+                              OR COALESCE(proven.venue_order_id, '') <> ''
+                            )
+                        )
                     )
                   )
                 """,
@@ -497,6 +587,35 @@ def _pg_claim_symbols_for_strategy(strategy_id: str) -> list[str]:
         except Exception:
             pass
     return [str(r[0]) for r in rows if r and r[0]]
+
+
+def _build_reconciliation_instrument_ids(cfg: dict) -> list:
+    """Derive NT ``reconciliation_instrument_ids`` for the exec engine.
+
+    Reuses ``_build_external_order_claims`` to produce the include-list
+    of InstrumentIds that NT-core should reconcile in its continuous
+    position-check loop (``LiveExecutionEngine._check_positions_consistency``).
+
+    The set is exactly: strategy YAML universe (∪ symbol_map) ∪ live PG
+    claims for this strategy_id — i.e. everything we'd want NT-core to
+    attribute to this strategy. Anything outside this set belongs to a
+    sibling strategy on the same account; reconciling it from this
+    process produces noise and cannot resolve to a meaningful action
+    here.
+
+    Returns ``[]`` when neither source yields a symbol — callers must
+    omit the field rather than pass an empty list, since NT-core treats
+    empty as "reconcile all" (live/config.py:91).
+    """
+    claim_strings = _build_external_order_claims(cfg)
+    if not claim_strings:
+        return []
+    # Lazy import — only fired when there are actual instruments to
+    # convert. Lets test environments without nautilus_trader exercise
+    # the empty-cfg path without importing the heavyweight wheel.
+    from nautilus_trader.model.identifiers import InstrumentId
+
+    return [InstrumentId.from_str(s) for s in claim_strings]
 
 
 def _build_strategy_config_dict(
@@ -599,12 +718,81 @@ def _build_message_bus_config(nt_cfg: dict):
     if not filtered:
         return None
     try:
-        from nautilus_trader.common.config import MessageBusConfig
+        from nautilus_trader.common.config import DatabaseConfig, MessageBusConfig
+        # WS-3 Option E (2026-05-03): coerce nested `database:` dict (from YAML)
+        # to a `DatabaseConfig` object so MessageBusConfig accepts it. Without
+        # this coercion, msgspec's struct decoding would either reject the
+        # dict or pass it through as-is and the kernel's pyo3 dispatch at
+        # kernel.py:290 would raise. NT-core uses this exact constructor
+        # pattern in its own example configs.
+        if "database" in filtered and isinstance(filtered["database"], dict):
+            filtered["database"] = DatabaseConfig(**filtered["database"])
         msg_bus_cfg = MessageBusConfig(**filtered)
-        log.info(f"[runner] MessageBusConfig: {filtered}")
+        _safe = {k: ("[redacted]" if k == "database" else v) for k, v in filtered.items()}
+        log.info("[runner] MessageBusConfig: %s", _safe)
         return msg_bus_cfg
     except ImportError:
         log.warning("[runner] MessageBusConfig import failed — using defaults")
+        return None
+
+
+def _build_cache_config(nt_cfg: dict):
+    """Build CacheConfig from nt.cache YAML section.
+
+    Reads `nt.cache.database.type` and constructs the corresponding
+    NT-core CacheConfig. Currently supported by upstream NT-core kernel:
+
+      - "redis" — fully implemented in nautilus_trader/cache/database.pyx
+                  + redis/cache.rs. This is the recommended cache
+                  backing under WS-3 (see docs/WS3_OPTION_E_PLAN.md
+                  Phase 5 — optional cache persistence).
+
+      - "postgres" — NT-core kernel raises ValueError for this type at
+                  v1.224.0..v1.226.0. CachePostgresAdapter exists in
+                  the codebase but is partial (15 of 41 abstract
+                  methods overridden). Attempted on canary 2026-05-02
+                  via NT-V3 Patch 05 + Patch 06-stub strategy and
+                  reverted same day — see PATCHES.md §05 for the
+                  forensic trace. Don't set type=postgres unless a
+                  future Patch 06 lands.
+
+    Connection plumbing for redis: NT-core reads REDIS_HOST / REDIS_PORT
+    env vars at boot (set on the docker-compose service env). The
+    DatabaseConfig host/port fields are intentionally left None here so
+    NT-core falls back to env vars.
+
+    Returns None if no cache section is configured (NT-core boots with
+    in-memory cache only — fast, no persistence across restart).
+    """
+    raw = nt_cfg.get("cache") or {}
+    if not isinstance(raw, dict) or not raw:
+        return None
+    db_raw = raw.get("database") or {}
+    if not isinstance(db_raw, dict) or not db_raw:
+        return None
+    db_type = str(db_raw.get("type", "")).lower()
+    if db_type not in {"redis", "postgres"}:
+        log.warning(
+            f"[runner] nt.cache.database.type='{db_type}' is not supported "
+            f"(want 'redis'); ignoring."
+        )
+        return None
+    if db_type == "postgres":
+        log.warning(
+            "[runner] nt.cache.database.type='postgres' is NOT supported by "
+            "pristine NT-core v1.224.0+; CachePostgresAdapter is partial. "
+            "Strategy will crash at boot. See nautilus_core/PATCHES.md §05 "
+            "for context. Falling back to in-memory cache."
+        )
+        return None
+    try:
+        from nautilus_trader.cache.config import CacheConfig
+        from nautilus_trader.common.config import DatabaseConfig
+        cache_cfg = CacheConfig(database=DatabaseConfig(type=db_type))
+        log.info(f"[runner] CacheConfig: database.type={db_type} (env-var connection)")
+        return cache_cfg
+    except ImportError as exc:
+        log.warning(f"[runner] CacheConfig import failed ({exc}) — using in-memory cache")
         return None
 
 
@@ -1236,6 +1424,13 @@ def build_trading_node(
     msg_bus_cfg = _build_message_bus_config(nt_cfg)
     if msg_bus_cfg is not None:
         node_config_kwargs["message_bus"] = msg_bus_cfg
+
+    # WS-3 Phase 1: Cache config — wires NT-core's CachePostgresAdapter
+    # when `nt.cache.database.type: postgres`. Requires NT-V3 patch 05
+    # (kernel.py dispatch). See nautilus_core/PATCHES.md §05.
+    cache_cfg = _build_cache_config(nt_cfg)
+    if cache_cfg is not None:
+        node_config_kwargs["cache"] = cache_cfg
 
     # AL-P1-CFG-002: Portfolio config — use_mark_prices for futures uPnL accuracy
     raw_portfolio = nt_cfg.get("portfolio") or {}

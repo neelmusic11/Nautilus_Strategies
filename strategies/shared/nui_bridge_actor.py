@@ -2046,6 +2046,85 @@ class NUIBridgeActor(Actor):
             self._reconnect_pg()
             return []
 
+    def _reconcile_open_pg_against_canonical(self, strategy_id: str) -> int:
+        """Reconcile bridge WS-2 ``live_trades`` open rows against NT-core's
+        canonical WS-3 ``"position"`` table (populated by the CDC translator).
+
+        Closes any ``live_trades`` row marked ``status='open'`` for this
+        strategy when the canonical position table — keyed by NT-core's
+        unique ``PositionId`` — says the position is flat (``signed_qty=0``)
+        with a populated ``ts_closed``. This handles the shutdown-race case
+        where a ``PositionClosed`` event fires AFTER the in-process bridge
+        actor has stopped on graceful shutdown: the bridge never projected
+        the close into ``live_trades``, but the out-of-process CDC translator
+        captured the same event from the Redis MessageBus stream and updated
+        canonical correctly. On next bridge boot, this method projects the
+        canonical truth into the WS-2 schema, closing any stale rows.
+
+        Idempotent. Safe to run on every projection cycle:
+        - Rows already ``reconciled_closed``/``closed`` are filtered out by
+          ``status='open'`` predicate.
+        - Rows where canonical hasn't seen the close yet (translator lag,
+          or never opened canonically) are no-ops — INNER JOIN excludes them.
+        - Re-open races are guarded by ``live_trades.created_ts < canonical
+          ts_closed`` — only PREDATING rows close, so a fresh open with a
+          re-used PositionId can't be falsely closed by stale canonical state
+          before the translator processes the new ``PositionOpened``.
+
+        EXTERNAL rows are excluded by ``nt_position_id NOT LIKE '%-EXTERNAL'``.
+
+        Returns count of rows closed.
+        """
+        if not self._pg_available:
+            return 0
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE live_trades AS wt
+                       SET status         = 'reconciled_closed',
+                           recon_status   = 'reconciled_closed',
+                           recon_ts       = now(),
+                           exit_ts        = COALESCE(
+                                              wt.exit_ts,
+                                              to_timestamp(canonical.ts_closed::bigint / 1e9)
+                                            )
+                      FROM "position" AS canonical
+                     WHERE wt.strategy_id = %s
+                       AND wt.status = 'open'
+                       AND COALESCE(wt.nt_position_id, '') <> ''
+                       AND COALESCE(wt.nt_position_id, '') NOT LIKE '%%-EXTERNAL'
+                       AND canonical.id = wt.nt_position_id
+                       AND canonical.signed_qty = 0
+                       AND canonical.ts_closed IS NOT NULL
+                       AND canonical.ts_closed NOT IN ('', '0')
+                       AND canonical.ts_closed::bigint > 0
+                       AND extract(epoch from wt.created_ts) * 1e9
+                           < canonical.ts_closed::bigint
+                    RETURNING wt.id, wt.symbol, wt.nt_position_id, wt.exit_ts
+                    """,
+                    (strategy_id,),
+                )
+                closed = cur.fetchall() if cur.description else []
+                for row in closed:
+                    self.log.info(
+                        f"[NUIBridge] bridge↔canonical reconcile: closed "
+                        f"live_trades id={row[0]} symbol={row[1]} "
+                        f"nt_position_id={row[2]} exit_ts={row[3]}",
+                    )
+            self._pg_conn.commit() if hasattr(self._pg_conn, "commit") else None
+            return len(closed)
+        except Exception as exc:
+            self.log.exception(
+                "[NUIBridge] bridge↔canonical reconcile failed (non-fatal): %s",
+                exc,
+            )
+            try:
+                self._pg_conn.rollback() if hasattr(self._pg_conn, "rollback") else None
+            except Exception:
+                pass
+            return 0
+
     def _prepare_reconciliation_open_rows(self, strategy_id: str) -> None:
         """Normalize + deduplicate open live_trades rows before reconciliation.
 
@@ -2104,7 +2183,15 @@ class NUIBridgeActor(Actor):
                     (strategy_id,),
                 )
         except Exception as exc:
+            # CodeRabbit (cb2e1ee → round 5): callers in
+            # `_project_cache_to_pg` invoke this INSIDE a manual
+            # autocommit=False transaction and rely on the exception
+            # propagating to the outer try/except so the projection's
+            # INSERT/UPDATE/CLOSE loop never runs on top of a half-de-
+            # duped table. Log with traceback then re-raise — do NOT
+            # swallow.
             self.log.exception("[NUIBridge] prepare reconciliation rows failed: %s", exc)
+            raise
 
     def _fetch_other_strategy_symbols(self, strategy_id: str) -> set[tuple[str, str]]:
         if not self._pg_available:
@@ -2613,6 +2700,13 @@ class NUIBridgeActor(Actor):
                     if cur.rowcount:
                         return
 
+                # Backfill nt_position_id when matching by (strategy, symbol,
+                # pos_dir): NULLIF('') coerces an empty incoming id back to
+                # NULL, then COALESCE keeps any existing non-empty value
+                # rather than overwriting a known-good ownership key with a
+                # missing one. See WS-2.1 audit finding (UPSERT was leaving
+                # nt_position_id untouched, causing operator-retry rows to
+                # never re-anchor against the venue PositionStatusReport).
                 cur.execute(
                     """
                     WITH target AS (
@@ -2633,11 +2727,12 @@ class NUIBridgeActor(Actor):
                         direction = %(direction)s,
                         side = %(side)s,
                         pos_dir = %(pos_dir)s,
+                        nt_position_id = COALESCE(NULLIF(nt_position_id, ''), NULLIF(%(nt_position_id)s, '')),
                         recon_status = 'confirmed',
                         recon_ts = now()
                     WHERE id IN (SELECT id FROM target)
                     """,
-                    params,
+                    {**params, "nt_position_id": nt_position_id},
                 )
                 if cur.rowcount:
                     return
@@ -2738,17 +2833,53 @@ class NUIBridgeActor(Actor):
             return summary
 
         # 1. Cache-side truth — filter to this strategy via NT-internal id.
-        nt_strategy_id = str(getattr(self, "_last_seen_nt_strategy_id", "") or "")
+        # cache.positions_open(strategy_id=...) requires a StrategyId object,
+        # not a str — passing a str raises TypeError on every call when
+        # _last_seen_nt_strategy_id is populated, silently masking the
+        # filtered branch and causing the bridge to misclassify positions.
+        nt_strategy_id_obj: Optional[StrategyId] = getattr(
+            self, "_last_seen_nt_strategy_id", None
+        )
         try:
-            if nt_strategy_id:
-                cache_positions = list(self.cache.positions_open(strategy_id=nt_strategy_id))
+            if nt_strategy_id_obj is not None:
+                cache_positions = list(
+                    self.cache.positions_open(strategy_id=nt_strategy_id_obj)
+                )
             else:
                 cache_positions = list(self.cache.positions_open())
         except Exception as exc:
             self.log.warning(f"[NUIBridge] cache.positions_open() failed: {exc}")
             return summary
 
-        # 2. PG-side current state for this strategy
+        # 2. PG-side current state for this strategy.
+        #
+        # NOTE: the dedupe sweep that used to live here as a separate
+        # `_prepare_reconciliation_open_rows()` call has been moved INTO
+        # the projection transaction below (CodeRabbit P1, c0fd5a1
+        # review). The fetch reads pre-dedupe rows; the projection's
+        # transaction body runs the dedupe UPDATEs as its first
+        # cursor.execute() pair, so dedupe + project commit/rollback
+        # together. Pre-fix the dedupe ran in autocommit=True and
+        # committed independently — if the projection later blew up,
+        # a partial dedupe stayed.
+        #
+        # Pre-fetch step (2026-05-04, NT-core-aligned shutdown-race fix):
+        # reconcile any live_trades open rows against the canonical NT-core
+        # `"position"` table populated by the out-of-process CDC translator.
+        # If a PositionClosed event fired after the bridge actor stopped on
+        # graceful shutdown, the bridge never projected it into live_trades,
+        # but the translator captured it via Redis. On next boot, project
+        # the canonical truth into WS-2 so the cold-start guard below sees
+        # a fresh PG state. Idempotent + freshness-guarded against re-open
+        # races. See `_reconcile_open_pg_against_canonical` docstring.
+        try:
+            self._reconcile_open_pg_against_canonical(self._strategy_id)
+        except Exception as exc:
+            self.log.warning(
+                f"[NUIBridge] bridge↔canonical reconcile pre-fetch step "
+                f"failed (non-fatal, continuing): {exc}"
+            )
+
         try:
             pg_open = list(self._fetch_pg_open_trades(self._strategy_id))
         except Exception as exc:
@@ -2903,11 +3034,15 @@ class NUIBridgeActor(Actor):
             except Exception as exc:
                 self.log.warning(f"[NUIBridge] cache position key build failed: {exc}")
 
-        # 4. Issue SQL: INSERT new, UPDATE drift, CLOSE orphans.
-        # Wrap the multi-statement DML in an explicit transaction so a
-        # failure mid-loop does not leave PG with a partial projection.
-        # Mirrors the autocommit toggle pattern used in
-        # `_apply_reconciliation_actions`.
+        # 4. Issue SQL: dedupe → INSERT new → UPDATE drift → CLOSE orphans.
+        # Wrap the whole multi-statement DML in an explicit transaction so
+        # a failure mid-loop does not leave PG with a partial projection,
+        # AND so the dedupe sweep (4-pre, see below) commits/rolls-back
+        # alongside the projection rather than independently. CodeRabbit
+        # P1 (c0fd5a1 review): pre-fix the dedupe ran in autocommit=True
+        # via _prepare_reconciliation_open_rows() at the top of this
+        # method and committed on its own — leaving partial rewrites if
+        # the projection later blew up.
         old_autocommit = getattr(self._pg_conn, "autocommit", True)
         try:
             if old_autocommit:
@@ -2916,6 +3051,20 @@ class NUIBridgeActor(Actor):
                 except Exception:
                     pass
                 self._pg_conn.autocommit = False
+            # 4-pre. Dedupe sweep — runs INSIDE the projection
+            # transaction (autocommit=False already set above) so its
+            # writes commit/rollback with the rest. _prepare_reconciliation
+            # _open_rows opens its own cursor on the same connection, so
+            # SQL it emits joins this transaction.
+            #
+            # If the dedupe fails we MUST NOT proceed to the projection
+            # writes: a half-de-duped table is exactly the state the
+            # dedupe is meant to clean up, and committing projection
+            # rows on top of it would compound the inconsistency. The
+            # outer except below rolls the transaction back, calls
+            # _reconnect_pg, and returns summary unchanged.
+            self._prepare_reconciliation_open_rows(self._strategy_id)
+
             with self._pg_conn.cursor() as cur:
                 # 4a. Cache → PG: INSERT new, UPDATE qty drift
                 for key, payload in cache_index.items():
@@ -2957,13 +3106,18 @@ class NUIBridgeActor(Actor):
                             pg_qty = abs(Decimal(str(pg_row.get("qty") or "0")))
                             cache_qty = payload["qty"]
                             if (pg_qty - cache_qty).copy_abs() > Decimal("0.00000001"):
+                                # NULLIF('') prevents an empty-string cache
+                                # payload from clobbering an existing
+                                # nt_position_id (and from inserting '' as a
+                                # sentinel value into rows that legitimately
+                                # had NULL).
                                 cur.execute(
                                     """
                                     UPDATE live_trades
                                     SET qty = %s, qty_num = %s,
                                         recon_status = 'cache_qty_synced',
                                         recon_ts = now(),
-                                        nt_position_id = COALESCE(nt_position_id, %s)
+                                        nt_position_id = COALESCE(NULLIF(nt_position_id, ''), NULLIF(%s, ''))
                                     WHERE id = %s AND status = 'open'
                                     """,
                                     (
@@ -4910,6 +5064,8 @@ class NUIBridgeActor(Actor):
 
         Extracts peak_qty, duration_ns, avg_px_close, realized_return from the
         PositionClosed event. Commissions come from the Position object in cache.
+        pnl_usdt is written from event.realized_pnl (NT core fee-netted value).
+        fee_usdt is extracted from the commissions JSONB (USDT sum).
         """
         if not self._pg_available:
             return
@@ -4927,6 +5083,23 @@ class NUIBridgeActor(Actor):
             except Exception:
                 pass
 
+        # fee_usdt: USDT commission sum from commissions JSONB (covers USDT and USDT.P)
+        fee_usdt_val = None
+        if commissions_json:
+            comm_dict = json.loads(commissions_json)
+            fee_usdt_val = (
+                comm_dict.get("USDT")
+                or comm_dict.get("USDT.P")
+                or next(iter(comm_dict.values()), None)
+            )
+
+        # pnl_usdt: NT core Position.realized_pnl — fee-netted (commission deducted per fill)
+        pnl_usdt_val = (
+            float(event.realized_pnl.as_double())
+            if event.realized_pnl is not None
+            else None
+        )
+
         try:
             with self._pg_conn.cursor() as cur:
                 closing_oid = str(event.closing_order_id) if event.closing_order_id else None
@@ -4939,7 +5112,9 @@ class NUIBridgeActor(Actor):
                         realized_return  = %(realized_return)s,
                         commissions      = %(commissions)s::jsonb,
                         pnl_currency     = %(pnl_currency)s,
-                        closing_order_id = %(closing_order_id)s
+                        closing_order_id = %(closing_order_id)s,
+                        pnl_usdt         = %(pnl_usdt)s,
+                        fee_usdt         = %(fee_usdt)s
                     WHERE nt_position_id = %(nt_position_id)s
                       AND status = 'open'
                     """,
@@ -4952,6 +5127,8 @@ class NUIBridgeActor(Actor):
                         "commissions": commissions_json,
                         "pnl_currency": str(event.currency) if event.currency else "USDT",
                         "closing_order_id": closing_oid,
+                        "pnl_usdt": pnl_usdt_val,
+                        "fee_usdt": fee_usdt_val,
                     },
                 )
         except Exception as exc:

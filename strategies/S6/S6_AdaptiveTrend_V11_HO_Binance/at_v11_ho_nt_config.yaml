@@ -40,6 +40,33 @@ nt:
   data_engine:
     time_bars_skip_first_non_full_bar: true
 
+  # WS-3 Option E (2026-05-03 Phase 2.3): publish all NT-core MessageBus
+  # events to Redis streams so the out-of-process CDC translator service
+  # (nt-v3-cdc-translator) can consume them and project to the canonical
+  # NT-core PG schema. NT-core's Rust-side RedisMessageBusDatabase is the
+  # publisher; kernel.py:290 dispatches `type: redis` natively (no NT-core
+  # patch required — see docs/WS3_OPTION_E_PLAN.md).
+  # The in-process NUIBridgeActor's in-memory MessageBus subscription is
+  # unaffected: NT-core fans out every event to BOTH the in-memory bus
+  # (where the bridge listens, writing live_trades / WS-2 schema) and the
+  # Redis stream (where the translator listens, writing the canonical
+  # WS-3 schema). Two consumers, disjoint PG table sets.
+  # Connection plumbing: REDIS_HOST/PORT env vars set in
+  # strategies.d/at-v11-ho.yml. No password (internal nautilus-net only).
+  message_bus:
+    database:
+      type: redis
+      host: nt-v3-redis
+      port: 6379
+    encoding: msgpack
+    autotrim_mins: 60
+    use_trader_prefix: true
+    use_instance_id: false
+    streams_prefix: nautilus_msgbus
+    # NOTE: v1.224.0 publishes per-topic streams regardless of this
+    # flag; CDC translator handles either model (see canary).
+    stream_per_topic: false
+
 # ── Symbol map (exchange ticker overrides) ───────────────────────────────
 symbol_map:
   PEPE: 1000PEPE

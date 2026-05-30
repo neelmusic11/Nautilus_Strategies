@@ -1116,6 +1116,12 @@ def _make_projection_stub(bridge, cache_positions, pg_open_rows, has_observed_po
         _strategy_id="ns4dca_ctl_binance_nt",
         _last_seen_nt_strategy_id="Newstrategy4dcaCTL_NTStrategy-000",
         _fetch_pg_open_trades=lambda strategy_id: list(pg_open_rows),
+        # _project_cache_to_pg now calls the dedupe pre-pass INSIDE its
+        # transaction (CodeRabbit, 116716861255 review): the production
+        # path re-raises on failure to abort the projection. Stub it as a
+        # no-op so projection-shape tests aren't measuring dedupe SQL.
+        # Tests that specifically exercise the dedupe path can override.
+        _prepare_reconciliation_open_rows=lambda strategy_id: None,
         _has_observed_populated_cache=bool(has_observed_populated_cache),
         config=SimpleNamespace(account_type="spot"),
         clock=SimpleNamespace(timestamp_ns=lambda: 1234567890),

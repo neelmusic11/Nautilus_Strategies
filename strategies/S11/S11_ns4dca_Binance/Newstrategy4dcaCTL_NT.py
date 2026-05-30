@@ -110,6 +110,7 @@ from strategies.shared.log_truth import (
 # an AT-V11 or S1 cache position that happens to carry a generic prefix).
 _STRATEGY_PREFIX_TOKENS = frozenset({"NS4DCA-", "NEWSTRATEGY", "-EXTERNAL"})
 
+from strategies.shared.order_sizing import quantize_qty_to_step
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.risk_state import load_peak, save_peak
 from strategies.shared.trade_logging import record_open
@@ -990,10 +991,14 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
                 log.warning(f"[ENTRY] {sym}: instrument not found in cache")
                 return
 
-            qty = STAKE_AMOUNT / price
-            # Round to instrument's size precision
-            qty = instrument.make_qty(qty)
-            if qty <= 0:
+            # 2026-05-03: BABYUSDT (size_increment=1.0, size_precision=8)
+            # exposed that NT-core's make_qty only enforces size_precision
+            # (decimal places), not Binance's LOT_SIZE step. Strategy was
+            # submitting 3976.14314115 BABY which Binance rejects with
+            # -1013 LOT_SIZE. quantize_qty_to_step floors to size_increment,
+            # then enforces min_quantity + min_notional, then make_qty.
+            qty = quantize_qty_to_step(STAKE_AMOUNT / price, instrument, price=price)
+            if qty is None or qty <= 0:
                 return
 
             order = self.order_factory.market(
@@ -1188,26 +1193,26 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
             qty_target = float(qty_target or 0.0)
             if qty_target <= 0.0:
                 return False
-            qty = instrument.make_qty(qty_target)
-            qty_value = float(qty.as_double()) if hasattr(qty, "as_double") else float(qty or 0.0)
-            if qty_value > qty_target:
-                # Precision rounding edge case (would over-reduce).
-                eps = max(qty_target * 1e-9, 1e-12)
-                for _ in range(8):
-                    candidate_target = max(qty_target - eps, 0.0)
-                    candidate = instrument.make_qty(candidate_target)
-                    candidate_value = (
-                        float(candidate.as_double())
-                        if hasattr(candidate, "as_double")
-                        else float(candidate or 0.0)
-                    )
-                    if candidate_value <= qty_target:
-                        qty = candidate
-                        qty_value = candidate_value
-                        break
-                    eps *= 10.0
-            if qty_value <= 0.0:
+            # Floor to size_increment + min_quantity / min_notional gates.
+            # See strategies/shared/order_sizing.py — entry path landed
+            # 2026-05-03 (commit 63c2d49); extended to exit path 2026-05-04
+            # after BABYUSDT stoploss-exit LOT_SIZE rejections (qty=4186.809,
+            # step=1.0). The previous defensive iterative loop only fired
+            # when make_qty ROUNDED UP past qty_target — it didn't catch
+            # the case where size_precision != size_increment. Helper
+            # always rounds DOWN — never sells more than NT thinks we own.
+            qty = quantize_qty_to_step(
+                qty_target, instrument,
+                price=float(price or entry_price or 0.0),
+            )
+            if qty is None or qty <= 0:
+                log.warning(
+                    f"[EXIT] {sym} skipped reason={reason} — "
+                    f"qty_target={qty_target:.8f} doesn't satisfy "
+                    f"LOT_SIZE/min_quantity/min_notional"
+                )
                 return False
+            qty_value = float(qty.as_double()) if hasattr(qty, "as_double") else float(qty or 0.0)
             min_notional = float(MIN_NOTIONAL_USDT or 0.0)
             try:
                 instrument_min_notional = getattr(instrument, "min_notional", None)

@@ -1,7 +1,13 @@
 # AdaptiveTrend V11 HO — Consolidated Strategy Reference
-_Last updated: 2026-03-27_
+_Last updated: 2026-05-06_
 
 ---
+
+## 0. Operational Status
+
+- NT-V3 live source path: `strategies/S6/S6_AdaptiveTrend_V11_HO_Binance/` (relative to the `Nautilus_Strategies/` repo root; mounted into containers at `/app/strategies`)
+- Current ownership hardening: AT-V11 mints restart-safe HEDGING `PositionId`s, scopes NT cache open-position lookups by `StrategyId`, and persists live `_S6EntryMetadata.symbol` across restarts.
+- Deployment note: strategy containers bind-mount the host `Nautilus_Strategies/strategies` directory into the container at `/app/strategies`. The host path is operator-specific — set via the `STRATEGIES_DIR` env var in `.env` (see `docker-compose.yml` strategy services). Changes in the old integration repo are not live until synced here and the container is restarted.
 
 ## 1. Overview
 

@@ -278,6 +278,7 @@ from strategies.shared.log_truth import (
 # AT-V11 or ns4dca cache position that happens to carry a generic prefix).
 _STRATEGY_PREFIX_TOKENS = frozenset({"S1-", "VISION", "-EXTERNAL"})
 
+from strategies.shared.order_sizing import quantize_qty_to_step
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.futures_risk import (
     FuturesRiskError,
@@ -1507,6 +1508,19 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
                 )
                 return
 
+            # Floor qty_base to size_increment + enforce min_quantity / min_notional.
+            # See strategies/shared/order_sizing.py for why make_qty alone is
+            # insufficient on instruments where size_precision != size_increment
+            # (BABYUSDT et al — fix landed 2026-05-03). Always rounds DOWN —
+            # never crosses the size_usdt budget.
+            qty = quantize_qty_to_step(qty_base, instrument, price=price)
+            if qty is None or qty <= 0:
+                log.warning(
+                    f"[S1] Entry skipped: {sym} qty_base={qty_base:.6f} "
+                    f"doesn't satisfy LOT_SIZE/min_quantity/min_notional"
+                )
+                return
+
             # Use unique PositionId per entry. NTI-F1 helper enforces
             # the Binance adapter contract: suffix MUST end with LONG or
             # SHORT, not with a numeric sequence. The previous format
@@ -1535,7 +1549,7 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
                 instrument_id=iid,
                 client_order_id=order_id,
                 order_side=OrderSide.BUY,
-                quantity=instrument.make_qty(qty_base),
+                quantity=qty,
                 time_in_force=TimeInForce.IOC,
                 init_id=UUID4(),
                 ts_init=self.clock.timestamp_ns(),

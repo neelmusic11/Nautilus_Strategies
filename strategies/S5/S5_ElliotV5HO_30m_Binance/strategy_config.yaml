@@ -40,6 +40,17 @@ nt:
       type: redis
       host: nt-v3-redis
       port: 6379
+    encoding: msgpack
+    # 2026-05-31 Redis memory audit — S5 was holding ~501 MiB across
+    # 777 per-instrument streams because no autotrim was configured.
+    # 15min retention bounds disk growth without losing live-event
+    # coverage (the CDC translator already consumes within seconds).
+    # Mirrors the S11 fix from 2026-05-23 (commit 162f6a9).
+    autotrim_mins: 15
+    use_trader_prefix: true
+    use_instance_id: false
+    streams_prefix: nautilus_msgbus
+    stream_per_topic: false
 
 # ── Strategy config ───────────────────────────────────────────────────────
 config:

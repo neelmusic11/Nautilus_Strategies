@@ -42,11 +42,12 @@ nt:
       port: 6379
     encoding: msgpack
     # 2026-05-31 Redis memory audit — S5 was holding ~501 MiB across
-    # 777 per-instrument streams because no autotrim was configured.
-    # 15min retention bounds disk growth without losing live-event
-    # coverage (the CDC translator already consumes within seconds).
-    # Mirrors the S11 fix from 2026-05-23 (commit 162f6a9).
-    autotrim_mins: 15
+    # 777 per-instrument streams because (a) no autotrim AND (b) no
+    # dynamic universe discovery. Both fixed:
+    #   - dynamic discovery in ElliotV5HO_30m_NT.on_start narrows
+    #     subscriptions to the discovered universe (~50 symbols, ~5 MiB).
+    #   - autotrim_mins:60 matches S2/S3/S7/S8 fleet standard.
+    autotrim_mins: 60
     use_trader_prefix: true
     use_instance_id: false
     streams_prefix: nautilus_msgbus

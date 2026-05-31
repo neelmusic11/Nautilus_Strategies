@@ -180,7 +180,36 @@ class RalliV1_NTStrategy(
         self._run_pg6_bootstrap()
 
         venue = self.cfg.venue
-        syms = [s for s in self.cfg.universe if s not in _BL]
+        # ── Resolve dynamic universe (mirrors S2/S3/S7/S8 pattern) ──────
+        # When `cfg.universe` is empty, discover the active futures
+        # universe from PG candles (G9 liquidity gate), optionally pass
+        # it through the RC1 history-length filter. Avoids the
+        # "empty universe → NT-core load_all=True" anti-pattern that
+        # blew Redis to 970 MiB in the 2026-05-31 memory audit.
+        if self.cfg.universe:
+            syms = [s for s in self.cfg.universe if s not in _BL]
+            log.info("[S4] Config universe: %d symbols after blacklist", len(syms))
+        else:
+            from strategies.shared.universe_discovery import (
+                discover_symbols_from_pg,
+                filter_by_rc1,
+                read_pg_dsn,
+            )
+            _raw = discover_symbols_from_pg(account_type="futures")
+            if not _raw:
+                raise RuntimeError(
+                    "[S4] Universe discovery returned 0 symbols — aborting on_start"
+                )
+            if self.cfg.rc1_enabled and self.cfg.min_history_months > 0:
+                _raw = set(filter_by_rc1(
+                    read_pg_dsn(), sorted(_raw), self.cfg.min_history_months,
+                    account_type="futures",
+                ))
+            syms = sorted(s for s in _raw if s not in _BL)
+            log.info(
+                "[S4] Dynamic universe: %d symbols after RC1+blacklist (rc1_enabled=%s)",
+                len(syms), self.cfg.rc1_enabled,
+            )
 
         # BTC 1h for SLGate (G1, S13/S14)
         bar_spec_1h = BarSpecification(1, BarAggregation.HOUR, PriceType.LAST)

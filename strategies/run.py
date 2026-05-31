@@ -127,6 +127,24 @@ def _probe_instrument_provider_sidecar() -> None:
 
 _probe_instrument_provider_sidecar()
 
+
+# ---------------------------------------------------------------------------
+# A-6 budget enforcement: monkeypatch NT-core's BinanceInstrumentProvider
+# factories so they return the sidecar-backed subclasses. Must run BEFORE
+# TradingNode.build() so the first factory lookup binds to the patched
+# versions. No-op when the sidecar client isn't on PYTHONPATH (preserves
+# pre-A-6 behaviour on hosts without the sidecar deployed).
+# ---------------------------------------------------------------------------
+try:
+    from strategies.shared.sidecar_instrument_provider import (
+        install_sidecar_provider_classes,
+    )
+    install_sidecar_provider_classes()
+except ImportError as _sidecar_imp_exc:
+    logging.getLogger("run.sidecar").warning(
+        f"[sidecar-provider] install skipped: {_sidecar_imp_exc}"
+    )
+
 # ---------------------------------------------------------------------------
 # Logging — matches existing strategy runner format
 # ---------------------------------------------------------------------------

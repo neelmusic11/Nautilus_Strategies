@@ -39,6 +39,7 @@ up the subclass without code changes inside NT-core.
 
 from __future__ import annotations
 
+import functools
 import logging
 import time
 from typing import Any
@@ -73,6 +74,7 @@ def _build_sidecar_provider_classes() -> tuple[type, type] | None:
     isn't importable.
     """
     try:
+        from nautilus_trader.adapters.binance.http.error import BinanceClientError
         from nautilus_trader.adapters.binance.spot.providers import (
             BinanceSpotInstrumentProvider,
         )
@@ -93,7 +95,12 @@ def _build_sidecar_provider_classes() -> tuple[type, type] | None:
         return None
 
     class SidecarBackedSpotInstrumentProvider(BinanceSpotInstrumentProvider):
-        """Pulls Binance Spot ``/exchangeInfo`` from the NT-V3 sidecar."""
+        """Pulls Binance Spot ``/exchangeInfo`` from the NT-V3 sidecar.
+
+        Account-specific data (trade fees) still comes from Binance —
+        the sidecar caches the **shared** ``/exchangeInfo`` only, not
+        per-account fee tiers (C1 fix, 2026-05-31 audit).
+        """
 
         async def load_all_async(self, filters: dict | None = None) -> None:
             sidecar = _get_sidecar_client()
@@ -104,6 +111,31 @@ def _build_sidecar_provider_classes() -> tuple[type, type] | None:
                     "(violates A-6 ≤24/24h budget; investigate)"
                 )
                 return await super().load_all_async(filters=filters)
+
+            # C1 (2026-05-31 audit): trade fees are account-specific and
+            # not part of the sidecar cache. Query Binance once for fees
+            # so spot instrument PnL accounting reflects real costs.
+            # Mirrors upstream spot/providers.py:124-144.
+            fees_dict: dict = {}
+            try:
+                if self._environment.is_sandbox:
+                    self._log.warning(
+                        f"[sidecar-provider] sandbox env "
+                        f"({self._environment.value}); spot fees will be zero"
+                    )
+                elif self._client.api_key is None or self._client._secret is None:
+                    self._log.info(
+                        "[sidecar-provider] no API key; spot fees will be zero"
+                    )
+                else:
+                    fees_response = await self._http_wallet.query_spot_trade_fees()
+                    fees_dict = {fee.symbol: fee for fee in fees_response}
+            except BinanceClientError as exc:
+                self._log.error(
+                    f"[sidecar-provider] spot trade-fee query failed "
+                    f"(auth issue): {exc.message}. Cannot load instruments."
+                )
+                return
 
             t0 = time.time()
             instruments = sidecar.get_instruments(ids=(), venue="spot")
@@ -116,13 +148,10 @@ def _build_sidecar_provider_classes() -> tuple[type, type] | None:
 
             self._log.info(
                 f"[sidecar-provider] loaded {len(instruments)} spot symbols "
-                f"in {time.time() - t0:.3f}s from sidecar"
+                f"in {time.time() - t0:.3f}s from sidecar; "
+                f"applying {len(fees_dict)} per-symbol fee entries"
             )
 
-            # Synthesize a BinanceSpotExchangeInfo-shaped envelope so the
-            # inherited _parse_instrument() works unchanged. The sidecar
-            # returns raw /exchangeInfo `symbols[]` entries — wrap them in
-            # the same struct shape NT-core's parser expects.
             envelope = {
                 "timezone":   "UTC",
                 "serverTime": int(time.time() * 1000),
@@ -132,9 +161,9 @@ def _build_sidecar_provider_classes() -> tuple[type, type] | None:
             }
             try:
                 exchange_info = msgspec.convert(envelope, BinanceSpotExchangeInfo)
-            except Exception as exc:
-                self._log.warning(
-                    f"[sidecar-provider] spot exchangeInfo convert failed: {exc}; "
+            except Exception:
+                self._log.exception(
+                    "[sidecar-provider] spot exchangeInfo convert failed; "
                     "falling back to direct /exchangeInfo"
                 )
                 return await super().load_all_async(filters=filters)
@@ -142,16 +171,22 @@ def _build_sidecar_provider_classes() -> tuple[type, type] | None:
             for symbol_info in exchange_info.symbols:
                 self._parse_instrument(
                     symbol_info=symbol_info,
-                    fee=None,   # Sidecar doesn't carry trade-fee data.
+                    fee=fees_dict.get(symbol_info.symbol),
                     ts_event=millis_to_nanos(exchange_info.serverTime),
                 )
 
         async def load_ids_async(self, instrument_ids, filters=None):  # type: ignore[override]
-            """Filter the load_all() result by the requested IDs."""
+            """Load all then filter by ID. Upstream contract: idempotent
+            populate of self._instruments for the requested IDs."""
             await self.load_all_async(filters=filters)
 
     class SidecarBackedFuturesInstrumentProvider(BinanceFuturesInstrumentProvider):
-        """Pulls Binance Futures ``/exchangeInfo`` from the NT-V3 sidecar."""
+        """Pulls Binance Futures ``/exchangeInfo`` from the NT-V3 sidecar.
+
+        Account-specific fee tier still comes from Binance via
+        ``query_futures_account_info()`` — sidecar carries only the
+        shared ``/exchangeInfo`` (C2 fix, 2026-05-31 audit).
+        """
 
         async def load_all_async(self, filters: dict | None = None) -> None:
             sidecar = _get_sidecar_client()
@@ -162,6 +197,29 @@ def _build_sidecar_provider_classes() -> tuple[type, type] | None:
                     "(violates A-6 ≤24/24h budget; investigate)"
                 )
                 return await super().load_all_async(filters=filters)
+
+            # C2 (2026-05-31 audit): per-account fee tier must come from
+            # Binance, not be hardcoded to tier 0. Mirrors upstream
+            # futures/providers.py:158-165.
+            if self._client.api_key is None or self._client._secret is None:
+                self._log.info(
+                    "[sidecar-provider] no API credentials; using tier 0 fees"
+                )
+                fee_rates = self._fee_rates[0]
+            else:
+                try:
+                    account_info = await self._http_account.query_futures_account_info()
+                    fee_rates = self._fee_rates[account_info.feeTier]
+                    self._log.info(
+                        f"[sidecar-provider] using fee tier {account_info.feeTier} "
+                        f"(maker={fee_rates.maker}, taker={fee_rates.taker})"
+                    )
+                except Exception as exc:
+                    self._log.warning(
+                        f"[sidecar-provider] futures fee-tier lookup failed "
+                        f"({exc}); falling back to tier 0"
+                    )
+                    fee_rates = self._fee_rates[0]
 
             t0 = time.time()
             instruments = sidecar.get_instruments(ids=(), venue="futures")
@@ -183,27 +241,23 @@ def _build_sidecar_provider_classes() -> tuple[type, type] | None:
                 "symbols":    instruments,
                 "rateLimits": [],
                 "exchangeFilters": [],
-                "futuresType": "U_M",
                 "assets":     [],
             }
             try:
                 exchange_info = msgspec.convert(envelope, BinanceFuturesExchangeInfo)
-            except Exception as exc:
-                self._log.warning(
-                    f"[sidecar-provider] futures exchangeInfo convert failed: {exc}; "
+            except Exception:
+                self._log.exception(
+                    "[sidecar-provider] futures exchangeInfo convert failed; "
                     "falling back to direct /exchangeInfo"
                 )
                 return await super().load_all_async(filters=filters)
 
-            # NT-core's futures provider uses per-symbol commission rates;
-            # the sidecar does not carry these. Synthesize zero-fee rates so
-            # _parse_instrument() can complete; live fee data flows through
-            # NT-core's account/wallet API once the data client connects.
+            # Apply the actual account fee tier per symbol so PnL is correct.
             for symbol_info in exchange_info.symbols:
                 fee = BinanceFuturesCommissionRate(
                     symbol=symbol_info.symbol,
-                    makerCommissionRate="0.0002",
-                    takerCommissionRate="0.0004",
+                    makerCommissionRate=fee_rates.maker,
+                    takerCommissionRate=fee_rates.taker,
                 )
                 self._parse_instrument(
                     symbol_info=symbol_info,
@@ -291,10 +345,16 @@ def install_sidecar_provider_classes() -> bool:
             venue=venue,
         )
 
-    _f.get_cached_binance_spot_instrument_provider = _patched_spot
-    _f.get_cached_binance_futures_instrument_provider = _patched_futures
+    # C4 (2026-05-31 audit): upstream factories are decorated with
+    # @lru_cache(1) so all callers (data + exec clients) share the same
+    # provider instance. Wrap the patches with the same decorator —
+    # otherwise data + exec clients see different instances and their
+    # instrument caches diverge silently.
+    _f.get_cached_binance_spot_instrument_provider = functools.lru_cache(1)(_patched_spot)
+    _f.get_cached_binance_futures_instrument_provider = functools.lru_cache(1)(_patched_futures)
     log.info(
         "[sidecar-provider] installed sidecar-backed provider classes for "
-        "spot + futures (NT-core BinanceLiveDataClientFactory will use them)"
+        "spot + futures (NT-core BinanceLiveDataClientFactory will use them; "
+        "lru_cache(1) preserved per C4 fix)"
     )
     return True

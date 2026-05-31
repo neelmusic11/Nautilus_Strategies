@@ -1,0 +1,122 @@
+# SL-08 RalliV1 — NautilusTrader config (Binance USDT-M Futures, slot S4)
+# Engine: NautilusTrader TradingNode
+#
+# Strategy: 6-condition EWO dip-buy with HMA50-based exit. Long-only 5m.
+# CRITICAL: EWO uses LOW divisor (not close) — preserved at C0.1.1.
+
+# ── Runner fields ─────────────────────────────────────────────────────────
+strategy_path: "RalliV1_NT:RalliV1_NTStrategy"
+config_path:   "RalliV1_NT:RalliV1_NTConfig"
+account:       futures
+
+nt:
+  oms_type: HEDGING
+  capabilities:
+    - native_stop
+    - native_trailing_stop
+    - external_order_claims
+  adapter:
+    treat_expired_as_canceled: true
+  exec_engine:
+    reconciliation: true
+    open_check_interval_secs: 5.0
+    position_check_interval_secs: 30.0
+    filter_position_reports: true
+    own_books_audit_interval_secs: 30
+    reconciliation_lookback_mins: 0
+    position_check_lookback_mins: 14400
+  risk_engine:
+    bypass: false
+    max_order_submit_rate: "5/00:00:01"
+  portfolio:
+    use_mark_prices: true
+  data_engine:
+    time_bars_skip_first_non_full_bar: true
+  message_bus:
+    database:
+      type: redis
+      host: nt-v3-redis
+      port: 6379
+
+# ── Strategy config ───────────────────────────────────────────────────────
+config:
+  universe: []
+  venue: BINANCE
+  dry_run: true
+
+  db_path: "/mnt/data/master_data.sqlite"
+  preload_end_ts_ns: 0
+  initial_equity: 1000.0
+  max_open_trades: 10
+  fee: 0.0005
+
+  # 5m signal params (SLBT defaults — DO NOT modify without WF revalidation)
+  startup_bars: 200
+  base_nb_candles_buy: 14
+  base_nb_candles_sell: 24
+  low_offset: 0.975
+  low_offset_2: 0.955
+  high_offset: 0.991
+  high_offset_2: 0.997
+  ewo_high: 2.327
+  ewo_high_2: -2.327
+  ewo_low: -20.988
+  rsi_buy: 60
+  rsi_buy_2: 45
+  stoploss: 0.30
+
+  # ROI tiers (FIX-SL08-A)
+  roi_0: 0.04
+  roi_40: 0.032
+  roi_87: 0.018
+  roi_201: 0.0
+
+  # Custom-SL tighten (FIX-SL08-B)
+  custom_sl_bars: 28
+  custom_sl_profit: 0.001
+  custom_sl_value: 0.005
+
+  # SLGate / shared-gate configs — leave OFF; flip via NUI at Gate 3.
+  g1_enabled: false
+  btc_sma_bars: 4800
+  g9_enabled: false
+  min_daily_notional_usdt: 1000000.0
+  rc1_enabled: false
+  min_history_months: 6
+  g2_enabled: false
+  g9_liq_enabled: false
+  reg_v11_enabled: false
+  g7_volume_sort: false              # A1.T5: uniformity backfill (unwired in S4; default false preserves behaviour)
+  g2_ho_enabled: false
+  s13_enabled: false
+  s14_enabled: false
+  vscore_enabled: false
+  gamma_enabled: false
+
+  # G-VWAP regime gates (2026-05-10 W3 bear-grind fix; disabled by default)
+  gvwap_macro_enabled: false
+  gvwap_dev_enabled: false
+  gvwap_width_enabled: false
+  vwap_roll_bars: 288
+  vwap_dev_min_sigma: 0.35
+  vwap_width_min_pct: 0.005
+  vwap_macro_declining_sessions: 3
+
+  # Port-time runtime
+  daily_kill_threshold: 0.08
+  hard_floor_pct: 0.12
+  position_id_prefix: "S4-RALLI-"
+  paper_mode: false
+
+# ── NUI integration ───────────────────────────────────────────────────────
+nui:
+  db_path:       /app/nui_db/nautilus_ui.sqlite
+  strategy_id:   s4_ralli_v1_binance_nt
+  display_name:  "SL-08 RalliV1"
+  version:       "1.0.0"
+  heartbeat_interval_m: 3
+  # UPL-1 stream opt-out: this strategy does not subscribe to mark_prices
+  # or quote_ticks, so the live-marks UPNL_TICK stream would backfill to
+  # stale data. Explicit opt-out keeps the strategy bootable; re-enable
+  # only after wiring subscribe_mark_prices(inst_id) in on_start().
+  upnl_stream_enabled: false

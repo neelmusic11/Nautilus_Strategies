@@ -1,0 +1,104 @@
+# SL-05 MacheteV8b — NautilusTrader config (Binance USDT-M Futures, slot S3)
+# Engine: NautilusTrader TradingNode
+#
+# Strategy: Multi-signal 15m (ADX/MACD/SSL/Ichimoku). 1h informative filter/exit. Long-only.
+
+# ── Runner fields ─────────────────────────────────────────────────────────
+strategy_path: "MacheteV8b_NT:MacheteV8b_NT"
+config_path:   "MacheteV8b_NT:MacheteV8bConfig"
+account:       futures
+
+nt:
+  oms_type: HEDGING
+  capabilities:
+    - native_stop
+    - external_order_claims
+  adapter:
+    treat_expired_as_canceled: true
+  exec_engine:
+    reconciliation: true
+    open_check_interval_secs: 5.0
+    position_check_interval_secs: 30.0
+    filter_position_reports: true
+    own_books_audit_interval_secs: 30
+    reconciliation_lookback_mins: 0
+    position_check_lookback_mins: 14400
+  risk_engine:
+    bypass: false
+    max_order_submit_rate: "5/00:00:01"
+  portfolio:
+    use_mark_prices: true
+  data_engine:
+    time_bars_skip_first_non_full_bar: true
+  message_bus:
+    heartbeat_interval_secs: 30
+    database:
+      type: redis
+      host: nt-v3-redis
+      port: 6379
+    encoding: msgpack
+    autotrim_mins: 60
+    use_trader_prefix: true
+    use_instance_id: false
+    streams_prefix: nautilus_msgbus
+    stream_per_topic: false
+
+# ── Symbol map (exchange ticker overrides) ───────────────────────────────
+symbol_map:
+  PEPE: 1000PEPE
+
+# ── Strategy config ───────────────────────────────────────────────────────
+strategy:
+  universe: []   # dynamic: PG-discovered via shared/universe_discovery.py (G9 $5M filter)
+  venue: BINANCE
+  dry_run: false
+
+  db_path: "/mnt/data/master_data.sqlite"
+  preload_end_ts_ns: 0
+  initial_equity: 400.0
+  max_open_trades: 10
+  fee: 0.0005
+
+  # Signal params (SLBT defaults — DO NOT modify without WF revalidation)
+  startup_bars_15m: 500
+  stoploss: 0.10
+
+  # ── SLBT GATE STACK (canonical schema — see strategies/GATE_REGISTRY.md) ──
+  # S3 is one of the SLGateMixin-wired strategies. Toggles set true below are
+  # live; toggles set false are wired-but-off. New strategies should copy this
+  # block verbatim from demo_strategy/strategy_config.yaml.
+  g1_enabled: true
+  btc_sma_bars: 4800
+  g9_enabled: true
+  min_daily_notional_usdt: 5000000.0   # $5M/day → ~185 symbols (raised from $2M for consistency)
+  volume_lookback_days: 30
+  rc1_enabled: false                    # DEFERRED Phase 2 (instrument_listing_dates table not ready)
+  min_history_months: 0
+  g2_enabled: false
+  g9_liq_enabled: false
+  reg_v11_enabled: true
+  g7_volume_sort: true
+  g2_ho_enabled: false
+  s13_enabled: false
+  s14_enabled: false
+  vscore_enabled: false
+  gamma_enabled: false
+  # G-VWAP gates (3 layers — unwired in S3 today; see strategies/GATE_REGISTRY.md)
+  gvwap_macro_enabled: false
+  gvwap_dev_enabled:   false
+  gvwap_width_enabled: false
+
+  # Port-time runtime
+  daily_kill_threshold: 0.08
+  hard_floor_pct: 0.12
+  position_id_prefix: "S3-MACHETE-"
+  allow_bnb_discount: false
+
+# ── NUI integration ───────────────────────────────────────────────────────
+nui:
+  db_path:              /app/nui_db/nautilus_ui.sqlite
+  strategy_id:          s3_machete_v8b_binance_nt
+  display_name:         "S3 MacheteV8b"
+  version:              "1.0.0"
+  heartbeat_interval_m: 3
+  upnl_stream_enabled:  true

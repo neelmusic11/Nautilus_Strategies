@@ -264,23 +264,19 @@ def get_trading_state_str() -> str:
 
 
 def _resolve_pg_dsn() -> str:
-    """Item 51-A: V3 cutover migrated metadata storage SQLite → PostgreSQL.
+    """Delegates to canonical sdk.dsn.resolve_dsn_or_none("strategy") (AUD-025).
 
-    The runner exports POSTGRES_DSN_FILE (a Docker secret path); fall back
-    to POSTGRES_DSN env if that's not set. Returns empty string when
-    neither is available so callers can skip silently.
+    Item 51-A: V3 cutover migrated metadata storage SQLite → PostgreSQL.
+    Pre-AUD-025 this read POSTGRES_DSN / POSTGRES_DSN_FILE directly; now
+    the resolution chain lives in sdk.dsn (bind-mounted at /app/sdk per
+    strategies.d/*.yml). Returns "" on import failure or miss — callers
+    skip silently.
     """
-    dsn = (os.environ.get("POSTGRES_DSN") or "").strip()
-    if dsn:
-        return dsn
-    secret = (os.environ.get("POSTGRES_DSN_FILE") or "").strip()
-    if secret:
-        try:
-            with open(secret) as fh:
-                return fh.read().strip()
-        except OSError:
-            pass
-    return ""
+    try:
+        from sdk.dsn import resolve_dsn_or_none  # type: ignore[import-not-found]
+    except ImportError:
+        return ""
+    return resolve_dsn_or_none("strategy") or ""
 
 
 def publish_risk_state() -> None:
@@ -396,13 +392,38 @@ def get_rate_stats() -> dict:
 
 # ── Test support ─────────────────────────────────────────────────────────────
 
+def _assert_test_context() -> None:
+    """Refuse to override the engine binding outside an explicit test context.
+
+    Production callers should use bind_risk_engine() with a real engine. The
+    test helpers below would otherwise let any code swap in a fake engine
+    silently. We gate on PYTEST_CURRENT_TEST (set by pytest for every test)
+    and CIRCUIT_BREAKER_ALLOW_TEST_BIND (manual escape hatch for non-pytest
+    harnesses). Propagated 2026-05-24 from NT-V3 orphan tree during the
+    A2.T1.3 verify-before-destroy review (see
+    `feedback_audit_pure_duplicate_framing.md`).
+    """
+    import os
+    if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get(
+        "CIRCUIT_BREAKER_ALLOW_TEST_BIND"
+    ):
+        return
+    raise RuntimeError(
+        "circuit_breaker._bind_for_test / _unbind are test-only. "
+        "Set CIRCUIT_BREAKER_ALLOW_TEST_BIND=1 if you really need to call "
+        "from a non-pytest harness."
+    )
+
+
 def _bind_for_test(fake_engine: Any) -> None:
     """Replace the bound engine with a fake for testing. Not for production."""
+    _assert_test_context()
     global _risk_engine
     _risk_engine = fake_engine
 
 
 def _unbind() -> None:
     """Remove the engine binding. Used in test teardown."""
+    _assert_test_context()
     global _risk_engine
     _risk_engine = None

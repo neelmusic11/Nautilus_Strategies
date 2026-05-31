@@ -57,7 +57,7 @@ def is_alive() -> bool:
 from nautilus_trader.config import StrategyConfig
 
 
-class AdaptiveTrendV11_NTConfig(StrategyConfig, frozen=True):
+class AdaptiveTrendV11_NTConfig(StrategyConfig, frozen=True, forbid_unknown_fields=True):
     """
     Configuration for AdaptiveTrend V11 HO on NautilusTrader.
 
@@ -96,12 +96,43 @@ class AdaptiveTrendV11_NTConfig(StrategyConfig, frozen=True):
     # so the feature is additive and flag-rollback is possible per-strategy.
     risk_state_persistence_enabled: bool = False
 
+    # ── SLBT Gate Stack (canonical schema — see strategies/GATE_REGISTRY.md) ──
+    # Schema is fleet-uniform; presence ≠ wired. S6 uses its own custom
+    # 4-state regime + carry gate (above) instead of the SLBT mixin stack —
+    # ALL toggles below are no-ops in S6 today. Fields kept here so NUI sees
+    # the same toggle menu as the SLGateMixin strategies, and so a future
+    # retrofit to SLGateMixin (B4-03) can flip them on without a schema
+    # change. daily_kill_threshold is also unwired in S6 — S6 has its own
+    # circuit breaker at -25% equity drawdown.
+    g1_enabled:          bool = False
+    g2_enabled:          bool = False
+    g9_enabled:          bool = False
+    g9_liq_enabled:      bool = False
+    g7_volume_sort:      bool = False
+    rc1_enabled:         bool = False
+    reg_v11_enabled:     bool = False
+    s13_enabled:         bool = False
+    s14_enabled:         bool = False
+    vscore_enabled:      bool = False
+    gamma_enabled:       bool = False
+    g2_ho_enabled:       bool = False
+    gvwap_macro_enabled: bool = False
+    gvwap_dev_enabled:   bool = False
+    gvwap_width_enabled: bool = False
+    daily_kill_threshold: float = 0.08
+
     # ── NautilusUI ───────────────────────────────────────────────────────
     nui_db_path:      str = ""
     nui_strategy_id:  str = "at_v11_ho_binance_nt"
     nui_display_name: str = "AdaptiveTrend V11 HO (NT)"
     nui_version:      str = "1.0.0"
     nui_mode:         str = "dry"
+    # AUD-035 fleet remediation 2026-05-22: run.py:666-672 unconditionally
+    # injects these from the YAML's `nui:` block; declare them so
+    # forbid_unknown_fields=True doesn't crash boot.
+    nui_heartbeat_interval_m: int = 3
+    nui_upnl_stream_interval_ms: int = 5000
+    nui_upnl_stream_enabled: bool = True
 
     # ── UPL-1 push-driven mark-price streaming ───────────────────────────
     # When True, subscribe to Binance USDT-M @markPrice@1s streams and
@@ -195,6 +226,9 @@ from strategies.shared.log_truth import (
 # S1 or S11 cache position that happens to carry a generic prefix).
 _STRATEGY_PREFIX_TOKENS = frozenset({"ATV11-", "ADAPTIVE", "-EXTERNAL"})
 
+from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
+from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
+from strategies.shared.sl_gate_mixin import SLGateMixin
 from strategies.shared.order_sizing import quantize_qty_to_step
 from strategies.shared.position_id import build_hedging_position_id
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
@@ -204,43 +238,27 @@ from strategies.shared.risk_state import (
     save_halted,
     save_peak,
 )
+from strategies.shared.symbol_normalization import (
+    to_futures_ticker,
+    from_futures_ticker,
+)
 from strategies.shared.trade_logging import record_open
 
 log = logging.getLogger(__name__)
 
 
 def _read_pg_dsn() -> str:
-    """
-    Resolve PostgreSQL DSN for strategy data reads.
+    """Delegates to canonical sdk.dsn.resolve_dsn_or_none("strategy") (AUD-025).
 
-    Resolution order:
-      1. Docker secret /run/secrets/pg_strategy_dsn
-      2. Env var POSTGRES_DSN_FILE → read file contents
-      3. Env var POSTGRES_DSN
-    Returns "" if nothing found.
+    Bind-mounted at /app/sdk via ./nui/sdk:/app/sdk:ro per strategies.d/*.yml.
+    Returns "" on ImportError (host test harness) or miss — call-sites treat
+    empty as PG-unavailable and skip silently.
     """
-    import os as _os
-    from pathlib import Path as _Path2
-    # Docker secret (preferred in container)
-    secret = _Path2("/run/secrets/pg_strategy_dsn")
-    if secret.exists():
-        try:
-            val = secret.read_text().strip()
-            if val:
-                return val
-        except (OSError, PermissionError):
-            pass
-    # File-path env var
-    dsn_file = _os.environ.get("POSTGRES_DSN_FILE", "")
-    if dsn_file:
-        try:
-            val = _Path2(dsn_file).read_text().strip()
-            if val:
-                return val
-        except OSError:
-            pass
-    # Direct env var
-    return _os.environ.get("POSTGRES_DSN", "")
+    try:
+        from sdk.dsn import resolve_dsn_or_none  # type: ignore[import-not-found]
+    except ImportError:
+        return ""
+    return resolve_dsn_or_none("strategy") or ""
 
 
 def _read_binance_credentials() -> tuple[str, str, str]:
@@ -302,44 +320,9 @@ def _read_binance_credentials() -> tuple[str, str, str]:
     return api_key, api_secret, base_url
 
 
-# ── Binance Futures symbol mapping ──────────────────────────────────────
-# Some tokens trade under a different ticker on Binance USDT-M Futures.
-# Keys = logical name (matches DB candles column), Values = Binance futures base.
-# Map logical symbol → Binance USDT-M Futures base.
-# Sourced from: SELECT DISTINCT symbol FROM candles WHERE symbol LIKE '1000%'
-# on binance_master_data.sqlite (2026-03-26).
-_FUTURES_SYMBOL_MAP: dict[str, str] = {
-    "PEPE":   "1000PEPE",
-    "BONK":   "1000BONK",
-    "SHIB":   "1000SHIB",
-    "FLOKI":  "1000FLOKI",
-    "SATS":   "1000SATS",
-    "LUNC":   "1000LUNC",
-    "XEC":    "1000XEC",
-    "RATS":   "1000RATS",
-    "CAT":    "1000CAT",
-    "CHEEMS": "1000CHEEMS",
-    "WHY":    "1000WHY",
-    "X":      "1000X",
-}
-# Note: 1000000BOB and 1000000MOG are stored in DB as-is (no un-prefixed variant)
-# Reverse: Binance futures base → logical name
-_FUTURES_SYMBOL_REVERSE: dict[str, str] = {v: k for k, v in _FUTURES_SYMBOL_MAP.items()}
-
-
-def _to_futures_symbol(sym: str) -> str:
-    """Map a logical symbol to the Binance futures base symbol."""
-    return _FUTURES_SYMBOL_MAP.get(sym, sym)
-
-
-def _to_logical_symbol(sym: str) -> str:
-    """Map a Binance futures base symbol back to the logical strategy symbol."""
-    return _FUTURES_SYMBOL_REVERSE.get(sym, sym)
-
-
 def _normalize_plan_symbols(entries: list[tuple]) -> list[tuple]:
     """Normalize plan tuples to logical symbols while preserving tuple payload."""
-    return [(_to_logical_symbol(entry[0]), *entry[1:]) for entry in entries]
+    return [(from_futures_ticker(entry[0]), *entry[1:]) for entry in entries]
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -834,7 +817,8 @@ MIN_SHORT_AGE_MONTHS  = 18
 MAX_SHORT_PRIOR_PUMP  = 0.30
 MAX_SHORT_VOL_SPIKE   = 10.0
 MAX_SHORT_MONTHLY_VOL = 0.50
-MEME_PREFIXES         = ("1000", "1000000")
+MEME_PREFIXES         = ("1000", "1000000")  # operates on BINANCE BASE symbols (e.g. "1000PEPE") — short-quality filter only
+# Not equivalent to S1's logical-symbol BLACKLIST; do not merge.
 
 
 def passes_liquidity_filter(df, cal_start, cal_end, m_start):
@@ -1618,7 +1602,7 @@ def _compute_carry_mult(sym: str, m_start: pd.Timestamp,
     """CWM carry gate multiplier for one symbol at month start (AJ params)."""
     df = funding_data.get(sym)
     if df is None:
-        df = funding_data.get(_to_futures_symbol(sym))
+        df = funding_data.get(to_futures_ticker(sym))
     if df is None or len(df) < CARRY_ROLL + CARRY_LAG + 1:
         return 1.0
 
@@ -1812,7 +1796,13 @@ def _try_import_sdk():
 # SECTION D — NautilusTrader Strategy
 # ═══════════════════════════════════════════════════════════════════════════
 
-class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
+class AdaptiveTrendV11_NTStrategy(
+    OrderLifecycleMixin,
+    PositionMetadataMixin,
+    SLGateMixin,         # A1.T6 PR2 retrofit: dormant; gates default false (LD-36)
+    DailyPnLKillMixin,   # A1.T6 PR2 retrofit: dormant until _daily_pnl_kill_reset_baseline() is called
+    Strategy,
+):
     """
     NautilusTrader execution layer wrapping the full AdaptiveTrendV11HO signal pipeline.
 
@@ -2000,13 +1990,15 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
         """Subscribe to 6h bars for all universe symbols."""
         log.info(f"[NT] on_start — universe={len(self._cfg.universe)} symbols")
         heartbeat()
+        # G7-2: OLM pending-state dicts (needed before first order submit)
+        self._init_order_lifecycle()
 
         # Subscribe to 6h bars on Binance USDT-M Futures
         bar_spec = BarSpecification(6, BarAggregation.HOUR, PriceType.LAST)
 
         for sym in self._cfg.universe:
             # Map logical symbol to Binance futures ticker (e.g. PEPE → 1000PEPE)
-            futures_base = _FUTURES_SYMBOL_MAP.get(sym, sym)
+            futures_base = to_futures_ticker(sym)
             iid = InstrumentId.from_str(f"{futures_base}USDT-PERP.BINANCE")
             bar_type = BarType(iid, bar_spec)
             self._bar_types[sym] = bar_type
@@ -2197,6 +2189,7 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
 
     def on_order_filled(self, event: OrderFilled) -> None:
         """Handle order fill — open/close position tracking (live mode only)."""
+        super().on_order_filled(event)
         coid = str(event.client_order_id)
 
         if coid in self._pending_entries:
@@ -2350,6 +2343,7 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
                         pass
 
     def on_order_rejected(self, event: OrderRejected) -> None:
+        super().on_order_rejected(event)
         coid = str(event.client_order_id)
         reason = str(event.reason) if hasattr(event, 'reason') else "unknown"
         log.warning(f"[NT] ORDER REJECTED: {coid} — {reason}")
@@ -2376,6 +2370,7 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
         restart. Shadow maps are keyed by client_order_id; cache fallback
         covers NT-auto-minted cids (e.g. close_position, if ever adopted).
         """
+        super().on_order_canceled(event)
         coid = str(event.client_order_id)
         pending_entry = self._pending_entries.pop(coid, None)
         if pending_entry is not None:
@@ -2778,6 +2773,16 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
 
         # Load market caps from DB
         mcap_df = self._load_mcap(bar_ts)
+
+        # Staleness guard: activate approx fallback if CMC/CG data is stale.
+        if mcap_df is not None:
+            latest = pd.to_datetime(mcap_df["date"].max()).date()
+            staleness = (bar_ts.date() - latest).days
+            if staleness > 3:
+                log.warning(
+                    f"mcap_df stale by {staleness}d (latest {latest}) — using approx fallback"
+                )
+                mcap_df = None  # activates compute_approx_market_cap() in build_universe()
 
         month_start = bar_ts.replace(
             day=1, hour=0, minute=0, second=0, microsecond=0
@@ -3297,17 +3302,16 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
             # when make_qty ROUNDED UP past raw_qty — it didn't catch
             # the case where size_precision != size_increment. Helper
             # always rounds DOWN — never sells more than NT thinks we own.
-            ref_price = 0.0
-            try:
-                if entry_price is not None:
-                    ref_price = float(entry_price)
-            except Exception:
-                ref_price = 0.0
+            ref_price = (
+                float(meta.entry_price)
+                if meta is not None and meta.entry_price is not None
+                else float(exit_price)
+            )
             qty = quantize_qty_to_step(raw_qty, instrument, price=ref_price)
             if qty is None:
                 log.warning(
-                    f"[EXIT] {symbol} skipped — raw_qty={raw_qty:.8f} doesn't "
-                    f"satisfy LOT_SIZE/min_quantity/min_notional"
+                    f"[EXIT] {sym} skipped — LOT_SIZE rounding returned None "
+                    f"(raw_qty={raw_qty:.8f}, ref_price={ref_price})"
                 )
                 return False
             qty_value = float(qty.as_double()) if hasattr(qty, "as_double") else float(qty or 0.0)
@@ -3367,7 +3371,7 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
             return
 
         # Build list of DB symbols (Binance futures naming, e.g. 1000PEPE)
-        db_symbols = [_FUTURES_SYMBOL_MAP.get(sym, sym) for sym in self._cfg.universe]
+        db_symbols = [to_futures_ticker(sym) for sym in self._cfg.universe]
         # Use max of per-symbol limits — warmup fn accepts a single max_bars
         # BTC needs 720, others 480; fetch 720 for all (extras dropped by deque maxlen)
         max_bars = 720
@@ -3382,7 +3386,7 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
 
         total_loaded = 0
         for sym in self._cfg.universe:
-            db_symbol = _FUTURES_SYMBOL_MAP.get(sym, sym)
+            db_symbol = to_futures_ticker(sym)
             df = warmup_data.get(db_symbol)
             if df is None or df.empty:
                 log.warning(f"[NT] No historical bars for {db_symbol}")
@@ -3497,7 +3501,7 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
         for sym in plan_syms:
             if sym in self._bar_types:
                 continue  # already subscribed
-            futures_base = _FUTURES_SYMBOL_MAP.get(sym, sym)
+            futures_base = to_futures_ticker(sym)
             iid = InstrumentId.from_str(f"{futures_base}USDT-PERP.BINANCE")
             bar_type = BarType(iid, bar_spec)
             self._bar_types[sym] = bar_type
@@ -3551,7 +3555,7 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
         if base is None:
             return None
         # Reverse-map futures symbol to logical name (e.g. 1000PEPE → PEPE)
-        logical = _FUTURES_SYMBOL_REVERSE.get(base, base)
+        logical = from_futures_ticker(base)
         if logical in self._bar_buffers:
             return logical
         return None
@@ -3566,7 +3570,7 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
         base = iid_str.split("USDT")[0] if "USDT" in iid_str else None
         if base is None:
             return None
-        return _FUTURES_SYMBOL_REVERSE.get(base, base)
+        return from_futures_ticker(base)
 
     def _sym_from_instrument_id(self, instrument_id) -> str | None:
         """Extract logical symbol from a NT instrument_id (cache.order path).
@@ -3582,7 +3586,7 @@ class AdaptiveTrendV11_NTStrategy(PositionMetadataMixin, Strategy):
         base = iid_str.split("USDT")[0] if "USDT" in iid_str else None
         if base is None:
             return None
-        return _FUTURES_SYMBOL_REVERSE.get(base, base)
+        return from_futures_ticker(base)
 
     def _coerce_position_float(self, value: object) -> float:
         """Best-effort numeric conversion for Nautilus model objects."""

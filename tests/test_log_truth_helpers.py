@@ -134,9 +134,21 @@ class _FakeCursor:
 class _FakeConn:
     def __init__(self, rows):
         self._rows = rows
+        # Track tx-lifecycle calls so tests can assert the connection is
+        # not left in `idle in transaction` after a read (incident
+        # 2026-05-16: 8.5d-old idle-in-tx sessions from s1_vd starved
+        # the Phase 2 NEW-1 migration for 4h).
+        self.commit_calls = 0
+        self.rollback_calls = 0
 
     def cursor(self):
         return _FakeCursor(self._rows)
+
+    def commit(self):
+        self.commit_calls += 1
+
+    def rollback(self):
+        self.rollback_calls += 1
 
 
 class _FakePg:
@@ -171,8 +183,78 @@ def test_fetch_keys_swallows_query_errors():
     class _BoomConn:
         def cursor(self):
             raise RuntimeError("simulated PG hiccup")
+        def rollback(self):
+            pass
     pg = SimpleNamespace(connected=True, _conn=_BoomConn())
     assert fetch_log_truth_keys(pg, "ns4dca") == set()
+
+
+def test_fetch_keys_releases_tx_on_success_path():
+    """REGRESSION (incident 2026-05-16): fetch_log_truth_keys must
+    release the connection's implicit transaction (commit or rollback)
+    on the success path. Without this, psycopg2 leaves the conn in
+    `idle in transaction` state (PgTradeWriter sets `autocommit=False`
+    at nui/sdk/pg_trade_writer.py:113), which accumulates
+    AccessShareLocks on live_trades and silently starves future DDL.
+
+    Production fingerprint: two s1_vd strategy containers held the tx
+    open for 8.5 days, blocking the Phase 2 NEW-1 migration (CREATE
+    UNIQUE INDEX uniq_live_trades_open) for 4h, with manager healthz
+    failing every 5s on lock-timeout."""
+    pg = _FakePg([("AAVE", 1), ("DOGE", -1)])
+
+    keys = fetch_log_truth_keys(pg, "ns4dca_ctl_binance_nt")
+
+    assert keys == {("AAVE", "long"), ("DOGE", "short")}, (
+        "function must continue to return correct results"
+    )
+    conn = pg._conn
+    total_releases = conn.commit_calls + conn.rollback_calls
+    assert total_releases >= 1, (
+        "After fetch_log_truth_keys returns, the conn's implicit tx "
+        "must be released (commit or rollback). Either is acceptable "
+        "for a read-only query. Got commit_calls=%d rollback_calls=%d "
+        "— a missing release is the 2026-05-16 8.5d-idle-in-tx bug."
+        % (conn.commit_calls, conn.rollback_calls)
+    )
+
+
+def test_fetch_keys_releases_tx_on_exception_path():
+    """Same release guarantee on the failure path. The existing
+    exception handler already rolls back (good); this test pins that
+    behavior so a future edit can't accidentally drop the rollback."""
+    class _RaisingCursor:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def execute(self, sql, params):
+            raise RuntimeError("simulated query-time failure")
+        def fetchall(self):
+            return []
+
+    class _RaisingConn:
+        def __init__(self):
+            self.commit_calls = 0
+            self.rollback_calls = 0
+        def cursor(self):
+            return _RaisingCursor()
+        def commit(self):
+            self.commit_calls += 1
+        def rollback(self):
+            self.rollback_calls += 1
+
+    conn = _RaisingConn()
+    pg = SimpleNamespace(connected=True, _conn=conn)
+
+    keys = fetch_log_truth_keys(pg, "ns4dca_ctl_binance_nt")
+
+    assert keys == set(), "exception path must return empty set"
+    total_releases = conn.commit_calls + conn.rollback_calls
+    assert total_releases >= 1, (
+        "Exception path must also release the tx. Got commit_calls=%d "
+        "rollback_calls=%d." % (conn.commit_calls, conn.rollback_calls)
+    )
 
 
 # ── admit_cache_position (combined gate) ───────────────────────────────────

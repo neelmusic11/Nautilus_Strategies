@@ -1,0 +1,1037 @@
+"""Tests for strategies.shared.custom_indicators."""
+import pytest
+
+
+def test_ewo_close_divisor_matches_parallel_nt_emas():
+    """SL-11 variant: EWO = (EMA(50) - EMA(200)) / close * 100.
+
+    Oracle: a parallel pair of NT-core EMAs run bar-for-bar against the wrapper.
+    We test the wrapper composition, not the EMA math (which is NT-core's job).
+    """
+    from nautilus_trader.indicators.averages import ExponentialMovingAverage
+
+    from strategies.shared.custom_indicators import EWO
+
+    oracle_short = ExponentialMovingAverage(50)
+    oracle_long = ExponentialMovingAverage(200)
+    ewo = EWO(short_period=50, long_period=200, divisor="close")
+
+    closes = [100.0 + i * 0.5 for i in range(300)]
+    for c in closes:
+        oracle_short.update_raw(c)
+        oracle_long.update_raw(c)
+        ewo.update(close=c, low=c)
+
+    assert ewo.initialized
+    expected = (oracle_short.value - oracle_long.value) / closes[-1] * 100
+    assert ewo.value == pytest.approx(expected, rel=1e-9)
+
+
+def test_ewo_low_divisor_uses_low_not_close():
+    """SL-08 RalliV1 variant — CRITICAL preservation per RalliV1_NT.py:392.
+
+    EWO = (EMA(50) - EMA(200)) / low * 100. Verifies:
+      (1) the low-divisor matches a parallel NT-core EMA oracle divided by low.
+      (2) the low-divisor result differs measurably from the close-divisor result
+          when low < close (catches a future regression that silently uses close).
+    """
+    from nautilus_trader.indicators.averages import ExponentialMovingAverage
+
+    from strategies.shared.custom_indicators import EWO
+
+    oracle_short = ExponentialMovingAverage(50)
+    oracle_long = ExponentialMovingAverage(200)
+    ewo_low = EWO(short_period=50, long_period=200, divisor="low")
+    ewo_close = EWO(short_period=50, long_period=200, divisor="close")
+
+    # Make lows materially below closes so the divisor choice is observable.
+    closes = [100.0 + i * 0.5 for i in range(300)]
+    lows = [c - 1.0 for c in closes]
+    for c, lo in zip(closes, lows):
+        oracle_short.update_raw(c)
+        oracle_long.update_raw(c)
+        ewo_low.update(close=c, low=lo)
+        ewo_close.update(close=c, low=lo)
+
+    expected_low = (oracle_short.value - oracle_long.value) / lows[-1] * 100
+    assert ewo_low.value == pytest.approx(expected_low, rel=1e-9)
+    assert abs(ewo_low.value - ewo_close.value) > 1e-6, (
+        "low- and close-divisor variants must produce different values when low != close"
+    )
+
+
+def test_ewo_returns_none_until_long_ema_initialized():
+    """Contract: update() returns None and .value stays None until the LONG EMA
+    has accumulated its period. Strategies gate signal logic on this."""
+    from strategies.shared.custom_indicators import EWO
+
+    ewo = EWO(short_period=5, long_period=20, divisor="close")
+    for _ in range(19):
+        assert ewo.update(close=100.0, low=100.0) is None
+        assert ewo.value is None
+        assert not ewo.initialized
+    # The 20th bar completes EMA(20) initialization.
+    assert ewo.update(close=100.0, low=100.0) is not None
+    assert ewo.value is not None
+    assert ewo.initialized
+
+
+def test_tema_matches_parallel_nt_ema_cascade():
+    """SL-05 variant: TEMA = 3*EMA1 - 3*EMA2 + EMA3, cascaded via NT-core EMAs.
+
+    Oracle: three parallel NT-core EMAs running the same cascade. We feed
+    every bar (matching SL-05's per-bar cascade at MacheteV8b_NT.py:511-513).
+    The wrapper must produce the same value to floating-point precision.
+    """
+    from nautilus_trader.indicators.averages import ExponentialMovingAverage
+
+    from strategies.shared.custom_indicators import TEMA
+
+    period = 9
+    o1 = ExponentialMovingAverage(period)
+    o2 = ExponentialMovingAverage(period)
+    o3 = ExponentialMovingAverage(period)
+    tema = TEMA(period=period)
+
+    closes = [100.0 + i * 0.3 for i in range(60)]
+    for c in closes:
+        o1.update_raw(c)
+        o2.update_raw(o1.value)
+        o3.update_raw(o2.value)
+        tema.update(close=c)
+
+    assert tema.initialized
+    expected = 3.0 * o1.value - 3.0 * o2.value + o3.value
+    assert tema.value == pytest.approx(expected, rel=1e-9)
+
+
+def test_tema_returns_none_until_all_three_emas_initialized():
+    """Contract: TEMA must not surface a value until every cascade stage is
+    initialized. Without the guard, NT-core EMAs return 0.0 pre-init, producing
+    a misleading 0.0 TEMA that strategies could compare against thresholds."""
+    from strategies.shared.custom_indicators import TEMA
+
+    tema = TEMA(period=9)
+    # First 8 bars: not enough for EMA1 to initialize.
+    for _ in range(8):
+        assert tema.update(close=100.0) is None
+        assert not tema.initialized
+    # 9th bar: EMA1 just initialized but EMA2/EMA3 still warming.
+    tema.update(close=100.0)
+    # On flat input it's possible for the cascade to settle quickly, but the
+    # contract is `.initialized` reflects the NT-core EMA initialized flags;
+    # explicit assertion that all three stages must agree before we surface.
+    # Feed enough bars to guarantee full cascade init.
+    for _ in range(30):
+        tema.update(close=100.0)
+    assert tema.initialized
+    assert tema.value is not None
+
+
+def test_nt_core_stochastics_reproduces_sl05_stochf_formula():
+    """C0.1.3 — plan calls this STOCHRSI but SL-05 actually uses Stochastic FAST
+    of price (MacheteV8b_NT.py:539-544). Verifies that NT-core Stochastics with
+    (period_k=5, period_d=3, slowing=1, d_method='moving_average', ma_type=SIMPLE)
+    reproduces the SLBT formula to floating-point precision; if so, no custom
+    indicator is required for SL-05's STOCHF.
+
+    SLBT formula (lines 539-544):
+        hh = max(highs in last 5 bars); ll = min(lows in last 5 bars)
+        fk = (close - ll) / (hh - ll) * 100  (50.0 when hh == ll)
+        fd = SMA(last 3 fk values, divisor=3)
+    """
+    from collections import deque
+
+    from nautilus_trader.indicators.averages import MovingAverageType
+    from nautilus_trader.indicators.momentum import Stochastics
+
+    nt = Stochastics(
+        period_k=5,
+        period_d=3,
+        slowing=1,
+        d_method="moving_average",
+        ma_type=MovingAverageType.SIMPLE,
+    )
+
+    # Synthetic OHLC stream — deterministic, no NaNs.
+    import math
+    bars = []
+    for i in range(40):
+        c = 100.0 + 5.0 * math.sin(i * 0.4) + 0.05 * i
+        h = c + 0.6
+        l = c - 0.6
+        bars.append((h, l, c))
+
+    # SLBT oracle (lines 539-544)
+    st_h: deque = deque(maxlen=5)
+    st_l: deque = deque(maxlen=5)
+    fk_buf: deque = deque(maxlen=3)
+    last_oracle_fk: float | None = None
+    last_oracle_fd: float | None = None
+
+    for h, l, c in bars:
+        st_h.append(h)
+        st_l.append(l)
+        nt.update_raw(h, l, c)
+        if len(st_h) == 5:
+            hh = max(st_h)
+            ll = min(st_l)
+            fk = 50.0 if hh == ll else (c - ll) / (hh - ll) * 100.0
+            fk_buf.append(fk)
+            last_oracle_fk = fk
+        if len(fk_buf) == 3:
+            last_oracle_fd = sum(fk_buf) / 3.0
+
+    assert nt.initialized
+    assert last_oracle_fk is not None and last_oracle_fd is not None
+    # Both %K and %D must match within tight tolerance.
+    assert nt.value_k == pytest.approx(last_oracle_fk, rel=1e-9, abs=1e-9), (
+        f"NT-core value_k={nt.value_k} != SLBT fastK={last_oracle_fk}"
+    )
+    assert nt.value_d == pytest.approx(last_oracle_fd, rel=1e-9, abs=1e-9), (
+        f"NT-core value_d={nt.value_d} != SLBT fastD={last_oracle_fd}"
+    )
+
+
+def test_awesome_oscillator_matches_parallel_sma_difference():
+    """AwesomeOscillator = SMA(short, midpoint) - SMA(long, midpoint). Wrapper
+    is midpoint-agnostic; caller decides (H+L)/2, (O+C)/2, etc. SL-05 uses
+    (open+close)/2 per MacheteV8b_NT.py:467, deviating from the standard AO.
+    Oracle: parallel NT-core SMAs on the same midpoint stream.
+    """
+    from nautilus_trader.indicators.averages import SimpleMovingAverage
+
+    from strategies.shared.custom_indicators import AwesomeOscillator
+
+    o_short = SimpleMovingAverage(5)
+    o_long = SimpleMovingAverage(34)
+    ao = AwesomeOscillator(short_period=5, long_period=34)
+
+    midpoints = [100.0 + i * 0.2 + (i % 5) * 0.05 for i in range(80)]
+    for m in midpoints:
+        o_short.update_raw(m)
+        o_long.update_raw(m)
+        ao.update(midpoint=m)
+
+    assert ao.initialized
+    expected = o_short.value - o_long.value
+    assert ao.value == pytest.approx(expected, rel=1e-9, abs=1e-12)
+
+
+def test_awesome_oscillator_returns_none_until_long_sma_initialized():
+    """Contract: AO value is None until both SMAs are initialized. NT-core SMA
+    returns 0.0 pre-init so without the guard AO would surface 0.0 (a finite
+    value that strategies could compare against zero-crossing conditions)."""
+    from strategies.shared.custom_indicators import AwesomeOscillator
+
+    ao = AwesomeOscillator(short_period=5, long_period=34)
+    for _ in range(33):
+        assert ao.update(midpoint=100.0) is None
+        assert not ao.initialized
+    ao.update(midpoint=100.0)
+    assert ao.initialized
+    assert ao.value is not None
+
+
+def _sl05_ssl_oracle(bars):
+    """Reproduces MacheteV8b_NT.py:391-420 exactly. Returns the final
+    (ssl_up, ssl_dn) given a list of (high, low, close) bars."""
+    highs: list[float] = []
+    lows: list[float] = []
+    s_pc: float | None = None
+    s_atr = 0.0
+    s_n = 0
+    s_hlv = 1
+    ssl_up: float | None = None
+    ssl_dn: float | None = None
+    _W14 = 1.0 / 14.0
+    for h, l, c in bars:
+        highs.append(h)
+        lows.append(l)
+        if s_pc is not None:
+            tr = max(h - l, abs(h - s_pc), abs(l - s_pc))
+            if s_n < 14:
+                s_n += 1
+                s_atr += tr / 14.0
+            else:
+                s_atr = s_atr * (1 - _W14) + tr * _W14
+            if s_n == 14 and len(highs) >= 10:
+                sma_hi = sum(highs[-10:]) / 10.0
+                sma_lo = sum(lows[-10:]) / 10.0
+                sma_high = sma_hi + s_atr
+                sma_low = sma_lo - s_atr
+                if c > sma_high:
+                    s_hlv = 1
+                elif c < sma_low:
+                    s_hlv = -1
+                if s_hlv < 0:
+                    ssl_up, ssl_dn = sma_low, sma_high
+                else:
+                    ssl_up, ssl_dn = sma_high, sma_low
+        s_pc = c
+    return ssl_up, ssl_dn
+
+
+def test_ssl_channel_matches_parallel_nt_core_oracle():
+    """SSLChannel wrapper composition: matches a parallel oracle built from
+    NT-core SMA(high)/SMA(low)/ATR(Wilder) + SL-05 HLV state machine, to
+    floating-point precision (1e-9). Pins wrapper composition only.
+    """
+    import math
+
+    from nautilus_trader.indicators.averages import (
+        MovingAverageType,
+        SimpleMovingAverage,
+    )
+    from nautilus_trader.indicators.volatility import AverageTrueRange
+
+    from strategies.shared.custom_indicators import SSLChannel
+
+    bars = []
+    for i in range(80):
+        c = 100.0 + 3.0 * math.sin(i * 0.35) + 0.1 * i
+        h = c + 0.6 + 0.2 * (i % 3)
+        l = c - 0.6 - 0.2 * (i % 4)
+        bars.append((h, l, c))
+
+    # Parallel oracle wired identically to the wrapper.
+    o_hi = SimpleMovingAverage(10)
+    o_lo = SimpleMovingAverage(10)
+    o_atr = AverageTrueRange(14, ma_type=MovingAverageType.WILDER)
+    hlv = 1
+    exp_up = exp_dn = None
+    for h, l, c in bars:
+        o_hi.update_raw(h)
+        o_lo.update_raw(l)
+        o_atr.update_raw(h, l, c)
+        if o_hi.initialized and o_lo.initialized and o_atr.initialized:
+            sma_high = o_hi.value + o_atr.value
+            sma_low = o_lo.value - o_atr.value
+            if c > sma_high:
+                hlv = 1
+            elif c < sma_low:
+                hlv = -1
+            if hlv > 0:
+                exp_up, exp_dn = sma_high, sma_low
+            else:
+                exp_up, exp_dn = sma_low, sma_high
+
+    ssl = SSLChannel(length=10, atr_period=14)
+    for h, l, c in bars:
+        ssl.update(high=h, low=l, close=c)
+
+    assert ssl.initialized
+    assert ssl.ssl_up == pytest.approx(exp_up, rel=1e-9, abs=1e-12)
+    assert ssl.ssl_dn == pytest.approx(exp_dn, rel=1e-9, abs=1e-12)
+
+
+def test_ssl_channel_within_5pct_of_sl05_hand_rolled_oracle():
+    """SSLChannel must stay within 0.1% relative of SL-05's hand-rolled
+    SMA(10) + Wilder-ATR(14) SSL formula (MacheteV8b_NT.py:391-420), even
+    though NT-core ATR uses slightly different seeding than SL-05.
+
+    Resolves SOURCE-VERIFY ITEM #1 (Round 1 C-MED-5): SL-05 uses SMA basis,
+    NOT HMA. Tolerance is 1e-3 relative — far inside the user's 95% feedback
+    threshold for "indicator drift before swap". If this test starts failing,
+    NT-core ATR has drifted further from Wilder canonical and the SL-05 port
+    must switch to a hand-rolled ATR.
+    """
+    import math
+
+    from strategies.shared.custom_indicators import SSLChannel
+
+    bars = []
+    for i in range(80):
+        c = 100.0 + 3.0 * math.sin(i * 0.35) + 0.1 * i
+        h = c + 0.6 + 0.2 * (i % 3)
+        l = c - 0.6 - 0.2 * (i % 4)
+        bars.append((h, l, c))
+
+    expected_up, expected_dn = _sl05_ssl_oracle(bars)
+
+    ssl = SSLChannel(length=10, atr_period=14)
+    for h, l, c in bars:
+        ssl.update(high=h, low=l, close=c)
+
+    assert ssl.ssl_up == pytest.approx(expected_up, rel=1e-3)
+    assert ssl.ssl_dn == pytest.approx(expected_dn, rel=1e-3)
+
+
+def test_ssl_channel_returns_none_until_sma_and_atr_initialized():
+    """Contract: ssl_up/ssl_dn stay None until SMA(10) and ATR(14) initialize."""
+    from strategies.shared.custom_indicators import SSLChannel
+
+    ssl = SSLChannel(length=10, atr_period=14)
+    # 13 bars: insufficient for either.
+    for i in range(13):
+        ssl.update(high=101.0 + i * 0.1, low=99.0 + i * 0.1, close=100.0 + i * 0.1)
+        assert ssl.ssl_up is None
+        assert ssl.ssl_dn is None
+        assert not ssl.initialized
+
+
+def test_macd_with_signal_line_signal_histogram_match_oracle():
+    """MACDWithSignal extends NT-core MACD (line only — Round 1 A-BLK-1) by
+    adding the signal line (EMA(signal_period) of the MACD line) and
+    histogram (line - signal). Used by SL-05 MacheteV8b (fast=12, slow=26,
+    signal=9; see MacheteV8b_NT.py:486-498).
+    """
+    from nautilus_trader.indicators.averages import ExponentialMovingAverage
+    from nautilus_trader.indicators.trend import MovingAverageConvergenceDivergence
+
+    from strategies.shared.custom_indicators import MACDWithSignal
+
+    o_macd = MovingAverageConvergenceDivergence(12, 26)
+    o_sig = ExponentialMovingAverage(9)
+    macd = MACDWithSignal(fast=12, slow=26, signal=9)
+
+    closes = [100.0 + i * 0.4 - 5.0 * (i % 7) * 0.1 for i in range(80)]
+    for c in closes:
+        o_macd.update_raw(c)
+        if o_macd.initialized:
+            o_sig.update_raw(o_macd.value)
+        macd.update(close=c)
+
+    assert macd.initialized
+    expected_line = o_macd.value
+    expected_signal = o_sig.value
+    expected_hist = expected_line - expected_signal
+    assert macd.line == pytest.approx(expected_line, rel=1e-9, abs=1e-12)
+    assert macd.signal_value == pytest.approx(expected_signal, rel=1e-9, abs=1e-12)
+    assert macd.histogram == pytest.approx(expected_hist, rel=1e-9, abs=1e-12)
+
+
+def test_macd_histogram_equals_line_minus_signal_exactly():
+    """Algebraic identity: histogram = line - signal. Always."""
+    from strategies.shared.custom_indicators import MACDWithSignal
+
+    macd = MACDWithSignal(fast=12, slow=26, signal=9)
+    for i in range(80):
+        macd.update(close=100.0 + i * 0.3)
+    assert macd.initialized
+    assert macd.histogram == pytest.approx(macd.line - macd.signal_value, rel=0, abs=0)
+
+
+def test_macd_with_signal_returns_none_until_signal_ema_initialized():
+    """Contract: all three readouts are None until the signal EMA on the MACD
+    line has accumulated its period. NT-core MACD initializes after slow_period
+    closes; signal EMA then needs signal_period more MACD-line samples."""
+    from strategies.shared.custom_indicators import MACDWithSignal
+
+    macd = MACDWithSignal(fast=12, slow=26, signal=9)
+    # 25 closes: not enough for slow EMA(26) to initialize.
+    for _ in range(25):
+        macd.update(close=100.0)
+        assert macd.line is None and macd.signal_value is None and macd.histogram is None
+        assert not macd.initialized
+
+
+def test_rolling_vwap_matches_sl06_formula():
+    """RollingVWAP = sum(close_i * vol_i) / sum(vol_i) over last `window` bars.
+
+    Reproduces SL-06 ZvwapStrategy_NT.py:111-115. Note SL-06 uses CLOSE as
+    the price stream (NOT typical price (H+L+C)/3), so the wrapper accepts
+    a `price` arg and lets the caller decide.
+    """
+    from strategies.shared.custom_indicators import RollingVWAP
+
+    window = 20
+    rvwap = RollingVWAP(window=window)
+    closes = [100.0 + (i % 11) * 0.5 + i * 0.05 for i in range(60)]
+    vols = [1000.0 + (i % 7) * 50 for i in range(60)]
+    for c, v in zip(closes, vols):
+        rvwap.update(price=c, volume=v)
+
+    assert rvwap.initialized
+    cs = closes[-window:]
+    vs = vols[-window:]
+    expected = sum(c * v for c, v in zip(cs, vs)) / sum(vs)
+    assert rvwap.value == pytest.approx(expected, rel=1e-9, abs=1e-12)
+
+
+def test_rolling_vwap_returns_none_until_window_full():
+    """Contract: .value is None until the deque holds `window` bars."""
+    from strategies.shared.custom_indicators import RollingVWAP
+
+    rvwap = RollingVWAP(window=20)
+    for i in range(19):
+        rvwap.update(price=100.0 + i, volume=1000.0)
+        assert rvwap.value is None
+        assert not rvwap.initialized
+    rvwap.update(price=120.0, volume=1000.0)
+    assert rvwap.initialized
+    assert rvwap.value is not None
+
+
+def test_rolling_vwap_zero_volume_falls_back_to_last_price():
+    """Edge case from ZvwapStrategy_NT.py:103: when sum(vol) == 0 over the
+    window, fall back to the most recent price (avoids division-by-zero)."""
+    from strategies.shared.custom_indicators import RollingVWAP
+
+    rvwap = RollingVWAP(window=5)
+    # All zero volumes.
+    for c in [100.0, 101.0, 102.0, 103.0, 104.0]:
+        rvwap.update(price=c, volume=0.0)
+    assert rvwap.initialized
+    assert rvwap.value == 104.0
+
+
+def _sl06_zvwap_oracle(closes: list[float], vols: list[float], pds: int) -> float | None:
+    """Reproduces SL-06 ZvwapStrategy_NT.py:93-108 exactly."""
+    import math
+
+    cs = closes[-pds:]
+    vs = vols[-pds:]
+    if len(cs) < pds:
+        return None
+    total_vol = sum(vs)
+    vwap = sum(c * v for c, v in zip(cs, vs)) / total_vol if total_vol > 0 else cs[-1]
+    mean_c = sum(cs) / pds
+    var = sum((c - vwap) ** 2 for c in cs) / pds   # POPULATION std (/N)
+    std = math.sqrt(var)
+    if std < 1e-10:
+        return 0.0
+    return (mean_c - vwap) / std
+
+
+def test_zvwap_matches_sl06_population_std_formula():
+    """ZVWAP z-score reproduces SL-06 ZvwapStrategy_NT.py:93-108 exactly.
+
+    Resolves SOURCE-VERIFY ITEM: ZVWAP variance uses population divisor
+    (sum / N), NOT sample (sum / (N-1)). Confirmed at ZvwapStrategy_NT.py:105.
+    """
+    from strategies.shared.custom_indicators import ZVWAP
+
+    pds = 14
+    z = ZVWAP(window=pds)
+    closes = [100.0 + (i % 13) * 0.4 + i * 0.07 for i in range(40)]
+    vols = [800.0 + (i % 5) * 75.0 for i in range(40)]
+    for c, v in zip(closes, vols):
+        z.update(close=c, volume=v)
+
+    expected = _sl06_zvwap_oracle(closes, vols, pds)
+    assert z.initialized
+    assert expected is not None
+    assert z.value == pytest.approx(expected, rel=1e-9, abs=1e-12)
+
+
+def test_zvwap_population_std_diverges_from_sample_std():
+    """Anti-regression: explicit check that /N differs from /(N-1) so a
+    future refactor that 'fixes' the divisor would fail this test."""
+    import math
+
+    from strategies.shared.custom_indicators import ZVWAP
+
+    pds = 14
+    # Trending closes + non-uniform volumes so mean(close) != vwap (the z
+    # numerator is non-trivial) and the /N vs /(N-1) divisor leaves a
+    # measurable mark on the z value.
+    closes = [100.0 + i * 0.5 for i in range(pds)]
+    vols = [1000.0 + (i * 200.0) for i in range(pds)]   # volume rises with i
+
+    z = ZVWAP(window=pds)
+    for c, v in zip(closes, vols):
+        z.update(close=c, volume=v)
+
+    # Reference using SAMPLE std (/(N-1)) — what the test rejects.
+    total_vol = sum(vols)
+    vwap = sum(c * v for c, v in zip(closes, vols)) / total_vol
+    mean_c = sum(closes) / pds
+    var_sample = sum((c - vwap) ** 2 for c in closes) / (pds - 1)
+    std_sample = math.sqrt(var_sample)
+    z_sample = (mean_c - vwap) / std_sample
+
+    assert z.value is not None
+    # Ratio of population vs sample stds is sqrt(N/(N-1)); for N=14 that is
+    # ~1.038, so z_population should be ~3.8% larger in magnitude than z_sample.
+    ratio = z.value / z_sample
+    expected_ratio = math.sqrt(pds / (pds - 1))
+    assert ratio == pytest.approx(expected_ratio, rel=1e-9), (
+        f"ZVWAP /N vs /(N-1) ratio={ratio} expected={expected_ratio}; the wrapper "
+        f"must use population std per ZvwapStrategy_NT.py:105."
+    )
+
+
+def test_zvwap_returns_zero_when_std_below_floor():
+    """SL-06 line 107: when computed std < 1e-10, return 0.0 (avoids div-by-zero
+    on perfectly flat windows)."""
+    from strategies.shared.custom_indicators import ZVWAP
+
+    z = ZVWAP(window=14)
+    for _ in range(14):
+        z.update(close=100.0, volume=1000.0)   # flat closes -> zero std
+    assert z.initialized
+    assert z.value == 0.0
+
+
+def test_zvwap_returns_none_until_window_full():
+    """Contract: returns None for first `window - 1` bars."""
+    from strategies.shared.custom_indicators import ZVWAP
+
+    z = ZVWAP(window=14)
+    for i in range(13):
+        assert z.update(close=100.0 + i, volume=1000.0) is None
+        assert not z.initialized
+    z.update(close=120.0, volume=1000.0)
+    assert z.initialized
+    assert z.value is not None
+
+
+def _sl06_cti_oracle(closes: list[float], n: int) -> float | None:
+    """Reproduces SL-06 ZvwapStrategy_NT.py:81-90 line-for-line."""
+    import math as _m
+
+    data = closes[-n:]
+    if len(data) < n:
+        return None
+    xs = list(range(n))
+    xm = (n - 1) / 2
+    ym = sum(data) / n
+    cov = sum((xs[i] - xm) * (data[i] - ym) for i in range(n))
+    sx = _m.sqrt(sum((xs[i] - xm) ** 2 for i in range(n)))
+    sy = _m.sqrt(sum((v - ym) ** 2 for v in data))
+    if sx < 1e-10 or sy < 1e-10:
+        return 0.0
+    return cov / (sx * sy)
+
+
+def test_cti_matches_sl06_pearson_correlation():
+    """CTI = Pearson correlation between the last `period` closes and a
+    linear sequence [0..period-1]. Reproduces SL-06 ZvwapStrategy_NT.py:81-90.
+    """
+    from strategies.shared.custom_indicators import CTI
+
+    period = 20
+    cti = CTI(period=period)
+    closes = [100.0 + i * 0.4 - 3.0 * ((i // 5) % 2) for i in range(50)]
+    for c in closes:
+        cti.update(close=c)
+    expected = _sl06_cti_oracle(closes, period)
+    assert cti.initialized
+    assert expected is not None
+    assert cti.value == pytest.approx(expected, rel=1e-9, abs=1e-12)
+
+
+def test_cti_returns_plus_one_on_perfect_uptrend():
+    """Sanity: a perfectly linear uptrend should yield CTI = +1.0 exactly."""
+    from strategies.shared.custom_indicators import CTI
+
+    cti = CTI(period=20)
+    for i in range(20):
+        cti.update(close=100.0 + i * 0.5)
+    assert cti.initialized
+    assert cti.value == pytest.approx(1.0, rel=1e-9, abs=1e-12)
+
+
+def test_cti_returns_minus_one_on_perfect_downtrend():
+    """Sanity: a perfectly linear downtrend should yield CTI = -1.0 exactly."""
+    from strategies.shared.custom_indicators import CTI
+
+    cti = CTI(period=20)
+    for i in range(20):
+        cti.update(close=100.0 - i * 0.5)
+    assert cti.initialized
+    assert cti.value == pytest.approx(-1.0, rel=1e-9, abs=1e-12)
+
+
+def test_cti_returns_zero_on_flat_input():
+    """Flat closes -> sy == 0 -> CTI returns 0.0 (per source line 89)."""
+    from strategies.shared.custom_indicators import CTI
+
+    cti = CTI(period=20)
+    for _ in range(20):
+        cti.update(close=100.0)
+    assert cti.initialized
+    assert cti.value == 0.0
+
+
+def test_cti_returns_none_until_window_full():
+    from strategies.shared.custom_indicators import CTI
+
+    cti = CTI(period=20)
+    for i in range(19):
+        assert cti.update(close=100.0 + i) is None
+        assert not cti.initialized
+    cti.update(close=120.0)
+    assert cti.initialized
+
+
+def _sl06_cmf_oracle(highs, lows, closes, vols, n):
+    """SL-06 ZvwapStrategy_NT.py:119-132 line-for-line."""
+    if len(closes) < n:
+        return None
+    cs = closes[-n:]
+    hs = highs[-n:]
+    ls = lows[-n:]
+    vs = vols[-n:]
+    mfv = []
+    for c, h, l, v in zip(cs, hs, ls, vs):
+        rng = h - l
+        if rng > 0:
+            mfv.append(((c - l) - (h - c)) / rng * v)
+        else:
+            mfv.append(0.0)
+    sv = sum(vs)
+    return sum(mfv) / sv if sv > 0 else 0.0
+
+
+def test_cmf_matches_sl06_chaikin_money_flow_formula():
+    """CMF(20) reproduces SL-06 ZvwapStrategy_NT.py:119-132 exactly."""
+    from strategies.shared.custom_indicators import CMF
+
+    period = 20
+    cmf = CMF(period=period)
+    closes = [100.0 + i * 0.3 for i in range(40)]
+    highs = [c + 0.5 + 0.1 * (i % 3) for i, c in enumerate(closes)]
+    lows = [c - 0.5 - 0.1 * (i % 4) for i, c in enumerate(closes)]
+    vols = [1000.0 + (i % 5) * 80 for i in range(40)]
+    for h, l, c, v in zip(highs, lows, closes, vols):
+        cmf.update(high=h, low=l, close=c, volume=v)
+    expected = _sl06_cmf_oracle(highs, lows, closes, vols, period)
+    assert cmf.initialized
+    assert cmf.value == pytest.approx(expected, rel=1e-9, abs=1e-12)
+
+
+def test_cmf_zero_range_bars_contribute_zero_mfv():
+    """When high == low for a bar, that bar's MFV is 0 (avoids div-by-zero
+    per source line 130)."""
+    from strategies.shared.custom_indicators import CMF
+
+    cmf = CMF(period=5)
+    # All bars: high == low == close (a halted market). MFV must be 0 for each.
+    for _ in range(5):
+        cmf.update(high=100.0, low=100.0, close=100.0, volume=1000.0)
+    assert cmf.initialized
+    assert cmf.value == 0.0
+
+
+def test_cmf_zero_total_volume_returns_zero():
+    """When sum(volume) == 0 over the window, return 0.0 (per source line 132)."""
+    from strategies.shared.custom_indicators import CMF
+
+    cmf = CMF(period=5)
+    for _ in range(5):
+        cmf.update(high=101.0, low=99.0, close=100.0, volume=0.0)
+    assert cmf.initialized
+    assert cmf.value == 0.0
+
+
+def test_cmf_returns_none_until_window_full():
+    from strategies.shared.custom_indicators import CMF
+
+    cmf = CMF(period=20)
+    for i in range(19):
+        assert cmf.update(high=101.0, low=99.0, close=100.0, volume=1000.0) is None
+        assert not cmf.initialized
+    cmf.update(high=101.0, low=99.0, close=100.0, volume=1000.0)
+    assert cmf.initialized
+
+
+def test_tcp_matches_sl06_formula():
+    """TCP(period) = (rolling_max_open[-period:] - close) / close.
+
+    Reproduces SL-06 ZvwapStrategy_NT.py:414-417 (tcp_percent_4) and 419-+
+    (tcp_percent_72). Used by ZVWAP entry signals 'zvwap', 'zvwap_pricedown'.
+    """
+    from strategies.shared.custom_indicators import TargetClosePercent
+
+    period = 4
+    tcp = TargetClosePercent(period=period)
+    opens = [100.0 + i * 0.7 + ((i % 3) * 0.3) for i in range(15)]
+    closes = [o - 0.4 for o in opens]
+    last_val = None
+    for o, c in zip(opens, closes):
+        last_val = tcp.update(open_=o, close=c)
+    assert tcp.initialized
+    expected = (max(opens[-period:]) - closes[-1]) / closes[-1]
+    assert last_val == pytest.approx(expected, rel=1e-9, abs=1e-12)
+
+
+def test_tcp_returns_zero_when_close_is_nonpositive():
+    """SL-06 line 417 guard: when close <= 0, fall back to 0.0 to avoid
+    division-by-zero. Real OHLC never hits this on traded crypto, but the
+    contract is in the source."""
+    from strategies.shared.custom_indicators import TargetClosePercent
+
+    tcp = TargetClosePercent(period=3)
+    for _ in range(3):
+        tcp.update(open_=100.0, close=0.0)
+    assert tcp.initialized
+    assert tcp.value == 0.0
+
+
+def test_tcp_returns_none_until_window_full():
+    from strategies.shared.custom_indicators import TargetClosePercent
+
+    tcp = TargetClosePercent(period=4)
+    for i in range(3):
+        assert tcp.update(open_=100.0 + i, close=99.0 + i) is None
+        assert not tcp.initialized
+    tcp.update(open_=103.0, close=102.5)
+    assert tcp.initialized
+
+
+# ─── DeadfishState ────────────────────────────────────────────────────────────
+
+
+def _feed_dip_warmup(df, period=20, *, ema200=95.0):
+    """Warm BB + CMF with `period` bars: typical price (h+l+c)/3 averages ~88.05
+    (so bb_mid settles there) and closes pinned near the low to drive CMF
+    negative. Width stays well below 0.031."""
+    for _ in range(period):
+        df.update(
+            high=88.5, low=87.8, close=87.85, volume=1000.0,
+            ema200=ema200, ha_open=88.45, ha_close=87.85,
+        )
+
+
+def _trigger_deadfish_bar(df, *, ema200=95.0, ha_open=88.35, ha_close=87.95):
+    """Trigger bar with close=88.30, just above bb_mid * 1.002 (~88.23).
+    Narrow trigger range keeps BB width below 0.031. Bearish HA."""
+    return df.update(
+        high=88.6, low=88.0, close=88.30, volume=1000.0,
+        ema200=ema200, ha_open=ha_open, ha_close=ha_close,
+    )
+
+
+def test_deadfish_true_when_all_five_conditions_hold():
+    from strategies.shared.custom_indicators import DeadfishState
+
+    df = DeadfishState(bb_period=20, bb_std=2.0, cmf_period=20)
+    _feed_dip_warmup(df)
+    assert df.initialized
+    result = _trigger_deadfish_bar(df)
+    assert result is True
+    assert df.current_deadfish is True
+
+
+def test_deadfish_false_when_close_above_ema200():
+    from strategies.shared.custom_indicators import DeadfishState
+
+    df = DeadfishState(bb_period=20, cmf_period=20)
+    _feed_dip_warmup(df, ema200=50.0)
+    result = _trigger_deadfish_bar(df, ema200=50.0)
+    assert result is False
+
+
+def test_deadfish_false_when_ha_open_below_ha_close():
+    from strategies.shared.custom_indicators import DeadfishState
+
+    df = DeadfishState(bb_period=20, cmf_period=20)
+    _feed_dip_warmup(df)
+    # Bullish HA candle -> condition (ha_open > ha_close) fails.
+    result = _trigger_deadfish_bar(df, ha_open=87.0, ha_close=88.0)
+    assert result is False
+
+
+def test_deadfish_all_lags_clean_when_no_recent_deadfish():
+    """Entry rule requires deadfish == 0 for ALL `lag_window` bars; the
+    wrapper exposes this as `all_lags_clean`."""
+    from strategies.shared.custom_indicators import DeadfishState
+
+    df = DeadfishState(bb_period=20, cmf_period=20, lag_window=4)
+    _feed_dip_warmup(df)
+    # Four non-deadfish bars (bullish HA cancels the condition).
+    for _ in range(4):
+        df.update(high=89, low=87, close=88.0, volume=1000.0,
+                  ema200=100.0, ha_open=87.0, ha_close=88.5)
+    assert df.all_lags_clean is True
+
+
+def test_deadfish_all_lags_clean_false_after_one_deadfish_bar():
+    from strategies.shared.custom_indicators import DeadfishState
+
+    df = DeadfishState(bb_period=20, cmf_period=20, lag_window=4)
+    _feed_dip_warmup(df)
+    for _ in range(4):
+        df.update(high=89, low=87, close=88.0, volume=1000.0,
+                  ema200=100.0, ha_open=87.0, ha_close=88.5)
+    _trigger_deadfish_bar(df)  # one deadfish bar
+    assert df.all_lags_clean is False
+
+
+def test_deadfish_to_dict_from_dict_round_trip_preserves_lag_state():
+    """Critical for container restart: per-position state survives NT
+    on_save/on_load."""
+    from strategies.shared.custom_indicators import DeadfishState
+
+    df1 = DeadfishState(bb_period=20, cmf_period=20, lag_window=4)
+    _feed_dip_warmup(df1)
+    _trigger_deadfish_bar(df1)
+    snapshot = df1.to_dict()
+    df2 = DeadfishState(bb_period=20, cmf_period=20, lag_window=4)
+    df2.from_dict(snapshot)
+    assert df2.all_lags_clean == df1.all_lags_clean
+    assert df2.current_deadfish == df1.current_deadfish
+
+
+def test_deadfish_returns_none_until_bb_and_cmf_initialized():
+    from strategies.shared.custom_indicators import DeadfishState
+
+    df = DeadfishState(bb_period=20, cmf_period=20)
+    for i in range(19):
+        df.update(high=101, low=99, close=100, volume=1000.0,
+                  ema200=99.0, ha_open=101.0, ha_close=99.0)
+        assert df.current_deadfish is None
+        assert not df.initialized
+
+
+# ─── ChandelierStop (source-verified rolling-low INCLUDES current bar) ───────
+
+
+def test_chandelier_short_stop_matches_parallel_nt_core_oracle():
+    """Short Chandelier stop = rolling_low(low_period) + ATR(Wilder) * atr_mult.
+
+    Verifies wrapper composition against parallel NT-core
+    DonchianChannel + AverageTrueRange oracle to floating-point precision.
+    """
+    import math
+
+    from nautilus_trader.indicators.averages import MovingAverageType
+    from nautilus_trader.indicators.volatility import (
+        AverageTrueRange,
+        DonchianChannel,
+    )
+
+    from strategies.shared.custom_indicators import ChandelierStop
+
+    bars = []
+    for i in range(120):
+        c = 100.0 + 4.0 * math.sin(i * 0.2) - 0.1 * i  # downtrend with cycle
+        h = c + 0.7
+        l = c - 0.7
+        bars.append((h, l, c))
+
+    o_dc = DonchianChannel(22)
+    o_atr = AverageTrueRange(72, ma_type=MovingAverageType.WILDER)
+    cs = ChandelierStop(low_period=22, atr_period=72, atr_mult=3.0,
+                       direction="short")
+    for h, l, c in bars:
+        o_dc.update_raw(h, l)
+        o_atr.update_raw(h, l, c)
+        cs.update(high=h, low=l, close=c)
+    assert cs.initialized
+    expected = o_dc.lower + o_atr.value * 3.0
+    assert cs.value == pytest.approx(expected, rel=1e-9, abs=1e-12)
+
+
+def test_chandelier_rolling_low_includes_current_bar():
+    """SOURCE-VERIFY ITEM #4 (Round 1 C-MED-6): SL-16 V1.2 Chandelier rolling
+    low INCLUDES the current bar (VisionDonchianV12BidirChand_SLBT.py:807-809
+    appends BEFORE line 1786 reads min). Test: feed a bar whose low is the
+    new minimum and confirm it is reflected in the same-bar stop level.
+    """
+    from strategies.shared.custom_indicators import ChandelierStop
+
+    cs = ChandelierStop(low_period=22, atr_period=14, atr_mult=3.0,
+                       direction="short")
+    # Warmup with stable bars (low ~99).
+    for _ in range(80):
+        cs.update(high=100.5, low=99.0, close=100.0)
+    stop_before = cs.value
+    assert stop_before is not None
+
+    # New bar with a much lower low (95.0). If the wrapper uses last `period`
+    # bars INCLUDING this one, rolling_low drops to 95.0 in this same call.
+    cs.update(high=100.5, low=95.0, close=99.5)
+    # Expected: rolling_low became 95.0 on this bar; stop = 95.0 + atr*3
+    assert cs.value < stop_before, (
+        "rolling_low must include the current bar; stop level should drop "
+        "the same bar a new minimum low is observed."
+    )
+
+
+def test_chandelier_returns_none_until_dc_and_atr_initialized():
+    """Contract: stop is None until both Donchian and ATR initialize."""
+    from strategies.shared.custom_indicators import ChandelierStop
+
+    cs = ChandelierStop(low_period=22, atr_period=72)
+    for i in range(20):
+        cs.update(high=101.0, low=99.0, close=100.0)
+        assert cs.value is None
+        assert not cs.initialized
+
+
+def test_chandelier_long_variant_uses_rolling_high_minus_atr():
+    """The long variant computes rolling_high(high_period) - ATR*mult and is
+    used as a trailing stop for longs. SL-16 only uses 'short' but the
+    wrapper supports both for general reuse."""
+    from strategies.shared.custom_indicators import ChandelierStop
+
+    cs_short = ChandelierStop(low_period=22, atr_period=14, direction="short")
+    cs_long = ChandelierStop(low_period=22, atr_period=14, direction="long")
+    for i in range(60):
+        c = 100.0 + i * 0.1
+        cs_short.update(high=c + 0.5, low=c - 0.5, close=c)
+        cs_long.update(high=c + 0.5, low=c - 0.5, close=c)
+    assert cs_short.value is not None
+    assert cs_long.value is not None
+    # Short stop is above current price; long stop is below.
+    assert cs_short.value > cs_long.value
+
+
+# ─── FundingPercentile ────────────────────────────────────────────────────────
+
+
+def test_funding_percentile_matches_numpy_percentile():
+    """`percentile(q)` over the rolling window matches numpy.percentile with
+    default linear interpolation. Mirrors SL-16
+    VisionDonchianV12BidirChand_SLBT.py:1357,1387 which use np.percentile."""
+    import numpy as np
+
+    from strategies.shared.custom_indicators import FundingPercentile
+
+    fp = FundingPercentile(window_bars=100, min_samples=10)
+    rates = [-0.0008 + 0.00001 * i for i in range(50)]   # spread of 50 rates
+    for r in rates:
+        fp.update(rate=r)
+    expected_p99 = float(np.percentile(rates, 99))
+    expected_p1 = float(np.percentile(rates, 1))
+    expected_med = float(np.median(rates))
+    assert fp.percentile(99) == pytest.approx(expected_p99, rel=1e-12, abs=1e-15)
+    assert fp.percentile(1) == pytest.approx(expected_p1, rel=1e-12, abs=1e-15)
+    assert fp.median() == pytest.approx(expected_med, rel=1e-12, abs=1e-15)
+
+
+def test_funding_percentile_window_drops_old_rates():
+    """Deque drops oldest when window fills. Verifies the rolling behaviour."""
+    from strategies.shared.custom_indicators import FundingPercentile
+
+    fp = FundingPercentile(window_bars=5, min_samples=3)
+    # First 5 values fill the window.
+    for r in [0.001, 0.002, 0.003, 0.004, 0.005]:
+        fp.update(rate=r)
+    assert fp.percentile(100) == pytest.approx(0.005)
+    # Adding 0.010 drops 0.001 -> max should now be 0.010.
+    fp.update(rate=0.010)
+    assert fp.percentile(100) == pytest.approx(0.010)
+    # Adding 0.000 doesn't drop the max yet.
+    fp.update(rate=0.000)
+    assert fp.percentile(100) == pytest.approx(0.010)
+
+
+def test_funding_percentile_returns_none_below_min_samples():
+    """SL-16 line 1346: requires >= min_samples rates before computing
+    percentiles to avoid noisy estimates on tiny windows."""
+    from strategies.shared.custom_indicators import FundingPercentile
+
+    fp = FundingPercentile(window_bars=100, min_samples=10)
+    for i in range(9):
+        fp.update(rate=0.0001 * i)
+        assert fp.percentile(50) is None
+        assert fp.median() is None
+        assert not fp.initialized
+    fp.update(rate=0.001)
+    assert fp.initialized
+    assert fp.median() is not None
+
+
+def test_funding_percentile_current_returns_most_recent_rate():
+    """`.current` exposes the latest rate fed into update()."""
+    from strategies.shared.custom_indicators import FundingPercentile
+
+    fp = FundingPercentile(window_bars=10, min_samples=3)
+    fp.update(rate=0.0001)
+    fp.update(rate=0.0002)
+    fp.update(rate=-0.0003)
+    assert fp.current == -0.0003

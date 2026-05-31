@@ -9,6 +9,13 @@ account:       futures
 
 nt:
   oms_type: HEDGING
+  # Default `timeout_connection=120s` fires before NT-core's ExecClient
+  # recovers from Binance -1003 rate-limit windows (the 2026-05-26 chronic
+  # at-v11-ho boot-failure pattern). When the timeout fires, TradingNode
+  # marks RUNNING without firing Strategy.on_start, so the heartbeat path
+  # never runs and the container reports `unhealthy` indefinitely. Raised
+  # to 300s to cover the -1003 backoff window during heavy-boot reconciliation.
+  timeout_connection: 300
   capabilities:
     - native_stop
     - native_trailing_stop
@@ -114,7 +121,7 @@ strategy:
   # DB: marketdata + trades both in PostgreSQL (DBV3 canonical).
   # trades_db_path removed — PG is authoritative; NUI audit_log writes to NUI DB only.
 
-  initial_equity: 1500.0    # Binance futures wallet shared across S1 V1C + V1.2 + S6 (net $5k cap)
+  initial_equity: 400.0
   dry_run: false  # Demo mode — submits paper orders to Binance demo environment
 
   # AJ carry gate params (immutable — validated via CCV, Sharpe 0.931)
@@ -126,6 +133,29 @@ strategy:
   # Position limits
   max_long_trades: 10
   max_short_trades: 5
+
+  # ── SLBT GATE STACK ───────────────────────────────────────────────────
+  # Canonical schema (16 toggles + 1 threshold). ALL toggles are no-ops
+  # in S6 today — S6 has its own custom 4-state regime + AJ carry gate
+  # rather than the SLBT mixin stack. Listed for fleet-uniform NUI menu.
+  # See strategies/GATE_REGISTRY.md for the wired-status matrix and
+  # B4-03 in FLEET_FIX_PLAN_2026_05_19.md for the planned mixin retrofit.
+  g1_enabled:           false
+  g2_enabled:           false
+  g9_enabled:           false
+  g9_liq_enabled:       false
+  g7_volume_sort:       false
+  rc1_enabled:          false
+  reg_v11_enabled:      false
+  s13_enabled:          false
+  s14_enabled:          false
+  vscore_enabled:       false
+  gamma_enabled:        false
+  g2_ho_enabled:        false
+  gvwap_macro_enabled:  false
+  gvwap_dev_enabled:    false
+  gvwap_width_enabled:  false
+  daily_kill_threshold: 0.08   # NO-OP in S6 — S6 uses a -25% circuit breaker
 
 nui:
   db_path:       /app/nui_db/nautilus_ui.sqlite

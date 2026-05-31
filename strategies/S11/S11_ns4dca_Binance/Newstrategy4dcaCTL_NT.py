@@ -42,6 +42,8 @@ DO NOT CHANGE without full WF revalidation:
 # ═══════════════════════════════════════════════════════════════════════════
 # SECTION A — Health
 # ═══════════════════════════════════════════════════════════════════════════
+from __future__ import annotations
+
 import time as _time
 from pathlib import Path as _Path
 
@@ -110,6 +112,9 @@ from strategies.shared.log_truth import (
 # an AT-V11 or S1 cache position that happens to carry a generic prefix).
 _STRATEGY_PREFIX_TOKENS = frozenset({"NS4DCA-", "NEWSTRATEGY", "-EXTERNAL"})
 
+from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
+from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
+from strategies.shared.sl_gate_mixin import SLGateMixin
 from strategies.shared.order_sizing import quantize_qty_to_step
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.risk_state import load_peak, save_peak
@@ -136,33 +141,17 @@ log = logging.getLogger(__name__)
 
 
 def _read_pg_dsn() -> str:
-    """
-    Resolve PostgreSQL DSN for strategy data reads.
+    """Delegates to canonical sdk.dsn.resolve_dsn_or_none("strategy") (AUD-025).
 
-    Resolution order:
-      1. Docker secret /run/secrets/pg_strategy_dsn
-      2. Env var POSTGRES_DSN_FILE → read file contents
-      3. Env var POSTGRES_DSN
-    Returns "" if nothing found.
+    Bind-mounted at /app/sdk via ./nui/sdk:/app/sdk:ro per strategies.d/*.yml.
+    Returns "" on ImportError (host test harness) or miss — call-sites treat
+    empty as PG-unavailable and skip silently.
     """
-    from pathlib import Path as _Path2
-    secret = _Path2("/run/secrets/pg_strategy_dsn")
-    if secret.exists():
-        try:
-            val = secret.read_text().strip()
-            if val:
-                return val
-        except (OSError, PermissionError):
-            pass
-    dsn_file = os.environ.get("POSTGRES_DSN_FILE", "")
-    if dsn_file:
-        try:
-            val = _Path2(dsn_file).read_text().strip()
-            if val:
-                return val
-        except OSError:
-            pass
-    return os.environ.get("POSTGRES_DSN", "")
+    try:
+        from sdk.dsn import resolve_dsn_or_none  # type: ignore[import-not-found]
+    except ImportError:
+        return ""
+    return resolve_dsn_or_none("strategy") or ""
 
 
 class _NullNUIClient:
@@ -196,13 +185,23 @@ class _NullNUIClient:
         return None
 
 
-class Newstrategy4dcaCTL_NTConfig(StrategyConfig, frozen=True):
+class Newstrategy4dcaCTL_NTConfig(StrategyConfig, frozen=True, forbid_unknown_fields=True):
     """Configuration for ns4dca CTL on NautilusTrader (Binance Spot)."""
 
     # ── Universe ─────────────────────────────────────────────────────────
     universe: tuple[str, ...] = ()     # empty = auto-discover from DB
     venue:    str = "binance"
     timeframe: str = "5m"
+
+    # ── Dynamic-universe filters (INACTIVE on spot — see project_dynamic_universe_plan.md)
+    # Fields declared here so the live YAML can supply forward-look values; the
+    # spot strategy code does NOT read them yet. Defaults match the Futures variant
+    # disabled state. Activation pending backtest validation per memory note
+    # "S11 dynamic chain ready but INACTIVE — needs backtest validation".
+    # Added 2026-05-21 as W1.T1 Option-A drift fix (AUD-035 sweep finding).
+    min_market_cap_usd:  int                = 0          # 0 = filter disabled
+    mcap_max_age_days:   int                = 14         # how stale a market_caps row may be
+    meme_blacklist:      tuple[str, ...]    = ()         # uppercase bases, e.g. ("PEPE", "DOGE")
 
     # ── DB paths ─────────────────────────────────────────────────────────
     db_path:        str = ""    # binance_master_data.sqlite (5m candles)
@@ -232,6 +231,11 @@ class Newstrategy4dcaCTL_NTConfig(StrategyConfig, frozen=True):
     nui_version:      str = "1.0.0"
     nui_mode:         str = "dry"
     nui_heartbeat_interval_m: int = 3
+    # AUD-035 fleet remediation 2026-05-22: run.py:667-672 unconditionally
+    # injects these from the YAML's `nui:` block; declare them so
+    # forbid_unknown_fields=True doesn't crash boot.
+    nui_upnl_stream_interval_ms: int = 5000
+    nui_upnl_stream_enabled: bool = True
 
     # ── UPL-1: push-driven uPnL via quote-tick stream (spot) ────────────
     # Binance spot has no @markPrice stream, so we subscribe to
@@ -240,6 +244,41 @@ class Newstrategy4dcaCTL_NTConfig(StrategyConfig, frozen=True):
     # live market rather than the last completed bar. Fixes the "stuck
     # UPNL" bug family that shows zero uPnL between bar boundaries.
     quote_tick_enabled: bool = True
+
+    # ── G1: BTC SMA-200d fleet-wide entry gate ───────────────────────────
+    # Phase 1: entry block only. Force-exit deferred to Phase 2 pending
+    # backtest comparison. btc_sma_bars=4800 requires _btc_1h_close maxlen≥5000.
+    g1_enabled:    bool  = False
+    btc_sma_bars:  int   = 4800   # 200 days × 24h at 1h bars
+
+    # ── G9: Volume gate (rolling per-entry, SPOT $1M threshold) ─────────
+    # PG candles is FUTURES only — no startup universe filter for S11.
+    # Applied at _check_entry() time from live 5m close×volume buffers.
+    g9_enabled:              bool  = False
+    min_daily_notional_usdt: float = 1_000_000.0  # $1M/day (VBT-validated threshold)
+    volume_lookback_days:    int   = 30
+
+    # ── SLBT Gate Stack (canonical schema — see strategies/GATE_REGISTRY.md) ──
+    # Schema is fleet-uniform; presence ≠ wired. In S11 SPOT today:
+    #   - g1_enabled: live (defined above at L248, consumed at L864/1647/1728).
+    #   - g9_enabled: live (defined above at L254, consumed at L868).
+    #   - All other *_enabled toggles below: unwired in S11 — fields present
+    #     so NUI sees the same toggle menu as the SLGateMixin strategies and
+    #     so the B4-03 mixin retrofit can flip them on without a schema change.
+    g2_enabled:          bool = False
+    g9_liq_enabled:      bool = False
+    g7_volume_sort:      bool = False
+    rc1_enabled:         bool = False
+    reg_v11_enabled:     bool = False
+    s13_enabled:         bool = False
+    s14_enabled:         bool = False
+    vscore_enabled:      bool = False
+    gamma_enabled:       bool = False
+    g2_ho_enabled:       bool = False
+    gvwap_macro_enabled: bool = False
+    gvwap_dev_enabled:   bool = False
+    gvwap_width_enabled: bool = False
+    daily_kill_threshold: float = 0.08   # NO-OP in S11 today (no daily-kill mixin wired)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -302,7 +341,13 @@ class _S11EntryMetadata:
 # SECTION D — NautilusTrader Strategy
 # ═══════════════════════════════════════════════════════════════════════════
 
-class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
+class Newstrategy4dcaCTL_NTStrategy(
+    OrderLifecycleMixin,
+    PositionMetadataMixin,
+    SLGateMixin,         # A1.T6 PR2 retrofit: dormant; gates default false (LD-36)
+    DailyPnLKillMixin,   # A1.T6 PR2 retrofit: dormant until _daily_pnl_kill_reset_baseline() is called
+    Strategy,
+):
     """
     NautilusTrader execution for ns4dca CTL on Binance Spot.
 
@@ -431,7 +476,7 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
         self._gc_counter:      int = 0  # tracks calls since last explicit GC
 
         # ── BTC 1h buffers (for S13/S14 gates) ──────────────────────────
-        self._btc_1h_close:  deque[float] = deque(maxlen=300)
+        self._btc_1h_close:  deque[float] = deque(maxlen=5000)  # 4800 for G1 SMA + headroom
         self._btc_1h_ts:     deque[int]   = deque(maxlen=300)
         self._btc_bar_type_1h: Optional[BarType] = None
 
@@ -450,6 +495,8 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
         # ── BTC gate state ──────────────────────────────────────────────
         self._btc_ema200_bull:      bool = True   # S13: BTC close > EMA200
         self._btc_ema200_slope_pos: bool = True   # S14: EMA200 slope > 0
+        self._btc_g1_bull:          bool = True   # G1: BTC close > SMA(4800 × 1h)
+        self._btc_sma200d:          float = float("nan")  # cached SMA(4800) value
 
         # ── Open positions (RR-W1-001) ─────────────────────────────────
         # Live: NT cache is canonical truth. Mixin stores metadata only.
@@ -520,6 +567,11 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
         t0 = _time.time()
         heartbeat()
 
+        assert STOPLOSS_FLOOR == -self._cfg.hard_floor_pct, (
+            f"STOPLOSS_FLOOR ({STOPLOSS_FLOOR}) out of sync with "
+            f"hard_floor_pct ({self._cfg.hard_floor_pct}) — update core/config.py"
+        )
+
         self._init_nui()
         self._nui_log("INFO", "━━━ STARTUP BEGIN ━━━")
         self._nui_log("INFO", f"Strategy: ns4dca CTL (NT Spot) v{self._cfg.nui_version}")
@@ -528,6 +580,9 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
 
         # Init PostgreSQL dual-write (DBA C4)
         self._init_pg()
+
+        # G7-2: OLM pending-state dicts (needed before first order submit)
+        self._init_order_lifecycle()
 
         # ── Init trades DB ──────────────────────────────────────────────
         self._init_trades_db()
@@ -835,6 +890,25 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
         """Compute indicators and evaluate entry signals for one pair."""
         if len(self._close_buffers.get(sym, [])) < WARMUP_BARS:
             return
+
+        # G1: Fleet-wide BTC SMA-200d entry block (Phase 1 — entry block only)
+        if self._cfg.g1_enabled and not self._btc_g1_bull:
+            return
+
+        # G9: Rolling 30d per-entry volume gate (SPOT $1M/day threshold)
+        if self._cfg.g9_enabled:
+            vol_buf = self._volume_buffers.get(sym)
+            close_buf = self._close_buffers.get(sym)
+            if vol_buf and close_buf:
+                lookback = self._cfg.volume_lookback_days * 288  # 5m bars/day
+                n_g9 = min(len(vol_buf), len(close_buf), lookback)
+                if n_g9 >= 288:  # at least 1 full day of data
+                    total_notional = sum(
+                        c * v for c, v in zip(list(close_buf)[-n_g9:], list(vol_buf)[-n_g9:])
+                    )
+                    avg_daily = (total_notional / n_g9) * 288
+                    if avg_daily < self._cfg.min_daily_notional_usdt:
+                        return
 
         # Use cached indicators — recomputed only when a new bar was appended
         ind5m = self._get_5m_indicators(sym)
@@ -1579,10 +1653,11 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
     # ═══════════════════════════════════════════════════════════════════
 
     def _update_btc_gates(self) -> None:
-        """Update S13/S14 gate state from BTC 1h buffer."""
+        """Update S13/S14 gate state and G1 SMA gate from BTC 1h buffer."""
         if len(self._btc_1h_close) < 210:
             self._btc_ema200_bull = True
             self._btc_ema200_slope_pos = True
+            self._btc_g1_bull = True  # fail-open during warmup
             return
 
         btc_arr = np.array(self._btc_1h_close)
@@ -1598,6 +1673,14 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
             )
         else:
             self._btc_ema200_slope_pos = True
+
+        # G1: BTC close > SMA(4800 × 1h) — fleet-wide entry gate
+        if self._cfg.g1_enabled:
+            if len(btc_arr) >= self._cfg.btc_sma_bars:
+                self._btc_sma200d = float(btc_arr[-self._cfg.btc_sma_bars:].mean())
+                self._btc_g1_bull = bool(btc_arr[-1] > self._btc_sma200d)
+            else:
+                self._btc_g1_bull = True  # insufficient history → fail-open
 
     # ═══════════════════════════════════════════════════════════════════
     # Array building + data loading
@@ -1650,7 +1733,7 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
 
         For warmup:
           - 5m data: loaded from PG if available, otherwise warmup from live bars (~18h)
-          - BTC 1h: loaded for S13/S14 gates (needs 210 bars)
+          - BTC 1h: loaded for S13/S14 gates (needs 210 bars); 4900 bars when g1_enabled (G1 SMA-200d)
         """
         sys.path.insert(0, "/app/sdk")
         try:
@@ -1673,7 +1756,8 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
             # Load BTC 1h candles for S13/S14 gates
             btc_1h_loaded = 0
             try:
-                btc_rows = _pg_btc_1h(dsn, limit=300)
+                _btc_1h_limit = max(300, self._cfg.btc_sma_bars + 100) if self._cfg.g1_enabled else 300
+                btc_rows = _pg_btc_1h(dsn, limit=_btc_1h_limit)
                 for ts_ns, c in btc_rows:
                     self._btc_1h_close.append(float(c))
                     self._btc_1h_ts.append(int(ts_ns))
@@ -1810,6 +1894,9 @@ class Newstrategy4dcaCTL_NTStrategy(PositionMetadataMixin, Strategy):
             # is required (limit-priced exits, PG correlation hints).
             self._nui_client.register(actor=self)
             self._nui_client.set_command_callback("force_exit", self._handle_force_exit_command)
+            # AUD-009 / W1.T3: seed canonical config_* metadata.
+            from strategies.shared.nui_pg_wiring import seed_strategy_config_metadata
+            seed_strategy_config_metadata(self._nui_client, self._cfg)
             self._nui_client.set_metadata("cap_force_exit_all", "true")
             # CAP-FLAG-RESTORE 2026-04-26: V2 advertised cap_pause_entries; V3
             # cutover dropped it → NUI Pause-Entries button greyed out.

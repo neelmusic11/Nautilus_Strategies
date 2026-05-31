@@ -1,0 +1,1020 @@
+"""ElliotV5HO_30m_NT — NautilusTrader port of SL-11 for slot S5.
+
+Inheritance order (MRO left-to-right):
+  OrderLifecycleMixin -> PositionMetadataMixin -> SLGateMixin
+  -> DailyPnLKillMixin -> Strategy
+
+Bar streams:
+  - BTC 1h           -> macro trend EMAs (Entry 2) + SLGateMixin observe
+  - per-pair 1h      -> informative pair trend EMAs (Entry 2)
+  - per-pair 5m      -> push to Agg5to30; on 30m completion run signals
+
+Decision flow (per completed 30m bar for a pair):
+  1. Update 30m indicators (EMA buy/sell/50/200, RSI, ATR, EWO).
+  2. Update ATR%/quote-vol rolling buffers.
+  3. If a position is open: peak tracking + evaluate_exit -> close on hit.
+  4. If no position: SLGate entry-block check; if open trades < cap and
+     daily-kill not blocking, evaluate_entry -> open on hit.
+"""
+import json
+import logging
+import time as _time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path as _Path
+from typing import Optional
+
+from nautilus_trader.model.data import Bar, BarSpecification, BarType
+from nautilus_trader.model.enums import (
+    BarAggregation,
+    OrderSide,
+    PositionSide,
+    PriceType,
+    TimeInForce,
+)
+from nautilus_trader.model.identifiers import InstrumentId, PositionId
+from nautilus_trader.trading.strategy import Strategy
+
+from strategies.shared.position_id import build_hedging_position_id
+
+from strategies.shared.boot_checks import (
+    BootCheckError,
+    assert_bnb_burn_disabled,
+)
+from strategies.shared.daily_kill import get_strategy_realized_pnl_today
+from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
+from strategies.shared.futures_risk import get_strategy_equity
+from strategies.shared.hard_floor_stop import (
+    cancel_hard_floor_stop,
+    submit_hard_floor_stop,
+)
+from strategies.shared.indicator_health import IndicatorRegistry
+from strategies.shared.nui_pg_wiring import (
+    init_nui_and_pg,
+    register_force_exit_callback,
+)
+from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
+from strategies.shared.position_metadata_mixin import PositionMetadataMixin
+from strategies.shared.sl_gate_mixin import SLGateMixin
+
+from strategies.S5.S5_ElliotV5HO_30m_Binance.core.aggregation import Agg5to30
+from strategies.S5.S5_ElliotV5HO_30m_Binance.core.config import (
+    ElliotV5HO_30m_NTConfig,
+    S5EntryMetadata,
+)
+from strategies.S5.S5_ElliotV5HO_30m_Binance.core.decisions import (
+    evaluate_entry,
+    evaluate_exit,
+)
+from strategies.S5.S5_ElliotV5HO_30m_Binance.core.indicators import (
+    register_btc_with_registry,
+    register_pair_with_registry,
+)
+from strategies.S5.S5_ElliotV5HO_30m_Binance.core.signals import (
+    dynamic_offset,
+    health_ok,
+)
+
+log = logging.getLogger(__name__)
+
+
+# Container healthcheck heartbeat — strategies.d/s5-elliot-v5ho-30m.yml reads
+# this file to confirm liveness. Touched on every on_bar.
+_HEALTH_FILE = _Path("/tmp/elliotv5ho_30m_health")
+
+
+def _heartbeat() -> None:
+    try:
+        _HEALTH_FILE.write_text(str(_time.time()))
+    except OSError:
+        pass   # tmpfs not mounted (e.g., unit test); don't crash on_bar.
+
+
+# Symbol mapping for 1000* prefixed pairs (FM == "futures mapping",
+# FR == reverse). Identical to SLBT source.
+_FM: dict[str, str] = {
+    "PEPE": "1000PEPE", "BONK": "1000BONK", "SHIB": "1000SHIB",
+    "FLOKI": "1000FLOKI", "SATS": "1000SATS", "XEC": "1000XEC",
+    "RATS": "1000RATS", "CAT": "1000CAT",
+}
+_FR: dict[str, str] = {v: k for k, v in _FM.items()}
+_BL = frozenset(["LUNA", "LUNC", "USTC", "BNB"])
+
+
+@dataclass
+class _SymState:
+    """Per-canonical-symbol live state. Created lazily on first bar."""
+    indicators: dict = field(default_factory=dict)
+    agg: Agg5to30 = field(default_factory=Agg5to30)
+    atr_pct_buf: deque = field(default_factory=lambda: deque(maxlen=50))
+    atr_prev_close: Optional[float] = None
+    quote_vol_buf: deque = field(default_factory=lambda: deque(maxlen=48))
+    bar_count_30m: int = 0
+    instrument_id: Optional[InstrumentId] = None
+    bar_type_5m: Optional[BarType] = None
+    bar_type_1h: Optional[BarType] = None
+    # Position tracking (in addition to NT cache + PositionMetadataMixin)
+    entry_price: Optional[float] = None
+    peak_price: Optional[float] = None
+    entry_bar_count: int = 0
+    position_id: Optional[PositionId] = None     # G3.T5 hedge slot tracking
+    entry_sequence: int = 0                       # increments per entry for unique pid
+
+
+_AGG_STATE_KEY = "S5_AGG5TO30"
+
+
+def _save_aggregators_state(states: dict[str, _SymState]) -> dict[str, bytes]:
+    """HI-9: serialize per-symbol Agg5to30 + bar_count_30m for on_save.
+
+    Returns {} when no states are tracked yet (clean cold-start).
+    """
+    if not states:
+        return {}
+    payload = {
+        sym: {
+            "agg": st.agg.to_dict(),
+            "bar_count_30m": st.bar_count_30m,
+        }
+        for sym, st in states.items()
+    }
+    return {_AGG_STATE_KEY: json.dumps(payload).encode("utf-8")}
+
+
+def _load_aggregators_state(
+    state: dict[str, bytes], destination: dict[str, _SymState]
+) -> int:
+    """HI-9: restore aggregator state from on_load. Returns count restored.
+
+    Symbols in the saved payload but absent from ``destination`` (e.g. the
+    universe shrunk between restarts) are silently dropped.
+    """
+    raw = state.get(_AGG_STATE_KEY)
+    if raw is None:
+        return 0
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        log.warning("[S5] failed to decode aggregator state: %s", exc)
+        return 0
+    restored = 0
+    for sym, entry in payload.items():
+        st = destination.get(sym)
+        if st is None:
+            continue  # symbol not tracked in this container; drop silently
+        try:
+            st.agg.from_dict(entry.get("agg", {}))
+            st.bar_count_30m = int(entry.get("bar_count_30m", 0))
+            restored += 1
+        except (TypeError, ValueError) as exc:
+            log.warning("[S5] skipped aggregator restore for %s: %s", sym, exc)
+    return restored
+
+
+class ElliotV5HO_30m_NTStrategy(
+    OrderLifecycleMixin,
+    PositionMetadataMixin,
+    SLGateMixin,
+    DailyPnLKillMixin,
+    Strategy,
+):
+    """SL-11 ElliotV5HO 30m strategy (long-only, futures HEDGING)."""
+
+    _STATE_SCHEMA_VERSION: int = 1
+
+    def _metadata_class(self) -> type:
+        return S5EntryMetadata
+
+    def __init__(self, config: ElliotV5HO_30m_NTConfig) -> None:
+        super().__init__(config)
+        self.cfg = config
+
+        self._registry = IndicatorRegistry()
+        self._states: dict[str, _SymState] = {}        # canon -> state
+        self._btc_inds: dict = {}
+        self._btc_bar_type_1h: Optional[BarType] = None
+        self._preloading: bool = False    # suppresses entries/exits during cold-start replay
+        # Strategy-local mark cache for get_strategy_equity unrealized-PnL
+        # path (G3.T1, fixes I-1). The realized accumulator was removed in
+        # PG-8 — durability-critical realized PnL now comes from the PG
+        # primary helper via _daily_kill_equity; futures_risk.get_strategy_
+        # equity gracefully degrades to ``initial + unrealized_open`` via
+        # the 0.0 getattr fallback at futures_risk.py:394.
+        self._latest_mark: dict = {}
+        # G3.T4: G1 (BTC regime) + G9 (notional) + RC1 (history age) state.
+        self._btc_sma_buf: deque = deque(maxlen=config.btc_sma_bars)
+        self._btc_sma: Optional[float] = None
+        self._first_bar_ts: dict[str, int] = {}    # canon -> first observed ts_ns
+
+        # ROI table sorted descending by bar threshold
+        self._roi_table: list[tuple[int, float]] = sorted(
+            [
+                (0, config.roi_0),
+                (40, config.roi_40),
+                (87, config.roi_87),
+                (201, config.roi_201),
+            ],
+            key=lambda x: x[0],
+            reverse=True,
+        )
+
+        # daily_kill_threshold pulled from config via mixin attribute slot
+        self.daily_kill_threshold = config.daily_kill_threshold
+
+        log.info(
+            "[SL-11] init: %d symbols, startup=%d bars(30m), stop=%.1f%%, "
+            "ewo_hi=%.3f ewo_lo=%.3f rsi_buy=%d daily_kill=%.1f%%",
+            len(config.universe), config.startup_bars,
+            config.stoploss * 100, config.ewo_high, config.ewo_low,
+            config.rsi_buy, config.daily_kill_threshold * 100,
+        )
+
+    # ── Lifecycle ─────────────────────────────────────────────────────────
+
+    def on_start(self) -> None:
+        super().on_start()
+        # OrderLifecycleMixin: structured logging for all 16 NT order events
+        # via super()-chain (active when strategy overrides call super()).
+        self._init_order_lifecycle()
+        # PositionMetadataMixin: build _position_metadata / _pending_*_ctx
+        # dicts; without this on_save/on_load would AttributeError on
+        # container restart.
+        self._init_metadata_mixin()
+        # SLGate per-strategy state (funding rates, BTC SMA buffer, etc.).
+        self._sl_gates_init()
+        # Seed the daily-kill baseline with the configured initial equity. The
+        # mixin handles auto-rollover at 00:00 UTC thereafter.
+        self._daily_pnl_kill_reset_baseline(self.cfg.initial_equity)
+
+        # Phase 3a PG-6 (SLBT plan §5.1 / STRATEGY_DEVELOPMENT_GUIDE §7.1+§9.1):
+        # HI-5 BNB-burn preflight + L3 SDK bootstrap (PgTradeWriter +
+        # NautilusUIClient + force_exit callback + heartbeat timer).
+        # Extracted into a helper for testability (matches the
+        # _run_cold_start_preload pattern below).
+        self._run_pg6_bootstrap()
+
+        venue = self.cfg.venue
+        syms = [s for s in self.cfg.universe if s not in _BL]
+
+        # BTC 1h subscription (macro Entry-2 filter + SLGate observation)
+        bar_spec_1h = BarSpecification(1, BarAggregation.HOUR, PriceType.LAST)
+        btc_iid = InstrumentId.from_str(f"BTCUSDT-PERP.{venue}")
+        self._btc_bar_type_1h = BarType(btc_iid, bar_spec_1h)
+        self.subscribe_bars(self._btc_bar_type_1h)
+        self._btc_inds = register_btc_with_registry(self._registry, self.cfg)
+
+        # Per-pair subscriptions: 5m signal + 1h informative
+        bar_spec_5m = BarSpecification(5, BarAggregation.MINUTE, PriceType.LAST)
+        for canon in syms:
+            raw = _FM.get(canon, canon)
+            iid = InstrumentId.from_str(f"{raw}USDT-PERP.{venue}")
+            st = _SymState()
+            st.instrument_id = iid
+            st.bar_type_5m = BarType(iid, bar_spec_5m)
+            st.bar_type_1h = BarType(iid, bar_spec_1h)
+            st.indicators = register_pair_with_registry(self._registry, canon, self.cfg)
+            self._states[canon] = st
+            self.subscribe_bars(st.bar_type_5m)
+            self.subscribe_bars(st.bar_type_1h)
+
+        log.info(
+            "[SL-11] on_start: %d pairs subscribed (5m signal + 1h informative); "
+            "BTC 1h bar subscribed; %d indicators registered",
+            len(self._states), sum(1 for _ in self._registry.items()),
+        )
+
+        # Cold-start preload — replay historical candles to warm indicators.
+        # Phase 3a PG-2: trigger if PG marketdata DSN is configured (live /
+        # paper mode) OR a point-in-time backtest replay is requested via
+        # db_path + preload_end_ts_ns. Both empty -> skip (e.g., unit tests).
+        if self.cfg.pg_marketdata_dsn or (
+            self.cfg.preload_end_ts_ns and self.cfg.db_path
+        ):
+            self._run_cold_start_preload()
+
+    def on_stop(self) -> None:
+        super().on_stop()
+
+    # ── Phase 3a PG-6: HI-5 preflight + L3 SDK bootstrap ──────────────────
+
+    def _fetch_bnb_burn_status(self) -> dict:
+        """Zero-arg fetcher invoked by HI-5 boot_checks preflight.
+
+        SLBT plan §5.1 PG-6 (SL-11 inherits via §5.2). Contract:
+        STRATEGY_DEVELOPMENT_GUIDE.md §7.1 — returns the JSON shape from
+        GET /sapi/v1/bnbBurn/status.
+
+        In dry_run or paper_mode (the SLBT-port testing default), no
+        Binance HTTP traffic flows so a real signed request would have
+        no operational meaning — returning the safe-default stub still
+        exercises the preflight wiring end-to-end and catches any
+        regression in argument plumbing. In live mode (paper_mode=False
+        AND dry_run=False) this raises NotImplementedError: SL-11 has
+        no signed Binance HTTP client wired yet (Phase 3.1.17 epic
+        retires strategies/shared/signing.py for NT-core's
+        BinanceHttpClient). Forcing the operator to wire HTTP before
+        flipping the live flags is the architecturally correct guard —
+        a fabricated stub against a real account would silently defeat
+        the HI-5 commission-currency invariant.
+        """
+        # N-A03: demo containers receive `--demo` (not `--dry-run`) and
+        # run.py:660 overrides strategy_config_dict["dry_run"] from the
+        # CLI flag — so cfg.dry_run is False in demo runs regardless of
+        # the yaml default. STRATEGY_MODE env (set by compose overlay) is
+        # the canonical discriminator; mirror the S3 MacheteV8b_NT.py:1026
+        # pattern. The cfg.dry_run/paper_mode check below remains as a
+        # belt-and-braces fallback for non-compose direct invocations.
+        import os
+        if os.environ.get("STRATEGY_MODE", "demo") != "live":
+            return {"spotBNBBurn": False, "interestBNBBurn": False}
+        if self.cfg.dry_run or self.cfg.paper_mode:
+            return {"spotBNBBurn": False, "interestBNBBurn": False}
+        raise NotImplementedError(
+            "SL-11 live Binance HTTP client not wired yet — Phase 3.1.17 "
+            "epic retires strategies/shared/signing.py for NT-core's "
+            "BinanceHttpClient. Implement signed GET /sapi/v1/bnbBurn/status "
+            "before flipping dry_run=False AND paper_mode=False."
+        )
+
+    def _nui_heartbeat(self, _) -> None:
+        """Periodic heartbeat callback. Declared on the class (required
+        by ``init_nui_and_pg``'s wiring-time validation at
+        ``nui_pg_wiring.py:210``) and invoked via the NT clock timer
+        scheduled by that helper as ``set_timer(name="nui_heartbeat",
+        interval=cfg.heartbeat_interval_secs or 180s, callback=...)``.
+
+        Reports current equity / open PnL / position count / drawdown to
+        NUI so the dashboard's ``strategies.last_heartbeat`` row stays
+        fresh.
+
+        Delegates position count to ``self._count_open_positions()``
+        which has cache-primary + shadow-state fallback per G3.T2 — keeps
+        the heartbeat robust to NT cache misses and testable without
+        an engine. Equity goes through ``get_strategy_equity`` which has
+        its own degradation contract (futures_risk.py:379-405).
+
+        Exceptions are swallowed because the timer runs on the strategy
+        event loop; a raised heartbeat would crash the strategy. Per
+        STRATEGY_DEVELOPMENT_GUIDE.md §9.4 canonical shape.
+        """
+        # Liveness file write — decoupled from bar flow so the 1500s container
+        # healthcheck stays green even when universe is empty and only BTC 1h
+        # bars (3600s interval) reach on_bar.
+        _heartbeat()
+        try:
+            self._nui_client.poll(
+                equity=get_strategy_equity(self),
+                open_pnl=0.0,
+                open_positions=self._count_open_positions(),
+                drawdown_pct=0.0,
+            )
+        except Exception:
+            pass  # heartbeat must never crash the strategy
+
+    def _run_pg6_bootstrap(self) -> None:
+        """HI-5 BNB-burn preflight + L3 SDK bootstrap (Phase 3a PG-6).
+
+        Ordering invariant (matches STRATEGY_DEVELOPMENT_GUIDE.md §9):
+          1. ``assert_bnb_burn_disabled(...)`` — preflight. Fails fast on
+             BNB-burn enrollment unless ``cfg.allow_bnb_discount`` opts in.
+          2. ``init_nui_and_pg(self)`` — creates ``self._pg``,
+             ``self._nui_client``; registers the DEFAULT force_exit
+             callback BEFORE register() (wins the SDK setdefault race
+             at ``client.py:1328 set_actor_ref``); validates
+             ``_nui_heartbeat`` exists; schedules the timer. The default
+             callback ALREADY cancels the hard-floor stop before
+             delegating to ``close_position`` — see
+             ``_build_force_exit_callback`` at nui_pg_wiring.py:74-131.
+          3. ``register_force_exit_callback(self)`` (no kwargs) — calls
+             ``set_command_callback`` again, which uses direct assignment
+             (client.py:1314) rather than setdefault, so this REPLACES
+             the step-2 default with an IDENTICAL one. Per
+             STRATEGY_DEVELOPMENT_GUIDE.md §9.3: "harmless but redundant
+             without on_cancel_floor / on_pre_close override kwargs".
+             Retained for symmetry + to advertise the explicit wiring
+             point for future overrides (e.g., a custom
+             ``on_pre_close`` snapshot hook).
+
+        Extracted into a method (mirrors ``_run_cold_start_preload``) so
+        the new boot+SDK wiring can be tested in isolation from on_start's
+        engine-bound super() + mixin init + subscribe_bars block.
+
+        Raises
+        ------
+        BootCheckError
+            BNB-burn enrolled and ``cfg.allow_bnb_discount`` is False.
+            Propagates up so the strategy container fails to start
+            (CrashLoopBackoff is the operator's signal).
+        RuntimeError
+            ``sdk.*`` modules missing (container missing /app/sdk bind
+            mount) — fail-fast at boot rather than 180s later when the
+            heartbeat timer first fires.
+        """
+        assert_bnb_burn_disabled(
+            self._fetch_bnb_burn_status,
+            allow_override=self.cfg.allow_bnb_discount,
+        )
+        init_nui_and_pg(self)
+        register_force_exit_callback(self)
+
+    # ── Phase 3a PG-8: PG-primary realized-PnL gate for daily-kill ────────
+
+    def _daily_kill_equity(self) -> float:
+        """Compute the equity input to ``_daily_pnl_kill_*`` per
+        STRATEGY_DEVELOPMENT_GUIDE.md §6 canonical pattern:
+
+            current_equity = cfg.initial_equity + today_realized_pnl
+
+        ``today_realized_pnl`` comes from the PG-primary
+        ``get_strategy_realized_pnl_today`` helper (Phase 1.3, ``e9625ae``)
+        which queries ``live_trades.pnl_usdt`` summed since 00:00 UTC.
+        On PG outage or pg=None, the helper auto-falls-back to the NT
+        cache (``cache.positions_closed`` filtered by ts_closed).
+
+        Why NOT ``get_strategy_equity(self)``: that path includes
+        unrealized PnL of open positions (volatile mark-to-market). The
+        daily-kill threshold guards against REALIZED losses — open
+        positions might recover, and flat'ing the book on paper drawdown
+        would defeat the strategy's exit logic.
+
+        Why NOT the previous strategy-local ``_realized_pnl_tally``: that
+        accumulator was volatile across container restarts. A container
+        OOM at 11:00 UTC would silently reset today's loss count and
+        re-arm the strategy with a fresh kill budget.
+
+        ``self._pg`` is set by ``init_nui_and_pg`` (PG-6). If on_start
+        hasn't run yet (unit tests, backtests without SDK), ``getattr``
+        returns None; the helper falls back to cache. If BOTH PG and
+        cache are unavailable (e.g., __new__-bypass test stubs where
+        ``self.cache`` is None) we degrade to the floor (initial_equity)
+        — matching get_strategy_equity's "never raise to the caller"
+        contract at futures_risk.py:379-405. A broken realized-PnL read
+        must not crash the entry path; conservative sizing is safer.
+        """
+        try:
+            today_realized = get_strategy_realized_pnl_today(
+                self, getattr(self, "_pg", None),
+            )
+        except Exception as exc:
+            log.warning(
+                "[SL-11] _daily_kill_equity: realized-PnL read failed "
+                "(%s); falling back to initial_equity floor", exc,
+            )
+            today_realized = 0.0
+        return float(self.cfg.initial_equity) + float(today_realized)
+
+    # ── State persistence (HI-9 + PositionMetadataMixin) ──────────────────
+
+    def on_save(self) -> dict[str, bytes]:
+        """Serialize per-symbol Agg5to30 + position metadata for restart.
+
+        Container restart mid-30m bar would otherwise lose 5-25 minutes of
+        accumulated 5m bars. Combined with PositionMetadataMixin metadata
+        persistence so position-tracking dicts also survive.
+        """
+        state: dict[str, bytes] = {}
+        state.update(self._save_metadata_state())
+        state.update(_save_aggregators_state(self._states))
+        return state
+
+    def on_load(self, state: dict[str, bytes]) -> None:
+        meta_count = self._load_metadata_state(state)
+        agg_count = _load_aggregators_state(state, self._states)
+        log.info(
+            "[S5] on_load restored %d position metadata entries + %d aggregator states",
+            meta_count, agg_count,
+        )
+
+    # ── Cold-start preload (C0.4 + C0.3 health gate) ──────────────────────
+
+    def _required_preload_bar_specs(self) -> dict[tuple[str, str], int]:
+        """Per-port plan §C1: 5m=2400, 1h=250 per pair; 1h=4800 for BTC."""
+        specs: dict[tuple[str, str], int] = {("BTC", "1h"): self.cfg.btc_sma_bars}
+        for canon in self._states:
+            specs[(canon, "1h")] = 250
+            specs[(canon, "5m")] = 2400
+        return specs
+
+    def _preload_bar_callback(self, sym: str, tf: str, bar: dict) -> None:
+        """Per-bar replay during cold-start. Dispatches by (sym, tf) the same
+        way on_bar does, but uses primitives from bar dict and runs with
+        _preloading=True so _process_30m_bar skips entry/exit logic."""
+        if sym == "BTC" and tf == "1h":
+            self._update_btc_1h(close=float(bar["close"]),
+                                high=float(bar["high"]),
+                                low=float(bar["low"]))
+            return
+        st = self._states.get(sym)
+        if st is None:
+            return
+        if tf == "1h":
+            self._update_pair_1h(st, close=float(bar["close"]))
+        elif tf == "5m":
+            self._update_pair_5m(
+                sym, st,
+                o=float(bar["open"]), h=float(bar["high"]),
+                l=float(bar["low"]), c=float(bar["close"]),
+                v=float(bar["volume"]),
+            )
+
+    def _run_cold_start_preload(self) -> None:
+        """Replay historical bars to warm indicators before live trading.
+
+        Phase 3a PG-2 (SLBT_GATE3_REMEDIATION_2026-05-15.md §5.2): PG-
+        primary with SQLite fallback for backtest point-in-time replay.
+
+        Branch:
+          * ``cfg.preload_end_ts_ns > 0`` (backtest with point-in-time
+            cutoff) -> SQLite variant. ``sdk.pg_marketdata.load_candles_
+            warmup`` does not yet accept ``end_ts_ns``; the PG helper
+            (``preload_indicators_from_pg``) raises ``ValueError`` per
+            its contract at ``pg_cold_start_preload.py:146-148``. The
+            SQLite variant supports point-in-time and remains the right
+            tool for that path.
+          * default (live / paper mode) -> PG variant. Uses
+            ``cfg.pg_marketdata_dsn`` (POSTGRES_DSN_FILE secret in the
+            compose overlay).
+        """
+        from strategies.shared.indicator_health import verify_all_initialized
+
+        self._preloading = True
+        try:
+            specs = self._required_preload_bar_specs()
+            if self.cfg.preload_end_ts_ns:
+                from strategies.shared.cold_start_preload import (
+                    preload_indicators_from_sqlite,
+                )
+                counts = preload_indicators_from_sqlite(
+                    db_path=self.cfg.db_path,
+                    bar_specs=specs,
+                    bar_callback=self._preload_bar_callback,
+                    end_ts_ns=self.cfg.preload_end_ts_ns,
+                    timeout_sec=600,
+                )
+            else:
+                from strategies.shared.pg_cold_start_preload import (
+                    preload_indicators_from_pg,
+                )
+                counts = preload_indicators_from_pg(
+                    dsn=self.cfg.pg_marketdata_dsn,
+                    bar_specs=specs,
+                    bar_callback=self._preload_bar_callback,
+                    timeout_sec=600,
+                )
+            log.info("[SL-11] preload counts: %s", counts)
+        finally:
+            self._preloading = False
+
+        # Fail-fast: every registered indicator must be initialised.
+        verify_all_initialized(self._registry)
+        log.info("[SL-11] preload complete; %d indicators verified initialised",
+                 sum(1 for _ in self._registry.items()))
+
+    # ── L1 event hook stubs (Phase 3a PG-5 + PG-7) ────────────────────────
+    #
+    # SLBT plan §5.1 PG-5: override the 4 order-lifecycle hooks to
+    # delegate to the L2 shared helpers in strategies.shared.fill_handlers.
+    # Each calls super().on_order_* to chain OrderLifecycleMixin's
+    # structured logging BEFORE the L2 action, so even fills that miss
+    # the pending-state dispatch still surface in the audit log.
+    #
+    # Pending-state registration at submit sites is a separate concern
+    # (followup commit). When pending state is missing (orphan fill,
+    # cross-strategy reconciliation pickup, manual venue order), the L2
+    # helpers gracefully no-op with a warning per fill_handlers.py:225-230,
+    # so this dispatch wiring is safe to ship before _open_position /
+    # _close_position migrate to register_pending_entry / _exit.
+
+    def on_order_filled(self, event) -> None:
+        """Dispatch to L2 handle_entry_fill or handle_exit_fill based on
+        the pending dict the order was registered in."""
+        super().on_order_filled(event)   # OLM structured log
+        from strategies.shared import fill_handlers
+        coid = event.client_order_id.value
+        if coid in self._pending_entry_ctx:
+            fill_handlers.handle_entry_fill(self, event)
+        elif coid in self._pending_exit_ctx:
+            fill_handlers.handle_exit_fill(self, event)
+        # else: orphan fill — OLM already logged, no L2 action needed.
+
+    def on_order_rejected(self, event) -> None:
+        super().on_order_rejected(event)
+        from strategies.shared import fill_handlers
+        fill_handlers.handle_rejection(self, event)
+
+    def on_order_canceled(self, event) -> None:
+        super().on_order_canceled(event)
+        from strategies.shared import fill_handlers
+        fill_handlers.handle_cancel_or_expire(self, event)
+
+    def on_order_expired(self, event) -> None:
+        super().on_order_expired(event)
+        from strategies.shared import fill_handlers
+        fill_handlers.handle_cancel_or_expire(self, event)
+
+    # ── Bar dispatch ──────────────────────────────────────────────────────
+
+    def on_bar(self, bar: Bar) -> None:
+        _heartbeat()
+        # SLGate funding/G2 lookups anchor on this bar's timestamp.
+        self._sl_current_bar_ts_ns = bar.ts_event
+        # PG-8: daily-baseline reset uses the PG-primary realized PnL
+        # source (durable across restarts) — same equity definition as the
+        # entry-block threshold check so the drawdown computation is
+        # internally consistent across midnight.
+        self._daily_pnl_kill_check_reset(
+            current_equity=self._daily_kill_equity(),
+        )
+
+        bt = bar.bar_type
+        # BTC 1h?
+        if self._btc_bar_type_1h is not None and bt == self._btc_bar_type_1h:
+            self._on_btc_1h(bar)
+            return
+        # Per-pair lookup
+        raw = bt.instrument_id.symbol.value.replace("-PERP", "")
+        if not raw.endswith("USDT"):
+            return
+        base = raw[:-4]
+        canon = _FR.get(base, base)
+        st = self._states.get(canon)
+        if st is None:
+            return
+        if bt == st.bar_type_1h:
+            self._on_pair_1h(canon, st, bar)
+        elif bt == st.bar_type_5m:
+            self._on_pair_5m(canon, st, bar)
+
+    # ── Bar handlers ──────────────────────────────────────────────────────
+
+    def _on_btc_1h(self, bar: Bar) -> None:
+        self._update_btc_1h(close=float(bar.close),
+                            high=float(bar.high), low=float(bar.low))
+
+    def _on_pair_1h(self, canon: str, st: _SymState, bar: Bar) -> None:
+        self._update_pair_1h(st, close=float(bar.close))
+
+    def _on_pair_5m(self, canon: str, st: _SymState, bar: Bar) -> None:
+        # G3.T4: track first observed bar ts per canon for RC1 history gate.
+        if canon not in self._first_bar_ts:
+            self._first_bar_ts[canon] = int(bar.ts_event)
+        self._update_pair_5m(
+            canon, st,
+            o=float(bar.open), h=float(bar.high), l=float(bar.low),
+            c=float(bar.close), v=float(bar.volume),
+            bar_ts_ns=int(bar.ts_event),
+        )
+
+    # ── Primitive update helpers (shared by live + preload) ───────────────
+
+    def _update_btc_1h(self, *, close: float, high: float, low: float) -> None:
+        self._btc_inds["ema_50_1h_btc"].update_raw(close)
+        self._btc_inds["ema_200_1h_btc"].update_raw(close)
+        self._sl_on_btc_bar(high=high, low=low)
+        # G1 regime rolling SMA of BTC 1h closes (SLBT:371-377).
+        self._btc_sma_buf.append(close)
+        if len(self._btc_sma_buf) >= self.cfg.btc_sma_bars:
+            self._btc_sma = sum(self._btc_sma_buf) / self.cfg.btc_sma_bars
+
+    def _update_pair_1h(self, st: _SymState, *, close: float) -> None:
+        st.indicators["ema_50_1h"].update_raw(close)
+        st.indicators["ema_200_1h"].update_raw(close)
+
+    def _update_pair_5m(
+        self, canon: str, st: _SymState,
+        *, o: float, h: float, l: float, c: float, v: float,
+        bar_ts_ns: int = 0,
+    ) -> None:
+        complete = st.agg.push(o=o, h=h, l=l, c=c, v=v)
+        if not complete:
+            return
+        bar_o, bar_h, bar_l, bar_c, bar_v = (
+            st.agg.open, st.agg.high, st.agg.low, st.agg.close, st.agg.volume,
+        )
+        st.agg.reset()
+        self._process_30m_bar(canon, st, bar_o, bar_h, bar_l, bar_c, bar_v,
+                              bar_ts_ns=bar_ts_ns)
+
+    # ── 30m signal logic ──────────────────────────────────────────────────
+
+    def _process_30m_bar(
+        self, canon: str, st: _SymState,
+        o: float, h: float, l: float, c: float, v: float,
+        *, bar_ts_ns: int = 0,
+    ) -> None:
+        # Step 1: update indicators.
+        inds = st.indicators
+        inds["ema_buy_30m"].update_raw(c)
+        inds["ema_sell_30m"].update_raw(c)
+        inds["ema_50_30m"].update_raw(c)
+        inds["ema_200_30m"].update_raw(c)
+        inds["rsi_30m"].update_raw(c)
+        inds["atr_30m"].update_raw(h, l, c)
+        inds["ewo_30m"].update(close=c, low=l)   # low arg ignored (close-divisor)
+        st.bar_count_30m += 1
+
+        # Step 2: update rolling ATR% + quote-volume buffers. SLBT uses
+        # CURRENT close as the ATR% denominator (ElliotV5HO_30m_NT.py:649);
+        # `atr_prev_close` is the strategy's tracker for the NEXT bar's TR
+        # calculation, not this bar's ATR%.
+        atr = inds["atr_30m"]
+        if atr.initialized and c > 0:
+            st.atr_pct_buf.append(atr.value / c)
+        st.atr_prev_close = c
+        st.quote_vol_buf.append(c * v)
+
+        # During cold-start preload, only update indicator/buffer state.
+        if self._preloading:
+            return
+
+        # Step 3: position management (exits + peak tracking).
+        if st.entry_price is not None:
+            st.peak_price = max(st.peak_price or c, c)
+            bars_held = st.bar_count_30m - st.entry_bar_count
+            exit_reason = evaluate_exit(
+                close=c,
+                ema_sell=inds["ema_sell_30m"].value if inds["ema_sell_30m"].initialized else c,
+                high_offset=self.cfg.high_offset,
+                entry_price=st.entry_price,
+                peak_price=st.peak_price,
+                bars_held=bars_held,
+                stoploss=self.cfg.stoploss,
+                custom_sl_bars=self.cfg.custom_sl_bars,
+                custom_sl_profit=self.cfg.custom_sl_profit,
+                custom_sl_value=self.cfg.custom_sl_value,
+                trailing_offset=self.cfg.trailing_offset,
+                trailing_positive=self.cfg.trailing_positive,
+                roi_table=self._roi_table,
+                time_exit_bars=self.cfg.time_exit_bars,
+                time_exit_profit=self.cfg.time_exit_profit,
+            )
+            if exit_reason is not None:
+                self._close_position(canon, st, reason=exit_reason, exit_price=c)
+                return
+
+        # Step 4: entry checks (skip if position open or indicators not warm).
+        if st.entry_price is not None:
+            return
+        # G3.T3: startup_bars gate (SLBT ElliotV5HO_30m_NT.py:434). Redundant
+        # with _all_30m_indicators_ready when DB preload is active, but
+        # required for live mode without preload.
+        if st.bar_count_30m < self.cfg.startup_bars:
+            return
+        if not self._all_30m_indicators_ready(inds):
+            return
+        if len(self._states[canon].quote_vol_buf) < 10:
+            return
+
+        # G3.T4: G1 / G9 / RC1 port-level gates (SLBT lines 505-507).
+        if self.cfg.g1_enabled and not self._g1_ok():
+            return
+        if self.cfg.g9_enabled and not self._g9_ok(st):
+            return
+        if self.cfg.rc1_enabled and not self._rc1_ok(canon, bar_ts_ns):
+            return
+
+        # SLGate entry-block + daily-kill (PG-primary realized PnL per PG-8)
+        blocked, reason = self._sl_entry_blocked(canon)
+        if blocked:
+            log.debug("[SL-11] %s entry blocked: %s", canon, reason)
+            return
+        if self._daily_pnl_kill_blocks_entry(self._daily_kill_equity()):
+            return
+
+        # Open-trades cap
+        if self._count_open_positions() >= self.cfg.max_open_trades:
+            return
+
+        # Build the snapshot.
+        dyn = dynamic_offset(
+            atr_val=atr.value if atr.initialized else 0.0,
+            atr_prev_close=st.atr_prev_close,
+            atr_pct_buf=st.atr_pct_buf,
+            low_offset=self.cfg.low_offset,
+            vol_k=self.cfg.vol_k,
+        )
+        qv_mean = sum(st.quote_vol_buf) / len(st.quote_vol_buf)
+        atr_pct = atr.value / c if atr.initialized and c > 0 else None
+        candle_range = (h - l) / c if c > 0 else None
+        hok = health_ok(
+            qv_mean_24h=qv_mean, atr_pct=atr_pct, candle_range=candle_range,
+            min_quote_vol_24h=self.cfg.min_quote_vol_24h,
+            max_atr_pct=self.cfg.max_atr_pct,
+            max_candle_range_pct=self.cfg.max_candle_range_pct,
+        )
+
+        ema50_1h = inds["ema_50_1h"].value if inds["ema_50_1h"].initialized else 0.0
+        ema200_1h = inds["ema_200_1h"].value if inds["ema_200_1h"].initialized else 0.0
+        btc50 = self._btc_inds["ema_50_1h_btc"].value if self._btc_inds["ema_50_1h_btc"].initialized else 0.0
+        btc200 = self._btc_inds["ema_200_1h_btc"].value if self._btc_inds["ema_200_1h_btc"].initialized else 0.0
+
+        # NT-core RSI returns [0, 1] range (not canonical [0, 100]). SLBT's
+        # rsi_buy threshold (60) is canonical-scale; rescale at the read site
+        # so evaluate_entry can compare against canonical thresholds.
+        rsi_canonical = inds["rsi_30m"].value * 100.0
+
+        tag = evaluate_entry(
+            close=c,
+            ema_buy=inds["ema_buy_30m"].value,
+            dyn_offset_val=dyn,
+            ewo=inds["ewo_30m"].value,
+            rsi=rsi_canonical,
+            health_ok_flag=hok,
+            ema50_1h=ema50_1h, ema200_1h=ema200_1h,
+            btc_ema50_1h=btc50, btc_ema200_1h=btc200,
+            ewo_high=self.cfg.ewo_high,
+            ewo_low=self.cfg.ewo_low,
+            rsi_buy=self.cfg.rsi_buy,
+        )
+        if tag is not None:
+            self._open_position(canon, st, entry_tag=tag, entry_price=c)
+
+    # ── Readiness ─────────────────────────────────────────────────────────
+
+    # ── G1 / G9 / RC1 gates (port-level, mirror SLBT lines 696-710) ──────
+
+    def _g1_ok(self) -> bool:
+        """BTC bullish regime: last 1h BTC close > rolling SMA(btc_sma_bars).
+        Defaults to True (don't block) until the SMA buffer fills."""
+        if self._btc_sma is None or not self._btc_sma_buf:
+            return True
+        return self._btc_sma_buf[-1] > self._btc_sma
+
+    def _g9_ok(self, st: _SymState) -> bool:
+        """Pair has enough notional volume. Scales sub-48-sample buckets
+        up to a 48-bar (24h) projection before comparing against
+        cfg.min_daily_notional_usdt. Matches SLBT:701-704 — using
+        quote_vol_buf which is identical to SLBT's vol_not (c*v, maxlen=48)."""
+        buf = st.quote_vol_buf
+        if len(buf) < 48:
+            return True
+        projection = sum(buf) / (len(buf) / 48.0)
+        return projection >= self.cfg.min_daily_notional_usdt
+
+    def _rc1_ok(self, canon: str, ts_event_ns: int) -> bool:
+        """Pair has enough listing history. Returns True once
+        cfg.min_history_months has elapsed since the first observed bar."""
+        first = self._first_bar_ts.get(canon)
+        if first is None or ts_event_ns == 0:
+            return True
+        min_age_ns = self.cfg.min_history_months * 30 * 86400 * 1_000_000_000
+        return ts_event_ns >= first + min_age_ns
+
+    def _all_30m_indicators_ready(self, inds: dict) -> bool:
+        return all(
+            inds[k].initialized
+            for k in (
+                "ema_buy_30m", "ema_sell_30m", "ema_50_30m", "ema_200_30m",
+                "rsi_30m", "atr_30m", "ewo_30m",
+            )
+        )
+
+    # ── Order routing (paper-mode aware) ──────────────────────────────────
+
+    def _count_open_positions(self) -> int:
+        """G3.T2 (fixes I-5): prefer NT cache (survives container restart)
+        and fall back to shadow `_SymState.entry_price` only when the cache
+        is unavailable (unit tests, preload mode before engine wiring)."""
+        try:
+            return len(self.cache.positions_open(strategy_id=self.id))
+        except Exception:
+            return sum(
+                1 for st in self._states.values() if st.entry_price is not None
+            )
+
+    def _open_position(
+        self, canon: str, st: _SymState, *, entry_tag: str, entry_price: float,
+    ) -> None:
+        """Open a long position. Always updates shadow state for telemetry.
+        In paper_mode or dry_run, returns without routing real orders. In
+        live mode, mints a HEDGING PositionId and submits a market BUY."""
+        st.entry_price = entry_price
+        st.peak_price = entry_price
+        st.entry_bar_count = st.bar_count_30m
+        st.entry_sequence += 1
+        log.info(
+            "[SL-11] %s OPEN tag=%s close=%.6f bar_count=%d (paper=%s dry_run=%s)",
+            canon, entry_tag, entry_price, st.bar_count_30m,
+            self.cfg.paper_mode, self.cfg.dry_run,
+        )
+        if self.cfg.paper_mode or self.cfg.dry_run:
+            return
+        # G3.T5 real-order path. SL-11 is long-only HEDGING.
+        if st.instrument_id is None:
+            log.error("[SL-11] %s OPEN aborted: instrument_id unset", canon)
+            return
+        instrument = self.cache.instrument(st.instrument_id)
+        if instrument is None:
+            log.error("[SL-11] %s OPEN aborted: instrument missing from cache", canon)
+            return
+        qty_usdt = (
+            self.cfg.initial_equity / max(self.cfg.max_open_trades, 1)
+            * (1.0 - self.cfg.fee)
+        )
+        qty_raw = qty_usdt / entry_price
+        try:
+            qty = instrument.make_qty(qty_raw)
+        except Exception as exc:
+            log.error("[SL-11] %s OPEN qty conversion failed: %s", canon, exc)
+            return
+        # PositionId: "S5-E5HO30-<symbol>-<seq>-LONG" via shared helper.
+        prefix = self.cfg.position_id_prefix.rstrip("-")
+        symbol = st.instrument_id.symbol.value
+        pid = build_hedging_position_id(prefix, symbol, st.entry_sequence,
+                                        PositionSide.LONG)
+        st.position_id = pid
+        order = self.order_factory.market(
+            instrument_id=st.instrument_id,
+            order_side=OrderSide.BUY,
+            quantity=qty,
+            time_in_force=TimeInForce.IOC,
+        )
+        # Phase 3b: register pending entry context BEFORE the order is
+        # submitted so the L1 dispatch wired in Phase 3a PG-5 (14da0a5)
+        # lands in L2 handle_entry_fill with metadata available. Direct
+        # meta build (not via a helper) so the field set is auditable at
+        # the call site. SL-11 is long-only futures so direction="long"
+        # is fixed.
+        coid = order.client_order_id.value
+        entry_meta = S5EntryMetadata(
+            entry_tag=entry_tag,
+            peak_price=entry_price,
+            size_usdt=float(qty) * entry_price,
+            entry_bar_count=st.bar_count_30m,
+            direction="long",
+            entry_price=entry_price,
+            entry_time_ns=int(self.clock.timestamp_ns()),
+        )
+        self.register_pending_entry(coid, entry_meta)
+        self.submit_order(order, position_id=pid)
+        # G3.T6: exchange-side catastrophic hard floor. Uses bar close as
+        # the entry-price proxy (no fill handler yet); a 1-2% fill drift
+        # is irrelevant against a 12% floor. Cancelled on _close_position.
+        submit_hard_floor_stop(
+            strategy=self,
+            instrument_id=st.instrument_id,
+            direction="long",
+            entry_price=entry_price,
+            quantity=float(qty),
+            position_id=pid,
+            position_key=canon,
+            floor_pct=self.cfg.hard_floor_pct,
+            reduce_only=True,
+        )
+
+    def _close_position(
+        self, canon: str, st: _SymState, *, reason: str, exit_price: float,
+    ) -> None:
+        if st.entry_price is None:
+            return
+        pnl_pct = (exit_price - st.entry_price) / st.entry_price
+        # PG-8: the strategy-local realised PnL accumulator was retired —
+        # durability-critical realized PnL (used by the daily-kill
+        # threshold) now flows from the PG primary helper via
+        # _daily_kill_equity. The PG bridge writes live_trades.pnl_usdt at
+        # close; get_strategy_realized_pnl_today queries that source.
+        log.info(
+            "[SL-11] %s CLOSE reason=%s entry=%.6f exit=%.6f pnl=%.3f%% bars=%d",
+            canon, reason, st.entry_price, exit_price, pnl_pct * 100,
+            st.bar_count_30m - st.entry_bar_count,
+        )
+        # G3.T5/T6 real-order path: cancel hard-floor stop then submit an
+        # explicit reduce_only market close so the client_order_id is
+        # available for Phase 3b register_pending_exit (matches live S11
+        # NS4DCA pattern at Newstrategy4dcaCTL_NT_Futures.py:1218-1233).
+        # Paper / dry_run paths only touch shadow state. NT-core's
+        # high-level NT-Strategy close-position helper mints the close
+        # order internally and gives no coid handle, breaking the L2
+        # dispatch contract — do NOT use it after Phase 3b.
+        if not self.cfg.paper_mode and not self.cfg.dry_run and st.position_id is not None:
+            cancel_hard_floor_stop(strategy=self, position_key=canon)
+            try:
+                position = self.cache.position(st.position_id)
+            except Exception:
+                position = None
+            if position is not None and not position.is_closed:
+                if st.instrument_id is None:
+                    log.error("[SL-11] %s CLOSE aborted: instrument_id unset", canon)
+                else:
+                    close_qty = position.quantity
+                    close_order = self.order_factory.market(
+                        instrument_id=st.instrument_id,
+                        order_side=OrderSide.SELL,  # SL-11 long-only → SELL to close
+                        quantity=close_qty,
+                        time_in_force=TimeInForce.IOC,
+                        reduce_only=True,            # perp: never accidentally open a short
+                    )
+                    close_coid = close_order.client_order_id.value
+                    symbol = st.instrument_id.symbol.value
+                    self.register_pending_exit(close_coid, symbol)
+                    self.submit_order(close_order, position_id=st.position_id)
+        # I-7 invariant: clearing entry_price/peak_price/entry_bar_count is
+        # sufficient because the next _open_position will re-set
+        # entry_bar_count = bar_count_30m at that moment, so bars_held is
+        # always (current bar_count_30m - entry_bar_count_at_open).
+        # Do NOT also reset bar_count_30m — it's the monotonic 30m clock.
+        st.entry_price = None
+        st.peak_price = None
+        st.entry_bar_count = 0
+        st.position_id = None
+

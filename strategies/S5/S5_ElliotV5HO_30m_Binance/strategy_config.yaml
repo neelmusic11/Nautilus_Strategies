@@ -1,0 +1,142 @@
+# SL-11 ElliotV5HO_30m — NautilusTrader config (Binance USDT-M Futures, slot S5)
+# Engine: NautilusTrader TradingNode
+# Runner: python run.py --config <this file>
+#
+# Strategy: EWO dip-buy with dynamic volatility-adjusted offset + multi-TF
+#           trend filters. Long-only on 30m bars synthesised from 5m feed.
+
+# ── Runner fields ─────────────────────────────────────────────────────────
+strategy_path: "ElliotV5HO_30m_NT:ElliotV5HO_30m_NTStrategy"
+config_path:   "ElliotV5HO_30m_NT:ElliotV5HO_30m_NTConfig"
+account:       futures
+
+nt:
+  oms_type: HEDGING
+  capabilities:
+    - native_stop
+    - native_trailing_stop
+    - external_order_claims
+  adapter:
+    treat_expired_as_canceled: true
+  exec_engine:
+    reconciliation: true
+    open_check_interval_secs: 5.0
+    # 31afbf0 — runner scopes position_check to managed instruments
+    position_check_interval_secs: 30.0
+    filter_position_reports: true
+    own_books_audit_interval_secs: 30
+    reconciliation_lookback_mins: 0
+    position_check_lookback_mins: 14400
+  risk_engine:
+    bypass: false
+    max_order_submit_rate: "5/00:00:01"
+  portfolio:
+    use_mark_prices: true
+  data_engine:
+    time_bars_skip_first_non_full_bar: true
+  # WS-3 Option E: Redis MessageBus fanout for CDC translator.
+  message_bus:
+    database:
+      type: redis
+      host: nt-v3-redis
+      port: 6379
+
+# ── Strategy config ───────────────────────────────────────────────────────
+config:
+  # Universe is intentionally empty here — operator fills at Gate 3 from
+  # the SLBT W9 OOS universe. Each name is the CANONICAL form (no 1000*
+  # prefix; the strategy applies _FM internally for PEPE/BONK/etc).
+  universe: []
+
+  venue: BINANCE
+  dry_run: true     # flip to false at Gate 3 promotion; preserve before live cutover
+
+  # Cold-start preload (C0.4) — paths set in compose overlay env via
+  # bind-mount of /shared/master_data.sqlite.
+  db_path: "/mnt/data/master_data.sqlite"
+  preload_end_ts_ns: 0      # 0 = preload up to wall-clock (live mode)
+
+  # Per §13.2: placeholder until operator fills $ at Gate 3.
+  initial_equity: 1000.0
+  max_open_trades: 10
+  fee: 0.0005
+
+  # 30m signal params (SLBT defaults — DO NOT modify without WF revalidation)
+  startup_bars: 400
+  base_nb_candles_buy: 17
+  base_nb_candles_sell: 39
+  low_offset: 0.978
+  vol_k: 0.02
+  high_offset: 1.011
+  ewo_high: 3.34
+  ewo_low: -17.457
+  rsi_buy: 60
+  stoploss: 0.189
+
+  # Trailing
+  trailing_positive: 0.005
+  trailing_offset: 0.03
+
+  # ROI tiers
+  roi_0: 0.215
+  roi_40: 0.132
+  roi_87: 0.086
+  roi_201: 0.03
+
+  # Time-based exit (24 30m-bars = 12h)
+  time_exit_bars: 24
+  time_exit_profit: -0.01
+
+  # Custom SL tighten (5 30m-bars = 2.5h)
+  custom_sl_bars: 5
+  custom_sl_profit: 0.001
+  custom_sl_value: 0.005
+
+  # Health filters
+  min_quote_vol_24h: 200000.0
+  max_atr_pct: 0.10
+  max_candle_range_pct: 0.12
+
+  # SLGate / shared-gate configs — leave OFF initially; flip via NUI ack
+  # once SL-08 G-VWAP equivalents are calibrated for SL-11 universe.
+  g1_enabled: false
+  btc_sma_bars: 4800
+  g9_enabled: false
+  min_daily_notional_usdt: 1000000.0
+  rc1_enabled: false
+  min_history_months: 6
+  g2_enabled: false
+  g9_liq_enabled: false
+  reg_v11_enabled: false
+  g7_volume_sort: false              # A1.T5: uniformity backfill (unwired in S5)
+  g2_ho_enabled: false
+  s13_enabled: false
+  s14_enabled: false
+  vscore_enabled: false
+  gamma_enabled: false
+  # G-VWAP regime gates (A1.T5: uniformity backfill; unwired in S5 until calibrated for 30m universe)
+  gvwap_macro_enabled: false
+  gvwap_dev_enabled: false
+  gvwap_width_enabled: false
+  vscore_lookback_bars: 30
+  vscore_bars_per_year: 17520
+  vscore_score_floor: 0.5
+
+  # Port-time runtime
+  daily_kill_threshold: 0.08      # halt new entries on -8% intraday
+  hard_floor_pct: 0.12             # synthetic hard-floor (separate stop)
+  position_id_prefix: "S5-E5HO30-"
+  paper_mode: false                # set true to log decisions without routing
+
+# ── NUI integration ───────────────────────────────────────────────────────
+nui:
+  db_path:       /app/nui_db/nautilus_ui.sqlite
+  strategy_id:   s5_elliotv5ho_30m_binance_nt
+  display_name:  "SL-11 ElliotV5HO 30m"
+  version:       "1.0.0"
+  heartbeat_interval_m: 3
+  # UPL-1 stream opt-out: this strategy does not subscribe to mark_prices
+  # or quote_ticks, so the live-marks UPNL_TICK stream would backfill to
+  # stale data. Explicit opt-out keeps the strategy bootable; re-enable
+  # only after wiring subscribe_mark_prices(inst_id) in on_start().
+  upnl_stream_enabled: false

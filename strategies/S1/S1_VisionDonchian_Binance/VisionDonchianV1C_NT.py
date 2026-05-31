@@ -96,7 +96,7 @@ from dataclasses import field
 from nautilus_trader.config import StrategyConfig
 
 
-class VisionDonchianV1C_NTConfig(StrategyConfig, frozen=True):
+class VisionDonchianV1C_NTConfig(StrategyConfig, frozen=True, forbid_unknown_fields=True):
     """
     Configuration for VisionDonchian V1C on NautilusTrader.
     All fields map to s1_vd_nt_config.yaml.
@@ -195,6 +195,32 @@ class VisionDonchianV1C_NTConfig(StrategyConfig, frozen=True):
     # flag-gated per-strategy for independent canaries.
     risk_state_persistence_enabled: bool = False
 
+    # ── SLBT Gate Stack (canonical schema — see strategies/GATE_REGISTRY.md) ──
+    # Schema is fleet-uniform; presence ≠ wired. In V1C today:
+    #   - g7_volume_sort: live (defined above at the G7 section, L165).
+    #   - rc1 effective via min_history_months > 0 (defined at L159) — the
+    #     rc1_enabled toggle below is the fleet alias; V1C still reads the
+    #     min_history_months threshold directly. Setting rc1_enabled does
+    #     nothing unless V1C is later refactored to consult the boolean.
+    #   - g1/g9 are hardcoded in V1C (inline _btc_is_bull + g9_mode rolling).
+    #   - All other *_enabled toggles: unwired in V1C — fields present so
+    #     NUI sees the same toggle menu as the SLGateMixin strategies.
+    g1_enabled:          bool = False
+    g2_enabled:          bool = False
+    g9_enabled:          bool = False
+    g9_liq_enabled:      bool = False
+    rc1_enabled:         bool = False
+    reg_v11_enabled:     bool = False
+    s13_enabled:         bool = False
+    s14_enabled:         bool = False
+    vscore_enabled:      bool = False
+    gamma_enabled:       bool = False
+    g2_ho_enabled:       bool = False
+    gvwap_macro_enabled: bool = False
+    gvwap_dev_enabled:   bool = False
+    gvwap_width_enabled: bool = False
+    daily_kill_threshold: float = 0.08
+
     # ── NautilusUI ───────────────────────────────────────────────────────
     nui_db_path:      str = ""
     nui_strategy_id:  str = "s1_vd_binance_nt"
@@ -202,6 +228,11 @@ class VisionDonchianV1C_NTConfig(StrategyConfig, frozen=True):
     nui_version:      str = "1.0.0"
     nui_mode:         str = "dry"
     nui_heartbeat_interval_m: int = 3
+    # AUD-035 fleet remediation 2026-05-22: run.py:667-672 unconditionally
+    # injects these from the YAML's `nui:` block; declare them so
+    # forbid_unknown_fields=True doesn't crash boot.
+    nui_upnl_stream_interval_ms: int = 5000
+    nui_upnl_stream_enabled: bool = True
 
     # ── UPL-1 + B2 dynamic leverage + NTI-F1 HEDGING PID ────────────────
     # mark_price_enabled: subscribe to @markPrice@1s stream and prefer the
@@ -279,7 +310,10 @@ from strategies.shared.log_truth import (
 _STRATEGY_PREFIX_TOKENS = frozenset({"S1-", "VISION", "-EXTERNAL"})
 
 from strategies.shared.order_sizing import quantize_qty_to_step
+from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
+from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
+from strategies.shared.sl_gate_mixin import SLGateMixin
 from strategies.shared.futures_risk import (
     FuturesRiskError,
     configure as _fr_configure,
@@ -294,33 +328,17 @@ log = logging.getLogger(__name__)
 
 
 def _read_pg_dsn() -> str:
-    """
-    Resolve PostgreSQL DSN for strategy data reads.
+    """Delegates to canonical sdk.dsn.resolve_dsn_or_none("strategy") (AUD-025).
 
-    Resolution order:
-      1. Docker secret /run/secrets/pg_strategy_dsn
-      2. Env var POSTGRES_DSN_FILE → read file contents
-      3. Env var POSTGRES_DSN
-    Returns "" if nothing found.
+    Bind-mounted at /app/sdk via ./nui/sdk:/app/sdk:ro per strategies.d/*.yml.
+    Returns "" on ImportError (host test harness) or miss — call-sites treat
+    empty as PG-unavailable and skip silently.
     """
-    from pathlib import Path as _Path2
-    secret = _Path2("/run/secrets/pg_strategy_dsn")
-    if secret.exists():
-        try:
-            val = secret.read_text().strip()
-            if val:
-                return val
-        except (OSError, PermissionError):
-            pass
-    dsn_file = os.environ.get("POSTGRES_DSN_FILE", "")
-    if dsn_file:
-        try:
-            val = _Path2(dsn_file).read_text().strip()
-            if val:
-                return val
-        except OSError:
-            pass
-    return os.environ.get("POSTGRES_DSN", "")
+    try:
+        from sdk.dsn import resolve_dsn_or_none  # type: ignore[import-not-found]
+    except ImportError:
+        return ""
+    return resolve_dsn_or_none("strategy") or ""
 
 
 def _read_binance_credentials() -> tuple[str, str, str]:
@@ -482,7 +500,13 @@ _PERSISTED_STATE_KEYS = frozenset(
 # SECTION D — NautilusTrader Strategy
 # ═══════════════════════════════════════════════════════════════════════════
 
-class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
+class VisionDonchianV1C_NTStrategy(
+    OrderLifecycleMixin,
+    PositionMetadataMixin,
+    SLGateMixin,         # A1.T6 PR2 retrofit: dormant; gates default false (LD-36)
+    DailyPnLKillMixin,   # A1.T6 PR2 retrofit: dormant until _daily_pnl_kill_reset_baseline() is called
+    Strategy,
+):
     """
     NautilusTrader execution for S1 VisionDonchian V1.
 
@@ -666,6 +690,9 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
 
         # Init PostgreSQL dual-write (DBA C4)
         self._init_pg()
+
+        # G7-2: OLM pending-state dicts (needed before first order submit)
+        self._init_order_lifecycle()
 
         # ── STEP 2: Resolve universe ──────────────────────────────────
         self._nui_log("INFO", "[1/6] Discovering universe...")
@@ -1893,6 +1920,7 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
     # ═══════════════════════════════════════════════════════════════════
 
     def on_order_filled(self, event: OrderFilled) -> None:
+        super().on_order_filled(event)
         oid = event.client_order_id.value
         if oid in self._pending_entries:
             sym = self._pending_entries.pop(oid)
@@ -1902,6 +1930,7 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
             log.info(f"[S1] FILLED exit: {sym} @ {float(event.last_px):.4f}")
 
     def on_order_rejected(self, event: OrderRejected) -> None:
+        super().on_order_rejected(event)
         oid = event.client_order_id.value
         sym, kind = self._resolve_order_sym_and_kind(event)
         reason = getattr(event, "reason", "unknown")
@@ -1928,6 +1957,7 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
         live exits use NT-auto-generated cids, so we resolve the symbol via
         the cache when shadow maps miss.
         """
+        super().on_order_canceled(event)
         oid = event.client_order_id.value
         sym, kind = self._resolve_order_sym_and_kind(event)
         log.info(f"[S1] Order {oid} canceled: {sym} kind={kind}")
@@ -1935,6 +1965,7 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
 
     def on_order_expired(self, event: OrderExpired) -> None:
         """TIF expiry cleanup — identical to cancel (terminal-but-not-filled)."""
+        super().on_order_expired(event)
         oid = event.client_order_id.value
         sym, kind = self._resolve_order_sym_and_kind(event)
         log.info(f"[S1] Order {oid} expired: {sym} kind={kind}")
@@ -2445,6 +2476,11 @@ class VisionDonchianV1C_NTStrategy(PositionMetadataMixin, Strategy):
                     # force_exit default.
                     self._nui_client.register(actor=self)
                     self._nui_client.set_command_callback("force_exit", self._handle_force_exit_command)
+                    # AUD-009 / W1.T3: seed the 6 canonical config_* metadata
+                    # keys so telegram-relay /strategy_config returns a 7-key
+                    # reply (was {} due to dead-code YAML reparse).
+                    from strategies.shared.nui_pg_wiring import seed_strategy_config_metadata
+                    seed_strategy_config_metadata(self._nui_client, self._cfg)
                     self._nui_client.set_metadata("cap_force_exit_all", "true")
                     self._nui_client.set_metadata("cap_pause_entries", "true")
                     # NT-V3 item 51-C/a: KILL SWITCH cap.

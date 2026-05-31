@@ -71,7 +71,7 @@ from dataclasses import field
 from nautilus_trader.config import StrategyConfig
 
 
-class VisionDonchianV1_2_NTConfig(StrategyConfig, frozen=True):
+class VisionDonchianV1_2_NTConfig(StrategyConfig, frozen=True, forbid_unknown_fields=True):
     """
     Configuration for VisionDonchian V1.2 — Long + Short (bear regime).
     Extends V1C config with short-specific parameters.
@@ -194,13 +194,44 @@ class VisionDonchianV1_2_NTConfig(StrategyConfig, frozen=True):
     # flag-gated per-strategy for independent canaries.
     risk_state_persistence_enabled: bool = False
 
+    # ── SLBT Gate Stack (canonical schema — see strategies/GATE_REGISTRY.md) ──
+    # Schema is fleet-uniform; presence ≠ wired. In V1.2 today:
+    #   - g7_volume_sort: live (defined above at L134, wired at L747/852).
+    #   - g1/g9 hardcoded inline (same as V1C); g1_enabled/g9_enabled toggles
+    #     below are fleet aliases and do not affect the inline implementations.
+    #   - rc1 effective via min_history_months > 0; rc1_enabled toggle below
+    #     is the fleet alias. Setting it does nothing unless V1.2 is later
+    #     refactored to consult the boolean.
+    #   - All other *_enabled toggles: unwired in V1.2 — fields present so
+    #     NUI sees the same toggle menu as the SLGateMixin strategies.
+    g1_enabled:          bool = False
+    g2_enabled:          bool = False
+    g9_enabled:          bool = False
+    g9_liq_enabled:      bool = False
+    rc1_enabled:         bool = False
+    reg_v11_enabled:     bool = False
+    s13_enabled:         bool = False
+    s14_enabled:         bool = False
+    vscore_enabled:      bool = False
+    gamma_enabled:       bool = False
+    g2_ho_enabled:       bool = False
+    gvwap_macro_enabled: bool = False
+    gvwap_dev_enabled:   bool = False
+    gvwap_width_enabled: bool = False
+    daily_kill_threshold: float = 0.08
+
     # ── NautilusUI ───────────────────────────────────────────────────────
     nui_db_path:      str = ""
-    nui_strategy_id:  str = "s1_vd_v12_binance_nt"
+    nui_strategy_id:  str = "s1_vd_v12_bidir_binance_nt"
     nui_display_name: str = "VisionDonchian V1.2 (NT)"
     nui_version:      str = "1.2.0"
     nui_mode:         str = "dry"
     nui_heartbeat_interval_m: int = 3
+    # AUD-035 fleet remediation 2026-05-22: run.py:667-672 unconditionally
+    # injects these from the YAML's `nui:` block; declare them so
+    # forbid_unknown_fields=True doesn't crash boot.
+    nui_upnl_stream_interval_ms: int = 5000
+    nui_upnl_stream_enabled: bool = True
 
     # ── UPL-1 + B2 dynamic leverage + NTI-F1 HEDGING PID ────────────────
     # mark_price_enabled: subscribe to @markPrice@1s stream and prefer the
@@ -267,7 +298,11 @@ from strategies.shared.log_truth import (
 # AT-V11 or ns4dca cache position that happens to carry a generic prefix).
 _STRATEGY_PREFIX_TOKENS = frozenset({"S1-", "S1V12-", "VISION", "-EXTERNAL"})
 
+from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
+from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
+from strategies.shared.sl_gate_mixin import SLGateMixin
 from strategies.shared.order_sizing import quantize_qty_to_step
+from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.futures_risk import (
     FuturesRiskError,
     configure as _fr_configure,
@@ -276,30 +311,27 @@ from strategies.shared.futures_risk import (
 )
 from strategies.shared.position_id import build_hedging_position_id
 from strategies.shared.risk_state import load_peak, save_peak
+from strategies.shared.symbol_normalization import (
+    to_futures_ticker,
+    from_futures_ticker,
+)
 from strategies.shared.trade_logging import record_open
 
 log = logging.getLogger(__name__)
 
 
 def _read_pg_dsn() -> str:
-    from pathlib import Path as _Path2
-    secret = _Path2("/run/secrets/pg_strategy_dsn")
-    if secret.exists():
-        try:
-            val = secret.read_text().strip()
-            if val:
-                return val
-        except (OSError, PermissionError):
-            pass
-    dsn_file = os.environ.get("POSTGRES_DSN_FILE", "")
-    if dsn_file:
-        try:
-            val = _Path2(dsn_file).read_text().strip()
-            if val:
-                return val
-        except OSError:
-            pass
-    return os.environ.get("POSTGRES_DSN", "")
+    """Delegates to canonical sdk.dsn.resolve_dsn_or_none("strategy") (AUD-025).
+
+    Bind-mounted at /app/sdk via ./nui/sdk:/app/sdk:ro per strategies.d/*.yml.
+    Returns "" on ImportError (host test harness) or miss — call-sites treat
+    empty as PG-unavailable and skip silently.
+    """
+    try:
+        from sdk.dsn import resolve_dsn_or_none  # type: ignore[import-not-found]
+    except ImportError:
+        return ""
+    return resolve_dsn_or_none("strategy") or ""
 
 
 def _read_binance_credentials() -> tuple[str, str, str]:
@@ -350,23 +382,7 @@ class _NullNUIClient:
     def set_command_callback(self, *args, **kwargs) -> None: return None
 
 
-BLACKLIST = frozenset(["LUNA", "LUNC", "USTC", "BNB"])
-
-_FUTURES_SYMBOL_MAP: dict[str, str] = {
-    "PEPE":   "1000PEPE",
-    "BONK":   "1000BONK",
-    "SHIB":   "1000SHIB",
-    "FLOKI":  "1000FLOKI",
-    "SATS":   "1000SATS",
-    "LUNC":   "1000LUNC",
-    "XEC":    "1000XEC",
-    "RATS":   "1000RATS",
-    "CAT":    "1000CAT",
-    "CHEEMS": "1000CHEEMS",
-    "WHY":    "1000WHY",
-    "X":      "1000X",
-}
-_FUTURES_SYMBOL_REVERSE: dict[str, str] = {v: k for k, v in _FUTURES_SYMBOL_MAP.items()}
+BLACKLIST = frozenset(["LUNA", "LUNC", "USTC", "BNB"])  # operates on LOGICAL symbols (e.g. "BNB") — universe-level hard exclusion
 
 
 @dataclass
@@ -419,11 +435,43 @@ _PERSISTED_STATE_KEYS = frozenset(
 )
 
 
+@dataclass
+class _V12EntryMetadata:
+    """Per-position metadata for V1.2 — long/short bidirectional positions.
+
+    Stored via PositionMetadataMixin; read by L2 fill_handlers on exit fill.
+    Fields align with the L2 _resolve_close_pnl contract.
+    """
+    direction: str = "long"        # "long" or "short"
+    entry_price: float = 0.0       # actual fill price
+    size_usdt: float = 0.0
+    entry_time_ns: int = 0
+
+    def to_dict(self) -> dict:
+        from dataclasses import asdict
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "_V12EntryMetadata":
+        return cls(
+            direction=str(d.get("direction", "long")),
+            entry_price=float(d.get("entry_price", 0.0)),
+            size_usdt=float(d.get("size_usdt", 0.0)),
+            entry_time_ns=int(d.get("entry_time_ns", 0)),
+        )
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # SECTION D — NautilusTrader Strategy
 # ═══════════════════════════════════════════════════════════════════════════
 
-class VisionDonchianV1_2_NTStrategy(Strategy):
+class VisionDonchianV1_2_NTStrategy(
+    OrderLifecycleMixin,
+    PositionMetadataMixin,
+    SLGateMixin,         # A1.T6 PR2 retrofit: dormant; gates default false (LD-36)
+    DailyPnLKillMixin,   # A1.T6 PR2 retrofit: dormant until _daily_pnl_kill_reset_baseline() is called
+    Strategy,
+):
     """
     VisionDonchian V1.2 — Donchian Breakout with Bear-Regime Short Leg.
 
@@ -436,6 +484,9 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
       3. If bull regime: check long exits, then long entries (V1C logic)
       4. If bear regime: force-exit all LONGS, then check short exits, then short entries
     """
+
+    def _metadata_class(self) -> type:
+        return _V12EntryMetadata
 
     def __init__(self, config: VisionDonchianV1_2_NTConfig) -> None:
         super().__init__(config)
@@ -477,6 +528,9 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
         self._pair_ema_count: dict[str, int]   = {}   # bars seen (warmup)
 
         # ── Open positions (long + short, keyed by symbol) ──────────────
+        # G7-1: PositionMetadataMixin stores per-position metadata durably.
+        # Dry-run falls back to _open_positions shadow dict.
+        self._init_metadata_mixin()
         self._open_positions: dict[str, OpenPosition] = {}
 
         # ── G2: Funding rate state ──────────────────────────────────────
@@ -548,6 +602,9 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
 
         self._init_pg()
 
+        # G7-2: OLM pending-state dicts (needed before first order submit)
+        self._init_order_lifecycle()
+
         # ── Resolve universe ──────────────────────────────────────────
         self._nui_log("INFO", "[1/6] Discovering universe...")
         if self._cfg.universe:
@@ -571,7 +628,7 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
 
         skipped_syms = []
         for i, sym in enumerate(universe):
-            futures_base = _FUTURES_SYMBOL_MAP.get(sym, sym)
+            futures_base = to_futures_ticker(sym)
             iid = InstrumentId.from_str(f"{futures_base}USDT-PERP.BINANCE")
 
             instrument = self.cache.instrument(iid)
@@ -1239,7 +1296,7 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
         funding_gate_contract = self._funding_gate_contract
 
         for db_sym, grp in df.groupby("symbol"):
-            sym = _FUTURES_SYMBOL_REVERSE.get(db_sym, db_sym)
+            sym = from_futures_ticker(db_sym)
             ts_ns = grp["ts_ns"].astype(int).tolist()
             rates = grp["rate"].astype(float).tolist()
             if preload_end_ts_ns is None:
@@ -1774,7 +1831,7 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
         }
         kept = []
         for sym in universe:
-            db_sym = _FUTURES_SYMBOL_MAP.get(sym, sym)
+            db_sym = to_futures_ticker(sym)
             first = first_bar.get(sym) or first_bar.get(db_sym)
             if first is not None and first <= cutoff:
                 kept.append(sym)
@@ -1801,7 +1858,7 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
 
         for sym in self._bar_types:
             try:
-                db_sym = _FUTURES_SYMBOL_MAP.get(sym, sym)
+                db_sym = to_futures_ticker(sym)
                 df = _pg_sym(
                     dsn, db_sym,
                     venue=self._cfg.venue.upper(),
@@ -1840,6 +1897,7 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
     # ═══════════════════════════════════════════════════════════════════
 
     def on_order_filled(self, event: OrderFilled) -> None:
+        super().on_order_filled(event)
         oid = event.client_order_id.value
         if oid in self._pending_entries:
             sym = self._pending_entries.pop(oid)
@@ -1849,6 +1907,7 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             log.info(f"[V1.2] FILLED exit: {sym} @ {float(event.last_px):.4f}")
 
     def on_order_rejected(self, event: OrderRejected) -> None:
+        super().on_order_rejected(event)
         oid = event.client_order_id.value
         sym, kind = self._resolve_order_sym_and_kind(event)
         reason = getattr(event, "reason", "unknown")
@@ -1875,6 +1934,7 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
         live exits use NT-auto-generated cids, so we resolve the symbol via
         the cache when shadow maps miss.
         """
+        super().on_order_canceled(event)
         oid = event.client_order_id.value
         sym, kind = self._resolve_order_sym_and_kind(event)
         log.info(f"[V1.2] Order {oid} canceled: {sym} kind={kind}")
@@ -1882,6 +1942,7 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
 
     def on_order_expired(self, event: OrderExpired) -> None:
         """TIF expiry cleanup — identical to cancel (terminal-but-not-filled)."""
+        super().on_order_expired(event)
         oid = event.client_order_id.value
         sym, kind = self._resolve_order_sym_and_kind(event)
         log.info(f"[V1.2] Order {oid} expired: {sym} kind={kind}")
@@ -2159,8 +2220,9 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             raw = instrument_id.symbol.value
         raw = str(raw)
         base = raw.replace("USDT-PERP", "")
-        if base in _FUTURES_SYMBOL_REVERSE:
-            return _FUTURES_SYMBOL_REVERSE[base]
+        logical = from_futures_ticker(base)
+        if logical != base:
+            return logical
         if base in self._bar_types:
             return base
         return None
@@ -2256,6 +2318,9 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
                     # force_exit default.
                     self._nui_client.register(actor=self)
                     self._nui_client.set_command_callback("force_exit", self._handle_force_exit_command)
+                    # AUD-009 / W1.T3: seed canonical config_* metadata.
+                    from strategies.shared.nui_pg_wiring import seed_strategy_config_metadata
+                    seed_strategy_config_metadata(self._nui_client, self._cfg)
                     self._nui_client.set_metadata("cap_force_exit_all", "true")
                     # CAP-FLAG-RESTORE 2026-04-26: cap_pause_entries was set
                     # in V2; cutover dropped it → NUI Pause-Entries button

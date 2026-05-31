@@ -1,0 +1,117 @@
+# SL-06 ZvwapStrategy — NautilusTrader config (Binance USDT-M Futures, slot S2)
+# Engine: NautilusTrader TradingNode
+#
+# Strategy: ZVWAP z-score dip-buy (OR: zvwap / zvwap2 / zvwap_pricedown). Long-only 5m.
+
+# ── Runner fields ─────────────────────────────────────────────────────────
+strategy_path: "ZvwapStrategy_NT:ZvwapStrategy_NT"
+config_path:   "ZvwapStrategy_NT:ZvwapStrategyConfig"
+account:       futures
+
+nt:
+  oms_type: HEDGING
+  capabilities:
+    - native_stop
+    - external_order_claims
+  adapter:
+    treat_expired_as_canceled: true
+  exec_engine:
+    reconciliation: true
+    open_check_interval_secs: 5.0
+    position_check_interval_secs: 30.0
+    filter_position_reports: true
+    own_books_audit_interval_secs: 30
+    reconciliation_lookback_mins: 0
+    position_check_lookback_mins: 14400
+  risk_engine:
+    bypass: false
+    max_order_submit_rate: "5/00:00:01"
+  portfolio:
+    use_mark_prices: true
+  data_engine:
+    time_bars_skip_first_non_full_bar: true
+  message_bus:
+    heartbeat_interval_secs: 30
+    database:
+      type: redis
+      host: nt-v3-redis
+      port: 6379
+    encoding: msgpack
+    autotrim_mins: 60
+    use_trader_prefix: true
+    use_instance_id: false
+    streams_prefix: nautilus_msgbus
+    stream_per_topic: false
+
+# ── Symbol map (exchange ticker overrides) ───────────────────────────────
+symbol_map:
+  PEPE: 1000PEPE
+
+# ── Strategy config ───────────────────────────────────────────────────────
+strategy:
+  universe: []   # dynamic: PG-discovered via shared/universe_discovery.py (G9 $5M filter)
+  venue: BINANCE
+  dry_run: false
+
+  db_path: "/mnt/data/master_data.sqlite"
+  preload_end_ts_ns: 0
+  initial_equity: 400.0
+  max_open_trades: 10
+  fee: 0.0005
+
+  # 5m signal params (SLBT defaults — DO NOT modify without WF revalidation)
+  startup_bars: 168
+  tcp_percent_4_value: 0.04
+  cti_thresh: -0.087
+  buy_rsi: 35
+  stoploss: 0.39
+
+  # Deadfish params
+  deadfish_bb_width: 0.031
+  deadfish_bb_factor: 1.002
+  deadfish_profit: -0.109
+
+  # Custom exit
+  profit_exit_rsi: 42.0
+  profit_exit_cmf: -0.4
+  profit_exit_min: 0.05
+
+  # ── SLBT GATE STACK (canonical schema — see strategies/GATE_REGISTRY.md) ──
+  # S2 is one of the SLGateMixin-wired strategies. Toggles set true below are
+  # live; toggles set false are wired-but-off. New strategies should copy this
+  # block verbatim from demo_strategy/strategy_config.yaml.
+  g1_enabled: true
+  btc_sma_bars: 4800
+  g9_enabled: true
+  min_daily_notional_usdt: 5000000.0   # $5M/day → ~185 symbols (calibrated 2026-05-18)
+  volume_lookback_days: 30
+  rc1_enabled: false
+  min_history_months: 0
+  g2_enabled: false
+  g9_liq_enabled: false
+  reg_v11_enabled: true
+  g7_volume_sort: true
+  g2_ho_enabled: false
+  s13_enabled: false
+  s14_enabled: false
+  vscore_enabled: false
+  gamma_enabled: false
+  # G-VWAP gates (3 layers — unwired in S2 today; see strategies/GATE_REGISTRY.md)
+  gvwap_macro_enabled: false
+  gvwap_dev_enabled:   false
+  gvwap_width_enabled: false
+
+  # Port-time runtime
+  daily_kill_threshold: 0.08
+  hard_floor_pct: 0.12
+  position_id_prefix: "S2-ZVWAP-"
+  allow_bnb_discount: false
+
+# ── NUI integration ───────────────────────────────────────────────────────
+nui:
+  db_path:              /app/nui_db/nautilus_ui.sqlite
+  strategy_id:          s2_zvwap_binance_nt
+  display_name:         "S2 ZvwapStrategy"
+  version:              "1.0.0"
+  heartbeat_interval_m: 3
+  upnl_stream_enabled:  true

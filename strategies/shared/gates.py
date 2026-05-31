@@ -226,7 +226,7 @@ class GateStack:
         """
         if not self.g9_enabled:
             return True
-        _BLACKLIST = {"LUNA", "LUNC", "USTC"}
+        _BLACKLIST = {"LUNA", "LUNC", "USTC"}  # dead code — not imported by any live strategy
         if symbol.upper() in _BLACKLIST:
             return False
         return avg_daily_vol_usdt >= self.vol_min_usdt_1d

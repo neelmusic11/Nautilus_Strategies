@@ -189,6 +189,8 @@ NautilusTrader TradingNode
 
 All signal logic is inline in `VisionDonchianV1_NT.py` (1088 lines). No external delegate.
 
+**Class MRO (V1C/V1.2)**: `[OrderLifecycleMixin, PositionMetadataMixin, Strategy]` — see [`strategies/shared/MIXIN_ORDER.md`](../shared/MIXIN_ORDER.md) for canonical order + update procedure.
+
 ---
 
 ## Files
@@ -264,7 +266,7 @@ docker compose -f user_data/docker/deployments/s1_vd_binance_nt.docker-compose.y
 
 ## NautilusUI Integration
 
-Strategy ID: `s1_vd_v12_binance_nt`
+Strategy ID: `s1_vd_v12_bidir_binance_nt`
 - Registers on startup
 - Heartbeat every 10 minutes
 - Reports trade closes with PnL

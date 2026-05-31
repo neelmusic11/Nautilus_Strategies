@@ -25,7 +25,7 @@ import logging
 import os
 import time
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping, Optional
 
@@ -396,7 +396,7 @@ def _collect_portfolio_analyzer_stats(
     return stats, pnl_stats_by_currency, skipped
 
 
-class NUIBridgeConfig(ActorConfig, frozen=True):
+class NUIBridgeConfig(ActorConfig, frozen=True, forbid_unknown_fields=True):
     """Configuration for NUIBridgeActor.
 
     Parameters
@@ -423,7 +423,7 @@ class NUIBridgeConfig(ActorConfig, frozen=True):
     heartbeat_timeout_secs: int = 90       # AL-P2-DENG-004: alert if no heartbeat for this many seconds
     heartbeat_startup_grace_secs: int = 300  # P3-7: suppress stale alert for first N secs after actor start so publisher can boot
     recon_enabled: bool = True             # AL-P1-RECON-002: Binance/NT/PG reconciliation
-    recon_interval_secs: int = 60          # run outside hot path on timer
+    recon_interval_secs: int = 300         # was 60 — fleet hit Binance 6000/min IP limit (-1003) with 8 futures strategies all firing every 60s. 300s reduces base rate 5x; staggered per-strategy via hash(strategy_id) offset below.
     recon_qty_tolerance: str = "0.00000001"
     recon_price_tolerance: str = "0.00000001"
     binance_base_url: str = ""             # optional override; fetcher infers demo/live when empty
@@ -474,6 +474,8 @@ class NUIBridgeActor(Actor):
         # AL-P1-SAFE-002/003: separate PG connection for LISTEN (non-autocommit)
         self._pg_listen_conn = None
         self._pg_listen_available = False
+        # N-22: monotonic time (seconds) after which the next reconnect attempt is allowed
+        self._pg_listen_reconnect_at: float = 0.0
         # AL-P1-DATA-001/002: track which instruments have mark/funding subscriptions
         self._mark_subscribed: set = set()
         self._funding_subscribed: set = set()
@@ -677,6 +679,15 @@ class NUIBridgeActor(Actor):
         # Actor polls the LISTEN connection every 100ms via clock timer.
         self._setup_pg_listen()
 
+        # N-22 defense-in-depth: 30s polling fallback for kill_switch/force_exit
+        # commands in PG nui_commands. Executes commands even when PG LISTEN is
+        # unavailable (e.g., after a PG crash before the LISTEN reconnects).
+        self.clock.set_timer(
+            name="nui_bridge_cmd_fallback_poll",
+            interval=timedelta(seconds=30),
+            callback=self._poll_pending_nui_commands,
+        )
+
         # AL-P2-ACCT-002: periodic purge of account events to bound memory
         self.clock.set_timer(
             name="nui_bridge_purge_account_events",
@@ -723,11 +734,34 @@ class NUIBridgeActor(Actor):
 
         # AL-P1-RECON-002: venue-truth reconciliation runs outside hot paths.
         if self._reconciliation_runtime_enabled():
-            recon_interval = max(30, int(getattr(self.config, "recon_interval_secs", 60) or 60))
+            recon_interval = max(30, int(getattr(self.config, "recon_interval_secs", 300) or 300))
+            # 2026-05-21: stagger the first timer fire across strategies. When
+            # every futures container in a single-IP fleet booted at the same
+            # moment, all `nui_bridge_reconciliation` timers fired in lockstep
+            # every `recon_interval` seconds. Each fire dispatches a
+            # GenerateExecutionMassStatus that NT-core's Binance adapter
+            # expands into per-instrument `query_futures_position_risk(symbol)`
+            # REST calls (5 weight each). 8 strategies × ~50-150 claims fired
+            # in the same second blew through Binance's 6000 weight/min IP cap
+            # → fleet-wide -1003 storm on `92.96.40.138`. We deterministically
+            # offset the first fire by `hash(strategy_id) % recon_interval`
+            # seconds so the bursts spread across the interval instead of
+            # clustering. Deterministic so a restart lands the same strategy
+            # in the same slot — easier to reason about / debug.
+            offset_secs = abs(hash(self._strategy_id)) % max(1, recon_interval)
+            start_dt = datetime.fromtimestamp(
+                self.clock.timestamp_ns() / 1e9 + offset_secs,
+                tz=timezone.utc,
+            )
             self.clock.set_timer(
                 name="nui_bridge_reconciliation",
                 interval=timedelta(seconds=recon_interval),
+                start_time=start_dt,
                 callback=self._run_reconciliation_cycle,
+            )
+            self.log.info(
+                f"[NUIBridge] recon timer scheduled: interval={recon_interval}s, "
+                f"first-fire-offset={offset_secs}s (stagger by hash({self._strategy_id}))",
             )
             if bool(getattr(self.config, "recon_replay_on_start", True)):
                 self._run_reconciliation_history_replay(reason="startup")
@@ -854,6 +888,7 @@ class NUIBridgeActor(Actor):
             "nui_bridge_queue_monitor",
             "nui_bridge_seed_mark_subs",
             "nui_bridge_recon_adopt_poll",
+            "nui_bridge_cmd_fallback_poll",
         ):
             try:
                 self.clock.cancel_timer(_timer_name)
@@ -1019,9 +1054,45 @@ class NUIBridgeActor(Actor):
             self.log.warning(f"[NUIBridge] PG LISTEN setup failed: {exc}")
             self._pg_listen_available = False
 
+    def _reconnect_pg_listen(self) -> None:
+        """Re-open the PG LISTEN connection without touching the polling timer.
+
+        Called by _poll_pg_listen when _pg_listen_available is False and the
+        30s reconnect cooldown has elapsed (N-22 fix).
+        """
+        if self._pg_listen_conn is not None:
+            try:
+                self._pg_listen_conn.close()
+            except Exception:
+                pass
+            self._pg_listen_conn = None
+        self._pg_listen_available = False
+        try:
+            import psycopg2
+            _read_dsn = _import_read_dsn()
+            dsn = self._pg_conn_dsn or (_read_dsn() if _read_dsn else None)
+            if not dsn:
+                return
+            self._pg_listen_conn = psycopg2.connect(dsn, connect_timeout=3)
+            self._pg_listen_conn.autocommit = True
+            with self._pg_listen_conn.cursor() as cur:
+                cur.execute("LISTEN kill_switch")
+                cur.execute("LISTEN force_exit")
+            self._pg_listen_available = True
+            self.log.info("[NUIBridge] PG LISTEN reconnected (kill_switch, force_exit)")
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] PG LISTEN reconnect failed — will retry in 30s: {exc}")
+            self._pg_listen_available = False
+
     def _poll_pg_listen(self, event) -> None:
         """Timer callback: check for PG LISTEN notifications."""
         if not self._pg_listen_available:
+            # N-22 fix: attempt reconnect after 30s cooldown
+            import time as _time
+            now = _time.monotonic()
+            if now >= self._pg_listen_reconnect_at:
+                self._pg_listen_reconnect_at = now + 30.0
+                self._reconnect_pg_listen()
             return
         try:
             import select
@@ -1035,6 +1106,8 @@ class NUIBridgeActor(Actor):
         except Exception as exc:
             self.log.warning(f"[NUIBridge] PG LISTEN poll error: {exc}")
             self._pg_listen_available = False
+            import time as _time
+            self._pg_listen_reconnect_at = _time.monotonic() + 30.0
 
     def _handle_pg_command(self, channel: str, payload: str) -> None:
         """Dispatch a PG NOTIFY command from the NUI Manager."""
@@ -2752,22 +2825,30 @@ class NUIBridgeActor(Actor):
                         entry_price = Decimal("0")
                 reclaimed_nt_position_id = nt_position_id or str(hint_row.get("nt_position_id") or "")
                 recon_status = "reconciliation_inserted" if entry_price > 0 else "incomplete_basis"
+                # SLBT §6.1 Phase 2.5: ON CONFLICT DO NOTHING replaces the
+                # SELECT-wrapped WHERE NOT EXISTS guard. The new unique
+                # partial index uniq_live_trades_open
+                # (postgres/init/36_live_trades_unique_open.sql) makes the
+                # uniqueness check atomic at the SQL level. DO NOTHING
+                # preserves the existing semantic: a non-zero rowcount
+                # signals "newly reclaimed" (log the info line); a zero
+                # rowcount signals "row already exists, no action needed"
+                # (silent skip). Eliminates the IntegrityError that
+                # WHERE NOT EXISTS could raise under race (caught at
+                # outer except below as a warning + reconnect, losing
+                # the operation noisily).
                 cur.execute(
                     """
                     INSERT INTO live_trades
                         (strategy_id, symbol, venue, side, pos_dir,
                          entry_price, entry_price_num, qty, qty_num, status, recon_status, recon_ts,
                          entry_ts, reason, nt_position_id, direction)
-                    SELECT %s, %s, 'BINANCE', %s, %s,
-                           %s, %s, %s, %s, 'open', %s, now(),
-                           now(), 'reconciliation_inserted', %s, %s
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM live_trades
-                        WHERE strategy_id = %s
-                          AND symbol = %s
-                          AND pos_dir = %s
-                          AND status = 'open'
-                    )
+                    VALUES (%s, %s, 'BINANCE', %s, %s,
+                            %s, %s, %s, %s, 'open', %s, now(),
+                            now(), 'reconciliation_inserted', %s, %s)
+                    ON CONFLICT (strategy_id, symbol, pos_dir)
+                        WHERE status = 'open'
+                    DO NOTHING
                     """,
                     (
                         self._strategy_id,
@@ -2781,9 +2862,6 @@ class NUIBridgeActor(Actor):
                         recon_status,
                         reclaimed_nt_position_id,
                         direction,
-                        self._strategy_id,
-                        logical_symbol,
-                        pos_dir,
                     ),
                 )
                 if cur.rowcount:
@@ -2826,9 +2904,14 @@ class NUIBridgeActor(Actor):
         is authoritative; PG follows. This is what eliminates the 2026-04-30
         re-latch loop where ZRO cycled adopt → close → re-adopt 7 times.
 
-        Returns: summary dict with counts of `inserted`, `qty_synced`, `closed`.
+        Returns: summary dict with counts of `inserted`, `qty_synced`,
+            `closed`, and `race_recovered` (SLBT §6.1 NEW-1 race-guard
+            recovered via ON CONFLICT DO UPDATE — see ON CONFLICT block
+            below). If rolling back postgres/init/36_live_trades_unique_open.sql,
+            revert this commit FIRST per postgres/rollback/
+            36_live_trades_unique_open.rollback.sql operational note.
         """
-        summary = {"inserted": 0, "qty_synced": 0, "closed": 0}
+        summary = {"inserted": 0, "qty_synced": 0, "closed": 0, "race_recovered": 0}
         if not self._pg_available:
             return summary
 
@@ -3075,6 +3158,22 @@ class NUIBridgeActor(Actor):
                         pos_dir = 1 if direction == "long" else -1
                         qty = float(payload["qty"])
                         entry_price = payload["entry_price"]
+                        # SLBT §6.1 NEW-1: ON CONFLICT path closes the
+                        # TOCTOU race between this INSERT (cache snapshot)
+                        # and pg_trade_writer.py:218 (strategy-fill INSERT
+                        # advisory-locked only on nt_position_id). The unique
+                        # partial index uniq_live_trades_open
+                        # (postgres/init/36_live_trades_unique_open.sql)
+                        # makes the second INSERT atomically fall through
+                        # to UPDATE — qty syncs to the cache snapshot
+                        # (truth via NT cache) and recon_status records
+                        # the race-recovery for audit. RETURNING xmax=0
+                        # distinguishes a true INSERT (xmax=0) from a
+                        # conflict-driven UPDATE (xmax!=0) so the summary
+                        # counter is accurate. Don't overwrite entry_price:
+                        # the existing row's entry_price came from the
+                        # actual fill event (PgTradeWriter), which is more
+                        # authoritative than the cache projection.
                         cur.execute(
                             """
                             INSERT INTO live_trades
@@ -3087,6 +3186,18 @@ class NUIBridgeActor(Actor):
                                     'open', 'cache_projected', now(),
                                     now(), 'WS-2 Stage 3b cache projection',
                                     %s, %s)
+                            ON CONFLICT (strategy_id, symbol, pos_dir)
+                                WHERE status = 'open'
+                            DO UPDATE SET
+                                qty          = EXCLUDED.qty,
+                                qty_num      = EXCLUDED.qty_num,
+                                recon_status = 'cache_projected_recovered',
+                                recon_ts     = now(),
+                                nt_position_id = COALESCE(
+                                    NULLIF(live_trades.nt_position_id, ''),
+                                    NULLIF(EXCLUDED.nt_position_id, '')
+                                )
+                            RETURNING (xmax = 0) AS was_insert
                             """,
                             (
                                 self._strategy_id, logical, side, pos_dir,
@@ -3094,8 +3205,19 @@ class NUIBridgeActor(Actor):
                                 payload["nt_position_id"], direction,
                             ),
                         )
-                        if cur.rowcount > 0:
-                            summary["inserted"] += 1
+                        row = cur.fetchone()
+                        if row is not None:
+                            if row[0]:  # xmax=0 → true INSERT
+                                summary["inserted"] += 1
+                            else:       # xmax!=0 → conflict, DO UPDATE ran
+                                summary["race_recovered"] += 1
+                                self.log.warning(
+                                    f"[NUIBridge] race recovered: "
+                                    f"{self._strategy_id} {logical} "
+                                    f"({direction}) cache INSERT conflicted "
+                                    f"with PgTradeWriter — qty synced to "
+                                    f"{qty} via ON CONFLICT DO UPDATE"
+                                )
                     else:
                         # UPDATE qty if drift > tolerance.
                         # pg_index[key] is a list (CodeRabbit fix for duplicate
@@ -3169,21 +3291,102 @@ class NUIBridgeActor(Actor):
                 # strategy was running).
                 if cache_index:
                     self._has_observed_populated_cache = True
+
                 if (
                     not cache_index
                     and pg_open
                     and not self._has_observed_populated_cache
                 ):
-                    self.log.warning(
-                        f"[NUIBridge] orphan-close skipped (cold-start guard): "
-                        f"no admitted cache rows but {len(pg_open)} PG rows "
-                        f"open for {self._strategy_id} (raw cache had "
-                        f"{len(cache_positions)} entries, all filtered out by "
-                        f"stablecoin/log-truth gates) -- no admitted-cache "
-                        f"observation yet; will retry next cycle"
+                    # Time-based escape from the cold-start guard.
+                    #
+                    # Background: the original WS-2.1 guard refuses to flip
+                    # `_has_observed_populated_cache` until `cache_index` (the
+                    # *admitted* set, post stablecoin/log-truth filter) is
+                    # non-empty. That's correct for the early-lifecycle race
+                    # against NT-core's `_check_positions_consistency` (~10s
+                    # window), but it self-locks forever for any strategy
+                    # whose admit filter rejects every entry — e.g. ns4dca-ctl
+                    # on SPOT, where the stablecoin filter drops everything
+                    # AND the demo account may genuinely hold zero positions
+                    # so even raw `cache_positions` is empty. Incident
+                    # 2026-05-26: 5 stale orphan-open rows from
+                    # 2026-05-17/18/20 had to be cleaned by the
+                    # TROUBLESHOOTING §18 manual UPDATE runbook.
+                    #
+                    # Escape condition: BOTH of the following are true.
+                    #   (a) actor has been running for ≥ heartbeat_startup_grace_secs
+                    #       (default 300s = 5 min). Well past NT-core's
+                    #       10s `_check_positions_consistency` window — any
+                    #       cold-start race would have resolved itself by
+                    #       now.
+                    #   (b) NT-core has executed at least one
+                    #       `ExecutionMassStatus` reconciliation against the
+                    #       venue (signal: `_native_mass_status_ts_ns > 0`,
+                    #       set in `_capture_native_mass_status` at the
+                    #       moment NT receives a venue mass-status report).
+                    #       This is venue-truth confirmation — strictly
+                    #       stronger than "we've seen an event" because it
+                    #       proves NT actually queried the exchange and
+                    #       got an authoritative answer about what
+                    #       positions exist. Importantly this fires even
+                    #       when the venue is flat (the response is
+                    #       "no positions") and even when our strategy has
+                    #       never traded, so it cleanly handles the
+                    #       ns4dca-flat case.
+                    #
+                    # An earlier draft tried Path (2) — `if cache_index
+                    # or cache_positions` — and was rejected in audit
+                    # because `cache_positions` can legitimately contain
+                    # peer-strategy phantoms on a shared NT runtime,
+                    # which would falsely flip the flag and let the
+                    # downstream orphan-close loop nuke all our PG-open
+                    # rows. A second draft tried `_last_seen_nt_strategy_id`
+                    # as the precondition and was rejected because (i)
+                    # `_capture_nt_strategy_id` accepts any hyphenated
+                    # peer StrategyId without verifying it matches ours,
+                    # and (ii) a genuinely-flat strategy with zero
+                    # lifetime trades would never emit an OrderEvent or
+                    # PositionEvent so the gate would self-lock forever
+                    # — exactly the failure mode the time-escape is
+                    # meant to fix. The mass-status signal closes both
+                    # gaps.
+                    now_ns = self.clock.timestamp_ns()
+                    since_start_ns = (
+                        now_ns - self._actor_start_ns
+                        if self._actor_start_ns > 0
+                        else 0
                     )
-                    self._pg_conn.commit() if hasattr(self._pg_conn, "commit") else None
-                    return summary
+                    grace_elapsed = (
+                        self._actor_start_ns > 0
+                        and since_start_ns >= self._heartbeat_grace_ns
+                    )
+                    venue_synced = self._native_mass_status_ts_ns > 0
+                    if grace_elapsed and venue_synced:
+                        self.log.info(
+                            f"[NUIBridge] cold-start guard released after grace "
+                            f"(elapsed={since_start_ns / 1e9:.0f}s "
+                            f">= {self._heartbeat_grace_ns / 1e9:.0f}s, "
+                            f"venue mass-status reconciled at "
+                            f"ts_ns={self._native_mass_status_ts_ns}); "
+                            f"admit-set empty and venue confirmed flat — "
+                            f"proceeding with orphan-close for {len(pg_open)} "
+                            f"PG row(s) on {self._strategy_id}"
+                        )
+                        self._has_observed_populated_cache = True
+                        # Fall through to orphan-close pass below.
+                    else:
+                        self.log.warning(
+                            f"[NUIBridge] orphan-close skipped (cold-start guard): "
+                            f"no admitted cache rows but {len(pg_open)} PG rows "
+                            f"open for {self._strategy_id} (raw cache had "
+                            f"{len(cache_positions)} entries, all filtered out by "
+                            f"stablecoin/log-truth gates) -- elapsed="
+                            f"{since_start_ns / 1e9:.0f}s vs grace="
+                            f"{self._heartbeat_grace_ns / 1e9:.0f}s, "
+                            f"venue_synced={venue_synced}; will retry next cycle"
+                        )
+                        self._pg_conn.commit() if hasattr(self._pg_conn, "commit") else None
+                        return summary
                 for key, pg_rows in pg_index.items():
                     if key in cache_index:
                         continue
@@ -3263,11 +3466,17 @@ class NUIBridgeActor(Actor):
                     autocommit_exc,
                 )
 
-        if summary["inserted"] or summary["qty_synced"] or summary["closed"]:
+        if (
+            summary["inserted"]
+            or summary["qty_synced"]
+            or summary["closed"]
+            or summary["race_recovered"]
+        ):
             self.log.info(
                 f"[NUIBridge] cache→PG projection: "
                 f"inserted={summary['inserted']} qty_synced={summary['qty_synced']} "
-                f"closed={summary['closed']}"
+                f"closed={summary['closed']} "
+                f"race_recovered={summary['race_recovered']}"
             )
         return summary
 
@@ -3619,51 +3828,54 @@ class NUIBridgeActor(Actor):
                             recon_status = "reconciliation_inserted"
                         pos_dir = 1 if action.direction == "long" else -1
                         side = "buy" if action.direction == "long" else "sell"
+                        # SLBT §6.1 Phase 2.5: ON CONFLICT DO UPDATE
+                        # consolidates the prior SELECT-WHERE-NOT-EXISTS
+                        # INSERT + fallback UPDATE pattern into one
+                        # atomic statement. The new unique partial index
+                        # uniq_live_trades_open
+                        # (postgres/init/36_live_trades_unique_open.sql)
+                        # makes the conflict check race-free. If rolling
+                        # back the index migration, revert this commit
+                        # FIRST per the rollback file's operational note.
+                        #
+                        # Semantic preserved:
+                        #   • no existing open row → INSERT new
+                        #     reconciliation row.
+                        #   • existing open row → backfill
+                        #     nt_position_id (only if NULL) and
+                        #     recon_status (only if NULL). Matches the
+                        #     old UPDATE's `COALESCE(nt_position_id, %s)`
+                        #     idempotency. This is the prior fallback
+                        #     UPDATE inlined.
                         cur.execute(
                             """
                             INSERT INTO live_trades
                                 (strategy_id, symbol, venue, side, pos_dir,
                                  entry_price, entry_price_num, qty, qty_num, status, recon_status, recon_ts,
                                  entry_ts, reason, nt_position_id, direction)
-                            SELECT %s, %s, 'BINANCE', %s, %s,
-                                   %s, %s, %s, %s, 'open', %s, now(),
-                                   now(), 'reconciliation_inserted', %s, %s
-                            WHERE NOT EXISTS (
-                                SELECT 1 FROM live_trades
-                                WHERE strategy_id = %s
-                                  AND symbol = %s
-                                  AND pos_dir = %s
-                                  AND status = 'open'
-                            )
+                            VALUES (%s, %s, 'BINANCE', %s, %s,
+                                    %s, %s, %s, %s, 'open', %s, now(),
+                                    now(), 'reconciliation_inserted', %s, %s)
+                            ON CONFLICT (strategy_id, symbol, pos_dir)
+                                WHERE status = 'open'
+                            DO UPDATE SET
+                                nt_position_id = COALESCE(
+                                    live_trades.nt_position_id,
+                                    EXCLUDED.nt_position_id
+                                ),
+                                recon_status = COALESCE(
+                                    live_trades.recon_status,
+                                    'reconciliation_inserted'
+                                ),
+                                recon_ts = now()
                             """,
                             (
                                 self._strategy_id, action.symbol, side, pos_dir,
                                 entry_price, entry_price, qty, qty,
                                 recon_status,
                                 nt_position_id, action.direction,
-                                self._strategy_id, action.symbol, pos_dir,
                             ),
                         )
-                        if cur.rowcount == 0 and nt_position_id:
-                            cur.execute(
-                                """
-                                UPDATE live_trades
-                                SET nt_position_id = COALESCE(nt_position_id, %s),
-                                    recon_status = COALESCE(recon_status, 'reconciliation_inserted'),
-                                    recon_ts = now()
-                                WHERE id = (
-                                    SELECT id
-                                    FROM live_trades
-                                    WHERE strategy_id = %s
-                                      AND symbol = %s
-                                      AND pos_dir = %s
-                                      AND status = 'open'
-                                    ORDER BY COALESCE(last_price_ts, entry_ts, created_ts) DESC, id DESC
-                                    LIMIT 1
-                                )
-                                """,
-                                (nt_position_id, self._strategy_id, action.symbol, pos_dir),
-                            )
                         state_changes += cur.rowcount
                         alerts.append(action)
                     elif action.severity == "P0":
@@ -4498,6 +4710,70 @@ class NUIBridgeActor(Actor):
                 payload = {}
             self._execute_recon_adopt(command_id, payload)
 
+    def _poll_pending_nui_commands(self, event=None) -> None:
+        """30s fallback: claim and dispatch kill_switch/force_exit from PG nui_commands.
+
+        Defense-in-depth (N-22): activates when PG LISTEN drops. Atomically
+        claims rows with UPDATE...RETURNING to prevent double-execution even
+        if LISTEN is also active.
+
+        A3.T5-β: claim mints a per-row lease_id + 120s lease_expires_ts so the
+        manager's command reaper can recover stuck PROCESSING rows after a
+        bridge crash, and so the completion UPDATE in _mark_command_done can
+        guard against clobbering a row the reaper has already re-claimed.
+        """
+        if not self._pg_available:
+            return
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE nui_commands
+                       SET status = 'processing',
+                           lease_id = substring(replace(gen_random_uuid()::text, '-', '') FROM 1 FOR 16),
+                           lease_expires_ts = EXTRACT(EPOCH FROM NOW()) + 120,
+                           acked_at = EXTRACT(EPOCH FROM NOW())
+                     WHERE strategy_id = %s
+                       AND command IN ('kill_switch', 'force_exit')
+                       AND status = 'pending'
+                    RETURNING id, command, payload, lease_id
+                    """,
+                    (self._strategy_id,),
+                )
+                rows = cur.fetchall()
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] nui_commands fallback poll failed: {exc}")
+            self._reconnect_pg()
+            return
+
+        for row in rows:
+            command_id, command, payload_raw, lease_id = (
+                int(row[0]), str(row[1]), row[2], str(row[3]) if row[3] is not None else None,
+            )
+            try:
+                payload_str = (
+                    payload_raw if isinstance(payload_raw, str)
+                    else json.dumps(payload_raw or {})
+                )
+                self.log.info(
+                    f"[NUIBridge] Fallback poll dispatching: command={command} id={command_id}"
+                )
+                self._handle_pg_command(command, payload_str)
+                self._mark_command_done(
+                    command_id, success=True, result="executed_via_fallback_poll",
+                    lease_id=lease_id,
+                )
+            except Exception as exc:
+                self.log.warning(
+                    f"[NUIBridge] Fallback poll dispatch failed command_id={command_id}: {exc}"
+                )
+                try:
+                    self._mark_command_done(
+                        command_id, success=False, error=str(exc), lease_id=lease_id,
+                    )
+                except Exception:
+                    pass
+
     def _execute_recon_adopt(self, command_id: int, payload: dict) -> None:
         """Inject a Position into NT cache from recon_adopt payload."""
         try:
@@ -4780,23 +5056,51 @@ class NUIBridgeActor(Actor):
 
     def _mark_command_done(self, command_id: int, success: bool,
                            result: Optional[str] = None,
-                           error: Optional[str] = None) -> None:
-        """Mark a nui_commands row as done/failed."""
+                           error: Optional[str] = None,
+                           lease_id: Optional[str] = None) -> None:
+        """Mark a nui_commands row as done/failed.
+
+        A3.T5-β: when ``lease_id`` is provided the WHERE clause guards on it
+        so a delayed completion write cannot clobber a row the manager reaper
+        has already bumped back to PENDING (and possibly re-claimed by a fresh
+        poll). 0 rows affected in that case is logged but non-fatal — the new
+        claim now owns the row (mirrors sdk/client.py::complete_command).
+        """
         if not self._pg_available:
             return
+        status_value = "done" if success else "failed"
+        detail = error or result
         try:
             with self._pg_conn.cursor() as cur:
-                cur.execute(
-                    """
-                    UPDATE nui_commands
-                       SET status = %s,
-                           completed_at = EXTRACT(EPOCH FROM now()),
-                           acked_at = COALESCE(acked_at, EXTRACT(EPOCH FROM now())),
-                           error_detail = %s
-                     WHERE id = %s
-                    """,
-                    ("done" if success else "failed", error or result, command_id),
-                )
+                if lease_id is not None:
+                    cur.execute(
+                        """
+                        UPDATE nui_commands
+                           SET status = %s,
+                               completed_at = EXTRACT(EPOCH FROM now()),
+                               acked_at = COALESCE(acked_at, EXTRACT(EPOCH FROM now())),
+                               error_detail = %s
+                         WHERE id = %s AND lease_id = %s
+                        """,
+                        (status_value, detail, command_id, lease_id),
+                    )
+                    if cur.rowcount == 0:
+                        self.log.warning(
+                            f"[NUIBridge] lease lost for cmd_id={command_id} "
+                            f"(reaper re-claimed); completion not written"
+                        )
+                else:
+                    cur.execute(
+                        """
+                        UPDATE nui_commands
+                           SET status = %s,
+                               completed_at = EXTRACT(EPOCH FROM now()),
+                               acked_at = COALESCE(acked_at, EXTRACT(EPOCH FROM now())),
+                               error_detail = %s
+                         WHERE id = %s
+                        """,
+                        (status_value, detail, command_id),
+                    )
         except Exception as exc:
             self.log.warning(f"[NUIBridge] mark_command_done failed (command_id={command_id}): {exc}")
             self._reconnect_pg()

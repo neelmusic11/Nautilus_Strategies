@@ -188,6 +188,61 @@ def _build_sidecar_provider_classes() -> tuple[type, type] | None:
         shared ``/exchangeInfo`` (C2 fix, 2026-05-31 audit).
         """
 
+        async def _query_fee_tier_with_retry(self, max_attempts: int = 4):
+            """Query the account fee tier with exponential backoff.
+
+            Why: when the fleet cold-starts, all 10 strategy containers
+            call ``query_futures_account_info()`` simultaneously. Binance
+            returns -1003 (per-IP 6000/min limit). The limit clears in
+            60s. We retry up to ``max_attempts`` times with backoff +
+            jitter so each strategy individually waits out the limit
+            instead of silently falling back to tier-0 fees.
+
+            Returns the matched ``BinanceFuturesFeeRates`` on success,
+            or ``None`` after exhausting retries.
+            """
+            import asyncio
+            import random
+
+            backoff_base = 15.0  # seconds
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    account_info = await self._http_account.query_futures_account_info()
+                    fee_rates = self._fee_rates[account_info.feeTier]
+                    self._log.info(
+                        f"[sidecar-provider] using fee tier {account_info.feeTier} "
+                        f"(maker={fee_rates.maker}, taker={fee_rates.taker}) "
+                        f"on attempt {attempt}/{max_attempts}"
+                    )
+                    return fee_rates
+                except Exception as exc:
+                    msg = str(exc)
+                    # -1003 is the per-IP rate-limit cold-start scenario.
+                    # Other errors (auth, network) are also retried but
+                    # we log the kind so operators can distinguish.
+                    is_rate_limit = "-1003" in msg or "Too many requests" in msg
+                    if attempt >= max_attempts:
+                        self._log.warning(
+                            f"[sidecar-provider] futures fee-tier lookup "
+                            f"failed on final attempt {attempt}/{max_attempts}: "
+                            f"{exc}"
+                        )
+                        return None
+                    # Exponential backoff + jitter: 15s, 30s, 60s with up
+                    # to ±5s jitter. Spreads the fleet across the recovery
+                    # window so the next attempts don't all collide again.
+                    delay = backoff_base * (2 ** (attempt - 1))
+                    delay += random.uniform(-5.0, 5.0)
+                    delay = max(5.0, delay)
+                    kind = "rate-limit" if is_rate_limit else "error"
+                    self._log.info(
+                        f"[sidecar-provider] futures fee-tier lookup "
+                        f"{kind} on attempt {attempt}/{max_attempts}: {exc}; "
+                        f"backing off {delay:.1f}s before retry"
+                    )
+                    await asyncio.sleep(delay)
+            return None
+
         async def load_all_async(self, filters: dict | None = None) -> None:
             sidecar = _get_sidecar_client()
             if sidecar is None:
@@ -201,23 +256,25 @@ def _build_sidecar_provider_classes() -> tuple[type, type] | None:
             # C2 (2026-05-31 audit): per-account fee tier must come from
             # Binance, not be hardcoded to tier 0. Mirrors upstream
             # futures/providers.py:158-165.
+            #
+            # Cold-start storm mitigation (2026-05-31 ~10:10 operator smoke):
+            # When all 10 strategy containers boot together they collectively
+            # blow the 6000/min IP limit on `query_futures_account_info()` —
+            # Binance returns -1003. Without retry we'd silently fall back to
+            # tier-0 fees, defeating the C2 fix. We retry up to 4 times with
+            # exponential backoff (jittered to spread the fleet); the IP
+            # limit clears in 60s so 4×30s covers two full cycles.
             if self._client.api_key is None or self._client._secret is None:
                 self._log.info(
                     "[sidecar-provider] no API credentials; using tier 0 fees"
                 )
                 fee_rates = self._fee_rates[0]
             else:
-                try:
-                    account_info = await self._http_account.query_futures_account_info()
-                    fee_rates = self._fee_rates[account_info.feeTier]
-                    self._log.info(
-                        f"[sidecar-provider] using fee tier {account_info.feeTier} "
-                        f"(maker={fee_rates.maker}, taker={fee_rates.taker})"
-                    )
-                except Exception as exc:
+                fee_rates = await self._query_fee_tier_with_retry()
+                if fee_rates is None:
                     self._log.warning(
-                        f"[sidecar-provider] futures fee-tier lookup failed "
-                        f"({exc}); falling back to tier 0"
+                        "[sidecar-provider] futures fee-tier lookup failed "
+                        "after all retries; falling back to tier 0"
                     )
                     fee_rates = self._fee_rates[0]
 

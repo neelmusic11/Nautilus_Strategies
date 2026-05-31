@@ -145,11 +145,13 @@ def test_c2_futures_subclass_does_not_hardcode_tier_zero_rates():
 
 
 def test_c2_futures_subclass_queries_account_fee_tier():
-    """C2: positive check — query_futures_account_info must be called."""
+    """C2: positive check — query_futures_account_info must be called
+    somewhere in the futures subclass (the call may live in
+    load_all_async directly or in a retry-helper method like
+    _query_fee_tier_with_retry that load_all_async delegates to)."""
     fut_cls = _find_futures_class_node()
-    method = _find_method(fut_cls, "load_all_async")
     found = False
-    for call in ast.walk(method):
+    for call in ast.walk(fut_cls):
         if (
             isinstance(call, ast.Call)
             and isinstance(call.func, ast.Attribute)
@@ -199,6 +201,60 @@ def test_c4_module_imports_functools():
 # Logging-as-traceback (audit feedback): converts swallowed exceptions
 # into proper tracebacks via log.exception()
 # ─────────────────────────────────────────────────────────────────────────────
+
+# ─────────────────────────────────────────────────────────────────────────────
+# C2-followup — retry-with-backoff for -1003 cold-start storm
+# (2026-05-31 ~10:10 operator smoke gate caught the bug)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_c2_followup_futures_subclass_has_retry_helper():
+    """Operator smoke gate at 2026-05-31 ~10:10 surfaced a cold-start
+    storm: 10 strategies + 6000/min IP limit → -1003 → silent fall-back
+    to tier-0 fees. The fix is a retry-with-backoff helper. AST-walk
+    the futures class for an `async def _query_fee_tier_with_retry`."""
+    fut_cls = _find_futures_class_node()
+    has_retry = any(
+        isinstance(m, ast.AsyncFunctionDef) and m.name == "_query_fee_tier_with_retry"
+        for m in fut_cls.body
+    )
+    assert has_retry, (
+        "Futures subclass must define `_query_fee_tier_with_retry` so "
+        "transient -1003 rate-limit errors do not silently degrade fees "
+        "to tier-0. See operator smoke gate at 2026-05-31 ~10:10."
+    )
+
+
+def test_c2_followup_retry_helper_sleeps_and_bounds_attempts():
+    """The retry helper must (a) call `asyncio.sleep(...)` to back off
+    and (b) bound the attempt count via a parameter (otherwise an
+    auth failure becomes an infinite retry loop)."""
+    fut_cls = _find_futures_class_node()
+    retry_helper = None
+    for m in fut_cls.body:
+        if isinstance(m, ast.AsyncFunctionDef) and m.name == "_query_fee_tier_with_retry":
+            retry_helper = m
+            break
+    assert retry_helper is not None, "missing _query_fee_tier_with_retry"
+
+    # (a) asyncio.sleep call
+    sleeps = [
+        c for c in ast.walk(retry_helper)
+        if isinstance(c, ast.Call)
+        and isinstance(c.func, ast.Attribute)
+        and c.func.attr == "sleep"
+    ]
+    assert sleeps, (
+        "_query_fee_tier_with_retry must call asyncio.sleep(...) to back off "
+        "between attempts — otherwise it just hammers Binance during -1003."
+    )
+
+    # (b) max_attempts is a parameter
+    arg_names = {arg.arg for arg in retry_helper.args.args}
+    assert "max_attempts" in arg_names, (
+        "_query_fee_tier_with_retry must take a `max_attempts` parameter "
+        "so the retry loop is bounded."
+    )
+
 
 def test_msgspec_convert_failures_use_log_exception_not_warning():
     """The fallback path when msgspec.convert fails must use

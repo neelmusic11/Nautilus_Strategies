@@ -55,6 +55,78 @@ from typing import Any
 import yaml
 from strategies.shared.symbol_normalization import to_futures_ticker
 
+
+# ---------------------------------------------------------------------------
+# A4.T2 / A-6 — instrument-provider sidecar health probe
+# ---------------------------------------------------------------------------
+def _probe_instrument_provider_sidecar() -> None:
+    """Probe the NT-V3 instrument-provider sidecar at startup.
+
+    Per canonical §4.5.2 + §9.6.2 — the sidecar is the shared cache for
+    Binance ``/exchangeInfo`` data, reached over mTLS. This probe logs
+    whether the sidecar is reachable from this strategy container so an
+    operator can spot mTLS misconfiguration (wrong CA, missing client
+    cert, expired cert) at strategy startup rather than at first cache
+    miss.
+
+    No-op when ``INSTRUMENT_PROVIDER_URL`` is not configured — preserves
+    pre-A-6 behavior on hosts where the sidecar service is absent.
+
+    The actual ``≤24/24h /exchangeInfo`` budget enforcement requires a
+    custom NT-core ``BinanceInstrumentProvider`` subclass that pulls
+    from this sidecar (see docs/A6_SIDECAR_INTEGRATION_2026_05_31.md
+    §3 — focused follow-up). This probe is the operational-visibility
+    half of A-6 that lands today.
+    """
+    url = os.environ.get("INSTRUMENT_PROVIDER_URL", "").strip()
+    if not url:
+        return  # sidecar not configured for this deployment
+
+    log = logging.getLogger("run.sidecar")
+    try:
+        # The sidecar client lives in NT-V3 (ops/instrument-provider/);
+        # strategies mount it on PYTHONPATH or expect it as a bind-mount
+        # peer module. Use a defensive import + handle missing gracefully.
+        from ops.instrument_provider.client import get_default_client  # type: ignore
+    except ImportError:
+        try:
+            # Alt import path: strategies image bind-mounts the sidecar
+            # client alongside the sdk dir at /app/ops/instrument_provider/.
+            sys.path.insert(0, "/app/ops")
+            from instrument_provider.client import get_default_client  # type: ignore
+        except ImportError as exc:
+            log.warning(
+                f"[sidecar] INSTRUMENT_PROVIDER_URL={url} but client module "
+                f"not importable ({exc}); skipping probe."
+            )
+            return
+
+    try:
+        client = get_default_client()
+        health = client.health()
+    except Exception as exc:
+        log.warning(f"[sidecar] health probe raised: {exc}")
+        return
+
+    if health is None:
+        log.warning(
+            f"[sidecar] UNREACHABLE at {url} — strategy will continue, "
+            f"but the ≤24/24h /exchangeInfo budget cannot be enforced "
+            f"until the sidecar is back online."
+        )
+        return
+
+    cache = health.get("cache", {})
+    fut_age = cache.get("futures", {}).get("age_s")
+    spot_age = cache.get("spot", {}).get("age_s")
+    log.info(
+        f"[sidecar] reachable at {url} — status={health.get('status')} "
+        f"futures_cache_age_s={fut_age} spot_cache_age_s={spot_age}"
+    )
+
+
+_probe_instrument_provider_sidecar()
+
 # ---------------------------------------------------------------------------
 # Logging — matches existing strategy runner format
 # ---------------------------------------------------------------------------

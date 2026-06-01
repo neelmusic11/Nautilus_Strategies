@@ -2845,7 +2845,7 @@ class NUIBridgeActor(Actor):
                          entry_ts, reason, nt_position_id, direction)
                     VALUES (%s, %s, 'BINANCE', %s, %s,
                             %s, %s, %s, %s, 'open', %s, now(),
-                            now(), 'reconciliation_inserted', %s, %s)
+                            now(), 'Position recorded from venue reconciliation', %s, %s)
                     ON CONFLICT (strategy_id, symbol, pos_dir)
                         WHERE status = 'open'
                     DO NOTHING
@@ -3184,7 +3184,7 @@ class NUIBridgeActor(Actor):
                             VALUES (%s, %s, 'BINANCE', %s, %s,
                                     %s, %s, %s, %s,
                                     'open', 'cache_projected', now(),
-                                    now(), 'WS-2 Stage 3b cache projection',
+                                    now(), 'Position recorded from live engine state',
                                     %s, %s)
                             ON CONFLICT (strategy_id, symbol, pos_dir)
                                 WHERE status = 'open'
@@ -3426,7 +3426,7 @@ class NUIBridgeActor(Actor):
                                     recon_ts = now(),
                                     exit_ts = now(),
                                     exit_ts_ns = (extract(epoch from now())*1000000000)::bigint,
-                                    reason = 'cross-strategy pollution: NETTING-default PositionId, foreign to this strategy'
+                                    reason = 'Position closed: belonged to a different strategy on the same shared venue account'
                                 WHERE id = %s AND status = 'open'
                                 """,
                                 (pg_row.get("id"),),
@@ -3440,7 +3440,7 @@ class NUIBridgeActor(Actor):
                                     recon_ts = now(),
                                     exit_ts = now(),
                                     exit_ts_ns = (extract(epoch from now())*1000000000)::bigint,
-                                    reason = 'WS-2 Stage 3b: cache says flat; closing PG row'
+                                    reason = 'Position closed: live engine no longer holds it'
                                 WHERE id = %s AND status = 'open'
                                 """,
                                 (pg_row.get("id"),),
@@ -3695,6 +3695,24 @@ class NUIBridgeActor(Actor):
 
         state_changes = 0
         alerts: list[Any] = []
+        # Canonical symbol form for live_trades writes. The reconciler emits
+        # `action.symbol` in venue form (e.g. "VICUSDT-PERP"); the cache
+        # projector and native-position-report writers both use the bare
+        # logical form (e.g. "VIC"). Without normalising here the MISSED_
+        # INSERTED branch below would split a single logical position
+        # across two rows that never reconcile, and the next cache
+        # projection cycle would close the venue-form row as "cache says
+        # flat" then re-emit the logical row — see the S4 ralli-v1
+        # 2026-06-01 doubling incident.
+        _logical = _import_normalize_symbol()
+        def _to_logical(value: Any) -> str:
+            raw = str(value or "")
+            if _logical is None:
+                return raw.upper().strip()
+            try:
+                return str(_logical(raw) or raw).upper().strip()
+            except Exception:
+                return raw.upper().strip()
         def _action_nt_position_id(action: Any) -> str | None:
             try:
                 nt_state = action.nt_state if isinstance(action.nt_state, dict) else {}
@@ -3773,7 +3791,7 @@ class NUIBridgeActor(Actor):
                                 recon_status = 'reconciled_closed',
                                 recon_ts = now(),
                                 exit_ts = COALESCE(exit_ts, now()),
-                                reason = COALESCE(reason, 'reconciled_closed')
+                                reason = COALESCE(reason, 'Position closed: venue reports it was never opened (ghost position cleared)')
                             WHERE id = %s AND status = 'open'
                             """,
                             (action.pg_state["id"],),
@@ -3855,7 +3873,7 @@ class NUIBridgeActor(Actor):
                                  entry_ts, reason, nt_position_id, direction)
                             VALUES (%s, %s, 'BINANCE', %s, %s,
                                     %s, %s, %s, %s, 'open', %s, now(),
-                                    now(), 'reconciliation_inserted', %s, %s)
+                                    now(), 'Position recorded from venue reconciliation', %s, %s)
                             ON CONFLICT (strategy_id, symbol, pos_dir)
                                 WHERE status = 'open'
                             DO UPDATE SET
@@ -3870,7 +3888,9 @@ class NUIBridgeActor(Actor):
                                 recon_ts = now()
                             """,
                             (
-                                self._strategy_id, action.symbol, side, pos_dir,
+                                self._strategy_id,
+                                _to_logical(action.symbol),
+                                side, pos_dir,
                                 entry_price, entry_price, qty, qty,
                                 recon_status,
                                 nt_position_id, action.direction,

@@ -607,7 +607,8 @@ def _pg_claim_symbols_for_strategy(strategy_id: str) -> list[str]:
     too strict for the open-row branch: the bridge's
     ``_project_cache_to_pg`` UPSERTs overwrite the original entry-fill
     row's ``reason``/``entry_tag``/``opening_order_id`` fields with
-    ``reason='WS-2 Stage 3b cache projection'`` and empty audit
+    ``reason='Position recorded from live engine state'`` (formerly
+    ``'WS-2 Stage 3b cache projection'``) and empty audit
     fields. After enough projection cycles, no proof rows remain in
     history, and the strategy can never re-claim the position on
     next boot — the position falls into permanent EXTERNAL

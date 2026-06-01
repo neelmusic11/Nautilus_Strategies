@@ -25,17 +25,29 @@ STANDARD MRO (DO NOT reorder):
     Strategy                 # 5th: NT base class (always last)
 
 ON_START CANONICAL SEQUENCE:
-    1.  super().on_start()
-    2.  _init_order_lifecycle()     ← OrderLifecycleMixin
-    3.  _init_metadata_mixin()      ← PositionMetadataMixin
-    4.  _daily_pnl_kill_reset_baseline(initial_equity)   ← DailyPnLKillMixin
-    5.  assert_bnb_burn_disabled() + init_nui_and_pg() + register_force_exit_callback()
-    6.  _init_btc_buffers()         ← allocate BTC close/high/low deques
-    7.  Universe discovery (PG-dynamic or explicit list)
-    8.  Per-symbol state init + bar subscriptions + mark-price subscriptions
-    9.  BTC 1h bar subscription (MUST happen; required by SLGateMixin + G1)
-    10. _load_first_bar_ts() + _preload_from_db()
-    11. _sl_gates_init()            ← SLGateMixin — MUST be last in on_start
+    1.   super().on_start()
+    2.   _init_order_lifecycle()    ← OrderLifecycleMixin
+    3.   _init_metadata_mixin()     ← PositionMetadataMixin
+    4.   _daily_pnl_kill_reset_baseline(initial_equity)   ← DailyPnLKillMixin
+    5.   assert_bnb_burn_disabled() + init_nui_and_pg() + register_force_exit_callback()
+    5.5. b0_enter_phase1()          ← B.0 immediate-safety entry
+    6.   _init_btc_buffers()        ← allocate BTC close/high/low deques
+    7.   Universe discovery (PG-dynamic or explicit list)
+    8.   Per-symbol state init + bar subscriptions + mark-price subscriptions
+    9.   BTC 1h bar subscription (MUST happen; required by SLGateMixin + G1)
+    10.  _load_first_bar_ts() + _preload_from_db()
+    11.  _sl_gates_init()           ← SLGateMixin — MUST be last gate init
+    12.  b0_mark_indicators_rebuilt() + b0_mark_reconciliation_clean()
+    13.  b0_install_phase_promote_timer()  ← B.0 phase-promote driver
+
+ENTRY SIGNAL GATE (B.0):
+    Inside _process_bar(), before calling _entry_signal(...):
+        if not b0_phase_allows(self, "enter_new_position"):
+            return    # phases 0/1/2 — new entries disabled
+    Phase 3 (full functionality) is reached when the AND-gate passes:
+    sidecar cache-age < 300s + reconciliation clean + indicators
+    rebuilt + 60s dwell. Honoring existing positions / SL / force_exit
+    is NOT gated; only new entries.
 
 ON_BAR CANONICAL SEQUENCE:
     1.  _write_health()             ← Docker HEALTHCHECK signal
@@ -84,6 +96,13 @@ from strategies.shared.boot_checks import assert_bnb_burn_disabled
 from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
 from strategies.shared.futures_risk import get_strategy_equity
 from strategies.shared.nui_pg_wiring import init_nui_and_pg, register_force_exit_callback
+from strategies.shared.b0_boot_phase import (
+    b0_enter_phase1,
+    b0_install_phase_promote_timer,
+    b0_mark_indicators_rebuilt,
+    b0_mark_reconciliation_clean,
+    b0_phase_allows,
+)
 from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.sl_gate_mixin import SLGateMixin
@@ -340,6 +359,15 @@ class DemoStrategy_NT(
         init_nui_and_pg(self)
         register_force_exit_callback(self)
 
+        # ── Step 5.5: B.0 Phase 1 entry — load own open positions + arm safety
+        # See NT-V3 docs/B0_SAFETY_FIRST_BOOT_DESIGN.md. After this call:
+        #   - self._b0_phase == PHASE_IMMEDIATE_SAFETY (1)
+        #   - self._b0_open_positions_at_boot is the recovered list
+        #   - force_exit callback is already wired (step 5 above)
+        # Strategies that subscribe mark-prices for open-position
+        # instruments do so here, ahead of the full-universe subscribe.
+        b0_enter_phase1(self)
+
         # ── Step 6: BTC buffers (SLGateMixin auto-detects _btc_sma_buf) ──────
         # Already allocated in __init__; nothing extra needed here.
 
@@ -389,16 +417,36 @@ class DemoStrategy_NT(
         if self.cfg.db_path:
             self._preload_from_db()
 
-        # ── Step 11: Gate init — MUST be last ─────────────────────────────────
+        # ── Step 11: Gate init — MUST be last (before B.0 timer install) ────
         # _sl_gates_init() reads _btc_sma_buf and warns if called after bars processed.
         self._sl_gates_init()
 
+        # ── Step 12: B.0 indicator-rebuild + reconciliation markers ─────────
+        # Preload completed in step 10, so the indicator rebuild flag fires
+        # here. The reconciliation-clean flag is a per-strategy concern —
+        # production strategies set it from their on_event handler when NT-
+        # core's ExecutionMassStatus reports a clean cycle. The demo opts
+        # the easy path: mark clean immediately so the phase-promote timer
+        # can reach phase 3 on the 60s dwell alone. Real strategies SHOULD
+        # replace this with an on_event hook.
+        b0_mark_indicators_rebuilt(self)
+        b0_mark_reconciliation_clean(self)  # TODO(per-strategy): replace
+                                            # with on_event(MassStatus)
+
+        # ── Step 13: B.0 phase-promote timer install ─────────────────────────
+        # Drives the (phase 1 → 2 → 3) state machine automatically. Per
+        # design §2 the dwell lower bounds are 5 s (1→2) and 60 s (2→3).
+        # Phase 3 also requires the two markers set above + the sidecar
+        # cache-age < 300 s gate (probed by the timer).
+        b0_install_phase_promote_timer(self)
+
         log.info(
             "[DEMO] on_start complete: %d symbols, bars_per_day=%d, "
-            "g1=%s g9=%s reg_v11=%s g7=%s",
+            "g1=%s g9=%s reg_v11=%s g7=%s b0_phase=%d",
             len(syms), self._bars_per_day,
             self.cfg.g1_enabled, self.cfg.g9_enabled,
             self.cfg.reg_v11_enabled, self.cfg.g7_volume_sort,
+            getattr(self, "_b0_phase", 0),
         )
 
     def on_stop(self) -> None:
@@ -524,6 +572,13 @@ class DemoStrategy_NT(
             return
 
         # ── Step 5j: Entry signal (YOUR LOGIC) ───────────────────────────────
+        # B.0: entries are disabled in phases 0/1/2. The phase-promote
+        # timer flips to PHASE_FULL_FUNCTIONALITY once the AND-gate (sidecar
+        # fresh + reconciliation clean + indicators rebuilt + 60 s dwell)
+        # passes. Honoring existing positions / SL / force_exit is NOT
+        # gated — only the entry-signal path is.
+        if not b0_phase_allows(self, "enter_new_position"):
+            return
         if not self._entry_signal(st, close):
             return
 

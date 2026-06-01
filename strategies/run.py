@@ -2100,6 +2100,37 @@ def main() -> None:
     # Blocks strategy start if PG is unreachable/stale or required tables are missing.
     run_dbv3_startup_gates(mode=_resolve_mode_str(dry_run, demo, testnet))
 
+    # ── B.0 Phase 0 — trading_ops PG reachability (fail-closed) ──────────
+    # Complements run_dbv3_startup_gates above: that gate validates the
+    # marketdata DSN connection + table freshness, but only validates the
+    # trading_ops DSN as a config string. B.0 Phase 0 is the missing
+    # round-trip check against the DB that holds ``live_trades`` — the
+    # strategy's own open-position record. If we can't reach this DB, we
+    # cannot know which positions to safety-load in Phase 1, so the
+    # honest stance is to refuse to start and let the supervisor recreate.
+    # See NT-V3 docs/B0_SAFETY_FIRST_BOOT_DESIGN.md §5.
+    try:
+        from strategies.shared.b0_boot_phase import b0_phase0_pg_health_check
+        trading_ops_dsn, _src = _read_dsn_from_file_env(
+            "TRADING_OPS_DSN_FILE", "trading_ops_dsn",
+        )
+        b0_phase0_pg_health_check(trading_ops_dsn)
+    except SystemExit:
+        # Phase 0 fired — propagate the exit so Docker recreates.
+        raise
+    except Exception as exc:
+        # Module-level import or unexpected failure. Treat as a Phase 0
+        # configuration error (loud-fail) so deployment-time mistakes
+        # surface immediately rather than degrade silently.
+        log.error(
+            "Pre-start safety check FAILED with an unexpected error. This "
+            "usually means a configuration or deployment problem rather "
+            "than a transient database outage. Strategy will not start. "
+            "Underlying error: %r",
+            exc,
+        )
+        sys.exit(2)
+
     # ── UPL-1 preflight (fail-closed) ────────────────────────────────────
     # Blocks start when nui.upnl_stream_enabled=true but the strategy source
     # contains no subscribe_mark_prices() or subscribe_quote_ticks() call

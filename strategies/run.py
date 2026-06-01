@@ -2122,7 +2122,13 @@ def main() -> None:
         # Module-level import or unexpected failure. Treat as a Phase 0
         # configuration error (loud-fail) so deployment-time mistakes
         # surface immediately rather than degrade silently.
-        log.error("[b0:phase0] unexpected error: %r — refusing to start", exc)
+        log.error(
+            "Pre-start safety check FAILED with an unexpected error. This "
+            "usually means a configuration or deployment problem rather "
+            "than a transient database outage. Strategy will not start. "
+            "Underlying error: %r",
+            exc,
+        )
         sys.exit(2)
 
     # ── UPL-1 preflight (fail-closed) ────────────────────────────────────

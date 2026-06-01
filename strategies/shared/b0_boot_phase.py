@@ -95,7 +95,9 @@ DEFAULT_PROMOTE_TIMER_CADENCE_S: float = 0.25
 # exits and lets the supervisor handle the recreate.
 DEFAULT_PG_HEALTH_RETRIES: int = 3
 DEFAULT_PG_HEALTH_RETRY_DELAY_S: float = 2.0
-DEFAULT_PG_HEALTH_CONNECT_TIMEOUT_S: float = 5.0
+# libpq requires connect_timeout to be an integer number of seconds; passing
+# a float ("5.0") is rejected with `invalid integer value`.
+DEFAULT_PG_HEALTH_CONNECT_TIMEOUT_S: int = 5
 PHASE0_EXIT_CODE: int = 2  # supervisor-recognised "fatal pre-build" exit
 
 
@@ -108,7 +110,7 @@ def b0_phase0_pg_health_check(
     *,
     retries: int = DEFAULT_PG_HEALTH_RETRIES,
     retry_delay_s: float = DEFAULT_PG_HEALTH_RETRY_DELAY_S,
-    connect_timeout_s: float = DEFAULT_PG_HEALTH_CONNECT_TIMEOUT_S,
+    connect_timeout_s: int = DEFAULT_PG_HEALTH_CONNECT_TIMEOUT_S,
     ops_alert: Optional[Callable[[str, str], None]] = None,
 ) -> None:
     """Refuse to start when PG is unreachable. Loud-fail per design §5.
@@ -129,7 +131,8 @@ def b0_phase0_pg_health_check(
     retry_delay_s :
         Linear delay between attempts. Default 2.0 s.
     connect_timeout_s :
-        psycopg2 connect_timeout. Default 5.0 s.
+        psycopg2/libpq connect_timeout in seconds. MUST be an integer —
+        libpq rejects floats with `invalid integer value`. Default 5 s.
     ops_alert :
         Optional ``(severity, message)`` callable for ops-alerting hook
         (Telegram, PagerDuty, etc.). When None, logging is the only
@@ -145,17 +148,24 @@ def b0_phase0_pg_health_check(
     """
     if not dsn:
         log.error(
-            "[b0:phase0] PG DSN is empty — strategy refuses to start. "
-            "Open positions cannot be safety-loaded without a DSN."
+            "Pre-start safety check FAILED: trading database connection "
+            "string is not configured. Strategy will not start because it "
+            "cannot verify which positions it currently owns. Check that "
+            "the TRADING_OPS_DSN_FILE secret is mounted in the container."
         )
         if ops_alert is not None:
             try:
                 ops_alert(
                     "CRITICAL",
-                    "strategy refused to boot: no PG DSN configured",
+                    "Strategy refused to start: trading database connection "
+                    "string is not configured (missing TRADING_OPS_DSN_FILE).",
                 )
             except Exception as exc:  # noqa: BLE001
-                log.error("[b0:phase0] ops_alert raised on no-DSN path: %s", exc)
+                log.error(
+                    "Pre-start safety check: ops alert raised on the missing-"
+                    "connection-string path: %s",
+                    exc,
+                )
         sys.exit(PHASE0_EXIT_CODE)
 
     try:
@@ -166,16 +176,21 @@ def b0_phase0_pg_health_check(
         # is clearly not in a production strategy container. Log loudly
         # so an accidental host-side invocation is visible.
         log.warning(
-            "[b0:phase0] psycopg2 not importable (%s); skipping health "
-            "check. This is expected outside the strategy container.",
+            "Pre-start safety check skipped: the PostgreSQL driver "
+            "(psycopg2) is not installed in this environment. This is "
+            "expected when running tests or linting on a developer "
+            "workstation; it should NEVER appear inside a production "
+            "strategy container. Underlying import error: %s",
             exc,
         )
         return
 
     last_exc: Optional[Exception] = None
+    # Defence-in-depth: even if a caller passes a float, libpq won't see it.
+    connect_timeout_int = int(connect_timeout_s)
     for attempt in range(1, max(1, retries) + 1):
         try:
-            conn = psycopg2.connect(dsn, connect_timeout=connect_timeout_s)
+            conn = psycopg2.connect(dsn, connect_timeout=connect_timeout_int)
             try:
                 with conn.cursor() as cur:
                     cur.execute("SELECT 1")
@@ -183,31 +198,44 @@ def b0_phase0_pg_health_check(
             finally:
                 conn.close()
             log.info(
-                "[b0:phase0] PG reachable on attempt %d/%d", attempt, retries,
+                "Pre-start safety check: trading database reachable "
+                "(attempt %d/%d). Strategy will continue startup.",
+                attempt, retries,
             )
             return
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
             log.warning(
-                "[b0:phase0] PG health check attempt %d/%d failed: %r",
-                attempt, retries, exc,
+                "Pre-start safety check: trading database unreachable on "
+                "attempt %d/%d. Retrying in %.1fs. Underlying error: %s",
+                attempt, retries, max(0.0, retry_delay_s), exc,
             )
             if attempt < retries:
                 time.sleep(max(0.0, retry_delay_s))
 
     log.error(
-        "[b0:phase0] PG unreachable after %d attempts — strategy refuses "
-        "to start. Open positions cannot be safety-loaded. last_exc=%r",
+        "Pre-start safety check FAILED: trading database unreachable after "
+        "%d attempts. Strategy will not start because it cannot verify which "
+        "positions it currently owns. The container will be recreated and "
+        "the check will retry automatically. No operator action required "
+        "unless the loop persists for more than a few minutes. "
+        "Underlying error: %s",
         retries, last_exc,
     )
     if ops_alert is not None:
         try:
             ops_alert(
                 "CRITICAL",
-                f"strategy refused to boot: PG unreachable ({last_exc!r})",
+                "Strategy refused to start: trading database is unreachable. "
+                "The container is being recreated automatically and will "
+                f"retry. Underlying error: {last_exc}",
             )
         except Exception as exc:  # noqa: BLE001
-            log.error("[b0:phase0] ops_alert raised on PG-down path: %s", exc)
+            log.error(
+                "Pre-start safety check: ops alert raised on the database-"
+                "down path: %s",
+                exc,
+            )
     sys.exit(PHASE0_EXIT_CODE)
 
 
@@ -307,8 +335,11 @@ def b0_enter_phase1(
         )
     except ImportError:
         log.warning(
-            "[b0:phase1] position_recovery not importable; phase 1 will "
-            "transition with an empty open-position list"
+            "Phase 1 (load open positions): the position recovery module is "
+            "not importable. Strategy will enter immediate-safety mode with "
+            "an empty open-position list. WARNING: any positions you opened "
+            "in a prior run will not be re-armed with stop-losses until the "
+            "next successful boot."
         )
         load_open_positions_from_pg = None  # type: ignore[assignment]
 
@@ -318,8 +349,11 @@ def b0_enter_phase1(
             recovered = load_open_positions_from_pg(pg_conn, strategy_id)
         except Exception as exc:  # noqa: BLE001
             log.error(
-                "[b0:phase1] load_open_positions_from_pg failed for "
-                "strategy_id=%s: %r — proceeding with empty list",
+                "Phase 1 (load open positions) FAILED for strategy '%s'. "
+                "Strategy will proceed with an empty open-position list, "
+                "which means existing positions WILL NOT be re-armed with "
+                "stop-losses until this clears. Investigate the underlying "
+                "error: %r",
                 strategy_id, exc,
             )
 
@@ -327,7 +361,8 @@ def b0_enter_phase1(
     strategy._b0_phase_entered_at = now_ts_fn()
     strategy._b0_open_positions_at_boot = list(recovered)
     log.info(
-        "[b0:phase1] loaded_positions strategy_id=%s count=%d sl_armed=%s",
+        "Phase 1 (immediate safety) ENTERED for strategy '%s': loaded %d "
+        "open positions and armed their stop-losses. Symbols: %s",
         strategy_id, len(recovered),
         [str(getattr(p, "symbol", "?")) for p in recovered],
     )
@@ -369,7 +404,9 @@ def b0_promote_to_phase2(
     strategy._b0_phase = PHASE_POSITION_CARE
     strategy._b0_phase_entered_at = now_ts_fn()
     log.info(
-        "[b0:phase2] promoted strategy=%s dwell_s=%.2f",
+        "Phase 2 (position care) ENTERED for strategy '%s' after %.2fs in "
+        "phase 1. Existing positions are still protected by stop-losses; "
+        "the full instrument universe is now loading in the background.",
         getattr(getattr(strategy, "cfg", None), "nui_strategy_id", "?"),
         elapsed,
     )
@@ -429,7 +466,13 @@ def b0_promote_to_phase3(
         try:
             age_s = sidecar_age_fn()
         except Exception as exc:  # noqa: BLE001
-            log.warning("[b0:phase3] sidecar age probe failed: %r", exc)
+            log.warning(
+                "Phase 3 (full functionality) gate: instrument-provider "
+                "sidecar age probe failed. Strategy stays in phase 2 (no "
+                "new entries) until the sidecar responds. Underlying "
+                "error: %r",
+                exc,
+            )
             age_s = None
     else:
         age_s = _default_sidecar_age_probe()
@@ -439,7 +482,9 @@ def b0_promote_to_phase3(
     strategy._b0_phase = PHASE_FULL_FUNCTIONALITY
     strategy._b0_phase_entered_at = now_ts_fn()
     log.info(
-        "[b0:phase3] promoted strategy=%s dwell_s=%.2f sidecar_age_s=%.1f",
+        "Phase 3 (full functionality) ENTERED for strategy '%s' after "
+        "%.2fs in phase 2. Instrument-provider cache age: %.1fs. Strategy "
+        "is now fully operational and may open new positions.",
         getattr(getattr(strategy, "cfg", None), "nui_strategy_id", "?"),
         elapsed, age_s,
     )

@@ -385,7 +385,10 @@ def test_phase0_no_dsn_invokes_ops_alert() -> None:
         )
     assert captured, "ops_alert must fire on no-DSN failure"
     assert captured[0][0] == "CRITICAL"
-    assert "no PG DSN" in captured[0][1] or "PG" in captured[0][1]
+    msg = captured[0][1]
+    assert (
+        "database" in msg.lower() or "connection string" in msg.lower()
+    ), f"alert message should describe the database/connection problem: {msg!r}"
 
 
 def test_phase0_pg_unreachable_subprocess_exit_2() -> None:

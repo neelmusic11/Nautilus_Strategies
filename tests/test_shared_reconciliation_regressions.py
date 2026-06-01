@@ -2185,3 +2185,55 @@ def test_project_cache_to_pg_no_external_row_churn_in_steady_state():
         f"steady state with cache+PG agree should produce zero UPDATEs "
         f"(no qty drift, no orphan close); got {updates}"
     )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Regression lock: S4 ralli-v1 symbol-doubling incident 2026-06-01
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_missed_inserted_normalises_symbol_to_logical_form():
+    """Regression for the 2026-06-01 S4 ralli-v1 doubling incident.
+
+    The MISSED_INSERTED reconciler action carries ``action.symbol`` in the
+    venue's instrument form (e.g. "VICUSDT-PERP"). The cache projector and
+    the native-position-report writer both store the bare logical symbol
+    (e.g. "VIC"). Pre-fix, the MISSED_INSERTED branch inserted the venue
+    form directly into ``live_trades.symbol``, so the next projection
+    cycle saw the row as foreign-to-the-cache, closed it as "live engine
+    no longer holds it", and re-emitted a fresh row under the logical
+    form. Every position reconciled this way was logged TWICE under two
+    different symbol strings that never coalesced. See PG `live_trades`
+    rows 18-49 for strategy_id='s4_ralli_v1_binance_nt' on 2026-06-01.
+
+    The fix wraps ``action.symbol`` in ``_to_logical(...)`` at the
+    MISSED_INSERTED INSERT call site. This test asserts the canonical
+    pattern is present in the source so a future refactor cannot silently
+    reintroduce the bug.
+    """
+    bridge_module = _load_bridge()
+    src = Path(bridge_module.__file__).read_text(encoding="utf-8")
+    missed_inserted_idx = src.find('"MISSED_INSERTED"')
+    assert missed_inserted_idx > 0, (
+        "test fixture out of date: MISSED_INSERTED branch not found in "
+        "nui_bridge_actor.py — the regression-lock test cannot run"
+    )
+    # Look ahead within the MISSED_INSERTED branch (next ~5 KB) for the
+    # canonical _to_logical(action.symbol) wrap. The bare `action.symbol`
+    # form, used without normalisation, is the bug signature.
+    window = src[missed_inserted_idx:missed_inserted_idx + 5000]
+    assert "_to_logical(action.symbol)" in window, (
+        "MISSED_INSERTED INSERT must normalise action.symbol via "
+        "_to_logical(...) so the row's symbol column matches the bare "
+        "logical form used by the cache projector and the native-"
+        "position-report writer. Without normalisation the symbol-"
+        "doubling regression (S4 ralli-v1 2026-06-01) returns."
+    )
+    # Also assert the raw `, action.symbol,` pattern is absent in the
+    # same window — defence-in-depth in case _to_logical is renamed.
+    assert ", action.symbol," not in window, (
+        "MISSED_INSERTED INSERT params must not pass action.symbol raw "
+        "into the SQL — it carries the venue form (e.g. VICUSDT-PERP) "
+        "which collides with the bare-logical-symbol form used elsewhere "
+        "and splits one logical position into two PG rows."
+    )

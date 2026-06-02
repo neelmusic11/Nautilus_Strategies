@@ -295,6 +295,13 @@ from nautilus_trader.model.identifiers import ClientOrderId, InstrumentId, Posit
 from nautilus_trader.model.objects import Price
 from nautilus_trader.trading.strategy import Strategy
 
+from strategies.shared.b0_boot_phase import (
+    b0_enter_phase1,
+    b0_install_phase_promote_timer,
+    b0_mark_indicators_rebuilt,
+    b0_mark_reconciliation_clean,
+    b0_phase_allows,
+)
 from strategies.shared.hard_floor_stop import (
     submit_hard_floor_stop,
     cancel_hard_floor_stop,
@@ -691,6 +698,15 @@ class VisionDonchianV1C_NTStrategy(
         # Init PostgreSQL dual-write (DBA C4)
         self._init_pg()
 
+        # ── B.0 Phase 1 entry — load own open positions + arm safety ─────
+        # Reads self._pg (set by _init_pg above) for the strategy's
+        # currently-open positions. Sets self._b0_phase = 1, so the
+        # entry-signal gate in _enter_position blocks new entries until
+        # the phase-promote timer (installed at the end of on_start)
+        # advances the strategy to phase 3. See NT-V3
+        # docs/B0_SAFETY_FIRST_BOOT_DESIGN.md.
+        b0_enter_phase1(self)
+
         # G7-2: OLM pending-state dicts (needed before first order submit)
         self._init_order_lifecycle()
 
@@ -867,6 +883,27 @@ class VisionDonchianV1C_NTStrategy(
         # mid-fill from duplicating a position before NT cache catches up.
         self._recovery_complete = True
         self._nui_log("INFO", "[S1] recovery_complete = True")
+
+        # ── B.0 phase-promote markers + timer ────────────────────────────
+        # Indicator preload (_load_historical_data above) is done; flag
+        # it so the phase-promote timer's phase-3 AND-gate can pass.
+        # Reconciliation-clean is a per-strategy concern; ideally fires
+        # from on_event(ExecutionMassStatus) when NT-core reports a
+        # clean reconciliation cycle. For B.0.2.S1V1 we mark it eagerly
+        # because S1V1's existing _recovery_complete flag (above)
+        # already signals "all state-loading finished" — the same
+        # contract reconciliation_clean would assert. A future PR can
+        # replace this with an on_event hook once we have the
+        # ExecutionMassStatus signal wired everywhere.
+        b0_mark_indicators_rebuilt(self)
+        b0_mark_reconciliation_clean(self)
+
+        # Install the phase-promote timer. Drives the (phase 1 → 2 → 3)
+        # state machine automatically: 5 s dwell into phase 2, then 60 s
+        # dwell + sidecar-fresh + indicator + reconciliation gates into
+        # phase 3 (when the entry-signal gate in _enter_position
+        # unlocks).
+        b0_install_phase_promote_timer(self)
 
     # ═══════════════════════════════════════════════════════════════════
     # on_bar — Main processing loop
@@ -1483,6 +1520,17 @@ class VisionDonchianV1C_NTStrategy(
         # position before NT cache has reconciled open positions.
         if not self._recovery_complete:
             log.warning(f"[S1] Entry {sym} skipped — recovery not complete | strategy_id={self._cfg.nui_strategy_id} instrument_id={sym} error_code=ENTRY_BLOCKED_RECOVERY component=EntryGate severity=WARNING")
+            return
+
+        # B.0 entry-signal gate. Phases 1/2 disable new entries; the
+        # strategy honours existing positions / SL / force_exit but
+        # refuses to open new ones until the phase-promote timer
+        # advances to phase 3 (typically 60–90 s after container start).
+        # Gating here at _enter_position covers BOTH entry paths: the
+        # immediate Step-7 path in on_bar and the G7-queued path in
+        # _flush_signal_queue — both converge here. See NT-V3
+        # docs/B0_SAFETY_FIRST_BOOT_DESIGN.md §2.
+        if not b0_phase_allows(self, "enter_new_position"):
             return
 
         iid = self._instrument_ids.get(sym)

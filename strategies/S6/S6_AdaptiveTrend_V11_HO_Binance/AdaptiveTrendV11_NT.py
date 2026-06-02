@@ -205,13 +205,6 @@ from nautilus_trader.model.identifiers import InstrumentId, PositionId
 from nautilus_trader.model.objects import Price
 from nautilus_trader.trading.strategy import Strategy
 
-from strategies.shared.b0_boot_phase import (
-    b0_enter_phase1,
-    b0_install_phase_promote_timer,
-    b0_mark_indicators_rebuilt,
-    b0_mark_reconciliation_clean,
-    b0_phase_allows,
-)
 from strategies.shared.futures_risk import (
     FuturesRiskError,
     configure as _fr_configure,
@@ -2033,15 +2026,6 @@ class AdaptiveTrendV11_NTStrategy(
         # Init PostgreSQL dual-write (DBA C4)
         self._init_pg()
 
-        # ── B.0 Phase 1 entry — load own open positions + arm safety ─────
-        # Reads self._pg (set by _init_pg above) for the strategy's
-        # currently-open positions. Sets self._b0_phase = 1, so the
-        # entry-signal gate in _process_entry blocks new entries until
-        # the phase-promote timer (installed at the end of on_start)
-        # advances the strategy to phase 3. See NT-V3
-        # docs/B0_SAFETY_FIRST_BOOT_DESIGN.md.
-        b0_enter_phase1(self)
-
         # ── B2 dynamic leverage: configure FuturesRiskClient ─────────────
         # Credentials are read from Docker secrets (preferred) or env. If
         # missing, leverage configuration is SKIPPED — strategy keeps
@@ -2138,26 +2122,6 @@ class AdaptiveTrendV11_NTStrategy(
         # prevents a restart mid-fill from duplicating a position that
         # the NT cache has not yet caught up on.
         self._recovery_complete = True
-
-        # ── B.0 phase-promote markers + timer ────────────────────────────
-        # Indicator preload (_load_historical_data above) is done; flag
-        # it so the phase-promote timer's phase-3 AND-gate can pass.
-        # Reconciliation-clean is a per-strategy concern; ideally fires
-        # from on_event(ExecutionMassStatus) when NT-core reports a
-        # clean reconciliation cycle. For B.0.2.S6 we mark it
-        # eagerly because S6's existing _recovery_complete flag (above)
-        # already signals "all state-loading finished" — the same
-        # contract that reconciliation_clean would assert. A future
-        # follow-up can replace this with an on_event hook once we
-        # have the ExecutionMassStatus signal wired everywhere.
-        b0_mark_indicators_rebuilt(self)
-        b0_mark_reconciliation_clean(self)
-
-        # Install the phase-promote timer. It drives the (phase 1 → 2 → 3)
-        # state machine automatically: 5 s dwell into phase 2, then 60 s
-        # dwell + sidecar-fresh + indicator + reconciliation gates into
-        # phase 3 (when the entry-signal gate in _process_entry unlocks).
-        b0_install_phase_promote_timer(self)
         log.info("[NT] recovery_complete = True")
 
     # ── on_bar ─────────────────────────────────────────────────────────────
@@ -2918,18 +2882,7 @@ class AdaptiveTrendV11_NTStrategy(
           5. Regime multiplier > 0
           6. Momentum signal (delegated to strategy)
           + Carry gate applied to weight
-        B.0 prelude: Phase 1/2 disable new entries; the strategy
-        honours existing positions + SL + force_exit but refuses to
-        open new ones until the phase-promote timer advances to
-        phase 3. See NT-V3 docs/B0_SAFETY_FIRST_BOOT_DESIGN.md §2.
         """
-        # B.0 entry-signal gate. Honoring existing positions / SL /
-        # force_exit is NOT gated; only the new-entry path is. Phase 3
-        # is reached after the AND-gate (sidecar fresh + reconciliation
-        # clean + indicators rebuilt + 60 s dwell) passes — typically
-        # within 60–90 s of container start.
-        if not b0_phase_allows(self, "enter_new_position"):
-            return
         plan = self._current_plan
         if plan is None:
             return

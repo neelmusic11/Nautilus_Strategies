@@ -135,6 +135,53 @@ def _is_numeric_tradeid(value: Any) -> bool:
     return False
 
 
+# Telegram alert + Docker log line readability ceiling. A pathological
+# payload (huge nested dict, custom __repr__ that raises or recurses)
+# must NOT in turn blow up the guard the way the printf-style %s used
+# to. Truncate, escape, and never raise.
+_PAYLOAD_REPR_MAX_CHARS = 500
+
+
+def _safe_truncated_repr(value: Any) -> str:
+    """Return a `repr(value)` that is guaranteed not to raise and is
+    capped at ``_PAYLOAD_REPR_MAX_CHARS`` with an explicit truncation
+    marker. Used inside log refusals where the payload is potentially
+    operator/UI-controlled and could carry custom __repr__ that raises.
+
+    Why catch ``BaseException`` rather than ``Exception``
+    ------------------------------------------------------
+    This helper is invoked ONLY on the refusal paths of
+    ``_force_exit_cb`` — the operator just sent us a malformed payload
+    and we are about to log the refusal and return. Swallowing a
+    ``KeyboardInterrupt`` or ``SystemExit`` raised from a pathological
+    ``__repr__`` IS acceptable here because:
+
+      a. The cost is bounded to the ``repr()`` call itself; we do not
+         enter any further blocking I/O.
+      b. The immediate caller logs the refusal text and returns to
+         the CMD-dispatch poll loop in ``nui/sdk/client.py`` — the loop
+         is itself wrapped in ``try/except`` (client.py:2400) so a
+         legitimate shutdown signal still gets a chance to surface on
+         the next poll iteration.
+      c. The alternative — letting the exception escape — is the exact
+         failure mode of the 2026-06-03 S4 ralli-v1 FORCE_EXIT incident
+         this whole fix exists to seal. A swallowed Ctrl+C is recoverable;
+         a guard that crashes mid-refusal leaves the live position
+         un-protected.
+
+    The except also covers the rare-but-legal case of ``__repr__``
+    returning a non-str: Python's built-in ``repr()`` raises
+    ``TypeError`` in that case, which is caught here too.
+    """
+    try:
+        text = repr(value)
+    except BaseException as exc:  # noqa: BLE001 — log path; never raise
+        return f"<repr failed: {type(exc).__name__}>"
+    if len(text) > _PAYLOAD_REPR_MAX_CHARS:
+        return text[:_PAYLOAD_REPR_MAX_CHARS] + "…[truncated]"
+    return text
+
+
 def _build_force_exit_callback(
     strategy,
     *,
@@ -175,17 +222,42 @@ def _build_force_exit_callback(
         #   - int values (close_position(trade_id=int(...)))
         #   - numeric strings (e.g., "456" from JSON payloads)
         # Anything else is malformed; refuse loudly with the payload.
+        # NT-core's `strategy.log.error(message, color=LogColor.RED)` is Cython-
+        # backed and rejects extra positional args with `TypeError: an integer
+        # is required` (the second positional is `LogColor`, an int-backed
+        # enum). MUST use a single fully-formatted string — NOT stdlib
+        # printf-style `("msg %s", arg)`. See the 2026-06-03 S4 ralli-v1
+        # FORCE_EXIT incident where the guard itself crashed on a malformed
+        # operator payload and left the position un-closed.
+        #
+        # Both `payload` and `trade_id_or_all` are routed through
+        # `_safe_truncated_repr` because either field can carry an object
+        # with a __repr__ that raises (adversarial / pathological inputs).
+        # The repr call is intentionally lazy — only computed inside the
+        # refusal branches where the value is actually logged, never on
+        # the happy path. `type(...).__name__` relies on the Python
+        # invariant that every type has a `__name__` str attribute (a
+        # metaclass that overrides this would be exotic enough to fail
+        # at a hundred earlier places).
         if trade_id_or_all is None:
+            _payload_repr = _safe_truncated_repr(payload)
             strategy.log.error(
-                "force_exit refused — missing tradeid/trade_row_id: payload=%s",
-                payload,
+                "force_exit refused — payload is missing both 'tradeid' "
+                "and 'trade_row_id'. The dashboard should send one of: "
+                "{'tradeid': 'all'} to close every position, "
+                "{'tradeid': <int>} to close a single open position, "
+                "or {'trade_row_id': <int>} (legacy form). Received "
+                f"payload: {_payload_repr}"
             )
             return
         if trade_id_or_all != "all" and not _is_numeric_tradeid(trade_id_or_all):
+            _value_repr = _safe_truncated_repr(trade_id_or_all)
+            _payload_repr = _safe_truncated_repr(payload)
             strategy.log.error(
-                "force_exit refused — tradeid must be 'all', int, or "
-                "numeric string; got type=%s value=%r payload=%s",
-                type(trade_id_or_all).__name__, trade_id_or_all, payload,
+                "force_exit refused — 'tradeid' must be the string 'all', "
+                "an integer, or a numeric string. Received "
+                f"type={type(trade_id_or_all).__name__} "
+                f"value={_value_repr} payload={_payload_repr}"
             )
             return
 

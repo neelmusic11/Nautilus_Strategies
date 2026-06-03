@@ -2,6 +2,15 @@
 """
 run.py — Universal NautilusTrader strategy runner.
 
+NOTE (2026-06-04): the B.0 safety-first-boot helpers wired in this
+file (`b0_phase0_pg_health_check` Phase 0 PG-reachability gate at the
+post-`run_dbv3_startup_gates` call site, `_build_external_order_claims`,
+etc.) implement what is now Phase D per NT-V3 canonical plan §7.
+Symbol names retain the historical ``B.0`` / ``b0_`` prefix for
+git-history continuity; the work belongs to Phase D. Per-strategy
+boot-sequence migrations (the D.0.2 family) remain frozen until the
+Phase D shared-module rewrite ships per canonical plan §7.2.
+
 ONE runner for ALL NautilusTrader strategies. Each strategy is defined by:
   1. A Python module (.py) with a Strategy subclass + StrategyConfig
   2. A YAML config file with 3 runner fields + all strategy params

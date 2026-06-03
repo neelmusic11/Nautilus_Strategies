@@ -238,6 +238,506 @@ def test_build_external_order_claims_merges_pg_reclaim_symbols(monkeypatch):
     ]
 
 
+# ── NT-V3 #44 regression coverage ────────────────────────────────────────────
+#
+# Bug: PG live_trades carries mixed-shape symbols. Historical rows written
+# before NS PR #17 (2026-06-02) used venue-form ("LABUSDT-PERP"); newer rows
+# use bare logical form ("LAB"). The `reconciled_closed` LAB + US rows for
+# S4 ralli-v1 were in venue-form, and the prior fallback
+# `to_futures_ticker(sym)` did not strip the suffix before re-applying. The
+# f-string `f"{base}{suffix}.{venue}"` then produced
+# `LABUSDT-PERPUSDT-PERP.BINANCE` malformed IDs that fail Binance instrument
+# lookup. The fix normalizes via `_to_venue_base` (strips suffix +
+# re-applies futures prefix mapping) before the suffix append.
+#
+# These tests lock the bug-class against regression and document the
+# expected behaviour under the two production input shapes.
+
+
+def test_build_external_order_claims_handles_pg_returning_already_suffixed_symbols(monkeypatch):
+    """NT-V3 #44 regression lock. When `_pg_claim_symbols_for_strategy`
+    returns already-suffixed venue-form symbols (legacy rows pre-PR
+    #17), `_build_external_order_claims` MUST NOT append the suffix
+    again. Doubled suffix is the bug signature; any output containing
+    `USDT-PERPUSDT-PERP` is a regression."""
+    runner = _load_runner()
+    cfg = {
+        "account": "futures",
+        "symbol_map": {},
+        "strategy": {
+            "venue": "BINANCE",
+            "universe": [],
+        },
+        "nui": {
+            "strategy_id": "s4_ralli_v1_binance_nt",
+        },
+    }
+    # Mirrors the actual 2026-06-03 S4 incident: a mix of bare-logical
+    # (APR/PORTAL/TA/UB/ENA) and already-suffixed venue-form (LAB/US)
+    # symbols returned by the PG query.
+    monkeypatch.setattr(
+        runner, "_pg_claim_symbols_for_strategy",
+        lambda _sid: [
+            "APR", "ENA", "PORTAL", "TA", "UB",          # bare logical
+            "LABUSDT-PERP", "USUSDT-PERP",                # legacy venue-form
+        ],
+    )
+
+    claims = runner._build_external_order_claims(cfg)
+
+    # Every claim must be in canonical single-suffix form.
+    expected = sorted([
+        "APRUSDT-PERP.BINANCE",
+        "ENAUSDT-PERP.BINANCE",
+        "LABUSDT-PERP.BINANCE",
+        "PORTALUSDT-PERP.BINANCE",
+        "TAUSDT-PERP.BINANCE",
+        "UBUSDT-PERP.BINANCE",
+        "USUSDT-PERP.BINANCE",
+    ])
+    assert claims == expected, (
+        f"PG-returned mixed-shape symbols must produce single-suffix "
+        f"claims; got {claims!r}, expected {expected!r}"
+    )
+    # Belt + suspenders: the bug signature must NOT appear anywhere in
+    # the output regardless of input symbol shape.
+    for claim in claims:
+        assert "USDT-PERPUSDT-PERP" not in claim, (
+            f"NT-V3 #44 bug signature reintroduced in {claim!r} — "
+            f"double-suffix output means the normalization helper was "
+            f"removed or bypassed."
+        )
+
+
+def test_build_external_order_claims_handles_yaml_universe_with_already_suffixed_symbols():
+    """Defense-in-depth: a YAML universe entry that mistakenly carries
+    the venue suffix MUST also normalize cleanly. Source 1 was not the
+    affected path in NT-V3 #44 but the same f-string append lives
+    there too, so the fix should cover both sources symmetrically."""
+    runner = _load_runner()
+    cfg = {
+        "account": "futures",
+        "symbol_map": {},
+        "strategy": {
+            "venue": "BINANCE",
+            "universe": ["LAB", "LABUSDT-PERP", "BTC"],
+        },
+        "nui": {
+            "strategy_id": "",  # no PG source
+        },
+    }
+
+    claims = runner._build_external_order_claims(cfg)
+
+    # Both "LAB" and "LABUSDT-PERP" must collapse to a single canonical
+    # claim; BTC stays as-is. Dedupe via the set in the implementation
+    # makes this a single-element output for LAB.
+    assert claims == sorted([
+        "BTCUSDT-PERP.BINANCE",
+        "LABUSDT-PERP.BINANCE",
+    ]), f"YAML universe mixed-shape symbols must dedupe to single-suffix; got {claims!r}"
+
+
+def test_build_external_order_claims_preserves_1000_prefix_for_pepe(monkeypatch):
+    """`PEPE` (logical) must map to `1000PEPE` (futures base) via
+    `to_futures_ticker` regardless of input shape. Bare `PEPE` →
+    `1000PEPEUSDT-PERP.BINANCE`; already-suffixed `1000PEPEUSDT-PERP`
+    → SAME `1000PEPEUSDT-PERP.BINANCE` (NOT
+    `1000PEPEUSDT-PERPUSDT-PERP.BINANCE`)."""
+    runner = _load_runner()
+    cfg = {
+        "account": "futures",
+        "symbol_map": {},
+        "strategy": {
+            "venue": "BINANCE",
+            "universe": [],
+        },
+        "nui": {
+            "strategy_id": "test_strategy",
+        },
+    }
+    monkeypatch.setattr(
+        runner, "_pg_claim_symbols_for_strategy",
+        lambda _sid: ["PEPE", "1000PEPEUSDT-PERP"],   # both shapes
+    )
+
+    claims = runner._build_external_order_claims(cfg)
+
+    # Both shapes collapse to the canonical 1000-prefixed venue form.
+    assert claims == ["1000PEPEUSDT-PERP.BINANCE"], (
+        f"PEPE+1000PEPEUSDT-PERP must collapse to a single "
+        f"1000PEPEUSDT-PERP.BINANCE; got {claims!r}"
+    )
+
+
+def test_build_external_order_claims_symbol_map_override_still_works(monkeypatch):
+    """Regression lock — an operator-explicit `symbol_map` override
+    must continue to take precedence over the fallback normalization
+    pipeline. If a strategy declares `symbol_map: {LAB: LABSPECIAL}`,
+    the output base must be `LABSPECIAL`, not the normalized form."""
+    runner = _load_runner()
+    cfg = {
+        "account": "futures",
+        "symbol_map": {"LAB": "LABSPECIAL"},
+        "strategy": {
+            "venue": "BINANCE",
+            "universe": ["LAB"],
+        },
+        "nui": {
+            "strategy_id": "",
+        },
+    }
+
+    claims = runner._build_external_order_claims(cfg)
+
+    assert claims == ["LABSPECIALUSDT-PERP.BINANCE"], (
+        f"symbol_map override must take precedence over the "
+        f"normalization fallback; got {claims!r}"
+    )
+
+
+def test_to_venue_base_unit_invariants():
+    """Unit lock for the `_to_venue_base` helper. Idempotent on already-
+    bare logical symbols; suffix-stripping on venue-form; 1000-prefix
+    re-application after normalization. Extended in R1 audit F-6/F-7
+    follow-up to cover the USD-strip and 1M*/1000000* round-trip
+    cases."""
+    runner = _load_runner()
+
+    # Bare logical: passthrough.
+    assert runner._to_venue_base("LAB") == "LAB"
+    assert runner._to_venue_base("BTC") == "BTC"
+    # Venue-form: strip suffix.
+    assert runner._to_venue_base("LABUSDT-PERP") == "LAB"
+    assert runner._to_venue_base("USUSDT-PERP") == "US"
+    # 1000-prefix logical: forward map.
+    assert runner._to_venue_base("PEPE") == "1000PEPE"
+    # 1000-prefix venue-form: strip-then-map.
+    assert runner._to_venue_base("1000PEPEUSDT-PERP") == "1000PEPE"
+    # Already-base venue-form: strip-then-map (reverse-map normalization
+    # in `normalize_logical_symbol` collapses 1000PEPE → PEPE, then
+    # `to_futures_ticker(PEPE) → 1000PEPE`).
+    assert runner._to_venue_base("1000PEPE") == "1000PEPE"
+    # Idempotent: re-applying the helper to its own output is a no-op.
+    assert runner._to_venue_base(runner._to_venue_base("LABUSDT-PERP")) == "LAB"
+
+    # R2 audit R2-1 + R2-7 — the F-6 ``USD`` strip was withdrawn
+    # (Binance USDM Futures does not carry ``USD``-margined tickers in
+    # production; the strip would silently collide stablecoin literals
+    # like ``TUSD → T``). The helper now PRESERVES any non-canonical
+    # input as-is; ``_resolve_base`` upstream filters the well-known
+    # non-instrument literals (``""`` / ``"USD"``) into a skip with a
+    # WARN log.
+    assert runner._to_venue_base("BTCUSD") == "BTCUSD"   # preserved, not stripped
+    assert runner._to_venue_base("TUSD") == "TUSD"       # stablecoin preserved
+    assert runner._to_venue_base("BUSD") == "BUSD"
+    # ``"USD"`` itself is a 3-char base preserved by `normalize_logical_symbol`.
+    # `_resolve_base` filters it out at the caller — `_to_venue_base`
+    # passes it through unchanged.
+    assert runner._to_venue_base("USD") == "USD"
+    assert runner._to_venue_base("") == ""               # empty → skip-signal
+    # The well-known stablecoin-suffix literals normalize to empty so
+    # `_resolve_base` upstream skips them before they become phantom
+    # claims (NT-V3 #44 F-1 follow-up).
+    assert runner._to_venue_base("USDT") == ""
+    assert runner._to_venue_base("USDT-PERP") == ""
+
+    # R1 audit F-7 — 1M*/1000000* round-trip. Without the
+    # `_FUTURES_SYMBOL_MAP` entries the new normalize-then-re-prefix
+    # pipeline would produce non-existent Binance tickers
+    # (BABYDOGEUSDT-PERP instead of 1MBABYDOGEUSDT-PERP).
+    assert runner._to_venue_base("BABYDOGE") == "1MBABYDOGE"
+    assert runner._to_venue_base("1MBABYDOGE") == "1MBABYDOGE"
+    assert runner._to_venue_base("1MBABYDOGEUSDT-PERP") == "1MBABYDOGE"
+    assert runner._to_venue_base("MOG") == "1000000MOG"
+    assert runner._to_venue_base("1000000MOG") == "1000000MOG"
+    assert runner._to_venue_base("1000000MOGUSDT-PERP") == "1000000MOG"
+
+
+# R1 audit F-1 — empty-input guard
+def test_build_external_order_claims_skips_empty_normalize_with_warn(
+    monkeypatch, caplog,
+):
+    """An input that normalizes to empty (stray ``""``, ``"USDT"``, or
+    a ``"USDT-PERP"`` literal) MUST be SKIPPED with a WARN log instead
+    of producing a phantom ``"USDT-PERP.BINANCE"`` claim that
+    `InstrumentId.from_str` cannot parse.
+
+    Without this guard the downstream
+    `_build_reconciliation_instrument_ids` would feed an unparseable
+    string into NT-core's `InstrumentId.from_str(...)` and either
+    raise or silently seed reconciliation with a non-existent ticker.
+    The guard skips with operator-readable WARN guidance so the
+    triage path is clear."""
+    import logging as _logging
+    runner = _load_runner()
+    cfg = {
+        "account": "futures",
+        "symbol_map": {},
+        "strategy": {
+            "venue": "BINANCE",
+            # R2 audit R2-5 — include ``LABUSDT-PERP`` (venue-form) so the
+            # test is mutation-sensitive for the suffix-strip branch in
+            # ``_to_venue_base``. Without this, a reverted helper that
+            # passes-through would still satisfy the empty-skip
+            # invariant for the empty literals and silently pass the
+            # test (the venue-form ``LABUSDT-PERP`` is the regression
+            # shape the bug-class lock cares about).
+            "universe": [
+                "LAB", "LABUSDT-PERP",
+                "", "  ", "USDT", "USDT-PERP", "USD",
+            ],
+        },
+        "nui": {
+            "strategy_id": "stress_test_strategy",
+        },
+    }
+    monkeypatch.setattr(
+        runner, "_pg_claim_symbols_for_strategy",
+        lambda _sid: ["BTC", "", "USDT-PERP", "USD"],
+    )
+
+    # The runner module's logger uses the module name. caplog captures
+    # at the root by default; pin to the runner module logger.
+    runner_logger_name = runner.log.name
+    caplog.set_level(_logging.WARNING, logger=runner_logger_name)
+
+    claims = runner._build_external_order_claims(cfg)
+
+    # No phantom claim with no base (R2-2 — also no USD phantom).
+    for claim in claims:
+        assert not claim.startswith("USDT-PERP."), (
+            f"phantom claim with empty base detected: {claim!r}; the "
+            f"F-1 skip guard must drop entries that normalize to empty"
+        )
+        assert not claim.startswith("USDUSDT-PERP."), (
+            f"USD literal phantom claim detected: {claim!r}; the R2-2 "
+            f"skip guard must reject `USD` as a non-instrument literal"
+        )
+        assert ".BINANCE" in claim
+    # Only the well-formed claims remain. ``LABUSDT-PERP.BINANCE``
+    # appears EXACTLY once even though ``LAB`` and ``LABUSDT-PERP``
+    # are both in the universe (R2-5 mutation-sensitivity lock — a
+    # reverted ``_to_venue_base`` would emit a doubled-suffix variant
+    # alongside ``LABUSDT-PERP.BINANCE``).
+    lab_claims = [c for c in claims if "LAB" in c]
+    assert lab_claims == ["LABUSDT-PERP.BINANCE"], (
+        f"LAB+LABUSDT-PERP must collapse to exactly one canonical "
+        f"claim; got {lab_claims!r}"
+    )
+    assert "BTCUSDT-PERP.BINANCE" in claims
+    # WARN messages were emitted for the empty-normalize cases (at
+    # least one per source — YAML universe + PG live_trades).
+    warn_messages = [
+        r.getMessage() for r in caplog.records
+        if r.name == runner_logger_name and r.levelno >= _logging.WARNING
+    ]
+    assert any("YAML universe" in m for m in warn_messages), (
+        f"YAML universe WARN must fire on empty-normalize; got "
+        f"{warn_messages!r}"
+    )
+    assert any("PG live_trades" in m for m in warn_messages), (
+        f"PG live_trades WARN must fire on empty-normalize; got "
+        f"{warn_messages!r}"
+    )
+
+
+# R1 audit F-2 — spot-path regression coverage
+def test_build_external_order_claims_spot_path_handles_already_suffixed_symbols(
+    monkeypatch,
+):
+    """The spot path uses suffix=``USDT``; the same double-suffix bug
+    class applies if PG returns ``AAVEUSDT`` (the spot venue form).
+    The new ``_to_venue_base`` pipeline handles this by stripping the
+    ``USDT`` suffix in ``normalize_logical_symbol``. This test locks
+    the spot variant — without it, only the futures path is exercised
+    by the new tests."""
+    runner = _load_runner()
+    cfg = {
+        "account": "spot",
+        "symbol_map": {},
+        "strategy": {
+            "venue": "BINANCE",
+            "universe": [],
+        },
+        "nui": {
+            "strategy_id": "ns4dca_ctl_binance_nt",
+        },
+    }
+    monkeypatch.setattr(
+        runner, "_pg_claim_symbols_for_strategy",
+        lambda _sid: ["AAVE", "AAVEUSDT", "STRKUSDT"],
+    )
+
+    claims = runner._build_external_order_claims(cfg)
+
+    # Mixed-shape PG returns must collapse to single-suffix canonical
+    # form; no USDTUSDT doubling on spot.
+    assert claims == [
+        "AAVEUSDT.BINANCE",
+        "STRKUSDT.BINANCE",
+    ], (
+        f"spot path mixed-shape PG returns must produce single-suffix "
+        f"claims; got {claims!r}"
+    )
+    for claim in claims:
+        assert "USDTUSDT" not in claim, (
+            f"spot-path double-suffix detected in {claim!r} — the F-2 "
+            f"fix is broken or the underlying normalization regressed"
+        )
+
+
+# R2 audit R2-3 — raw-key override still fires (two-step lookup preserves
+# the pre-R1 semantics where ``symbol_map: {PEPE: PEPESPECIAL}`` overrides
+# even though ``_to_venue_base("PEPE") = "1000PEPE"`` is the canonical form).
+def test_build_external_order_claims_symbol_map_raw_key_override_still_fires(
+    monkeypatch,
+):
+    """R2 audit R2-3 lock — every fleet config today declares
+    ``symbol_map`` keys in the bare-logical form (PEPE/BONK/SHIB).
+    After R1 F-3 canonicalized the lookup key, those overrides became
+    coincidentally inert (the fallback ``_to_venue_base("PEPE") =
+    "1000PEPE"`` happens to equal the operator's YAML value). If the
+    operator ever wrote ``symbol_map: {PEPE: PEPESPECIAL}`` expecting
+    an actual override, R1 F-3 would silently emit ``1000PEPE`` instead.
+
+    R2-3 two-step lookup: try the raw ``sym`` key first, then the
+    canonical form. This test locks the raw-key path: with the
+    operator override ``{PEPE: PEPESPECIAL}`` and a bare YAML input
+    ``"PEPE"``, the claim MUST be ``"PEPESPECIALUSDT-PERP.BINANCE"``,
+    not ``"1000PEPEUSDT-PERP.BINANCE"``."""
+    runner = _load_runner()
+    cfg = {
+        "account": "futures",
+        "symbol_map": {"PEPE": "PEPESPECIAL"},
+        "strategy": {
+            "venue": "BINANCE",
+            "universe": ["PEPE"],
+        },
+        "nui": {
+            "strategy_id": "",
+        },
+    }
+
+    claims = runner._build_external_order_claims(cfg)
+
+    assert claims == ["PEPESPECIALUSDT-PERP.BINANCE"], (
+        f"raw-key symbol_map override must fire on bare-logical input "
+        f"even after canonicalization; got {claims!r}. R2-3 two-step "
+        f"lookup must preserve the pre-F-3 override semantics."
+    )
+
+
+# R1 audit F-3 — symbol_map override applies uniformly to venue-form inputs
+def test_build_external_order_claims_symbol_map_override_applies_to_venue_form_input(
+    monkeypatch,
+):
+    """Before R1 F-3, an operator-declared override ``{LAB: LABSPECIAL}``
+    was silently bypassed when PG returned the venue-form ``LABUSDT-PERP``
+    (lookup miss on the venue-form key). After the F-3 fix, the lookup
+    key is the canonical bare-logical form, so the override applies to
+    BOTH YAML universe inputs (``"LAB"``) AND venue-form PG inputs
+    (``"LABUSDT-PERP"``).
+
+    Note: this changes a documented but pre-existing edge in the
+    lookup semantics. ALL current ``symbol_map`` blocks across the
+    fleet use bare-logical keys (PEPE/BONK/SHIB), so the change is
+    behaviour-preserving for every real operator config."""
+    runner = _load_runner()
+    cfg = {
+        "account": "futures",
+        "symbol_map": {"LAB": "LABSPECIAL"},
+        "strategy": {
+            "venue": "BINANCE",
+            "universe": [],
+        },
+        "nui": {
+            "strategy_id": "stress_test_strategy",
+        },
+    }
+    # PG returns the venue-form symbol — the override key is
+    # bare-logical "LAB" so the lookup must hit after canonicalization.
+    monkeypatch.setattr(
+        runner, "_pg_claim_symbols_for_strategy",
+        lambda _sid: ["LABUSDT-PERP"],
+    )
+
+    claims = runner._build_external_order_claims(cfg)
+
+    assert claims == ["LABSPECIALUSDT-PERP.BINANCE"], (
+        f"symbol_map override must apply uniformly to venue-form PG "
+        f"inputs after R1 F-3; got {claims!r}"
+    )
+
+
+def test_build_external_order_claims_no_double_suffix_under_any_input(monkeypatch):
+    """Property-style lock — for EVERY claim emitted by
+    `_build_external_order_claims`, the venue suffix MUST appear
+    exactly once AND the ``.BINANCE`` venue MUST appear exactly once.
+    Locks the bug-class invariant directly without enumerating
+    specific symbol cases.
+
+    R1 audit F-4 follow-up: tightened from ``count("USDT-PERP") == 1``
+    alone to ALSO assert ``count(".BINANCE") == 1`` AND a strict regex
+    ``^[A-Z0-9]+USDT-PERP\\.BINANCE$``. Without the regex, malformed
+    shapes like ``LABUSDT-PERP-PERP.BINANCE`` could still slip through
+    the count-only check."""
+    import re as _re
+    runner = _load_runner()
+    cfg = {
+        "account": "futures",
+        "symbol_map": {},
+        "strategy": {
+            "venue": "BINANCE",
+            # Stress-test mix: bare, venue-form, 1000-prefix variants,
+            # plus the 1M*/1000000* round-trip shapes (F-7).
+            "universe": [
+                "LAB", "LABUSDT-PERP",
+                "BTC", "BTCUSDT-PERP",
+                "PEPE", "1000PEPEUSDT-PERP",
+                "BABYDOGE", "1MBABYDOGEUSDT-PERP",
+                "MOG", "1000000MOGUSDT-PERP",
+            ],
+        },
+        "nui": {
+            "strategy_id": "stress_test_strategy",
+        },
+    }
+    monkeypatch.setattr(
+        runner, "_pg_claim_symbols_for_strategy",
+        lambda _sid: ["DOGE", "DOGEUSDT-PERP", "ENA"],
+    )
+
+    claims = runner._build_external_order_claims(cfg)
+
+    canonical_re = _re.compile(r"^[A-Z0-9]+USDT-PERP\.BINANCE$")
+    for claim in claims:
+        # Exactly one venue suffix.
+        assert claim.count("USDT-PERP") == 1, (
+            f"claim {claim!r} contains the venue suffix "
+            f"{claim.count('USDT-PERP')} times; canonical form is "
+            f"exactly one. This is the NT-V3 #44 bug class."
+        )
+        # Exactly one ``.BINANCE`` venue suffix (R1 audit F-4).
+        assert claim.count(".BINANCE") == 1, (
+            f"claim {claim!r} contains the ``.BINANCE`` venue suffix "
+            f"{claim.count('.BINANCE')} times; canonical form is "
+            f"exactly one."
+        )
+        # Strict canonical shape: alphanumeric base + USDT-PERP +
+        # .BINANCE. Catches every malformed-shape regression that the
+        # count-only checks above might miss.
+        assert canonical_re.match(claim), (
+            f"claim {claim!r} does not match the canonical regex "
+            f"`^[A-Z0-9]+USDT-PERP\\.BINANCE$`; this catches every "
+            f"malformed-shape regression of the NT-V3 #44 bug class."
+        )
+        # And every claim must end with the canonical ``.BINANCE`` venue.
+        assert claim.endswith(".BINANCE"), (
+            f"claim {claim!r} must end with `.BINANCE`"
+        )
+
+
 def _spot_cfg(universe=None, claims=None):
     """Helper for the reconciliation_instrument_ids tests."""
     return {

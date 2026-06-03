@@ -53,7 +53,10 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from strategies.shared.symbol_normalization import to_futures_ticker
+from strategies.shared.symbol_normalization import (
+    normalize_logical_symbol,
+    to_futures_ticker,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -513,6 +516,54 @@ def build_risk_engine_config_values(
     return values
 
 
+def _to_venue_base(sym: str) -> str:
+    """Normalize a possibly-venue-form symbol to its Binance futures base.
+
+    Robust against both bare-logical inputs (``LAB``, ``PEPE``) and
+    already-suffixed venue-form inputs (``LABUSDT-PERP``,
+    ``1000PEPEUSDT-PERP``). The latter appear in PG ``live_trades`` for
+    historical rows written before NS PR #17's bridge normalization
+    (2026-06-02) — the writer used to emit venue-form symbols which
+    survived as ``reconciled_closed`` rows.
+
+    Pipeline:
+
+      1. ``normalize_logical_symbol`` strips any ``.VENUE`` /
+         ``-PERP`` / ``USDT`` exchange suffix and reverses
+         ``1000``/``1M``/``1000000`` prefixes, yielding the bare
+         logical symbol (``LABUSDT-PERP`` → ``LAB``,
+         ``1000PEPEUSDT-PERP`` → ``PEPE``).
+
+      2. ``to_futures_ticker`` re-applies the Binance futures prefix
+         mapping (``PEPE`` → ``1000PEPE``, ``BABYDOGE`` →
+         ``1MBABYDOGE``, ``MOG`` → ``1000000MOG``). Bare symbols
+         without a prefix mapping (``LAB``, ``BTC``) pass through.
+
+    R2 audit R2-1 + R2-7 follow-up: a defensive ``USD`` suffix strip
+    was considered (R1 F-6 proposal) but withdrawn — Binance USDM
+    Futures does not carry ``USD``-margined tickers in production, so
+    the strip would defend against nothing real while introducing
+    silent stablecoin collisions (``TUSD → T``, ``BUSD → B``,
+    ``FDUSD → FD``). The helper instead lets through any non-canonical
+    input shape and relies on ``_build_external_order_claims``'s
+    ``_resolve_base`` to skip the well-known non-instrument literals
+    (``""``, ``"USD"``).
+
+    Returns ``""`` for empty/whitespace input or for the bare
+    ``USDT`` / ``USDT-PERP`` literal (because ``normalize_logical_symbol``
+    collapses those to empty). Callers MUST treat empty output as a
+    skip signal and not emit a phantom claim like
+    ``USDT-PERP.BINANCE`` downstream (R1 audit F-1 + R2 audit R2-2
+    follow-up; ``_build_external_order_claims`` does this).
+
+    The caller appends the exchange suffix (``USDT-PERP``) and venue
+    (``BINANCE``) to build the final InstrumentId. Pre-normalization
+    defends against double-suffix outputs like
+    ``LABUSDT-PERPUSDT-PERP.BINANCE`` that triggered NT-V3 #44.
+    """
+    return to_futures_ticker(normalize_logical_symbol(sym))
+
+
 def _build_external_order_claims(cfg: dict) -> list[str]:
     """Derive NT `external_order_claims` InstrumentId strings.
 
@@ -539,6 +590,20 @@ def _build_external_order_claims(cfg: dict) -> list[str]:
     so on restart we can re-claim exactly the symbols this strategy
     actually holds on the venue.
 
+    R1 audit F-3 — ``symbol_map`` keys are looked up against the
+    *canonical* bare-logical form (``_to_venue_base(sym)``), not the
+    raw input. Without this, an operator-declared override on
+    ``{LAB: LABSPECIAL}`` would be silently bypassed when PG returns
+    the venue-form ``LABUSDT-PERP`` for the same symbol (lookup miss
+    on the venue-form key). Normalizing the lookup key first makes the
+    override work uniformly across both YAML and PG input shapes.
+
+    R1 audit F-1 — empty bases produced by ``_to_venue_base`` (e.g.
+    from a stray ``""``, ``"USDT"``, or ``"USDT-PERP"`` row in PG)
+    are SKIPPED with a WARN log instead of emitting a phantom
+    ``"USDT-PERP.BINANCE"`` claim. The downstream NT-core
+    ``InstrumentId.from_str`` call cannot recover from such a claim.
+
     Returns [] if neither source yields any symbol (e.g. dry-run with
     empty universe and no prior trades).
     """
@@ -553,17 +618,85 @@ def _build_external_order_claims(cfg: dict) -> list[str]:
     else:
         return []
 
+    # R2 audit R2-2 — non-instrument literals that must NEVER produce a
+    # phantom claim. ``""`` is the post-normalize-empty case (stray
+    # whitespace, ``"USDT"``, ``"USDT-PERP"``). ``"USD"`` is preserved
+    # by ``normalize_logical_symbol`` as a 3-char base but is NOT a
+    # real Binance USDM Futures instrument; emitting
+    # ``"USDUSDT-PERP.BINANCE"`` would either crash
+    # ``InstrumentId.from_str`` or silently seed reconciliation with a
+    # non-existent ticker. Reject explicitly.
+    _NON_INSTRUMENT_LITERALS = {"", "USD"}
+
+    def _resolve_base(sym: str, source_label: str) -> str | None:
+        """R1 audit F-1 + F-3 + R2-2 + R2-3 — canonical-form override
+        lookup with two-step key resolution and non-instrument-literal
+        skip.
+
+        Returns ``None`` if the symbol normalizes to a non-instrument
+        literal (``""`` / ``"USD"``); otherwise returns the base
+        string to embed in the InstrumentId. ``source_label``
+        (``"YAML universe"`` or ``"PG live_trades"``) is purely for
+        the WARN message so the operator can locate the offending row
+        at 3 AM.
+
+        R2 audit R2-3 — the ``symbol_map`` lookup is a TWO-STEP
+        resolution to support both key shapes uniformly:
+
+          1. Try the RAW input ``sym`` (operator's original key form).
+             If an operator declared ``symbol_map: {PEPE: PEPESPECIAL}``
+             and the input is bare-logical ``"PEPE"``, the raw lookup
+             hits and the override fires.
+
+          2. Fall back to the CANONICAL form
+             ``_to_venue_base(sym)`` (post-normalization,
+             post-futures-prefix). If the operator declared
+             ``symbol_map: {LAB: LABSPECIAL}`` and PG returned the
+             venue-form ``"LABUSDT-PERP"``, the canonical lookup hits
+             and the override fires on the venue-form input too.
+
+          3. Final fallback is the canonical form itself (passthrough
+             when no override matches either key shape).
+
+        Without the two-step lookup, R1 F-3's normalize-before-lookup
+        change silently inverted the override semantics for every
+        existing fleet config (PEPE/BONK/SHIB overrides became
+        coincidentally inert).
+        """
+        canonical = _to_venue_base(sym)
+        if canonical in _NON_INSTRUMENT_LITERALS:
+            log.warning(
+                "Skipping claim build for %s entry %r — symbol "
+                "normalizes to a non-instrument literal "
+                "(empty / USD / USDT / USDT-PERP). The kill-switch "
+                "and reconciliation paths cannot use this as an "
+                "instrument ID; investigate the source row to remove "
+                "the stray value.",
+                source_label, sym,
+            )
+            return None
+        # Two-step lookup: raw key first (preserves operator-declared
+        # bare-logical overrides like ``{PEPE: PEPESPECIAL}``), then
+        # canonical key (catches venue-form PG inputs like
+        # ``{LAB: LABSPECIAL}`` applying to ``"LABUSDT-PERP"``), then
+        # canonical-as-passthrough.
+        return str(symbol_map.get(sym, symbol_map.get(canonical, canonical)))
+
     # Source 1: YAML universe (static seed — may be empty for dynamic strategies)
     claims: set[str] = set()
     for sym in strat_cfg.get("universe", []) or []:
-        base = str(symbol_map.get(sym, to_futures_ticker(sym)))
+        base = _resolve_base(sym, "YAML universe")
+        if base is None:
+            continue
         claims.add(f"{base}{suffix}.{venue}")
 
     # Source 2: PG live_trades (authoritative per-strategy ownership ledger)
     nui_strategy_id = str((cfg.get("nui", {}) or {}).get("strategy_id", "") or "")
     if nui_strategy_id:
         for sym in _pg_claim_symbols_for_strategy(nui_strategy_id):
-            base = str(symbol_map.get(sym, to_futures_ticker(sym)))
+            base = _resolve_base(sym, "PG live_trades")
+            if base is None:
+                continue
             claims.add(f"{base}{suffix}.{venue}")
 
     return sorted(claims)

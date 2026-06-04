@@ -1,5 +1,14 @@
 """B.0 — Safety-first strategy boot sequence.
 
+NOTE (2026-06-04): this module implements what is now **Phase D** per
+NT-V3 canonical plan §7. File/symbol/function names retain the
+historical ``B.0`` / ``b0_`` prefix for git-history continuity; the
+work belongs to Phase D from 2026-06-04 onward. The 5 named
+post-mortem fixes from the 2026-06-02 deadlock (NS PR #18 → PR #20
+revert) are the Phase D rewrite backlog (canonical plan §7.2). Until
+that rewrite ships, this module remains on main as best-effort but is
+not invoked by any live strategy.
+
 Implementation of the design memo at
 ``NT-V3/docs/B0_SAFETY_FIRST_BOOT_DESIGN.md``. The module exposes the
 phase state machine + the three transition helpers (`enter_phase1`,

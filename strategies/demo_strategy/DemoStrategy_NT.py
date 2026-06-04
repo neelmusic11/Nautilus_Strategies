@@ -1,6 +1,15 @@
 """
 DemoStrategy_NT.py — Canonical strategy template for Nautilus Strategies fleet.
 
+NOTE (2026-06-04): the B.0 boot-sequence callouts in this template's
+on_start canonical sequence below (steps 5.5 b0_enter_phase1, 12
+b0_mark_indicators_rebuilt + b0_mark_reconciliation_clean) refer to
+what is now **Phase D** per NT-V3 canonical plan §7. The `b0_` prefix
+is preserved across the reclassification for git-history continuity.
+Per-strategy D.0.2 migrations that apply this template's 4-edit
+safety pattern remain deferred until the Phase D shared-module rewrite
+ships per canonical plan §7.2.
+
 PURPOSE
 -------
 This file is the REFERENCE IMPLEMENTATION that every new strategy should be built from.

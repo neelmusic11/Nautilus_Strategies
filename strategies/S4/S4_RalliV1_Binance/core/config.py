@@ -127,6 +127,12 @@ class S4EntryMetadata:
     # Phase 3b L2-required fields (direct attrs, no getattr default in L2)
     direction: str = "long"
     entry_time_ns: int = 0
+    # P7-E (2026-06-05): canonical symbol of the position. Needed by
+    # _on_entry_rejected to identify which _states[canon] to reset
+    # on entry rejection. Backward-compat default "" so deserialised
+    # pre-P7-E rows are still readable; the hook checks `if not canon`
+    # and silently skips on empty.
+    canon: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -141,4 +147,5 @@ class S4EntryMetadata:
             # Phase 3b new fields with back-compat defaults
             direction=str(d.get("direction", "long")),
             entry_time_ns=int(d.get("entry_time_ns", 0)),
+            canon=str(d.get("canon", "")),
         )

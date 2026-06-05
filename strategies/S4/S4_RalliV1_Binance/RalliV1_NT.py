@@ -40,10 +40,7 @@ from strategies.shared.boot_checks import (
 from strategies.shared.daily_kill import get_strategy_realized_pnl_today
 from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
 from strategies.shared.futures_risk import get_strategy_equity
-from strategies.shared.hard_floor_stop import (
-    cancel_hard_floor_stop,
-    submit_hard_floor_stop,
-)
+from strategies.shared.hard_floor_stop import cancel_hard_floor_stop
 from strategies.shared.indicator_health import IndicatorRegistry
 from strategies.shared.nui_pg_wiring import (
     init_nui_and_pg,
@@ -674,17 +671,16 @@ class RalliV1_NTStrategy(
         )
         self.register_pending_entry(coid, entry_meta)
         self.submit_order(order, position_id=pid)
-        submit_hard_floor_stop(
-            strategy=self,
-            instrument_id=st.instrument_id,
-            direction="long",
-            entry_price=entry_price,
-            quantity=float(qty),
-            position_id=pid,
-            position_key=canon,
-            floor_pct=self.cfg.hard_floor_pct,
-            reduce_only=True,
-        )
+        # P7-C (audit 2026-06-04 CRIT-A1): the hard-floor stop is submitted
+        # by shared `fill_handlers.handle_entry_fill` on each OrderFilled
+        # event (sized to cumulative `position.quantity`, cancel-and-resubmit
+        # on each partial). The eager pre-fill submission that used to live
+        # here was synchronously denied by RiskEngine (cache position still
+        # flat) but left a polluted entry in `_hard_floor_stops[canon]`
+        # while the shared handler created a second stop at venue-form
+        # `position_key=symbol` — the dual-writer key mismatch was the
+        # root cause of the 17%-coverage bug on multi-slice fills (see
+        # `project_telegram_killswitch_incident_2026_06_04.md` §11.3).
 
     def _close_position(
         self, canon: str, st: _SymState, *, reason: str, exit_price: float,

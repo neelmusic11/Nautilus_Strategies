@@ -310,6 +310,220 @@ def test_handle_entry_fill_dry_run_passes_dry_run_true_to_record_open(
 
 
 # -----------------------------------------------------------------------------
+# P7-C — hard-floor stop resize-on-each-fill (multi-slice safety)
+#
+# Audit 2026-06-04 (S4 RalliV1) surfaced two related CRITs:
+#   - P7-CRIT-A1: hard-floor stop submitted at intended_qty before first
+#     fill, denied by RiskEngine, then re-submitted at first-slice qty
+#     only.
+#   - P7-CRIT-C2: multi-slice fills only recorded the FIRST slice's qty
+#     because ``pop_pending_entry_context`` consumed on first OrderFilled.
+# Net result on the audited B trade: 67 of 397 units (17%) had an
+# exchange-side catastrophic stop; the other 330 units were unprotected.
+# See project_telegram_killswitch_incident_2026_06_04.md §11.3.
+#
+# The fix in fill_handlers.handle_entry_fill cancels any prior stop for
+# this position_key and resubmits a new stop sized to cumulative
+# ``cache.position(pid).quantity``. On the first fill the cancel is a
+# no-op; on subsequent fills it removes the prior stop before the new one
+# is submitted so the venue carries exactly one stop matching current
+# position size.
+# -----------------------------------------------------------------------------
+
+def test_p7c_first_fill_cancels_then_submits_at_fill_qty_when_cache_empty(
+    hard_floor_recorder, record_open_recorder
+):
+    """First fill with empty cache: cancel is a no-op, submit happens at
+    ``last_qty`` (the only signal available). Confirms cancel-then-submit
+    ordering and the fill_qty fallback path."""
+    from strategies.shared.tests._fixtures import _StrategyStubCfg
+    fill = make_order_filled(
+        order_side=OrderSide.BUY, last_qty=0.067, last_px=0.42,
+    )
+    # Default make_strategy_stub provides an empty StubCache where
+    # cache.position(pid) returns None.
+    strategy = make_strategy_stub(cfg=_StrategyStubCfg(hard_floor_pct=0.15))
+    meta = StubEntryMetadata(direction="long", entry_price=0.42)
+    strategy.register_pending_entry(fill.client_order_id.value, meta)
+
+    fill_handlers.handle_entry_fill(strategy, fill)
+
+    assert len(hard_floor_recorder.cancel_calls) == 1
+    assert hard_floor_recorder.cancel_calls[0]["position_key"] == fill.instrument_id.symbol.value
+    assert len(hard_floor_recorder.submit_calls) == 1
+    call = hard_floor_recorder.submit_calls[0]
+    assert call["quantity"] == pytest.approx(0.067)
+    assert call["position_key"] == fill.instrument_id.symbol.value
+
+
+def test_p7c_first_fill_uses_cumulative_qty_from_cache_when_available(
+    hard_floor_recorder, record_open_recorder
+):
+    """If the NT cache has already been updated with the first-slice
+    quantity before handle_entry_fill is invoked, the stop must be sized
+    to the cumulative cache quantity (not the per-fill last_qty)."""
+    from strategies.shared.tests._fixtures import _StrategyStubCfg
+    from nautilus_trader.model.enums import PositionSide
+    fill = make_order_filled(
+        order_side=OrderSide.BUY, last_qty=0.067, last_px=0.42,
+    )
+    # Cache reports the position at the cumulative size already.
+    position = make_position_stub(
+        side=PositionSide.LONG,
+        post_fill_qty=0.397,
+        qty_precision=3,
+        avg_px_open=0.42,
+        position_id=fill.position_id,
+    )
+    cache = make_cache_stub(position)
+    strategy = make_strategy_stub(
+        cache=cache,
+        cfg=_StrategyStubCfg(hard_floor_pct=0.15),
+    )
+    meta = StubEntryMetadata(direction="long", entry_price=0.42)
+    strategy.register_pending_entry(fill.client_order_id.value, meta)
+
+    fill_handlers.handle_entry_fill(strategy, fill)
+
+    assert len(hard_floor_recorder.submit_calls) == 1
+    assert hard_floor_recorder.submit_calls[0]["quantity"] == pytest.approx(0.397)
+
+
+def test_p7c_three_slice_sequence_each_fill_resizes_to_cumulative(
+    hard_floor_recorder, record_open_recorder
+):
+    """Reproduces the audited B trade: slice fills 67 / 67 / 263 with
+    cumulative position 67 -> 134 -> 397. Each fill must produce one
+    cancel + one submit; the final submit must be sized to the full
+    cumulative qty 397 (NOT the first-slice 67 which was the audited bug).
+    """
+    from strategies.shared.tests._fixtures import _StrategyStubCfg
+    from nautilus_trader.model.enums import PositionSide
+    strategy = make_strategy_stub(cfg=_StrategyStubCfg(hard_floor_pct=0.15))
+    # The strategy fixture lazy-rebuilds its cache; capture and reassign
+    # so the same StubCache is mutated across slices.
+    fills_and_cumulative = [
+        (67.0, 67.0, 0.420),
+        (67.0, 134.0, 0.431),
+        (263.0, 397.0, 0.436),
+    ]
+    meta = StubEntryMetadata(direction="long", entry_price=0.42)
+    # Slice 1 — drive cache to qty=67 BEFORE handle_entry_fill runs so
+    # the cumulative read returns 67.
+    for fill_qty, cumulative, fill_px in fills_and_cumulative:
+        fill = make_order_filled(
+            order_side=OrderSide.BUY,
+            last_qty=fill_qty,
+            last_px=fill_px,
+            qty_precision=0,
+            px_precision=3,
+            client_order_id=None,  # auto-mint
+        )
+        position = make_position_stub(
+            side=PositionSide.LONG,
+            post_fill_qty=cumulative,
+            qty_precision=0,
+            avg_px_open=0.42,
+            position_id=fill.position_id,
+        )
+        strategy.cache = make_cache_stub(position)
+        strategy.register_pending_entry(fill.client_order_id.value, meta)
+        fill_handlers.handle_entry_fill(strategy, fill)
+
+    assert len(hard_floor_recorder.cancel_calls) == 3
+    assert len(hard_floor_recorder.submit_calls) == 3
+    submitted_quantities = [c["quantity"] for c in hard_floor_recorder.submit_calls]
+    assert submitted_quantities[0] == pytest.approx(67.0)
+    assert submitted_quantities[1] == pytest.approx(134.0)
+    # Final submit MUST be sized to full cumulative 397 — the audit
+    # discovered a stop sized to 67 protecting only ~17% of the position.
+    assert submitted_quantities[2] == pytest.approx(397.0)
+
+
+def test_p7c_resize_skipped_when_hard_floor_pct_zero(
+    hard_floor_recorder, record_open_recorder
+):
+    """Regression guard: cfg.hard_floor_pct == 0 must skip both cancel
+    and submit. The resize discipline only kicks in when a hard-floor
+    stop is actually configured."""
+    fill = make_order_filled()
+    strategy = make_strategy_stub()  # default cfg has hard_floor_pct=0.0
+    meta = StubEntryMetadata(direction="long", entry_price=50_000.00)
+    strategy.register_pending_entry(fill.client_order_id.value, meta)
+
+    fill_handlers.handle_entry_fill(strategy, fill)
+
+    assert hard_floor_recorder.submit_calls == []
+    assert hard_floor_recorder.cancel_calls == []
+
+
+def test_p7c_falls_back_to_fill_qty_when_cache_position_flat(
+    hard_floor_recorder, record_open_recorder
+):
+    """Defensive path: if the cache returns a position with qty 0 (e.g.
+    racy state where an exit fill arrived before this entry-fill handler),
+    submit at the per-fill last_qty rather than skipping protection
+    entirely."""
+    from strategies.shared.tests._fixtures import _StrategyStubCfg
+    from nautilus_trader.model.enums import PositionSide
+    fill = make_order_filled(
+        order_side=OrderSide.BUY, last_qty=0.067, last_px=0.42,
+    )
+    position = make_position_stub(
+        side=PositionSide.LONG,
+        post_fill_qty=0.001,  # near-zero (Quantity rejects exactly 0)
+        qty_precision=3,
+        avg_px_open=0.42,
+        position_id=fill.position_id,
+    )
+    # Manually patch the cached qty to 0 after construction so the
+    # fallback branch is exercised.
+    from nautilus_trader.model.objects import Quantity
+    position.quantity = Quantity(0.0, precision=3)
+    cache = make_cache_stub(position)
+    strategy = make_strategy_stub(
+        cache=cache,
+        cfg=_StrategyStubCfg(hard_floor_pct=0.15),
+    )
+    meta = StubEntryMetadata(direction="long", entry_price=0.42)
+    strategy.register_pending_entry(fill.client_order_id.value, meta)
+
+    fill_handlers.handle_entry_fill(strategy, fill)
+
+    assert len(hard_floor_recorder.submit_calls) == 1
+    # Fell back to fill_qty rather than the cached zero.
+    assert hard_floor_recorder.submit_calls[0]["quantity"] == pytest.approx(0.067)
+
+
+def test_p7c_falls_back_to_fill_qty_when_cache_raises(
+    hard_floor_recorder, record_open_recorder
+):
+    """Defensive path: cache.position(pid) raising (e.g. stale id, race
+    during shutdown) must not break the protection submit; fall back to
+    per-fill last_qty so the floor still exists."""
+    from strategies.shared.tests._fixtures import _StrategyStubCfg
+    fill = make_order_filled(
+        order_side=OrderSide.BUY, last_qty=0.067, last_px=0.42,
+    )
+
+    class _ExplodingCache:
+        def position(self, _pid):
+            raise RuntimeError("simulated cache failure")
+
+    strategy = make_strategy_stub(
+        cache=_ExplodingCache(),
+        cfg=_StrategyStubCfg(hard_floor_pct=0.15),
+    )
+    meta = StubEntryMetadata(direction="long", entry_price=0.42)
+    strategy.register_pending_entry(fill.client_order_id.value, meta)
+
+    fill_handlers.handle_entry_fill(strategy, fill)
+
+    assert len(hard_floor_recorder.submit_calls) == 1
+    assert hard_floor_recorder.submit_calls[0]["quantity"] == pytest.approx(0.067)
+
+
+# -----------------------------------------------------------------------------
 # handle_exit_fill — §4.2 exit-fill handler
 # -----------------------------------------------------------------------------
 

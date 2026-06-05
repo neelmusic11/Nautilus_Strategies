@@ -38,6 +38,7 @@ from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.model.enums import (
     LiquiditySide,
     OrderSide,
+    OrderStatus,
     OrderType,
     PositionSide,
 )
@@ -392,6 +393,55 @@ def make_position_stub(
 # -----------------------------------------------------------------------------
 
 @dataclass
+class StubOrder:
+    """Lightweight stand-in for nautilus_trader.model.orders.Order.
+
+    Exposes only the read interface the L2 entry-finalize path uses:
+    ``quantity`` / ``filled_qty`` / ``leaves_qty`` / ``avg_px`` / ``status`` /
+    ``client_order_id``. State mutation is via ``apply_slice`` (which mirrors
+    NT-core's ``Order._filled`` at base.pyx:1173) and the terminal-state
+    helpers ``apply_cancel`` / ``apply_reject`` / ``apply_expire``.
+
+    Multi-slice tests advance the StubOrder via ``apply_slice`` BEFORE
+    invoking the handler on the corresponding OrderFilled event, matching
+    NT-core's mutate-cache-then-publish-event ordering at
+    engine.pyx:1310-1324.
+    """
+    quantity: Quantity
+    client_order_id: ClientOrderId
+    filled_qty: Quantity
+    leaves_qty: Quantity
+    avg_px: float = 0.0
+    status: OrderStatus = OrderStatus.ACCEPTED
+
+    def apply_slice(self, last_qty: float, last_px: float, *, qty_precision: int) -> None:
+        """Advance state as NT-core would after one partial-fill execution.
+
+        Volume-weighted ``avg_px`` matches base.pyx:1222 ``_calculate_avg_px``;
+        status flips to ``FILLED`` only when ``leaves_qty`` reaches zero.
+        """
+        prev_filled = self.filled_qty.as_double()
+        prev_avg_x_qty = prev_filled * self.avg_px
+        new_filled = prev_filled + last_qty
+        new_leaves = max(self.quantity.as_double() - new_filled, 0.0)
+        self.filled_qty = Quantity(new_filled, precision=qty_precision)
+        self.leaves_qty = Quantity(new_leaves, precision=qty_precision)
+        self.avg_px = (prev_avg_x_qty + last_qty * last_px) / new_filled
+        self.status = (
+            OrderStatus.FILLED if new_leaves <= 0 else OrderStatus.PARTIALLY_FILLED
+        )
+
+    def apply_cancel(self) -> None:
+        self.status = OrderStatus.CANCELED
+
+    def apply_reject(self) -> None:
+        self.status = OrderStatus.REJECTED
+
+    def apply_expire(self) -> None:
+        self.status = OrderStatus.EXPIRED
+
+
+@dataclass
 class StubCache:
     """Lightweight stand-in for nautilus_trader.cache.Cache.
 
@@ -399,6 +449,7 @@ class StubCache:
       ``position(position_id)`` -> StubPosition | None
       ``positions_closed(strategy_id=...)`` -> list[StubPosition]
       ``positions_open(strategy_id=...)`` -> list[StubPosition]
+      ``order(client_order_id)`` -> StubOrder | None   (P7-K: final-slice gate)
 
     Use when L2 helpers (fill_handlers / daily_kill) need to control what
     the cache returns without instantiating the full NT-core Cache.
@@ -409,12 +460,15 @@ class StubCache:
     _positions: dict
     _closed: list = None
     _open: list = None
+    _orders: dict = None
 
     def __post_init__(self):
         if self._closed is None:
             self._closed = []
         if self._open is None:
             self._open = []
+        if self._orders is None:
+            self._orders = {}
 
     def position(self, position_id: PositionId) -> Optional[StubPosition]:
         return self._positions.get(position_id)
@@ -432,11 +486,17 @@ class StubCache:
             return list(self._open)
         return [p for p in self._open if p.strategy_id == strategy_id]
 
+    def order(self, client_order_id) -> Optional[StubOrder]:
+        """Mirrors Cache.order(client_order_id) at cache.pyx (keyed by coid string)."""
+        key = client_order_id.value if hasattr(client_order_id, "value") else str(client_order_id)
+        return self._orders.get(key)
+
 
 def make_cache_stub(
     *positions: StubPosition,
     closed: Optional[list] = None,
     open_: Optional[list] = None,
+    orders: Optional[list] = None,
 ) -> StubCache:
     """Build a StubCache.
 
@@ -448,6 +508,10 @@ def make_cache_stub(
     (typical for daily_kill cache-fallback tests).
 
     ``open_=[...]`` populates ``positions_open(strategy_id=...)``.
+
+    ``orders=[StubOrder, ...]`` populates ``order(client_order_id)`` lookup
+    (typical for the P7-K entry-finalize tests where the handler reads
+    ``order.status`` and ``order.filled_qty`` off the cache).
     """
     pos_lookup = {p.id: p for p in positions}
     # Also include closed/open positions in the lookup so position(pid) works
@@ -456,11 +520,107 @@ def make_cache_stub(
         pos_lookup.setdefault(p.id, p)
     for p in (open_ or []):
         pos_lookup.setdefault(p.id, p)
+    order_lookup = {o.client_order_id.value: o for o in (orders or [])}
     return StubCache(
         _positions=pos_lookup,
         _closed=list(closed or []),
         _open=list(open_ or []),
+        _orders=order_lookup,
     )
+
+
+def make_slice_sequence(
+    *,
+    slice_qtys: list,
+    slice_prices: Optional[list] = None,
+    order_side: OrderSide = OrderSide.BUY,
+    qty_precision: int = 3,
+    px_precision: int = 2,
+    client_order_id: Optional[ClientOrderId] = None,
+    position_id: Optional[PositionId] = None,
+    instrument_id: InstrumentId = DEFAULT_INSTRUMENT_ID,
+    strategy_id: StrategyId = DEFAULT_STRATEGY_ID,
+    reconciliation: bool = False,
+):
+    """Mint ONE shared ClientOrderId + a StubOrder + N OrderFilled events.
+
+    The N events share the same ``client_order_id`` (mirroring NT-core's
+    Binance futures dispatch at adapters/binance/futures/schemas/user.py:553
+    where each TRADE event for an order carries the same ``c`` field) but
+    receive distinct auto-minted ``trade_id`` per slice (Binance's ``t``).
+
+    Each event's ``last_qty`` is the per-slice qty — NOT cumulative — to
+    match the contract documented at order.pyx:4541-4544 ("the fill quantity
+    for this execution").
+
+    The returned StubOrder starts at ``OrderStatus.ACCEPTED`` with
+    ``filled_qty=0``. Tests advance the StubOrder via ``order.apply_slice(...)``
+    BEFORE invoking the handler on each event, to mirror NT-core's
+    mutate-then-publish ordering (engine.pyx:1310-1324).
+
+    Typical usage::
+
+        order, events = make_slice_sequence(
+            slice_qtys=[67.0, 67.0, 263.0],
+            slice_prices=[0.420, 0.431, 0.436],
+            qty_precision=0, px_precision=3,
+        )
+        cache = make_cache_stub(orders=[order])
+        strategy = make_strategy_stub(cache=cache)
+        meta = StubEntryMetadata(direction="long", entry_price=0.42)
+        strategy.register_pending_entry(events[0].client_order_id.value, meta)
+
+        for evt, fill_qty, fill_px in zip(events, [67.0, 67.0, 263.0],
+                                          [0.420, 0.431, 0.436]):
+            order.apply_slice(fill_qty, fill_px, qty_precision=0)
+            handle_entry_fill(strategy, evt)
+
+        # After last iteration: order.status == FILLED; handler ran finalize work
+        # ONCE (on the final slice) with cumulative qty 397.
+
+    Returns
+    -------
+    (StubOrder, list[OrderFilled])
+        Order pre-populated for cache attachment; events in slice order.
+    """
+    if not slice_qtys:
+        raise ValueError("make_slice_sequence requires at least one slice")
+    if slice_prices is None:
+        slice_prices = [50_000.00] * len(slice_qtys)
+    if len(slice_prices) != len(slice_qtys):
+        raise ValueError(
+            f"slice_prices length ({len(slice_prices)}) must match "
+            f"slice_qtys length ({len(slice_qtys)})"
+        )
+
+    coid = client_order_id or _next_client_order_id(prefix="SLICE")
+    pid = position_id or _default_position_id(order_side)
+    total_qty = sum(slice_qtys)
+
+    order = StubOrder(
+        quantity=Quantity(total_qty, precision=qty_precision),
+        client_order_id=coid,
+        filled_qty=Quantity(0.0, precision=qty_precision),
+        leaves_qty=Quantity(total_qty, precision=qty_precision),
+        avg_px=0.0,
+        status=OrderStatus.ACCEPTED,
+    )
+
+    events = []
+    for slice_qty, slice_px in zip(slice_qtys, slice_prices):
+        events.append(make_order_filled(
+            order_side=order_side,
+            last_qty=slice_qty,
+            last_px=slice_px,
+            qty_precision=qty_precision,
+            px_precision=px_precision,
+            client_order_id=coid,
+            position_id=pid,
+            instrument_id=instrument_id,
+            strategy_id=strategy_id,
+            reconciliation=reconciliation,
+        ))
+    return order, events
 
 
 def make_close_fill_with_position(

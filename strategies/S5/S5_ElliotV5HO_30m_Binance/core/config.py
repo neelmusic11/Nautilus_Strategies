@@ -160,6 +160,12 @@ class S5EntryMetadata:
     direction: str = "long"
     entry_price: float = 0.0
     entry_time_ns: int = 0
+    # P7-E (2026-06-05): canonical symbol of the position. Needed by
+    # _on_entry_rejected to identify which _states[canon] to reset on
+    # entry rejection. Backward-compat default "" so deserialised pre-
+    # P7-E rows are still readable; the hook checks `if not canon` and
+    # silently skips on empty.
+    canon: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -177,4 +183,5 @@ class S5EntryMetadata:
             direction=str(d.get("direction", "long")),
             entry_price=float(d.get("entry_price", 0.0)),
             entry_time_ns=int(d.get("entry_time_ns", 0)),
+            canon=str(d.get("canon", "")),
         )

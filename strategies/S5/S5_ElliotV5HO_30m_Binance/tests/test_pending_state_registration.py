@@ -268,3 +268,168 @@ def test_close_position_source_registers_pending_exit_before_submit():
     assert reg_idx < sub_idx, (
         "register_pending_exit MUST appear before submit_order in source"
     )
+
+
+# ---------------------------------------------------------------------------
+# P7-E (2026-06-05) — _on_entry_rejected state restoration hook
+# ---------------------------------------------------------------------------
+
+
+def test_s5_entry_metadata_has_canon_field():
+    """P7-E: canon field is required so _on_entry_rejected can identify
+    which _states[canon] to reset on rejection."""
+    meta = S5EntryMetadata()
+    assert hasattr(meta, "canon"), (
+        "S5EntryMetadata must have a 'canon' field so P7-E "
+        "_on_entry_rejected can identify the affected _states entry."
+    )
+    assert meta.canon == "", (
+        "default canon must be '' so legacy deserialised metadata is "
+        "still valid; the hook skips on empty canon."
+    )
+
+
+def test_s5_entry_metadata_from_dict_back_compat_for_missing_canon():
+    """Pre-P7-E on_save state missing canon must still restore (canon='')."""
+    old_state = {
+        "entry_tag": "legacy",
+        "peak_price": 50.0,
+        "size_usdt": 500.0,
+        "entry_bar_count": 10,
+        "direction": "long",
+        "entry_price": 49.5,
+        "entry_time_ns": 1_700_000_000_000_000_000,
+    }
+    meta = S5EntryMetadata.from_dict(old_state)
+    assert meta.canon == ""
+
+
+def test_s5_open_position_source_passes_canon_to_metadata():
+    """P7-E AST guard: _open_position must include canon=canon in the
+    S5EntryMetadata(...) constructor call."""
+    import inspect
+    src = inspect.getsource(ElliotV5HO_30m_NTStrategy._open_position)
+    assert "S5EntryMetadata(" in src
+    assert "canon=canon" in src, (
+        "P7-E: _open_position must pass canon=canon when constructing "
+        "S5EntryMetadata; otherwise _on_entry_rejected cannot identify "
+        "the state to reset."
+    )
+
+
+# ── Behavioural tests of the _on_entry_rejected hook ─────────────────────────
+
+
+from strategies.S5.S5_ElliotV5HO_30m_Binance.ElliotV5HO_30m_NT import _SymState
+
+
+class _FakeS5:
+    def __init__(self):
+        self._pending_entry_ctx = {}
+        self._states = {}
+
+
+def _make_populated_s5_state(entry_price=100.0, peak_price=101.0,
+                             entry_bar_count=10,
+                             position_id="S5-BTC-1-LONG",
+                             entry_sequence=1):
+    st = _SymState()
+    st.entry_price = entry_price
+    st.peak_price = peak_price
+    st.entry_bar_count = entry_bar_count
+    st.position_id = position_id
+    st.entry_sequence = entry_sequence
+    return st
+
+
+def test_s5_on_entry_rejected_resets_state_fields_to_pre_open():
+    """P7-E behavioural: hook resets entry_price, peak_price,
+    entry_bar_count, and position_id. entry_sequence stays monotonic."""
+    fake = _FakeS5()
+    fake._states["BTC"] = _make_populated_s5_state(entry_sequence=7)
+    fake._pending_entry_ctx["coid-456"] = S5EntryMetadata(
+        canon="BTC", entry_price=100.0, entry_tag="bullish_engulf",
+    )
+
+    ElliotV5HO_30m_NTStrategy._on_entry_rejected(fake, "coid-456")
+
+    st = fake._states["BTC"]
+    assert st.entry_price is None
+    assert st.peak_price is None
+    assert st.entry_bar_count == 0
+    assert st.position_id is None
+    assert st.entry_sequence == 7, (
+        "P7-E: entry_sequence must NOT decrement (operator decision 2026-06-05)"
+    )
+
+
+def test_s5_on_entry_rejected_idempotent_when_already_clean():
+    """Idempotent re-entry: already-None state means no-op."""
+    fake = _FakeS5()
+    st = _make_populated_s5_state(entry_sequence=4)
+    st.entry_price = None  # already cleaned
+    st.peak_price = None
+    st.entry_bar_count = 0
+    st.position_id = None
+    fake._states["BTC"] = st
+    fake._pending_entry_ctx["coid-x"] = S5EntryMetadata(canon="BTC")
+
+    ElliotV5HO_30m_NTStrategy._on_entry_rejected(fake, "coid-x")
+
+    assert fake._states["BTC"].entry_sequence == 4
+
+
+def test_s5_on_entry_rejected_silent_skip_when_meta_missing():
+    fake = _FakeS5()
+    fake._states["BTC"] = _make_populated_s5_state(entry_sequence=4)
+
+    ElliotV5HO_30m_NTStrategy._on_entry_rejected(fake, "unknown-coid")
+
+    assert fake._states["BTC"].entry_price is not None
+
+
+def test_s5_on_entry_rejected_warns_and_skips_when_canon_unset(caplog):
+    """Legacy meta without canon — same R1-M1 + R2-M2 contract as S4."""
+    import logging
+    fake = _FakeS5()
+    fake._states["BTC"] = _make_populated_s5_state(entry_sequence=4)
+    fake._pending_entry_ctx["coid-legacy"] = S5EntryMetadata(canon="")
+
+    with caplog.at_level(logging.WARNING):
+        ElliotV5HO_30m_NTStrategy._on_entry_rejected(fake, "coid-legacy")
+
+    assert fake._states["BTC"].entry_price is not None
+    p7e_warns = [
+        rec for rec in caplog.records
+        if "[P7-E]" in rec.getMessage()
+        and "no canon field" in rec.getMessage()
+    ]
+    assert p7e_warns, (
+        f"R1-M1 contract: canon-empty meta must emit a [P7-E] WARN; "
+        f"captured {[r.getMessage() for r in caplog.records]!r}"
+    )
+
+
+def test_s5_on_entry_rejected_canon_empty_warn_dedupes_per_strategy_lifetime(
+    caplog
+):
+    """R2-M2: repeated canon-empty rejections produce ONE WARN per
+    S5 strategy instance."""
+    import logging
+    fake = _FakeS5()
+    fake._states["BTC"] = _make_populated_s5_state(entry_sequence=4)
+
+    with caplog.at_level(logging.WARNING):
+        for i in range(3):
+            coid = f"coid-legacy-{i}"
+            fake._pending_entry_ctx[coid] = S5EntryMetadata(canon="")
+            ElliotV5HO_30m_NTStrategy._on_entry_rejected(fake, coid)
+
+    canon_warns = [
+        rec for rec in caplog.records
+        if "no canon field" in rec.getMessage()
+    ]
+    assert len(canon_warns) == 1, (
+        f"R2-M2 contract: S5 canon-empty WARN must dedup; got "
+        f"{len(canon_warns)}"
+    )

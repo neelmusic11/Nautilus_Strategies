@@ -168,3 +168,235 @@ def test_close_position_source_registers_pending_exit_before_submit():
     assert reg_idx < sub_idx, (
         "register_pending_exit MUST appear before submit_order in source"
     )
+
+
+# ---------------------------------------------------------------------------
+# P7-E (2026-06-05) — _on_entry_rejected state restoration hook
+# ---------------------------------------------------------------------------
+
+
+def test_s4_entry_metadata_has_canon_field():
+    """P7-E: canon field is required so _on_entry_rejected can identify
+    which _states[canon] to reset on rejection."""
+    meta = S4EntryMetadata()
+    assert hasattr(meta, "canon"), (
+        "S4EntryMetadata must have a 'canon' field so P7-E "
+        "_on_entry_rejected can identify the affected _states entry."
+    )
+    assert meta.canon == "", (
+        "default canon must be '' so legacy deserialised metadata is "
+        "still valid; the hook skips on empty canon."
+    )
+
+
+def test_s4_entry_metadata_from_dict_back_compat_for_missing_canon():
+    """Pre-P7-E on_save state missing canon must still restore (canon='')."""
+    old_state = {
+        "entry_tag": "legacy",
+        "entry_price": 50.0,
+        "size_usdt": 500.0,
+        "entry_bar_count": 10,
+        "direction": "long",
+        "entry_time_ns": 1_700_000_000_000_000_000,
+    }
+    meta = S4EntryMetadata.from_dict(old_state)
+    assert meta.canon == ""
+
+
+def test_open_position_source_passes_canon_to_metadata():
+    """P7-E AST guard: _open_position must include canon=canon in the
+    S4EntryMetadata(...) constructor call so the rejection hook can find
+    the state to reset."""
+    src = inspect.getsource(RalliV1_NTStrategy._open_position)
+    assert "S4EntryMetadata(" in src
+    assert "canon=canon" in src, (
+        "P7-E: _open_position must pass canon=canon when constructing "
+        "S4EntryMetadata; otherwise _on_entry_rejected cannot identify "
+        "the state to reset."
+    )
+
+
+# ── Behavioural tests of the _on_entry_rejected hook ─────────────────────────
+
+
+from strategies.S4.S4_RalliV1_Binance.RalliV1_NT import _SymState
+
+
+class _FakeS4:
+    """Minimal stub for invoking RalliV1_NTStrategy._on_entry_rejected
+    without booting the full Strategy machinery. Only the attributes the
+    hook reads are populated."""
+
+    def __init__(self):
+        self._pending_entry_ctx = {}
+        self._states = {}
+
+
+def _make_populated_state(entry_price=100.0, entry_tag="A1",
+                         entry_bar_count=10, position_id="S4-BTC-1-LONG",
+                         entry_sequence=1):
+    """Build a _SymState in the post-_open_position state (pre-fill)."""
+    st = _SymState()
+    st.entry_price = entry_price
+    st.entry_tag = entry_tag
+    st.entry_bar_count = entry_bar_count
+    st.position_id = position_id
+    st.entry_sequence = entry_sequence
+    return st
+
+
+def test_on_entry_rejected_resets_state_fields_to_pre_open():
+    """P7-E behavioural: hook resets entry_price, entry_tag, entry_bar_count,
+    and position_id back to pre-_open_position values. entry_sequence stays
+    monotonic per operator decision 2026-06-05 (don't decrement)."""
+    fake = _FakeS4()
+    fake._states["BTC"] = _make_populated_state(entry_sequence=5)
+    fake._pending_entry_ctx["coid-123"] = S4EntryMetadata(
+        canon="BTC", entry_price=100.0, entry_tag="A1",
+    )
+
+    RalliV1_NTStrategy._on_entry_rejected(fake, "coid-123")
+
+    st = fake._states["BTC"]
+    assert st.entry_price is None
+    assert st.entry_tag == ""
+    assert st.entry_bar_count == 0
+    assert st.position_id is None
+    # entry_sequence stays MONOTONIC.
+    assert st.entry_sequence == 5, (
+        "P7-E operator decision 2026-06-05: entry_sequence must NOT "
+        "decrement to avoid late-fill position_id collision"
+    )
+
+
+def test_on_entry_rejected_logs_forensic_message():
+    """Operator-visible log line records the wasted sequence number so
+    grep can surface high-rejection-rate symbols."""
+    fake = _FakeS4()
+    fake._states["BTC"] = _make_populated_state(entry_sequence=3)
+    fake._pending_entry_ctx["coid-x"] = S4EntryMetadata(
+        canon="BTC", entry_price=99.0, entry_tag="A2",
+    )
+
+    # The hook uses the module-level `log`, not self.log. Capture via the
+    # method's logger by patching the module attribute.
+    from strategies.S4.S4_RalliV1_Binance import RalliV1_NT as ralli_module
+    captured = []
+    original_log_info = ralli_module.log.info
+
+    def capture(msg, *args, **kwargs):
+        captured.append(msg % args if args else msg)
+        return original_log_info(msg, *args, **kwargs)
+
+    ralli_module.log.info = capture
+    try:
+        RalliV1_NTStrategy._on_entry_rejected(fake, "coid-x")
+    finally:
+        ralli_module.log.info = original_log_info
+
+    p7e_logs = [m for m in captured if "[P7-E]" in m]
+    assert p7e_logs, f"expected a [P7-E] log; captured {captured!r}"
+    # R1-L2: tighten — exact substring confirming the wasted-sequence
+    # narrative. Previous `"3" in p7e_logs[0]` matched accidentally if
+    # any field happened to contain "3".
+    assert "entry_sequence 3 stays monotonic" in p7e_logs[0], (
+        f"forensic log must record the preserved entry_sequence number; "
+        f"got: {p7e_logs[0]!r}"
+    )
+
+
+def test_on_entry_rejected_idempotent_when_state_already_clean():
+    """Re-entering the hook (e.g. duplicate event delivery) must be a
+    no-op when entry_price is already None."""
+    fake = _FakeS4()
+    st = _make_populated_state(entry_sequence=2)
+    st.entry_price = None  # already cleaned
+    st.entry_tag = ""
+    st.position_id = None
+    fake._states["BTC"] = st
+    fake._pending_entry_ctx["coid-x"] = S4EntryMetadata(canon="BTC")
+
+    # Must not raise; must not flip entry_sequence.
+    RalliV1_NTStrategy._on_entry_rejected(fake, "coid-x")
+
+    assert fake._states["BTC"].entry_sequence == 2
+    assert fake._states["BTC"].entry_price is None
+
+
+def test_on_entry_rejected_silent_skip_when_meta_missing():
+    """coid not in _pending_entry_ctx (exit-coid or unknown order) must
+    be a silent no-op — no AttributeError, no _states mutation."""
+    fake = _FakeS4()
+    fake._states["BTC"] = _make_populated_state(entry_sequence=4)
+
+    RalliV1_NTStrategy._on_entry_rejected(fake, "unknown-coid")
+
+    # _states untouched.
+    assert fake._states["BTC"].entry_price is not None
+    assert fake._states["BTC"].entry_sequence == 4
+
+
+def test_on_entry_rejected_warns_and_skips_when_canon_unset(caplog):
+    """Legacy meta without canon (canon='') must NOT crash; the hook
+    skips state restoration but emits a one-shot WARN so operators see
+    the gap. Per R1-M1 + R2-M2 (2026-06-05) the WARN dedupes per
+    strategy lifetime — repeated rejections produce a single line."""
+    import logging
+    fake = _FakeS4()
+    fake._states["BTC"] = _make_populated_state(entry_sequence=4)
+    fake._pending_entry_ctx["coid-legacy"] = S4EntryMetadata(canon="")
+
+    with caplog.at_level(logging.WARNING):
+        RalliV1_NTStrategy._on_entry_rejected(fake, "coid-legacy")
+
+    # State untouched (canon-empty → can't identify _states entry).
+    assert fake._states["BTC"].entry_price is not None
+    assert fake._states["BTC"].entry_sequence == 4
+    # R1-M1: operator-visible WARN tagged [P7-E] + identifies the gap.
+    p7e_warns = [
+        rec for rec in caplog.records
+        if "[P7-E]" in rec.getMessage()
+        and "no canon field" in rec.getMessage()
+    ]
+    assert p7e_warns, (
+        f"R1-M1 contract: canon-empty meta must emit a [P7-E] WARN; "
+        f"captured {[r.getMessage() for r in caplog.records]!r}"
+    )
+
+
+def test_on_entry_rejected_canon_empty_warn_dedupes_per_strategy_lifetime(
+    caplog
+):
+    """R2-M2: repeated canon-empty rejections produce ONE WARN per
+    strategy instance, not one per attempt."""
+    import logging
+    fake = _FakeS4()
+    fake._states["BTC"] = _make_populated_state(entry_sequence=4)
+
+    with caplog.at_level(logging.WARNING):
+        for i in range(3):
+            coid = f"coid-legacy-{i}"
+            fake._pending_entry_ctx[coid] = S4EntryMetadata(canon="")
+            RalliV1_NTStrategy._on_entry_rejected(fake, coid)
+
+    canon_warns = [
+        rec for rec in caplog.records
+        if "no canon field" in rec.getMessage()
+    ]
+    assert len(canon_warns) == 1, (
+        f"R2-M2 contract: canon-empty WARN must dedup; got "
+        f"{len(canon_warns)} ({[r.getMessage() for r in canon_warns]!r})"
+    )
+
+
+def test_on_entry_rejected_silent_skip_when_canon_not_in_states():
+    """canon is set but _states[canon] doesn't exist (race: state torn
+    down before hook runs). Silent no-op."""
+    fake = _FakeS4()
+    # _states["BTC"] missing intentionally.
+    fake._pending_entry_ctx["coid-x"] = S4EntryMetadata(canon="BTC")
+
+    # Must not raise.
+    RalliV1_NTStrategy._on_entry_rejected(fake, "coid-x")
+
+    assert "BTC" not in fake._states

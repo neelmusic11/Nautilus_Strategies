@@ -970,6 +970,7 @@ class ElliotV5HO_30m_NTStrategy(
             direction="long",
             entry_price=entry_price,
             entry_time_ns=int(self.clock.timestamp_ns()),
+            canon=canon,  # P7-E: enable _on_entry_rejected to identify state
         )
         self.register_pending_entry(coid, entry_meta)
         self.submit_order(order, position_id=pid)
@@ -985,6 +986,63 @@ class ElliotV5HO_30m_NTStrategy(
         # root cause of the 17%-coverage bug on multi-slice fills. The
         # `_close_position` cancel below is the unified-key
         # counterpart (also moved to `position_key=symbol`).
+
+    def _on_entry_rejected(self, coid: str, *, reason: str = "") -> None:
+        """P7-E (2026-06-05): restore ``_states[canon]`` after an entry
+        failure (Rejected, Denied, Canceled, or Expired). See S4
+        RalliV1_NT._on_entry_rejected for the full rationale — S5 has the
+        same pre-submit-state pattern (entry_price / peak_price /
+        entry_bar_count / position_id / entry_sequence all assigned in
+        `_open_position` before submit_order).
+
+        Caller surface: invoked by both ``handle_rejection`` AND
+        ``handle_cancel_or_expire`` in shared/fill_handlers (R1-H1
+        2026-06-05). ``reason`` carries the failure code or event type
+        name.
+
+        Sequence handling: ``entry_sequence`` stays MONOTONIC. Wastes
+        one sequence number per failure but eliminates any pid collision
+        risk.
+        """
+        meta = self._pending_entry_ctx.get(coid)
+        if meta is None:
+            return  # exit-coid rejection, or already-cleaned, or unknown
+        canon = getattr(meta, "canon", "")
+        if not canon:
+            # P7-E R1-M1 + R2-M2: legacy meta without canon field.
+            # WARN ONCE per strategy lifetime to bound log volume.
+            if not getattr(self, "_p7e_legacy_meta_warned", False):
+                self._p7e_legacy_meta_warned = True
+                log.warning(
+                    "[P7-E] coid=%s reason=%s — pending meta has no "
+                    "canon field; cannot identify _states entry to "
+                    "restore. Further occurrences suppressed for this "
+                    "strategy's lifetime.",
+                    coid, reason,
+                )
+            return
+        st = self._states.get(canon)
+        if st is None:
+            return  # state was torn down — nothing to restore
+        if st.entry_price is None:
+            return  # already clean — idempotent re-entry into the hook
+        prev_seq = st.entry_sequence
+        # peak_price is float at hook-fire time (set to entry_price in
+        # _open_position, only updated to a fresh max each bar). %.6f
+        # for consistency with entry_price on the same line.
+        peak_str = f"{st.peak_price:.6f}" if st.peak_price is not None else "None"
+        log.info(
+            "[P7-E] %s entry failed (reason=%s) coid=%s; restoring "
+            "_SymState (entry_price=%.6f peak_price=%s pid=%s); "
+            "entry_sequence %d stays monotonic (one number wasted)",
+            canon, reason, coid, st.entry_price, peak_str,
+            st.position_id, prev_seq,
+        )
+        st.entry_price = None
+        st.peak_price = None
+        st.entry_bar_count = 0
+        st.position_id = None
+        # entry_sequence intentionally NOT decremented — see docstring.
 
     def _close_position(
         self, canon: str, st: _SymState, *, reason: str, exit_price: float,

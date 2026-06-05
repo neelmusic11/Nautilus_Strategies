@@ -668,6 +668,7 @@ class RalliV1_NTStrategy(
             entry_bar_count=st.bar_count_5m,
             direction="long",
             entry_time_ns=int(self.clock.timestamp_ns()),
+            canon=canon,  # P7-E: enable _on_entry_rejected to identify state
         )
         self.register_pending_entry(coid, entry_meta)
         self.submit_order(order, position_id=pid)
@@ -681,6 +682,80 @@ class RalliV1_NTStrategy(
         # `position_key=symbol` — the dual-writer key mismatch was the
         # root cause of the 17%-coverage bug on multi-slice fills (see
         # `project_telegram_killswitch_incident_2026_06_04.md` §11.3).
+
+    def _on_entry_rejected(self, coid: str, *, reason: str = "") -> None:
+        """P7-E (2026-06-05): restore ``_states[canon]`` after an entry
+        failure (Rejected, Denied, Canceled, or Expired — anything that
+        prevents fill).
+
+        ``_open_position`` populates ``st.entry_price`` / ``entry_tag`` /
+        ``entry_bar_count`` / ``position_id`` and increments
+        ``entry_sequence`` BEFORE ``submit_order`` so that the L1 fill
+        dispatch finds a ready-to-use state when the OrderFilled event
+        arrives. The cost of that ordering is: if submit triggers a
+        failure event (Binance -4131/-2019 rejection, operator cancel,
+        IOC expiry, etc.), the populated state stays in place and the
+        next-bar signal evaluator sees a phantom open position — entries
+        on this symbol are blocked until a manual force-exit or a
+        never-arriving hard-stop fires.
+
+        Caller surface: ``shared/fill_handlers.handle_rejection`` AND
+        ``handle_cancel_or_expire`` both invoke this hook BEFORE
+        ``strategy.clear_pending_order`` so we still have the pending
+        meta available to identify the canon. ``reason`` carries the
+        Binance failure code or event type name; the default impl
+        ignores it but future strategies could discriminate (e.g.
+        suppress retry on repeated MARGIN_INSUFFICIENT).
+
+        Sequence handling: ``entry_sequence`` is left MONOTONIC (NOT
+        decremented) per operator decision 2026-06-05. Rationale:
+        decrementing would re-use the same position_id on the next
+        attempt. NT-core dedups by client_order_id at the engine layer
+        so a literal "late fill" probably doesn't reach the strategy,
+        but any in-flight position_id collision risk is avoided at the
+        cost of one wasted sequence number per rejection. Forensic log
+        records the wasted number so operators can grep for
+        high-rejection-rate symbols.
+        """
+        meta = self._pending_entry_ctx.get(coid)
+        if meta is None:
+            return  # exit-coid rejection, or already-cleaned, or unknown
+        canon = getattr(meta, "canon", "")
+        if not canon:
+            # P7-E R1-M1 + R2-M2: legacy meta without canon field. WARN
+            # ONCE per strategy lifetime — repeated rejections (e.g.
+            # -4131 storm) would otherwise produce 50-200 lines/day per
+            # affected symbol.
+            if not getattr(self, "_p7e_legacy_meta_warned", False):
+                self._p7e_legacy_meta_warned = True
+                log.warning(
+                    "[P7-E] coid=%s reason=%s — pending meta has no "
+                    "canon field; cannot identify _states entry to "
+                    "restore. If this strategy was running before P7-E "
+                    "shipped, the phantom-state fix does not apply to "
+                    "this attempt. Further occurrences suppressed for "
+                    "this strategy's lifetime.",
+                    coid, reason,
+                )
+            return
+        st = self._states.get(canon)
+        if st is None:
+            return  # state was torn down — nothing to restore
+        if st.entry_price is None:
+            return  # already clean — idempotent re-entry into the hook
+        prev_seq = st.entry_sequence
+        log.info(
+            "[P7-E] %s entry failed (reason=%s) coid=%s; restoring "
+            "_SymState (entry_price=%.6f tag=%s pid=%s); "
+            "entry_sequence %d stays monotonic (one number wasted)",
+            canon, reason, coid, st.entry_price, st.entry_tag,
+            st.position_id, prev_seq,
+        )
+        st.entry_price = None
+        st.entry_tag = ""
+        st.entry_bar_count = 0
+        st.position_id = None
+        # entry_sequence intentionally NOT decremented — see docstring.
 
     def _close_position(
         self, canon: str, st: _SymState, *, reason: str, exit_price: float,

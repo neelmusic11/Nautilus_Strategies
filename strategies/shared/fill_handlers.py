@@ -409,6 +409,76 @@ def _cleanup_rejected_entry_position(strategy, coid: str) -> None:
     )
 
 
+def _hook_accepts_reason(hook) -> bool:
+    """Introspect the hook signature ONCE per call site to decide whether
+    to pass the ``reason`` kwarg. R2-H1: previously used ``except TypeError``
+    blanket retry, but TypeErrors raised from INSIDE the hook body would
+    also trigger the retry — causing double-invocation. Signature
+    introspection is the contract-correct check."""
+    import inspect
+    try:
+        sig = inspect.signature(hook)
+    except (TypeError, ValueError):
+        # Builtins / C-extensions without a Python signature — assume the
+        # modern signature. If it isn't, the call below will fail and we
+        # log it as a normal hook failure (no silent double-invoke).
+        return True
+    params = sig.parameters
+    if "reason" in params:
+        return True
+    # `**kwargs` swallows arbitrary kwargs including `reason`.
+    return any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+def _invoke_entry_failed_hook(strategy, coid: str, reason: str) -> bool:
+    """P7-E (2026-06-05): invoke strategy-side ``_on_entry_rejected``
+    hook to restore per-symbol state populated pre-submit. Returns True
+    on success (or hook absent), False if the hook raised.
+
+    Defensive wrap: a buggy hook must NOT block the rest of the rejection
+    cleanup. Invoked BEFORE ``clear_pending_order`` so the meta is still
+    available via ``_pending_entry_ctx[coid]``. Modern signature is
+    ``hook(coid, *, reason: str = "")``; legacy ``(coid)`` impls are
+    still supported via signature introspection.
+
+    R2-M2 dedup: hook-failure WARNs are deduplicated per (coid prefix +
+    exception class) on a strategy-instance set bounded by container
+    lifetime. Same exception-class repeat-firing produces one log line
+    per restart.
+    """
+    hook = getattr(strategy, "_on_entry_rejected", None)
+    if not callable(hook):
+        return True
+    try:
+        if _hook_accepts_reason(hook):
+            hook(coid, reason=reason)
+        else:
+            hook(coid)
+        return True
+    except Exception as exc:
+        exc_class = type(exc).__name__
+        dedup_set = getattr(strategy, "_p7e_hook_failure_dedup", None)
+        if dedup_set is None:
+            dedup_set = set()
+            try:
+                strategy._p7e_hook_failure_dedup = dedup_set
+            except Exception:
+                dedup_set = None  # frozen strategy stub — best-effort
+        first_seen = dedup_set is None or exc_class not in dedup_set
+        if dedup_set is not None:
+            dedup_set.add(exc_class)
+        if first_seen:
+            strategy.log.warning(
+                f"[P7-E] _on_entry_rejected({coid}, reason={reason!r}) "
+                f"raised {exc_class}: {exc}; STATE RESTORATION FAILED — "
+                f"operator intervention may be required (further "
+                f"{exc_class} occurrences suppressed)"
+            )
+        return False
+
+
 def handle_rejection(strategy, event: Union[OrderRejected, OrderDenied]) -> None:
     """L2 handler for OrderRejected and OrderDenied.
 
@@ -417,6 +487,15 @@ def handle_rejection(strategy, event: Union[OrderRejected, OrderDenied]) -> None
     a phantom in-flight reservation. Operator visibility comes via
     ``notify_rejection`` (lazy-imported to mirror S6 pattern at
     AdaptiveTrendV11_NT.py:2358 and avoid circular imports).
+
+    P7-E (2026-06-05): strategies that set per-symbol state BEFORE
+    ``submit_order`` (S4 RalliV1, S5 Elliot V5HO 30m) must also restore
+    that state on rejection — otherwise ``st.entry_price`` etc. stay
+    populated from the never-filled attempt and next-bar entry signal is
+    blocked indefinitely. The strategy-side hook ``_on_entry_rejected``
+    is invoked here (opt-in via ``hasattr``); strategies whose state
+    pattern does not bleed across submits omit the hook and the call is
+    a no-op.
     """
     coid = event.client_order_id.value
     reason = getattr(event, "reason", "unknown")
@@ -424,7 +503,23 @@ def handle_rejection(strategy, event: Union[OrderRejected, OrderDenied]) -> None
         f"[{type(event).__name__.upper()}] {coid} reason={reason}"
     )
     _cleanup_rejected_entry_position(strategy, coid)
+
+    hook_ok = _invoke_entry_failed_hook(strategy, coid, str(reason))
+
     strategy.clear_pending_order(coid)
+
+    # R1-M3: if the hook failed, emit an additional CRITICAL-class WARN
+    # so log-monitoring / kill-switch parsers flag the elevated severity.
+    # The OrderRejected/Denied event is NT-core dataclass (frozen), so
+    # we can't mutate reason on the event itself — the WARN line is the
+    # operator's only signal beyond the normal Telegram alert.
+    if not hook_ok:
+        strategy.log.warning(
+            f"[P7-E STATE RESTORATION FAILED] {coid} reason={reason!r} "
+            f"strategy={strategy.cfg.nui_strategy_id} — manual reset "
+            f"of strategy state may be required; next-bar entry signal "
+            f"may be blocked on this symbol"
+        )
 
     # Lazy import — mirrors S6 ATV11 pattern. Import error here is fatal at
     # call time (not import time), giving strategies a chance to upgrade
@@ -442,8 +537,33 @@ def handle_cancel_or_expire(
     These are normal lifecycle events (operator cancel, TTL expire) — clear
     pending state but DO NOT call ``notify_rejection`` (which is reserved
     for failure modes that warrant operator alerts).
+
+    P7-E R1-H1 (2026-06-05): the state-restoration hook
+    ``_on_entry_rejected`` IS invoked here too. S4/S5 set per-symbol
+    state BEFORE ``submit_order`` regardless of which lifecycle event
+    eventually ends the order. Cancel + Expire produce the same phantom
+    state as Rejection — operator-initiated cancel, IOC TTL expiry, or
+    NT-core lifecycle race all leave ``st.entry_price`` etc. populated
+    without a fill. Original R1 framing ("normal lifecycle, retry on
+    next bar") was wrong for S4/S5; only the SL-port ``_positions[canon]``
+    pattern was retry-safe and that's already covered by
+    ``_cleanup_rejected_entry_position``.
     """
     coid = event.client_order_id.value
     strategy.log.info(f"[{type(event).__name__.upper()}] {coid}")
     _cleanup_rejected_entry_position(strategy, coid)
+    event_type_name = type(event).__name__
+    hook_ok = _invoke_entry_failed_hook(strategy, coid, event_type_name)
     strategy.clear_pending_order(coid)
+
+    # R2-M1: cancel/expire path also escalates on hook failure. Cancel is
+    # "normal lifecycle" only when the strategy's state machine handles
+    # it — for S4/S5 the phantom-state risk is identical to rejection.
+    if not hook_ok:
+        strategy.log.warning(
+            f"[P7-E STATE RESTORATION FAILED] {coid} "
+            f"event={event_type_name} "
+            f"strategy={strategy.cfg.nui_strategy_id} — manual reset "
+            f"of strategy state may be required; next-bar entry signal "
+            f"may be blocked on this symbol"
+        )

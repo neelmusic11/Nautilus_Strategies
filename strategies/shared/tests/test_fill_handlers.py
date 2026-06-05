@@ -905,6 +905,286 @@ def test_n13_silent_noop_when_metadata_lacks_canon(
 
 
 # -----------------------------------------------------------------------------
+# P7-E: strategy-side rejected-entry state restoration hook
+# -----------------------------------------------------------------------------
+
+
+def test_p7e_invokes_on_entry_rejected_hook_with_coid_and_reason(
+    notify_rejection_recorder
+):
+    """P7-E: if the strategy exposes ``_on_entry_rejected``, the shared
+    rejection handler must invoke it with the rejected coid AND a
+    reason kwarg (R1-M2 2026-06-05)."""
+    event = make_order_rejected(reason="-4131 PERCENT_PRICE")
+    strategy = make_strategy_stub()
+    coid = event.client_order_id.value
+    strategy.register_pending_entry(coid, _EntryMetaWithCanon(canon="BTC"))
+
+    hook_calls = []
+    strategy._on_entry_rejected = (  # noqa: SLF001
+        lambda c, *, reason="": hook_calls.append((c, reason))
+    )
+
+    fill_handlers.handle_rejection(strategy, event)
+
+    assert hook_calls == [(coid, "-4131 PERCENT_PRICE")], (
+        f"hook must be called once with (coid, reason); got {hook_calls!r}"
+    )
+    # Normal cleanup still ran.
+    assert strategy._pending_entry_ctx == {}
+    assert len(notify_rejection_recorder.calls) == 1
+
+
+def test_p7e_invokes_hook_via_back_compat_signature_when_kwarg_unsupported(
+    notify_rejection_recorder
+):
+    """R1-M2 back-compat: a strategy implementing the hook with the
+    legacy ``(coid)`` signature is detected via signature introspection
+    (R2-H1) and called without the kwarg."""
+    event = make_order_rejected(reason="ANY")
+    strategy = make_strategy_stub()
+    coid = event.client_order_id.value
+    strategy.register_pending_entry(coid, _EntryMetaWithCanon(canon="BTC"))
+
+    legacy_calls = []
+
+    def legacy_hook(coid_arg):
+        # No reason kwarg accepted — older impl.
+        legacy_calls.append(coid_arg)
+
+    strategy._on_entry_rejected = legacy_hook  # noqa: SLF001
+
+    fill_handlers.handle_rejection(strategy, event)
+
+    assert legacy_calls == [coid], (
+        f"legacy hook must still be invoked; got {legacy_calls!r}"
+    )
+
+
+def test_p7e_inner_body_typeerror_does_not_double_invoke_hook(
+    notify_rejection_recorder, caplog
+):
+    """R2-H1 contract: a TypeError raised from INSIDE the hook body must
+    NOT trigger the back-compat retry. Pre-R2-H1 code caught TypeError
+    blanket and retried hook(coid), producing double-invocation.
+    R2-H1 fix: signature introspection runs ONCE before the call;
+    inner exceptions land in the generic except branch (single call).
+    """
+    import logging
+    event = make_order_rejected(reason="ANY")
+    strategy = make_strategy_stub()
+    coid = event.client_order_id.value
+    strategy.register_pending_entry(coid, _EntryMetaWithCanon(canon="BTC"))
+
+    call_count = [0]
+
+    def hook_with_inner_typeerror(coid_arg, *, reason=""):
+        # Modern signature (accepts reason kwarg). Body raises TypeError
+        # for an unrelated reason — e.g. a buggy helper invocation.
+        call_count[0] += 1
+        # Force a TypeError from the body — mimics a hook impl that
+        # internally does `self.cfg.foo + None` or similar.
+        raise TypeError("simulated inner-body TypeError")
+
+    strategy._on_entry_rejected = hook_with_inner_typeerror  # noqa: SLF001
+
+    with caplog.at_level(logging.WARNING):
+        fill_handlers.handle_rejection(strategy, event)
+
+    assert call_count[0] == 1, (
+        f"R2-H1 contract: inner-body TypeError must NOT trigger "
+        f"back-compat retry; expected single hook invocation, got "
+        f"{call_count[0]}"
+    )
+    # Failure WARN still fires.
+    p7e_warns = [
+        rec for rec in caplog.records
+        if "[P7-E]" in rec.getMessage() and "TypeError" in rec.getMessage()
+    ]
+    assert p7e_warns, (
+        f"expected a hook-failure WARN; captured "
+        f"{[r.getMessage() for r in caplog.records]}"
+    )
+
+
+def test_p7e_hook_failure_warn_dedupes_per_exception_class(
+    notify_rejection_recorder, caplog
+):
+    """R2-M2: repeated hook failures with the same exception class produce
+    ONE WARN per strategy lifetime, not one per rejection."""
+    import logging
+
+    strategy = make_strategy_stub()
+
+    def always_raises(coid_arg, *, reason=""):
+        raise RuntimeError("recurring bug")
+
+    strategy._on_entry_rejected = always_raises  # noqa: SLF001
+
+    with caplog.at_level(logging.WARNING):
+        for i in range(3):
+            event = make_order_rejected(reason=f"reason-{i}")
+            coid = event.client_order_id.value
+            strategy.register_pending_entry(coid, _EntryMetaWithCanon(canon="BTC"))
+            fill_handlers.handle_rejection(strategy, event)
+
+    helper_warns = [
+        rec for rec in caplog.records
+        if "RuntimeError" in rec.getMessage()
+        and "recurring bug" in rec.getMessage()
+    ]
+    assert len(helper_warns) == 1, (
+        f"R2-M2 contract: identical hook failures must dedup to one "
+        f"WARN per strategy lifetime; got {len(helper_warns)} "
+        f"({[r.getMessage() for r in helper_warns]!r})"
+    )
+
+
+def test_p7e_hook_runs_before_clear_pending_order(notify_rejection_recorder):
+    """P7-E contract: the hook runs BEFORE ``clear_pending_order`` so it
+    can read the meta via ``_pending_entry_ctx[coid]`` to discover which
+    symbol's state to reset. If the order were reversed, the meta would
+    be gone by the time the hook runs."""
+    event = make_order_rejected(reason="-4131 PERCENT_PRICE")
+    strategy = make_strategy_stub()
+    coid = event.client_order_id.value
+    meta = _EntryMetaWithCanon(canon="BTC")
+    strategy.register_pending_entry(coid, meta)
+
+    observed_meta = []
+
+    def hook(coid_arg, *, reason=""):
+        # The meta must still be present in _pending_entry_ctx when the
+        # hook fires. If it's already None, clear_pending_order ran first
+        # and the contract is broken.
+        observed_meta.append(strategy._pending_entry_ctx.get(coid_arg))
+
+    strategy._on_entry_rejected = hook  # noqa: SLF001
+
+    fill_handlers.handle_rejection(strategy, event)
+
+    assert observed_meta == [meta], (
+        f"hook must see the meta when it fires; got {observed_meta!r}"
+    )
+    # Then cleanup ran AFTER the hook.
+    assert strategy._pending_entry_ctx == {}
+
+
+def test_p7e_no_hook_on_strategy_is_silent_noop(notify_rejection_recorder):
+    """P7-E defensive: strategies that don't expose ``_on_entry_rejected``
+    (e.g. S2/S3/S8/demo whose state pattern doesn't bleed across submits)
+    must not crash. The hook lookup is via ``getattr`` so absent attribute
+    is a no-op."""
+    event = make_order_rejected(reason="ANY")
+    strategy = make_strategy_stub()
+    coid = event.client_order_id.value
+    strategy.register_pending_entry(coid, _EntryMetaWithCanon(canon="BTC"))
+    assert not hasattr(strategy, "_on_entry_rejected")
+
+    # Must not raise.
+    fill_handlers.handle_rejection(strategy, event)
+
+    assert strategy._pending_entry_ctx == {}
+    assert len(notify_rejection_recorder.calls) == 1
+
+
+def test_p7e_hook_exception_caught_and_rest_of_cleanup_runs(
+    notify_rejection_recorder, caplog
+):
+    """P7-E defensive: a buggy hook implementation must NOT block the
+    rest of the rejection cleanup. clear_pending_order + notify_rejection
+    must still fire even if the hook raises. The hook exception is
+    logged as WARNING for operator visibility."""
+    import logging
+    event = make_order_rejected(reason="ANY")
+    strategy = make_strategy_stub()
+    coid = event.client_order_id.value
+    strategy.register_pending_entry(coid, _EntryMetaWithCanon(canon="BTC"))
+
+    def bad_hook(_coid, *, reason=""):
+        raise RuntimeError("simulated hook bug")
+
+    strategy._on_entry_rejected = bad_hook  # noqa: SLF001
+
+    with caplog.at_level(logging.WARNING):
+        fill_handlers.handle_rejection(strategy, event)
+
+    # Cleanup STILL ran despite the hook exception.
+    assert strategy._pending_entry_ctx == {}
+    # notify_rejection STILL fired (operator must see the rejection).
+    assert len(notify_rejection_recorder.calls) == 1
+    # Operator-visible WARN includes the hook's exception text.
+    p7e_warns = [
+        rec for rec in caplog.records
+        if "[P7-E]" in rec.getMessage()
+        and "simulated hook bug" in rec.getMessage()
+    ]
+    assert p7e_warns, (
+        f"expected a P7-E hook-failure WARN; captured "
+        f"{[rec.getMessage() for rec in caplog.records]}"
+    )
+    # R1-M3: a second WARN with the elevated `[P7-E STATE RESTORATION
+    # FAILED]` marker fires so log monitoring can flag it. The event's
+    # `reason` is frozen on NT-core dataclasses; the elevated WARN line
+    # carries the marker instead.
+    elevated_warns = [
+        rec for rec in caplog.records
+        if "[P7-E STATE RESTORATION FAILED]" in rec.getMessage()
+    ]
+    assert elevated_warns, (
+        f"R1-M3 contract: expected an elevated WARN with "
+        f"`[P7-E STATE RESTORATION FAILED]` marker; captured "
+        f"{[rec.getMessage() for rec in caplog.records]}"
+    )
+
+
+def test_p7e_hook_invoked_on_cancel(notify_rejection_recorder):
+    """P7-E R1-H1 (2026-06-05): the hook IS invoked on Cancel because
+    S4/S5 produce the same phantom state regardless of which failure
+    event ends the order. Reason carries the event type name so the
+    strategy can discriminate cancel vs reject if it wants to."""
+    event = make_order_canceled()
+    strategy = make_strategy_stub()
+    coid = event.client_order_id.value
+    strategy.register_pending_entry(coid, _EntryMetaWithCanon(canon="BTC"))
+
+    hook_calls = []
+    strategy._on_entry_rejected = (  # noqa: SLF001
+        lambda c, *, reason="": hook_calls.append((c, reason))
+    )
+
+    fill_handlers.handle_cancel_or_expire(strategy, event)
+
+    assert hook_calls == [(coid, "OrderCanceled")], (
+        f"R1-H1: handle_cancel_or_expire must invoke "
+        f"_on_entry_rejected; got {hook_calls!r}"
+    )
+    # No telegram alert for normal lifecycle.
+    assert notify_rejection_recorder.calls == []
+
+
+def test_p7e_hook_invoked_on_expire(notify_rejection_recorder):
+    """P7-E R1-H1: same coverage for OrderExpired (IOC TTL elapsed
+    before fill on Binance)."""
+    event = make_order_expired()
+    strategy = make_strategy_stub()
+    coid = event.client_order_id.value
+    strategy.register_pending_entry(coid, _EntryMetaWithCanon(canon="BTC"))
+
+    hook_calls = []
+    strategy._on_entry_rejected = (  # noqa: SLF001
+        lambda c, *, reason="": hook_calls.append((c, reason))
+    )
+
+    fill_handlers.handle_cancel_or_expire(strategy, event)
+
+    assert hook_calls == [(coid, "OrderExpired")], (
+        f"R1-H1: handle_cancel_or_expire must invoke hook on Expire too; "
+        f"got {hook_calls!r}"
+    )
+
+
+# -----------------------------------------------------------------------------
 # Audit-driven additions (Phase 1.2 lens C: untested branches + Lens A/B fixes)
 # -----------------------------------------------------------------------------
 

@@ -44,10 +44,7 @@ from strategies.shared.boot_checks import (
 from strategies.shared.daily_kill import get_strategy_realized_pnl_today
 from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
 from strategies.shared.futures_risk import get_strategy_equity
-from strategies.shared.hard_floor_stop import (
-    cancel_hard_floor_stop,
-    submit_hard_floor_stop,
-)
+from strategies.shared.hard_floor_stop import cancel_hard_floor_stop
 from strategies.shared.indicator_health import IndicatorRegistry
 from strategies.shared.nui_pg_wiring import (
     init_nui_and_pg,
@@ -976,20 +973,18 @@ class ElliotV5HO_30m_NTStrategy(
         )
         self.register_pending_entry(coid, entry_meta)
         self.submit_order(order, position_id=pid)
-        # G3.T6: exchange-side catastrophic hard floor. Uses bar close as
-        # the entry-price proxy (no fill handler yet); a 1-2% fill drift
-        # is irrelevant against a 12% floor. Cancelled on _close_position.
-        submit_hard_floor_stop(
-            strategy=self,
-            instrument_id=st.instrument_id,
-            direction="long",
-            entry_price=entry_price,
-            quantity=float(qty),
-            position_id=pid,
-            position_key=canon,
-            floor_pct=self.cfg.hard_floor_pct,
-            reduce_only=True,
-        )
+        # P7-C (audit 2026-06-04 CRIT-A1 / R1-C1): the hard-floor stop is
+        # submitted by shared `fill_handlers.handle_entry_fill` on each
+        # OrderFilled event (sized to cumulative `position.quantity`,
+        # cancel-and-resubmit on each partial). The eager pre-fill
+        # submission that used to live here was synchronously denied by
+        # RiskEngine (cache position still flat) but left a polluted
+        # entry in `_hard_floor_stops[position_key=canon]` while the
+        # shared handler created a second stop at venue-form
+        # `position_key=symbol` — the dual-writer key mismatch is the
+        # root cause of the 17%-coverage bug on multi-slice fills. The
+        # `_close_position` cancel below is the unified-key
+        # counterpart (also moved to `position_key=symbol`).
 
     def _close_position(
         self, canon: str, st: _SymState, *, reason: str, exit_price: float,
@@ -1016,7 +1011,18 @@ class ElliotV5HO_30m_NTStrategy(
         # order internally and gives no coid handle, breaking the L2
         # dispatch contract — do NOT use it after Phase 3b.
         if not self.cfg.paper_mode and not self.cfg.dry_run and st.position_id is not None:
-            cancel_hard_floor_stop(strategy=self, position_key=canon)
+            # P7-C / R1-H1: cancel with the venue-form symbol key — the
+            # same key the shared `fill_handlers.handle_entry_fill`
+            # submits under. Cancelling with the legacy `canon` key
+            # silently leaks the live stop on the venue (R1 audit found
+            # the leaked stop could trigger against a fast re-entry on
+            # the same canon with a different entry_price).
+            symbol = (
+                st.instrument_id.symbol.value
+                if st.instrument_id is not None
+                else canon  # paper/dry-run guard; canon is the legacy fallback
+            )
+            cancel_hard_floor_stop(strategy=self, position_key=symbol)
             try:
                 position = self.cache.position(st.position_id)
             except Exception:

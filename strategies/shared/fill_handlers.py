@@ -47,6 +47,36 @@ from strategies.shared.trade_logging import record_open
 _PNL_DIVERGENCE_WARN_THRESHOLD = 0.005  # 0.5%
 
 
+# R1-M1 (audit 2026-06-05): emit a single WARN per process when the
+# hard-floor cumulative-qty cache lookup falls back to per-fill last_qty
+# because the cache raised. Bounds noise so production logs aren't flooded
+# but a silent contract violation still produces an operator-actionable
+# signal.
+_FLOOR_CACHE_WARN_FIRED: dict = {}
+
+
+def _log_floor_cache_warning_once(strategy, exc: BaseException) -> None:
+    """Log a WARN once per (strategy_id, exception-type) pair."""
+    try:
+        strategy_id = str(strategy.id) if hasattr(strategy, "id") else "unknown"
+    except Exception:
+        strategy_id = "unknown"
+    key = (strategy_id, type(exc).__name__)
+    if key in _FLOOR_CACHE_WARN_FIRED:
+        return
+    _FLOOR_CACHE_WARN_FIRED[key] = True
+    try:
+        strategy.log.warning(
+            f"[fill_handlers] hard-floor cumulative-qty cache lookup raised "
+            f"{type(exc).__name__}: {exc!r} — falling back to per-fill last_qty. "
+            f"Production may be running with under-sized hard-floor stops on "
+            f"multi-slice entries until the cache contract is restored. This "
+            f"WARN fires once per (strategy, exception-type)."
+        )
+    except Exception:
+        pass  # never let the WARN path itself break the fill handler
+
+
 def _resolve_close_pnl(strategy, event: OrderFilled, meta) -> Tuple[float, str]:
     """§4.3 hybrid PnL resolution for a closing fill.
 
@@ -153,14 +183,78 @@ def handle_entry_fill(strategy, event: OrderFilled) -> Optional[int]:
     symbol = event.instrument_id.symbol.value
 
     # Hard-floor stop (catastrophic protection); skipped when not configured.
+    #
+    # P7-C (audit 2026-06-04 CRIT-A1 / CRIT-C2): resize-on-each-fill discipline.
+    # The venue may split a single entry order into multiple partial fills
+    # ("slice fills") when the order's qty exceeds available liquidity at the
+    # top of book. Each slice triggers a separate ``handle_entry_fill`` call.
+    # The prior implementation submitted ONE stop on the first fill sized to
+    # ``last_qty`` and the per-position dedup in ``submit_hard_floor_stop``
+    # blocked subsequent submissions, so the stop covered only the
+    # first-slice qty (~17% of intended position in the audited B trade).
+    # The fix below cancels any prior stop for this ``position_key`` and
+    # resubmits a new stop sized to the CUMULATIVE ``position.quantity``
+    # from the NT cache. On the first fill ``cancel`` is a no-op; on
+    # subsequent fills it removes the prior stop before the new one is
+    # submitted so the venue carries exactly one stop matching current
+    # position size. See ``project_telegram_killswitch_incident_2026_06_04.md``
+    # §11.3 P7-CRIT-A1 + P7-CRIT-C2 for the forensic record.
+    #
+    # Standing assumptions (R1 audit 2026-06-05 H4 + M2):
+    #   - ``cfg.hard_floor_pct`` is IMMUTABLE across the multi-slice entry
+    #     cascade. Hot-reconfig that flips it 0 → N or N → 0 mid-cascade
+    #     leaves an orphaned stop (only cleaned at exit). Strategies must
+    #     not mutate this field after first fill.
+    #   - ``cancel_hard_floor_stop`` pops ``_hard_floor_stops[key]`` BEFORE
+    #     issuing the venue cancel, so the immediately-following
+    #     ``submit_hard_floor_stop`` dedup check at line 104 of
+    #     ``hard_floor_stop.py`` always sees the slot empty. This invariant
+    #     is what makes the cancel-then-resubmit pattern work.
+    #   - The cancel-then-resubmit window is not atomic — venue briefly
+    #     holds zero stops between cancel-ack and submit-ack. On a flash-
+    #     crash mid-window the position is unprotected. R1-C2 documents
+    #     this as a known follow-up (sequence the submit BEFORE the cancel
+    #     to flip the failure mode to "venue briefly holds two stops").
     floor_pct = getattr(strategy.cfg, "hard_floor_pct", 0.0)
     if floor_pct > 0.0:
+        # Read cumulative position qty from NT cache. Falls back to the
+        # per-fill ``last_qty`` if the cache is unexpectedly stale or the
+        # position is already flat — preserves the "stop somewhere" floor
+        # rather than skipping protection entirely. Duck-typed on
+        # ``position.quantity`` so the test ``StubPosition`` works without
+        # an ``is_closed`` attribute.
+        #
+        # R1-M1: exception type/repr is logged once per process when the
+        # cache-fallback path is taken, so production has a signal if the
+        # cache contract is silently violated.
+        # R1-L1: only adopt the cached qty if it is STRICTLY GREATER than
+        # this fill's ``last_qty`` (cumulative is by definition >= the
+        # current slice; a smaller cached value would indicate the cache
+        # is stale and the safer fall-back is the visible fill_qty).
+        cumulative_qty: float = fill_qty
+        try:
+            position = strategy.cache.position(event.position_id)
+        except Exception as exc:
+            position = None
+            _log_floor_cache_warning_once(strategy, exc)
+        if position is not None:
+            try:
+                cached_qty = float(position.quantity.as_double())
+                if cached_qty > fill_qty:
+                    cumulative_qty = cached_qty
+            except Exception as exc:
+                _log_floor_cache_warning_once(strategy, exc)
+        # Cancel-then-resubmit. ``cancel_hard_floor_stop`` is a safe no-op
+        # when nothing is tracked for this key (first fill, or after a prior
+        # close). After cancel the dedup in ``submit_hard_floor_stop`` lets
+        # the new submission through.
+        cancel_hard_floor_stop(strategy=strategy, position_key=symbol)
         submit_hard_floor_stop(
             strategy=strategy,
             instrument_id=event.instrument_id,
             direction=direction,
             entry_price=fill_px,
-            quantity=fill_qty,
+            quantity=cumulative_qty,
             position_id=event.position_id,
             position_key=symbol,
             floor_pct=floor_pct,

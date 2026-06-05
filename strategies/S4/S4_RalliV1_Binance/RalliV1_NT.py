@@ -40,10 +40,7 @@ from strategies.shared.boot_checks import (
 from strategies.shared.daily_kill import get_strategy_realized_pnl_today
 from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
 from strategies.shared.futures_risk import get_strategy_equity
-from strategies.shared.hard_floor_stop import (
-    cancel_hard_floor_stop,
-    submit_hard_floor_stop,
-)
+from strategies.shared.hard_floor_stop import cancel_hard_floor_stop
 from strategies.shared.indicator_health import IndicatorRegistry
 from strategies.shared.nui_pg_wiring import (
     init_nui_and_pg,
@@ -674,17 +671,16 @@ class RalliV1_NTStrategy(
         )
         self.register_pending_entry(coid, entry_meta)
         self.submit_order(order, position_id=pid)
-        submit_hard_floor_stop(
-            strategy=self,
-            instrument_id=st.instrument_id,
-            direction="long",
-            entry_price=entry_price,
-            quantity=float(qty),
-            position_id=pid,
-            position_key=canon,
-            floor_pct=self.cfg.hard_floor_pct,
-            reduce_only=True,
-        )
+        # P7-C (audit 2026-06-04 CRIT-A1): the hard-floor stop is submitted
+        # by shared `fill_handlers.handle_entry_fill` on each OrderFilled
+        # event (sized to cumulative `position.quantity`, cancel-and-resubmit
+        # on each partial). The eager pre-fill submission that used to live
+        # here was synchronously denied by RiskEngine (cache position still
+        # flat) but left a polluted entry in `_hard_floor_stops[canon]`
+        # while the shared handler created a second stop at venue-form
+        # `position_key=symbol` — the dual-writer key mismatch was the
+        # root cause of the 17%-coverage bug on multi-slice fills (see
+        # `project_telegram_killswitch_incident_2026_06_04.md` §11.3).
 
     def _close_position(
         self, canon: str, st: _SymState, *, reason: str, exit_price: float,
@@ -698,7 +694,18 @@ class RalliV1_NTStrategy(
             st.bar_count_5m - st.entry_bar_count,
         )
         if not self.cfg.paper_mode and not self.cfg.dry_run and st.position_id is not None:
-            cancel_hard_floor_stop(strategy=self, position_key=canon)
+            # P7-C / R1-H1: cancel with the venue-form symbol key — the
+            # same key the shared `fill_handlers.handle_entry_fill`
+            # submits under. Cancelling with the legacy `canon` key
+            # silently leaked the live stop on the venue (R1 audit found
+            # the leaked stop could trigger against a fast re-entry on
+            # the same canon with a different entry_price).
+            symbol = (
+                st.instrument_id.symbol.value
+                if st.instrument_id is not None
+                else canon
+            )
+            cancel_hard_floor_stop(strategy=self, position_key=symbol)
             try:
                 position = self.cache.position(st.position_id)
             except Exception:
@@ -716,7 +723,6 @@ class RalliV1_NTStrategy(
                     reduce_only=True,
                 )
                 close_coid = close_order.client_order_id.value
-                symbol = st.instrument_id.symbol.value
                 self.register_pending_exit(close_coid, symbol)
                 self.submit_order(close_order, position_id=st.position_id)
         # I-7 invariant: keep bar_count_5m monotonic.

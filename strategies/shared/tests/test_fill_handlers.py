@@ -597,6 +597,65 @@ def test_p7c_m1_cache_exception_logs_warning_once_per_exception_type(
     fill_handlers._FLOOR_CACHE_WARN_FIRED.clear()
 
 
+def test_p7c_m2_quantity_as_double_exception_logs_warning_and_falls_back(
+    hard_floor_recorder, record_open_recorder, caplog
+):
+    """R2-M2 (R2 audit 2026-06-05): the INNER exception path
+    (``position.quantity.as_double()`` raising after a successful
+    ``cache.position()`` lookup) had zero behavioural coverage. A future
+    regression that swapped the inner except for ``pass`` would ship
+    silently. This test wires a position whose ``quantity`` property
+    raises, asserts exactly one WARN is emitted, and asserts the
+    submit falls back to ``fill_qty`` rather than skipping the stop
+    entirely."""
+    import logging
+    from strategies.shared.tests._fixtures import _StrategyStubCfg
+    from strategies.shared.tests._fixtures import StubPosition
+    from nautilus_trader.model.enums import PositionSide
+    fill_handlers._FLOOR_CACHE_WARN_FIRED.clear()
+
+    class _PoisonQuantity:
+        def as_double(self):
+            raise RuntimeError("simulated quantity contract failure")
+
+    fill = make_order_filled(
+        order_side=OrderSide.BUY, last_qty=0.067, last_px=0.42,
+    )
+    position = make_position_stub(
+        side=PositionSide.LONG,
+        post_fill_qty=0.397,
+        qty_precision=3,
+        avg_px_open=0.42,
+        position_id=fill.position_id,
+    )
+    # Replace the well-formed Quantity with the poison object so the
+    # inner ``cached_qty = float(position.quantity.as_double())`` raises.
+    position.quantity = _PoisonQuantity()
+    cache = make_cache_stub(position)
+    strategy = make_strategy_stub(
+        cache=cache,
+        cfg=_StrategyStubCfg(hard_floor_pct=0.15),
+    )
+    meta = StubEntryMetadata(direction="long", entry_price=0.42)
+    strategy.register_pending_entry(fill.client_order_id.value, meta)
+
+    with caplog.at_level(logging.WARNING):
+        fill_handlers.handle_entry_fill(strategy, fill)
+
+    warn_records = [
+        r for r in caplog.records
+        if "hard-floor cumulative-qty cache lookup raised" in r.message
+    ]
+    assert len(warn_records) == 1, (
+        f"expected exactly 1 WARN, got {len(warn_records)}"
+    )
+    # Submit still happened — fell back to fill_qty (0.067) rather than
+    # skipping protection entirely.
+    assert len(hard_floor_recorder.submit_calls) == 1
+    assert hard_floor_recorder.submit_calls[0]["quantity"] == pytest.approx(0.067)
+    fill_handlers._FLOOR_CACHE_WARN_FIRED.clear()
+
+
 def test_p7c_falls_back_to_fill_qty_when_cache_raises(
     hard_floor_recorder, record_open_recorder
 ):

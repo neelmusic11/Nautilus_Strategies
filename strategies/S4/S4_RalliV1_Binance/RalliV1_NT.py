@@ -694,7 +694,18 @@ class RalliV1_NTStrategy(
             st.bar_count_5m - st.entry_bar_count,
         )
         if not self.cfg.paper_mode and not self.cfg.dry_run and st.position_id is not None:
-            cancel_hard_floor_stop(strategy=self, position_key=canon)
+            # P7-C / R1-H1: cancel with the venue-form symbol key — the
+            # same key the shared `fill_handlers.handle_entry_fill`
+            # submits under. Cancelling with the legacy `canon` key
+            # silently leaked the live stop on the venue (R1 audit found
+            # the leaked stop could trigger against a fast re-entry on
+            # the same canon with a different entry_price).
+            symbol = (
+                st.instrument_id.symbol.value
+                if st.instrument_id is not None
+                else canon
+            )
+            cancel_hard_floor_stop(strategy=self, position_key=symbol)
             try:
                 position = self.cache.position(st.position_id)
             except Exception:
@@ -712,7 +723,6 @@ class RalliV1_NTStrategy(
                     reduce_only=True,
                 )
                 close_coid = close_order.client_order_id.value
-                symbol = st.instrument_id.symbol.value
                 self.register_pending_exit(close_coid, symbol)
                 self.submit_order(close_order, position_id=st.position_id)
         # I-7 invariant: keep bar_count_5m monotonic.

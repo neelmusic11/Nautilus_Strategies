@@ -44,15 +44,22 @@ from strategies.shared.tests._fixtures import (
 # -----------------------------------------------------------------------------
 
 class _HardFloorRecorder:
+    """Records `submit_hard_floor_stop` / `cancel_hard_floor_stop` calls
+    AND the order in which they were issued (R1 audit H2 — assertion-
+    on-order matters for the P7-C cancel-then-resubmit discipline)."""
+
     def __init__(self):
         self.submit_calls: list[dict] = []
         self.cancel_calls: list[dict] = []
+        self.call_order: list[str] = []
 
     def submit(self, **kwargs):
         self.submit_calls.append(kwargs)
+        self.call_order.append("submit")
 
     def cancel(self, **kwargs):
         self.cancel_calls.append(kwargs)
+        self.call_order.append("cancel")
 
 
 class _RecordOpenRecorder:
@@ -354,6 +361,11 @@ def test_p7c_first_fill_cancels_then_submits_at_fill_qty_when_cache_empty(
     call = hard_floor_recorder.submit_calls[0]
     assert call["quantity"] == pytest.approx(0.067)
     assert call["position_key"] == fill.instrument_id.symbol.value
+    # R1-H2: assertion on cancel-before-submit ordering. A bad
+    # implementation that submitted first then cancelled would silently
+    # produce zero-protection between the two calls; counts alone don't
+    # catch it.
+    assert hard_floor_recorder.call_order == ["cancel", "submit"]
 
 
 def test_p7c_first_fill_uses_cumulative_qty_from_cache_when_available(
@@ -438,6 +450,14 @@ def test_p7c_three_slice_sequence_each_fill_resizes_to_cumulative(
     # Final submit MUST be sized to full cumulative 397 — the audit
     # discovered a stop sized to 67 protecting only ~17% of the position.
     assert submitted_quantities[2] == pytest.approx(397.0)
+    # R1-H2: each slice must cancel BEFORE submit. A bad implementation
+    # that submitted first then cancelled would silently leave the
+    # position briefly with TWO stops then ZERO stops on each slice.
+    assert hard_floor_recorder.call_order == [
+        "cancel", "submit",
+        "cancel", "submit",
+        "cancel", "submit",
+    ]
 
 
 def test_p7c_resize_skipped_when_hard_floor_pct_zero(
@@ -493,6 +513,88 @@ def test_p7c_falls_back_to_fill_qty_when_cache_position_flat(
     assert len(hard_floor_recorder.submit_calls) == 1
     # Fell back to fill_qty rather than the cached zero.
     assert hard_floor_recorder.submit_calls[0]["quantity"] == pytest.approx(0.067)
+
+
+def test_p7c_l1_fills_back_to_fill_qty_when_cached_smaller_than_slice(
+    hard_floor_recorder, record_open_recorder
+):
+    """R1-L1: if the cached qty is STRICTLY LESS than this slice's
+    last_qty, the cache must be stale (cumulative qty cannot decrease
+    while open). Fall back to the visible per-fill qty rather than
+    silently shipping a smaller stop. The old `cached_qty > 0.0` check
+    would have accepted a stale 0.001 vs an arriving 0.067 slice."""
+    from strategies.shared.tests._fixtures import _StrategyStubCfg
+    from nautilus_trader.model.enums import PositionSide
+    fill = make_order_filled(
+        order_side=OrderSide.BUY, last_qty=0.067, last_px=0.42,
+    )
+    # Cache reports a STALE qty smaller than the current slice.
+    position = make_position_stub(
+        side=PositionSide.LONG,
+        post_fill_qty=0.020,
+        qty_precision=3,
+        avg_px_open=0.42,
+        position_id=fill.position_id,
+    )
+    cache = make_cache_stub(position)
+    strategy = make_strategy_stub(
+        cache=cache,
+        cfg=_StrategyStubCfg(hard_floor_pct=0.15),
+    )
+    meta = StubEntryMetadata(direction="long", entry_price=0.42)
+    strategy.register_pending_entry(fill.client_order_id.value, meta)
+
+    fill_handlers.handle_entry_fill(strategy, fill)
+
+    assert len(hard_floor_recorder.submit_calls) == 1
+    # Fell back to fill_qty (0.067), NOT the stale cached 0.020.
+    assert hard_floor_recorder.submit_calls[0]["quantity"] == pytest.approx(0.067)
+
+
+def test_p7c_m1_cache_exception_logs_warning_once_per_exception_type(
+    hard_floor_recorder, record_open_recorder, caplog
+):
+    """R1-M1: cache.position() raising must emit a one-time WARN log
+    so production sees the silent-fallback signal. Subsequent fills
+    that trip the same exception type must NOT repeat the WARN.
+    """
+    import logging
+    from strategies.shared.tests._fixtures import _StrategyStubCfg
+    # Reset the module-global once-state so this test sees the WARN.
+    fill_handlers._FLOOR_CACHE_WARN_FIRED.clear()
+
+    class _ExplodingCache:
+        def position(self, _pid):
+            raise RuntimeError("simulated cache failure")
+
+    strategy = make_strategy_stub(
+        cache=_ExplodingCache(),
+        cfg=_StrategyStubCfg(hard_floor_pct=0.15),
+    )
+    # Drive 3 fills with the same exception path.
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            fill = make_order_filled(
+                order_side=OrderSide.BUY,
+                last_qty=0.067,
+                last_px=0.42,
+            )
+            meta = StubEntryMetadata(direction="long", entry_price=0.42)
+            strategy.register_pending_entry(fill.client_order_id.value, meta)
+            fill_handlers.handle_entry_fill(strategy, fill)
+
+    warn_records = [
+        r for r in caplog.records
+        if "hard-floor cumulative-qty cache lookup raised" in r.message
+    ]
+    assert len(warn_records) == 1, (
+        f"expected exactly 1 WARN, got {len(warn_records)}: "
+        f"{[r.message for r in warn_records]}"
+    )
+    # All 3 fills still got their stops (defensive fall-back).
+    assert len(hard_floor_recorder.submit_calls) == 3
+    # Cleanup so other tests aren't affected by leftover state.
+    fill_handlers._FLOOR_CACHE_WARN_FIRED.clear()
 
 
 def test_p7c_falls_back_to_fill_qty_when_cache_raises(

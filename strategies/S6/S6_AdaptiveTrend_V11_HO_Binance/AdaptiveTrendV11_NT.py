@@ -190,6 +190,7 @@ from nautilus_trader.model.data import Bar, BarSpecification, BarType, MarkPrice
 from nautilus_trader.model.enums import (
     BarAggregation,
     OrderSide,
+    OrderStatus,
     PositionSide,
     PriceType,
     TimeInForce,
@@ -211,10 +212,9 @@ from strategies.shared.futures_risk import (
     get_strategy_equity,
     set_symbol_leverage,
 )
-from strategies.shared.hard_floor_stop import (
-    submit_hard_floor_stop,
-    cancel_hard_floor_stop,
-)
+from strategies.shared.hard_floor_stop import cancel_hard_floor_stop
+from strategies.shared import fill_handlers as _fill_handlers
+from strategies.shared.entry_drift_warn import warn_on_currently_open_drift
 from strategies.shared.log_truth import (
     admit_cache_position as _admit_cache_position,
     fetch_log_truth_keys as _fetch_log_truth_keys,
@@ -2124,6 +2124,12 @@ class AdaptiveTrendV11_NTStrategy(
         self._recovery_complete = True
         log.info("[NT] recovery_complete = True")
 
+        # P7-K F-5 / R1-CRIT-3 H8: one-shot startup WARN if any currently-open
+        # PG position carries the legacy bare-form key while the shared
+        # finalize_entry now writes venue-form. Runs after _init_pg + cache
+        # recovery so the helper sees the canonical state.
+        warn_on_currently_open_drift(self)
+
     # ── on_bar ─────────────────────────────────────────────────────────────
 
     def on_bar(self, bar: Bar) -> None:
@@ -2193,109 +2199,102 @@ class AdaptiveTrendV11_NTStrategy(
         coid = str(event.client_order_id)
 
         if coid in self._pending_entries:
-            pending_entry = self._pending_entries.pop(coid)
-            nt_position_id = ""
-            if isinstance(pending_entry, dict):
-                sym = str(pending_entry.get("sym", ""))
-                initial_stop = float(pending_entry.get("initial_stop", 0.0) or 0.0)
-                nt_position_id = str(pending_entry.get("nt_position_id", "") or "")
-            else:
-                sym = str(pending_entry)
-                initial_stop = 0.0
-            fill_price = float(event.last_px)
-            fill_qty   = float(event.last_qty)
-            direction  = "long" if event.order_side == OrderSide.BUY else "short"
+            # P7-K: delegate canonical entry-finalize to the shared dispatcher.
+            # handle_entry_fill defers intermediate slices (status PARTIALLY_FILLED)
+            # and on the final slice (status FILLED) runs:
+            #   - pop_pending_entry_context → attach_metadata (the meta we registered in _submit_entry)
+            #   - submit_hard_floor_stop sized to order.filled_qty (cumulative)
+            #     anchored at order.avg_px (volume-weighted)
+            #   - record_open one live_trades row at cumulative qty + avg_px
+            # See strategies.shared.entry_finalize.finalize_entry +
+            # docs/P7_K_SYSTEMWIDE_DEFER_FINAL_SLICE.md §3.
+            _fill_handlers.handle_entry_fill(self, event)
 
-            # Find the plan entry for this symbol to get theta/alpha/L/is_sharpe
-            plan = self._current_plan
-            plan_entry = None
-            if plan:
-                plan_list = plan.short_plan if direction == "short" else plan.long_plan
-                plan_entry = next((t for t in plan_list if t[0] == sym), None)
-
-            theta, alpha, L, is_sharpe = 0.0, 0.0, 0, 0.0
-            if plan_entry:
-                _, theta, alpha, L, is_sharpe = plan_entry[:5]
-
-            # Compute weight (same as entry gate)
-            weight = self._compute_entry_weight(sym, direction)
-
-            # RR-W1-001: attach metadata via mixin (keyed by NT PositionId)
-            evt_pid = getattr(event, "position_id", None)
-            pid_str = str(evt_pid) if evt_pid is not None else nt_position_id
-            entry_time = unix_nanos_to_dt(event.ts_event)
-
-            meta = _S6EntryMetadata(
-                direction   = direction,
-                theta       = theta,
-                alpha       = alpha,
-                L           = L,
-                is_sharpe   = is_sharpe,
-                weight      = weight,
-                month_key   = self._current_month,
-                entry_price = fill_price,
-                entry_time  = entry_time,
-                entry_qty   = fill_qty,
-                stop_level  = initial_stop,
-                equity_at_entry = self._equity,
-                bar_buffer  = list(self._bar_buffers.get(sym, [])),
-            )
-            self.attach_metadata(pid_str, meta)
-            self._entered_this_month.add(sym)
-
-            log.info(
-                f"[NT] ENTRY FILLED: {sym} {direction} "
-                f"qty={fill_qty:.4f} @ {fill_price:.2f} weight={weight:.4f}"
-            )
-            self._nui_report_open(sym, meta)
-            _pg_nt_pid = (
-                pid_str
-                if self._cfg.pg_nt_position_id_enabled and pid_str
-                else None
-            )
-            record_open(
-                self._pg,
-                symbol=sym, direction=direction,
-                entry_price=fill_price,
-                qty=fill_qty,
-                entry_time_ns=int(event.ts_event),
-                strategy_version=self._cfg.nui_version,
-                month_key=self._current_month,
-                theta=theta, alpha=alpha, l_val=L,
-                is_sharpe=is_sharpe, weight=weight,
-                dry_run=False,
-                nt_position_id=_pg_nt_pid,
-            )
-            if self._nui_client:
-                try:
-                    regime = self._current_plan.regime_state if self._current_plan else "?"
-                    self._nui_client.log("INFO", (
-                        f"[OPEN] {'LONG' if direction == 'long' else 'SHORT'} {sym}  "
-                        f"price={fill_price:.5g}  IS-Sharpe={is_sharpe:.3f}  "
-                        f"weight={weight:.3f}  regime={regime}"
-                    ))
-                except Exception:
-                    pass
-
-            # AL-P1-ORD-001: Submit exchange-level hard floor stop (catastrophic protection)
-            if self._cfg.hard_floor_pct > 0:
-                _stop_pid = PositionId(pid_str) if pid_str else None
-                submit_hard_floor_stop(
-                    strategy=self,
-                    instrument_id=event.instrument_id,
-                    direction=direction,
-                    entry_price=fill_price,
-                    quantity=fill_qty,
-                    position_id=_stop_pid,
-                    position_key=sym,
-                    floor_pct=self._cfg.hard_floor_pct,
-                    reduce_only=True,
+            # Strategy-specific final-slice post-work — runs once per logical entry.
+            order = self.cache.order(event.client_order_id)
+            if order is not None and order.status == OrderStatus.FILLED:
+                pending = self._pending_entries.pop(coid, None)
+                sym = (
+                    pending.get("sym") if isinstance(pending, dict)
+                    else str(pending) if pending else None
                 )
+                if sym is None:
+                    return
+                evt_pid = getattr(event, "position_id", None)
+                pid_str = (
+                    str(evt_pid) if evt_pid is not None
+                    else (pending.get("nt_position_id", "") if isinstance(pending, dict) else "")
+                )
+                if not pid_str:
+                    # P7-K F-A2 / R2-S6-H1: 3-step deterministic chain.
+                    # NT-core's _index_order_position dict (cache.pyx:150,2177)
+                    # is populated by the execution engine when a position is
+                    # linked to a fill; cache.position_id(coid) is the O(1)
+                    # canonical lookup (cache.pyx:5230-5245). On miss, fall
+                    # through to the strategy's existing log-truth-filtered
+                    # helper which refuses cross-strategy NETTING phantoms.
+                    _pid_obj = self.cache.position_id(event.client_order_id)
+                    if _pid_obj is not None:
+                        pid_str = str(_pid_obj)
+                    else:
+                        direction = (
+                            "long" if event.order_side == OrderSide.BUY
+                            else "short"
+                        )
+                        pid_str = self._resolve_position_id_from_cache(
+                            event.instrument_id, direction,
+                        ) or ""
+                    if not pid_str:
+                        log.warning(
+                            f"[NT] on_order_filled: cannot resolve position_id "
+                            f"for {sym} side={event.order_side} — meta update "
+                            f"+ report will skip"
+                        )
+                avg_px = float(order.avg_px) if order.avg_px else float(event.last_px)
+                qty_cum = float(order.filled_qty.as_double())
+                direction = "long" if event.order_side == OrderSide.BUY else "short"
+
+                # Update the attached metadata's entry_price + entry_qty +
+                # entry_time to cumulative values (registered with submit-time
+                # intent in _submit_entry; needs to reflect the actual fill
+                # for downstream stop / exit calculations).
+                meta = self.get_metadata(pid_str) if pid_str else None
+                if meta is not None:
+                    meta.entry_price = avg_px
+                    meta.entry_qty = qty_cum
+                    meta.entry_time = unix_nanos_to_dt(event.ts_event)
+                self._entered_this_month.add(sym)
+
+                weight = meta.weight if meta is not None else 0.0
+                is_sharpe_val = meta.is_sharpe if meta is not None else 0.0
+                log.info(
+                    f"[NT] ENTRY FILLED: {sym} {direction} "
+                    f"qty={qty_cum:.4f} @ {avg_px:.2f} weight={weight:.4f}"
+                )
+                self._nui_report_open(sym, meta)
+                if self._nui_client:
+                    try:
+                        regime = self._current_plan.regime_state if self._current_plan else "?"
+                        self._nui_client.log("INFO", (
+                            f"[OPEN] {'LONG' if direction == 'long' else 'SHORT'} {sym}  "
+                            f"price={avg_px:.5g}  IS-Sharpe={is_sharpe_val:.3f}  "
+                            f"weight={weight:.3f}  regime={regime}"
+                        ))
+                    except Exception:
+                        pass
 
         elif coid in self._pending_exits:
             sym = self._pending_exits.pop(coid)
-            # AL-P1-ORD-001: Cancel hard floor stop on normal exit
-            cancel_hard_floor_stop(strategy=self, position_key=sym)
+            # AL-P1-ORD-001 + P7-K R1-CRIT-3: Cancel under venue-form key.
+            # Shared finalize_entry registered the stop under
+            # event.instrument_id.symbol.value (venue-form, e.g.
+            # "BTCUSDT-PERP"); prior bare-form `sym` (e.g. "BTC" via
+            # _sym_from_*) would miss the dict lookup → catastrophic stop
+            # leak on the venue.
+            cancel_hard_floor_stop(
+                strategy=self,
+                position_key=event.instrument_id.symbol.value,
+            )
             # RR-W1-001: detach metadata on exit fill (live mode)
             evt_pid = getattr(event, "position_id", None)
             pid_str = str(evt_pid) if evt_pid is not None else ""
@@ -2345,55 +2344,63 @@ class AdaptiveTrendV11_NTStrategy(
     def on_order_rejected(self, event: OrderRejected) -> None:
         super().on_order_rejected(event)
         coid = str(event.client_order_id)
-        reason = str(event.reason) if hasattr(event, 'reason') else "unknown"
-        log.warning(f"[NT] ORDER REJECTED: {coid} — {reason}")
+        # Strategy shadow cleanup (independent of mixin / shared-handler state).
         self._pending_entries.pop(coid, None)
         self._pending_exits.pop(coid, None)
-        from strategies._binance_error_classifier import notify_rejection
-        notify_rejection(event, strategy_id=self._cfg.nui_strategy_id)
+        # P7-K: delegate to shared handler which does partial-fill discrimination
+        # (routes partial-fill terminations through finalize_partial_on_terminal
+        # so the partial position gets registered + protected) + _on_entry_rejected
+        # hook for state restoration + notify_rejection on zero-fill path. See
+        # docs/P7_K_SYSTEMWIDE_DEFER_FINAL_SLICE.md §3 + fill_handlers.handle_rejection.
+        _fill_handlers.handle_rejection(self, event)
 
     def on_order_denied(self, event: OrderDenied) -> None:
         coid = str(event.client_order_id)
-        reason = str(event.reason) if hasattr(event, 'reason') else "unknown"
-        log.warning(f"[NT] ORDER DENIED: {coid} — {reason}")
         self._pending_entries.pop(coid, None)
         self._pending_exits.pop(coid, None)
-        from strategies._binance_error_classifier import notify_rejection
-        notify_rejection(event, strategy_id=self._cfg.nui_strategy_id)
+        _fill_handlers.handle_rejection(self, event)  # OrderDenied is pre-submit; shared handler covers both
 
     def on_order_canceled(self, event: OrderCanceled) -> None:
-        """Cancel cleanup (G2 / K-08 NT-core integration).
+        """Cancel cleanup — P7-K migrated to shared dispatcher.
 
         Venue-emitted cancels (post-only rejections, TIF expiries, partial-IOC
-        tail cancels) bypass on_order_rejected/denied. Without this handler,
-        shadow-state entries for canceled orders would leak until process
-        restart. Shadow maps are keyed by client_order_id; cache fallback
-        covers NT-auto-minted cids (e.g. close_position, if ever adopted).
+        tail cancels) bypass on_order_rejected/denied. Shared
+        handle_cancel_or_expire does partial-fill discrimination (registers the
+        partial as a real entry on filled_qty > 0) + zero-fill cleanup
+        (_on_entry_rejected hook + _pending_entry_ctx pop).
         """
         super().on_order_canceled(event)
         coid = str(event.client_order_id)
+        # Strategy shadow cleanup — keep the original entry/exit log for
+        # operator visibility before delegating.
         pending_entry = self._pending_entries.pop(coid, None)
         if pending_entry is not None:
             sym = (pending_entry.get("sym")
                    if isinstance(pending_entry, dict)
                    else str(pending_entry))
             log.info(f"[NT] ENTRY CANCELED: {sym} coid={coid}")
-            return
-        sym = self._pending_exits.pop(coid, None)
-        if sym is not None:
-            log.info(f"[NT] EXIT CANCELED: {sym} coid={coid}")
-            return
-        # NT-auto cid fallback (S6 does not use close_position today, but
-        # this future-proofs against partial-IOC tail cancels with cids
-        # that were never pre-registered in the shadow maps).
-        order = self.cache.order(event.client_order_id)
-        if order is not None:
-            sym = self._sym_from_instrument_id(order.instrument_id)
-            log.info(f"[NT] Order {coid} canceled (cache-resolved): {sym}")
+        else:
+            sym = self._pending_exits.pop(coid, None)
+            if sym is not None:
+                log.info(f"[NT] EXIT CANCELED: {sym} coid={coid}")
+            else:
+                # NT-auto cid fallback (future-proofs partial-IOC tail cancels
+                # with cids never pre-registered in the shadow maps).
+                order = self.cache.order(event.client_order_id)
+                if order is not None:
+                    log.info(
+                        f"[NT] Order {coid} canceled (cache-resolved): "
+                        f"{self._sym_from_instrument_id(order.instrument_id)}"
+                    )
+        _fill_handlers.handle_cancel_or_expire(self, event)
 
     def on_order_expired(self, event: OrderExpired) -> None:
-        """TIF expiry cleanup — identical to cancel (terminal-but-not-filled)."""
-        self.on_order_canceled(event)
+        """TIF expiry cleanup — delegates to shared (same shape as canceled)."""
+        super().on_order_expired(event)
+        coid = str(event.client_order_id)
+        self._pending_entries.pop(coid, None)
+        self._pending_exits.pop(coid, None)
+        _fill_handlers.handle_cancel_or_expire(self, event)
 
     # ── UPL-1: mark-price push handler ─────────────────────────────────────
 
@@ -3118,6 +3125,30 @@ class AdaptiveTrendV11_NTStrategy(
                 "initial_stop": float(initial_stop),
                 "nt_position_id": str(pid),
             }
+            # P7-K: pre-register entry metadata so the shared dispatcher
+            # (fill_handlers.handle_entry_fill → finalize_entry) can pop
+            # it on the final slice and attach to the position with the
+            # cumulative-fill data. entry_price + entry_qty + entry_time
+            # are initialised with submit-time intent; the on_order_filled
+            # post-finalize block updates them with cumulative
+            # order.avg_px + order.filled_qty + final-slice ts_event.
+            entry_meta = _S6EntryMetadata(
+                symbol=sym,
+                direction=direction,
+                theta=theta,
+                alpha=alpha,
+                L=L,
+                is_sharpe=is_sharpe,
+                weight=weight,
+                month_key=self._current_month,
+                entry_price=entry_price,
+                entry_time=bar_ts,
+                entry_qty=float(qty),
+                stop_level=float(initial_stop),
+                equity_at_entry=self._equity,
+                bar_buffer=list(self._bar_buffers.get(sym, [])),
+            )
+            self.register_pending_entry(coid, entry_meta)
             # HEDGING OMS requires an explicit position_id; NT execution
             # raises PyCondition.not_none when HEDGING + None (see
             # nautilus_trader/adapters/binance/execution.py:744-750).

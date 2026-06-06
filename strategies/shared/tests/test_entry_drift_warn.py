@@ -65,17 +65,25 @@ class _StubConn:
 
 
 class _StubPg:
+    """Mirrors the relevant slice of ``PgTradeWriter``:
+      - ``.connected`` (bool property)
+      - ``._conn`` (psycopg2-like connection)
+      - ``._strategy_id`` (the nui_strategy_id-derived write-side key)
+    The H8 helper reads all three after R2-5 simplification."""
+
     def __init__(
         self,
         rows: Iterable[tuple] = (),
         connected: bool = True,
         raise_on_execute: bool = False,
         no_conn: bool = False,
+        strategy_id: Optional[str] = "test_strategy",
     ):
         self._connected = connected
         self._conn = None if no_conn else _StubConn(
             rows, raise_on_execute=raise_on_execute,
         )
+        self._strategy_id = strategy_id
 
     @property
     def connected(self):
@@ -337,10 +345,10 @@ def test_pg_query_executes_with_strategy_id_and_status_open_filter():
     assert "WHERE strategy_id = %s" in sql
     assert "status = 'open'" in sql
     assert "nt_position_id IS NOT NULL" in sql
-    # R1-CRIT-1: filter key is the PG write-side ``cfg.nui_strategy_id``
-    # (default ``"test_strategy"`` in _StrategyStubCfg), NOT NT-core's
-    # ``StrategyId.value`` (``"S4-RalliV1-001"``).
-    assert params == (_StrategyStubCfg().nui_strategy_id,)
+    # R1-CRIT-1 + R2-5: filter key sourced from ``pg._strategy_id`` (the
+    # PgTradeWriter's own attribute populated from cfg.nui_strategy_id at
+    # construction). NOT NT-core's ``StrategyId.value``.
+    assert params == (pg._strategy_id,)
 
 
 def test_pg_query_rollback_runs_in_finally_after_success():
@@ -367,44 +375,42 @@ def test_pg_query_rollback_runs_in_finally_after_failure():
     assert pg._conn.rollback_called is True
 
 
-def test_h8_uses_cfg_underscore_attribute_when_only_underscore_present(caplog):
-    """R1-CRIT-2: S6/S11/S1V1C use ``self._cfg`` (NT-Strategy base reserves
-    ``self.config``). The H8 helper must resolve via ``_cfg`` too — not
-    silently short-circuit when ``self.cfg`` is absent."""
+def test_h8_uses_pg_writer_strategy_id_attribute_directly(caplog):
+    """R2-5: the PG ``live_trades.strategy_id`` column is written by
+    PgTradeWriter using its own ``self._strategy_id`` (set from
+    cfg.nui_strategy_id at construction, pg_trade_writer.py:116). The
+    H8 helper reads the writer's attribute directly — eliminates the
+    cfg-resolver dependency and works regardless of the strategy's cfg
+    alias (cfg / _cfg / config). Test: strip every cfg alias from the
+    strategy; the H8 query still uses pg._strategy_id."""
     pos = make_position_stub(
         side=PositionSide.LONG, post_fill_qty=397.0, qty_precision=0,
     )
     pg = _StubPg(rows=[(pos.id.value, 67.0)])
+    pg._strategy_id = "explicit_writer_id"
     strategy = _make_strategy_with_positions([pos], pg=pg)
-    # Move cfg to _cfg, mirroring S6 / S11 / S1V1C convention.
-    strategy._cfg = strategy.cfg
-    del strategy.cfg
+    # Strip all cfg aliases to prove the helper doesn't depend on them.
+    for attr in ("cfg", "_cfg", "config"):
+        if hasattr(strategy, attr):
+            delattr(strategy, attr)
 
     with caplog.at_level(logging.WARNING, logger="strategy_stub"):
         result = entry_drift_warn.warn_on_currently_open_drift(strategy)
 
     assert result == 1
-    # Query filtered on _cfg's nui_strategy_id (still "test_strategy" since
-    # _StrategyStubCfg sets it as default).
     sql, params = pg._conn._cursor.executed[0]
-    assert params == (_StrategyStubCfg().nui_strategy_id,)
+    # Filter key sourced from pg._strategy_id, NOT any cfg attribute.
+    assert params == ("explicit_writer_id",)
 
 
-def test_h8_short_circuits_when_strategy_has_no_cfg_attribute_at_all(caplog):
-    """R1-CRIT-2 defence-in-depth: a strategy that exposes none of
-    cfg/_cfg/config must short-circuit cleanly rather than crash. The
-    resolver loud-fails with AttributeError; the H8 helper catches it
-    and returns 0 (since the helper cannot determine the PG key
-    without the cfg)."""
+def test_h8_short_circuits_when_pg_writer_has_no_strategy_id(caplog):
+    """Defence-in-depth: a PgTradeWriter without ``_strategy_id`` set
+    must short-circuit cleanly rather than send a query with None /
+    empty string (which would silently match nothing or worse)."""
     pos = make_position_stub(post_fill_qty=0.001, qty_precision=3)
     pg = _StubPg(rows=[])
+    pg._strategy_id = None
     strategy = _make_strategy_with_positions([pos], pg=pg)
-    del strategy.cfg
-    # Ensure neither fallback exists either.
-    if hasattr(strategy, "_cfg"):
-        del strategy._cfg
-    if hasattr(strategy, "config"):
-        del strategy.config
 
     result = entry_drift_warn.warn_on_currently_open_drift(strategy)
 

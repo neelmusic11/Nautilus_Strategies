@@ -858,6 +858,11 @@ class StrategyStub:
         import logging as _logging
         self.cache = cache if cache is not None else make_cache_stub()
         self.cfg = cfg if cfg is not None else _StrategyStubCfg()
+        # Mirror NT-core's ``Strategy.__init__`` (trading/strategy.pyx:163)
+        # which always sets ``self.config = config``. Shared P7-K helpers
+        # read from ``self.config``; we keep the ``self.cfg`` alias for
+        # backward-compat with older test code that mutated ``strategy.cfg``.
+        self.config = self.cfg
         self._pg = pg if pg is not None else _PgRecorder()
         self._nui_client = nui_client
         self.log = log if log is not None else _logging.getLogger("strategy_stub")

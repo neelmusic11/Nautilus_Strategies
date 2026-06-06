@@ -43,14 +43,16 @@ the entry partially happened, so the hook must NOT fire.
 
 Design memo: ``docs/P7_K_SYSTEMWIDE_DEFER_FINAL_SLICE.md`` (§3 + §4).
 
-Standing contracts (R1 audit 2026-06-06)
-----------------------------------------
-* **Strategy config attribute** — the helper resolves ``strategy.cfg`` /
-  ``strategy._cfg`` / ``strategy.config`` in that order via
-  :func:`resolve_strategy_cfg`. Fleet strategies split between
-  ``cfg`` (S4 / S5 / S2 / S3 / S8 / Demo) and ``_cfg`` (S6 / S7 / S11 /
-  S1V1C / S1V1_2). Loud-fails when none are set rather than silently
-  defaulting (the B.0.2.S6 reference incident pattern).
+Standing contracts (R1 + R2 audit 2026-06-06)
+---------------------------------------------
+* **Strategy config attribute** — shared helpers read ``strategy.config``,
+  the canonical attribute NT-core's ``Strategy.__init__`` assigns at
+  ``trading/strategy.pyx:163`` (plain settable attribute, not a property;
+  the S6 source comment claiming otherwise is wrong). Every fleet strategy
+  inherits ``Strategy`` and calls ``super().__init__(config)``, so
+  ``strategy.config`` is uniformly populated. Per-strategy ``self.cfg``
+  / ``self._cfg`` aliases are cosmetic duplication; shared code does NOT
+  read them. R1's resolver helper was unnecessary — dropped per R2-1.
 
 * **Hard-floor position key convention** — the helper passes
   ``position_key=event.instrument_id.symbol.value`` (venue-form, e.g.
@@ -65,8 +67,9 @@ Standing contracts (R1 audit 2026-06-06)
   ``"BTC"``) WILL silently leak stops on the venue after migration.
 
 * **Entry-price resolution** — :func:`_resolve_entry_price` validates
-  ``order.avg_px`` and ``event.last_px`` for positive finiteness (CRIT-6).
-  NaN / inf / non-positive both candidates → loud-fail ERROR + return None.
+  candidates via :func:`_validate_positive_finite` (NaN / inf / non-
+  positive all rejected) and loud-fails ERROR if none qualify (CRIT-6).
+  Single source of truth used by BOTH finalize paths (R2-4).
 
 * **hard_floor_pct coercion** — :func:`_resolve_hard_floor_pct` treats
   None / missing / non-numeric as 0.0 (CRIT-5). Prevents a TypeError
@@ -89,67 +92,37 @@ def _resolve_direction(side) -> str:
     return "long" if name == "BUY" else "short"
 
 
-def resolve_strategy_cfg(strategy):
-    """Resolve a strategy's config dataclass across fleet conventions.
+def _validate_positive_finite(value) -> Optional[float]:
+    """Return ``value`` as a positive finite float, or None.
 
-    Fleet variation:
-      - S4 / S5 / S2 / S3 / S8 / Demo store config as ``self.cfg``
-      - S6 / S11 / S1V1C / S1V1_2 / S7 store config as ``self._cfg``
-        (NT ``Strategy`` base class reserves ``self.config`` as a
-        read-only proxy attribute)
-
-    Resolution order: ``cfg`` → ``_cfg`` → ``config``. Returns the first
-    non-None attribute found.
-
-    Raises
-    ------
-    AttributeError
-        If none of the three attributes are set. This is the exact
-        failure mode of the B.0.2.S6 reference incident (CLAUDE.md §1)
-        — silently defaulting to None caused production deadlock.
-        Loud-failing here turns a silent integration bug into an
-        immediately-visible startup error.
+    Rejects NaN, +/-inf, non-positive, and non-numeric. Used by both
+    finalize paths so the entry-price guard contract is one source of
+    truth (R2-4 dedup).
     """
-    for attr in ("cfg", "_cfg", "config"):
-        value = getattr(strategy, attr, None)
-        if value is not None:
-            return value
-    raise AttributeError(
-        f"Strategy {type(strategy).__name__!r} exposes none of "
-        f"(cfg, _cfg, config). The P7-K shared module cannot resolve "
-        f"hard_floor_pct / dry_run / nui_strategy_id without it. "
-        f"Audit the strategy's __init__ to confirm one of these is set."
-    )
-
-
-def _resolve_entry_price(strategy, order, event) -> Optional[float]:
-    """Return a positive finite entry price or None.
-
-    Per memo §5: the canonical anchor is volume-weighted ``order.avg_px``.
-    NT-core's ``_calculate_avg_px`` (base.pyx:1203) guarantees it is set
-    for any non-degenerate FILLED order. The fallback to
-    ``event.last_px`` covers adapter edge cases; if both are non-finite
-    or non-positive we loud-fail rather than submit a stop at NaN.
-    """
-    candidates: list[float] = []
-    raw_avg = getattr(order, "avg_px", 0.0)
     try:
-        candidates.append(float(raw_avg) if raw_avg is not None else 0.0)
+        f = float(value)
     except (TypeError, ValueError):
-        candidates.append(0.0)
-    last_px = getattr(event, "last_px", None)
-    if last_px is not None:
-        try:
-            candidates.append(float(last_px.as_double()))
-        except (AttributeError, TypeError, ValueError):
-            pass
-    for value in candidates:
-        if math.isfinite(value) and value > 0.0:
-            return value
+        return None
+    if not math.isfinite(f) or f <= 0.0:
+        return None
+    return f
+
+
+def _resolve_entry_price(strategy, *candidates, where: str) -> Optional[float]:
+    """Pick the first positive-finite value from ``candidates``; loud-
+    fail ERROR + return None if none qualify.
+
+    ``where`` is the calling-site name woven into the ERROR log so an
+    operator at 3 AM can grep for the exact failure site.
+    """
+    for c in candidates:
+        validated = _validate_positive_finite(c)
+        if validated is not None:
+            return validated
     strategy.log.error(
-        f"[P7-K] cannot resolve a valid finite entry price "
-        f"(order.avg_px={raw_avg!r}, event.last_px={last_px!r}). "
-        f"Skipping finalize to avoid corrupt stop + INSERT."
+        f"[P7-K] {where}: cannot resolve a valid finite entry price "
+        f"(candidates={list(candidates)}). Skipping finalize to avoid "
+        f"corrupt stop + INSERT."
     )
     return None
 
@@ -157,10 +130,13 @@ def _resolve_entry_price(strategy, order, event) -> Optional[float]:
 def _resolve_hard_floor_pct(cfg) -> float:
     """Coerce ``cfg.hard_floor_pct`` to a usable float.
 
-    Treats None / missing as 0.0. Explicit cast guards against operator
-    configs that set the field to None as an opt-out sentinel —
-    ``None > 0.0`` would raise TypeError mid-finalize, leaving the
-    position registered but stopless and unrecorded.
+    Treats None / missing / non-numeric as 0.0. Explicit cast guards
+    against operator configs that set the field to None as an opt-out
+    sentinel — ``None > 0.0`` would raise TypeError mid-finalize.
+
+    Out of scope: msgspec/dataclass-level field validation would be a
+    cleaner long-term solution. This shim covers the in-flight period
+    while strategy configs migrate to typed (non-nullable) fields.
     """
     raw = getattr(cfg, "hard_floor_pct", 0.0)
     if raw is None:
@@ -220,7 +196,28 @@ def finalize_entry(
         tripped or pending context was missing.
     """
     coid = event.client_order_id.value
-    cfg = resolve_strategy_cfg(strategy)
+    # NT-core's Strategy.__init__ always sets self.config (strategy.pyx:163,
+    # plain attribute assignment after type-check). Every fleet strategy
+    # inherits Strategy and calls super().__init__(config), so this is
+    # uniformly populated. Per-strategy self.cfg / self._cfg aliases are
+    # cosmetic and coexist with self.config.
+    cfg = strategy.config
+
+    # R2-7: position_id guard BEFORE pop_pending_entry_context so the meta
+    # stays in pending state if we bail (operator-recoverable). Pre-R2-fix
+    # version popped first, destroying meta on a guard trip.
+    pid = getattr(event, "position_id", None)
+    if pid is None:
+        strategy.log.error(
+            f"[P7-K] finalize_entry: event.position_id is None for "
+            f"coid={coid} on a FILLED order. NT-core normally stamps "
+            f"position_id on the first fill (base.pyx:1181); a None here "
+            f"indicates an inferred-fill reconciliation or an adapter "
+            f"edge-case. Skipping finalize; pending context retained for "
+            f"operator inspection."
+        )
+        return None
+
     meta = strategy.pop_pending_entry_context(coid)
     if meta is None:
         strategy.log.error(
@@ -234,21 +231,21 @@ def finalize_entry(
         )
         return None
 
-    pid = getattr(event, "position_id", None)
-    if pid is None:
-        strategy.log.error(
-            f"[P7-K] finalize_entry: event.position_id is None for "
-            f"coid={coid} on a FILLED order. NT-core normally stamps "
-            f"position_id on the first fill (base.pyx:1181); a None here "
-            f"indicates an inferred-fill reconciliation or an adapter "
-            f"edge-case. Skipping finalize to avoid AttributeError."
-        )
-        return None
     pid_value = pid.value
-
     qty_cum = float(order.filled_qty.as_double())
-    avg_px = _resolve_entry_price(strategy, order, event)
+    # NT-core Order.avg_px is `cdef readonly double` (base.pxd:106),
+    # initialized to 0.0 (base.pyx:225) — never None, float() can't raise.
+    # Fall through to event.last_px when avg_px is still 0.0 (degenerate /
+    # pre-final-slice edge).
+    last_px_double = float(event.last_px.as_double()) if event.last_px is not None else 0.0
+    avg_px = _resolve_entry_price(
+        strategy, float(order.avg_px), last_px_double,
+        where="finalize_entry",
+    )
     if avg_px is None:
+        # R2-7-derived: meta was already popped — restore it so the
+        # bailout doesn't strand the entry's metadata.
+        strategy.register_pending_entry(coid, meta)
         return None
     direction = _resolve_direction(event.order_side)
     symbol = event.instrument_id.symbol.value
@@ -364,7 +361,7 @@ def finalize_partial_on_terminal(
     if qty_cum <= 0.0:
         return None
 
-    cfg = resolve_strategy_cfg(strategy)
+    cfg = strategy.config
 
     pid = getattr(order, "position_id", None)
     if pid is None:
@@ -387,32 +384,18 @@ def finalize_partial_on_terminal(
 
     pid_value = pid.value
     direction = _resolve_direction(order.side)
-    # Three candidates for entry price: order.avg_px (volume-weighted across
-    # the partial fills), then meta.entry_price (caller-supplied intent
-    # price), then None. Validates positive + finite per CRIT-6.
-    raw_avg = getattr(order, "avg_px", 0.0)
-    candidates: list[float] = []
-    try:
-        candidates.append(float(raw_avg) if raw_avg is not None else 0.0)
-    except (TypeError, ValueError):
-        candidates.append(0.0)
-    meta_entry = getattr(meta, "entry_price", None)
-    if meta_entry is not None:
-        try:
-            candidates.append(float(meta_entry))
-        except (TypeError, ValueError):
-            pass
-    avg_px: Optional[float] = None
-    for value in candidates:
-        if math.isfinite(value) and value > 0.0:
-            avg_px = value
-            break
+    # Two candidates: order.avg_px (volume-weighted across partial fills)
+    # then meta.entry_price (caller-supplied intent price). Same validator
+    # as finalize_entry — one source of truth (R2-4).
+    avg_px = _resolve_entry_price(
+        strategy,
+        float(order.avg_px),
+        getattr(meta, "entry_price", None),
+        where="finalize_partial_on_terminal",
+    )
     if avg_px is None:
-        strategy.log.error(
-            f"[P7-K] finalize_partial_on_terminal: cannot resolve entry "
-            f"price for coid={coid} (order.avg_px={raw_avg!r} and "
-            f"meta.entry_price={meta_entry!r} both invalid). Skipping finalize."
-        )
+        # Restore meta so the bailout doesn't strand caller state.
+        strategy.register_pending_entry(coid, meta)
         return None
     symbol = order.instrument_id.symbol.value
 

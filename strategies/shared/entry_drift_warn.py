@@ -42,8 +42,6 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
-from strategies.shared.entry_finalize import resolve_strategy_cfg
-
 logger = logging.getLogger(__name__)
 
 # Absolute float fuzz below which a positive drift is treated as rounding
@@ -87,16 +85,15 @@ def warn_on_currently_open_drift(strategy) -> int:
     if not connected:
         return 0
 
-    # R1-CRIT-1 (2026-06-06 audit): the PG ``live_trades.strategy_id``
-    # column is written by ``PgTradeWriter`` (nui/sdk/pg_trade_writer.py)
-    # using ``cfg.nui_strategy_id`` (e.g. ``"s4_ralli_v1_binance_nt"``),
-    # NOT NT-core's ``StrategyId.value`` (e.g. ``"S4-RalliV1-001"``).
-    # Filter on the canonical write-side key so the join actually matches.
-    try:
-        cfg = resolve_strategy_cfg(strategy)
-    except AttributeError:
-        return 0
-    nui_strategy_id = getattr(cfg, "nui_strategy_id", None)
+    # R1-CRIT-1 (2026-06-06 audit) + R2-5 simplification: the PG
+    # ``live_trades.strategy_id`` column is written by ``PgTradeWriter``
+    # using its own ``self._strategy_id`` attribute, populated from
+    # ``cfg.nui_strategy_id`` at construction (nui/sdk/pg_trade_writer.py:116).
+    # Reading the writer's own attribute is the canonical write-side key
+    # by construction — eliminates the need to re-resolve via the cfg
+    # dataclass, and avoids the circular-import surface from importing
+    # entry_finalize here.
+    nui_strategy_id = getattr(pg, "_strategy_id", None)
     if not nui_strategy_id:
         return 0
     nui_strategy_id = str(nui_strategy_id)

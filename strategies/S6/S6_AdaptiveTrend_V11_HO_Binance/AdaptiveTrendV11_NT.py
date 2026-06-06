@@ -2226,24 +2226,25 @@ class AdaptiveTrendV11_NTStrategy(
                     else (pending.get("nt_position_id", "") if isinstance(pending, dict) else "")
                 )
                 if not pid_str:
-                    # P7-K F-A2: HEDGING+MARKET usually populates
-                    # event.position_id, but legacy paths may leave it None
-                    # AND pending may not carry nt_position_id. Resolve from
-                    # the cache filtered by side so meta update + report
-                    # below don't silently skip.
-                    _side_filter = (
-                        PositionSide.LONG if event.order_side == OrderSide.BUY
-                        else PositionSide.SHORT
-                    )
-                    _candidates = [
-                        p for p in self.cache.positions_open(
-                            strategy_id=self.id, instrument_id=event.instrument_id,
-                        )
-                        if p.side == _side_filter
-                    ]
-                    if _candidates:
-                        pid_str = str(_candidates[0].id)
+                    # P7-K F-A2 / R2-S6-H1: 3-step deterministic chain.
+                    # NT-core's _index_order_position dict (cache.pyx:150,2177)
+                    # is populated by the execution engine when a position is
+                    # linked to a fill; cache.position_id(coid) is the O(1)
+                    # canonical lookup (cache.pyx:5230-5245). On miss, fall
+                    # through to the strategy's existing log-truth-filtered
+                    # helper which refuses cross-strategy NETTING phantoms.
+                    _pid_obj = self.cache.position_id(event.client_order_id)
+                    if _pid_obj is not None:
+                        pid_str = str(_pid_obj)
                     else:
+                        direction = (
+                            "long" if event.order_side == OrderSide.BUY
+                            else "short"
+                        )
+                        pid_str = self._resolve_position_id_from_cache(
+                            event.instrument_id, direction,
+                        ) or ""
+                    if not pid_str:
                         log.warning(
                             f"[NT] on_order_filled: cannot resolve position_id "
                             f"for {sym} side={event.order_side} — meta update "

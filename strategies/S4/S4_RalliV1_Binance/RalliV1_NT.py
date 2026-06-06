@@ -128,6 +128,15 @@ class RalliV1_NTStrategy(
         self._btc_bar_type_1h: Optional[BarType] = None
         self._preloading: bool = False
 
+        # P7-L (2026-06-06): per-symbol consecutive reduce-only rejection
+        # counter. Resets on (a) cache-confirmed FLAT after rejection
+        # (silent success), (b) successful exit fill (handle_exit_fill),
+        # or (c) NT-core close_position() fallback after 3 retries.
+        # In-memory only — survives within-process retries; container
+        # restart resets all counters, which is correct semantics
+        # (post-restart reconciliation re-discovers position state).
+        self._pending_exit_retries: dict[str, int] = {}
+
         # Phase 3c PG-8: PG-primary get_strategy_realized_pnl_today is the
         # durable source for daily-kill equity; the volatile tally is gone.
         self._latest_mark: dict = {}
@@ -404,12 +413,122 @@ class RalliV1_NTStrategy(
         if coid in self._pending_entry_ctx:
             fill_handlers.handle_entry_fill(self, event)
         elif coid in self._pending_exit_ctx:
+            # P7-L: a successful exit fill clears any P7-L retry counter
+            # for this symbol — must run BEFORE handle_exit_fill pops the
+            # coid out of _pending_exit_ctx.
+            sym = self._pending_exit_ctx.get(coid)
+            if sym is not None:
+                self._pending_exit_retries.pop(sym, None)
             fill_handlers.handle_exit_fill(self, event)
 
     def on_order_rejected(self, event) -> None:
         super().on_order_rejected(event)
+        coid = event.client_order_id.value
+
+        # P7-L (2026-06-06): exit-side rejections need cache-validated FLAT
+        # check + reduce-only retry policy + NT-core close_position()
+        # fallback after 3 consecutive retries. The shared handle_rejection
+        # is entry-focused (P7-E _on_entry_rejected hook + notify_rejection)
+        # and does not handle the -2022 race correctly. Detect exit side
+        # first via _pending_exit_ctx membership; only delegate entry-side
+        # rejections to the shared handler.
+        if coid in self._pending_exit_ctx:
+            self._handle_exit_rejection(event)
+            return
+
         from strategies.shared import fill_handlers
         fill_handlers.handle_rejection(self, event)
+
+    def _handle_exit_rejection(self, event) -> None:
+        """P7-L exit-rejection handler with reduce-only family awareness.
+
+        Decision tree for a rejected exit order:
+
+          1. If reason is reduce-only family (-2022 / -2024 / -4028):
+             a. If cache shows position FLAT → silent success (venue
+                already closed; race is resolved). Reset retry counter.
+             b. Else (cache shows position still open):
+                - Increment per-symbol retry counter.
+                - If counter < 3 → log WARN, clean up coid; let next bar's
+                  exit logic re-attempt.
+                - If counter == 3 → fall back to NT-core close_position()
+                  (which itself FLAT-guards per trading/strategy.pyx:1391)
+                  and reset counter.
+
+          2. Non-reduce-only exit rejection → log WARN, clean up coid; let
+             next bar's exit logic decide (no retry counter — this is a
+             different rejection class).
+
+        Always clears the rejected coid from pending-exit context to avoid
+        leaking it across retries. State on self._states[sym] (entry_price,
+        position_id) is intentionally preserved when the cache shows the
+        position still open, so the next bar's exit-decision logic can
+        re-attempt cleanly. On FLAT silent-success or close_position()
+        fallback, the next exit fill (handle_exit_fill) will clear state.
+        """
+        from strategies._binance_error_classifier import classify
+
+        coid = event.client_order_id.value
+        reason = getattr(event, "reason", "unknown")
+        sym = self._pending_exit_ctx.pop(coid, None)
+        if sym is None:
+            log.warning(
+                f"[P7-L] exit rejection for coid={coid} but no symbol in "
+                f"pending-exit context; reason={reason!r}"
+            )
+            return
+
+        classified = classify(reason)
+
+        if classified.event_type == "REDUCE_ONLY_REJECTED":
+            st = self._states.get(sym)
+            position = None
+            if st is not None and st.position_id is not None:
+                try:
+                    position = self.cache.position(st.position_id)
+                except Exception:
+                    position = None
+
+            if position is None or position.is_closed:
+                log.info(
+                    f"[P7-L] {sym} reduce-only rejection (code={classified.code}) "
+                    f"resolved by FLAT cache; position closed cleanly, "
+                    f"retries reset"
+                )
+                self._pending_exit_retries.pop(sym, None)
+                self.clear_pending_order(coid)
+                return
+
+            retries = self._pending_exit_retries.get(sym, 0) + 1
+            self._pending_exit_retries[sym] = retries
+            log.warning(
+                f"[P7-L] {sym} reduce-only rejection (code={classified.code}) "
+                f"retry {retries}/3 — cache shows position still open; "
+                f"next bar will re-attempt close"
+            )
+
+            if retries >= 3:
+                log.warning(
+                    f"[P7-L] {sym} 3 consecutive reduce-only rejections — "
+                    f"falling back to NT-core close_position()"
+                )
+                try:
+                    self.close_position(position)
+                except Exception as exc:
+                    log.error(
+                        f"[P7-L] {sym} close_position() fallback raised: "
+                        f"{exc!r}; manual operator action may be required"
+                    )
+                self._pending_exit_retries.pop(sym, None)
+
+            self.clear_pending_order(coid)
+            return
+
+        log.warning(
+            f"[P7-L] {sym} exit rejection (code={classified.code}): "
+            f"{classified.summary or reason!r}"
+        )
+        self.clear_pending_order(coid)
 
     def on_order_canceled(self, event) -> None:
         super().on_order_canceled(event)

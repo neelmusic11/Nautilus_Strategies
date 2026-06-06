@@ -33,6 +33,16 @@ _TIER_1: dict[int, tuple[str, str]] = {
         "This order would increase your position, but reduce-only is required.",
     ),
     -2024: ("REDUCE_ONLY_REJECTED", "Position not sufficient for this order."),
+    # P7-L (2026-06-06): -2022 fires when a reduce-only exit is submitted
+    # against a position the venue has already closed. Typical race causes:
+    # hard-floor stop already fired, operator manual close, liquidation, or
+    # a prior close fill that the strategy's cache hasn't observed yet.
+    # Strategy should treat this as silent success after verifying cache
+    # shows the position as FLAT; no retry of the same close order.
+    -2022: (
+        "REDUCE_ONLY_REJECTED",
+        "Position was already closed at the venue (race resolved — no retry needed).",
+    ),
     -2025: ("MAX_OPEN_ORDERS", "Too many open orders on this symbol."),
     -1111: ("MAX_OPEN_ORDERS", "Maximum number of orders reached for this symbol."),
     -2027: (

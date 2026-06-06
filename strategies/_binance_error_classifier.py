@@ -37,11 +37,14 @@ _TIER_1: dict[int, tuple[str, str]] = {
     # against a position the venue has already closed. Typical race causes:
     # hard-floor stop already fired, operator manual close, liquidation, or
     # a prior close fill that the strategy's cache hasn't observed yet.
-    # Strategy should treat this as silent success after verifying cache
-    # shows the position as FLAT; no retry of the same close order.
+    # P7-M R1-M2: summary intentionally reports the venue-confirmed FACT
+    # ("the position is gone at the venue") rather than the strategy-side
+    # interpretation. The retry-vs-silent-success decision is the
+    # strategy's, not the classifier's — the handler resolves it by
+    # checking the cache after this classification.
     -2022: (
         "REDUCE_ONLY_REJECTED",
-        "Position was already closed at the venue (race resolved — no retry needed).",
+        "Reduce-only close was rejected by the venue — position is FLAT or short of qty at the venue.",
     ),
     -2025: ("MAX_OPEN_ORDERS", "Too many open orders on this symbol."),
     -1111: ("MAX_OPEN_ORDERS", "Maximum number of orders reached for this symbol."),

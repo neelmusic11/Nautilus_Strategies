@@ -413,9 +413,14 @@ class RalliV1_NTStrategy(
         if coid in self._pending_entry_ctx:
             fill_handlers.handle_entry_fill(self, event)
         elif coid in self._pending_exit_ctx:
-            # P7-L: a successful exit fill clears any P7-L retry counter
-            # for this symbol — must run BEFORE handle_exit_fill pops the
-            # coid out of _pending_exit_ctx.
+            # P7-L + P7-M R1-H3: read sym via .get() (read-only) and clear
+            # the retry counter for the symbol before delegating to
+            # handle_exit_fill. The pop-vs-get ordering is benign either
+            # way (counter clear is idempotent), but reading via .get()
+            # before handle_exit_fill pops the coid keeps the invariant
+            # explicit. A successful exit fill means the close path
+            # worked; subsequent rejection cycles for this symbol must
+            # start from retry=0.
             sym = self._pending_exit_ctx.get(coid)
             if sym is not None:
                 self._pending_exit_retries.pop(sym, None)
@@ -474,7 +479,9 @@ class RalliV1_NTStrategy(
 
         Decision tree for a rejected (or denied) exit order:
 
-          1. If reason is reduce-only family (-2022 / -2024 / -4028):
+          1. If reason is reduce-only family (Binance -2022 / -2024 / -4028,
+             OR a RiskEngine plain-text "Reduce only order…" deny picked
+             up by the B9 classifier substring fallback):
              a. If cache shows position FLAT → silent success (venue
                 already closed; race is resolved). Reset retry counter.
                 No operator alert — venue resolved cleanly.
@@ -492,7 +499,10 @@ class RalliV1_NTStrategy(
                   orphan-coid bug). Reset counter. On exception, a
                   defensive state-cleanup block resets ``st.entry_price``
                   + ``position_id`` to prevent the phantom-open state
-                  surfaced by R1-fix-A4.
+                  surfaced by R1-fix-A4. If ``st.entry_price`` is None at
+                  this point (state cleared by another path), B8 falls
+                  through to NT-core ``self.close_position(position)`` to
+                  avoid leaving the position orphan-open at the venue.
 
           2. Non-reduce-only exit rejection → emit ``notify_rejection``
              (operator visibility on a different rejection class) +
@@ -502,6 +512,17 @@ class RalliV1_NTStrategy(
         ``self._states[sym]`` is intentionally preserved when the cache
         shows the position still open, so the next bar's exit-decision
         logic can re-attempt cleanly.
+
+        **Invariant (P7-M R1-M1):** The retry counter is keyed by symbol,
+        not by coid. S4's exit submission is single-exit-per-symbol per
+        the call site at ``_close_position:907-921`` — the existing
+        ``if position is not None and not position.is_closed:`` check
+        plus the ``cancel_hard_floor_stop`` running first ensure that at
+        most ONE exit coid for a given symbol is in flight at a time. The
+        counter therefore safely aggregates rejections per logical
+        position. If S4 were ever to support concurrent dual-direction
+        exits (e.g. HEDGING with simultaneous LONG and SHORT closes), the
+        counter scheme would need refinement to per-coid keying.
         """
         from strategies._binance_error_classifier import classify, notify_rejection
 
@@ -534,7 +555,16 @@ class RalliV1_NTStrategy(
                     f"retries reset"
                 )
                 self._pending_exit_retries.pop(sym, None)
-                self.clear_pending_order(coid)
+                # P7-M A3 LOW: direct pop instead of clear_pending_order(coid).
+                # The mixin helper pops both _pending_entry_ctx AND
+                # _pending_exit_ctx; NT-core's coid uniqueness contract
+                # (factories.pyx:156-176 + strategy.pyx:865-869 duplicate-
+                # deny) prevents the two dicts from ever containing the
+                # same key, so touching entry_ctx is benign but the direct
+                # pop expresses intent cleanly. The early pop at the top
+                # of this handler already cleared this entry; this is a
+                # defensive idempotent.
+                self._pending_exit_ctx.pop(coid, None)
                 return
 
             retries = self._pending_exit_retries.get(sym, 0) + 1
@@ -568,6 +598,16 @@ class RalliV1_NTStrategy(
                 # but cache still shows position open, use NT-core's
                 # close_position directly to avoid the stuck-open scenario.
                 # Accept the known-orphan live_trades row (operator-recoverable).
+                #
+                # P7-M R3-B-1: the `st is None` half of this disjunction is
+                # defensive dead code in production. The retry-counter
+                # branch is only reachable when `position is not None`
+                # (line 530 returns early otherwise), and `position` was
+                # only assigned when `st is not None and st.position_id is
+                # not None`. So `st is None` here implies a concurrent
+                # `_states.pop(sym)` between the early `_pending_exit_ctx.pop`
+                # and the retry==3 check — currently impossible in S4's
+                # single-threaded event loop. Kept for defensive depth.
                 if st is None or st.entry_price is None:
                     log.error(
                         f"[P7-L] {sym} retry==3 BUT st.entry_price is None — "
@@ -584,7 +624,9 @@ class RalliV1_NTStrategy(
                             f"raised: {exc!r}; manual operator action required"
                         )
                     self._pending_exit_retries.pop(sym, None)
-                    self.clear_pending_order(coid)
+                    # P7-M A3 LOW: see explanation at the FLAT silent-success
+                    # branch above — direct pop, not clear_pending_order.
+                    self._pending_exit_ctx.pop(coid, None)
                     return
 
                 # B1: use S4's own _close_position helper. It calls
@@ -642,17 +684,28 @@ class RalliV1_NTStrategy(
                         )
                 self._pending_exit_retries.pop(sym, None)
 
-            self.clear_pending_order(coid)
+            # P7-M A3 LOW: direct pop (see FLAT branch above for rationale).
+            self._pending_exit_ctx.pop(coid, None)
             return
 
         # B4: notify operator on non-reduce-only exit rejections too —
         # different rejection class but still operator-actionable.
         notify_rejection(event, strategy_id=nui_strategy_id)
-        log.warning(
-            f"[P7-L] {sym} exit rejection (code={classified.code}): "
-            f"{classified.summary or reason!r}"
-        )
-        self.clear_pending_order(coid)
+        # P7-M R1-H4: when classifier could not parse a Binance code from
+        # the reason text (tier == 0), log the raw reason rather than
+        # "code=0" which is operator-hostile and unactionable.
+        if classified.tier == 0:
+            log.warning(
+                f"[P7-L] {sym} exit rejection with unparseable reason: "
+                f"{reason!r}; coid cleared"
+            )
+        else:
+            log.warning(
+                f"[P7-L] {sym} exit rejection (code={classified.code}): "
+                f"{classified.summary or reason!r}"
+            )
+        # P7-M A3 LOW: direct pop (see FLAT branch above for rationale).
+        self._pending_exit_ctx.pop(coid, None)
 
     def _handle_hard_floor_rejection(self, event, position_key: str) -> None:
         """P7-L R1-fix-B3: handler for hard-floor stop coid rejections.
@@ -684,8 +737,11 @@ class RalliV1_NTStrategy(
 
         # Resolve cache position from any _SymState matching position_key.
         # position_key is the venue-form symbol per shared/hard_floor_stop.py
-        # registration site.
+        # registration site. P7-M R2 D-1: distinguish "cache lookup failed"
+        # from "cache shows position FLAT" so the resulting log line tells
+        # the operator which branch fired.
         position = None
+        cache_lookup_failed = False
         for sym, st in self._states.items():
             floor_key = (
                 st.instrument_id.symbol.value
@@ -695,17 +751,30 @@ class RalliV1_NTStrategy(
             if floor_key == position_key and st.position_id is not None:
                 try:
                     position = self.cache.position(st.position_id)
-                except Exception:
+                except Exception as exc:
                     position = None
+                    cache_lookup_failed = True
+                    log.warning(
+                        f"[P7-L] hard-floor cache lookup failed for "
+                        f"{position_key} pid={st.position_id}: {exc!r}; "
+                        f"treating as FLAT for cleanup"
+                    )
                 break
 
         if classified.event_type == "REDUCE_ONLY_REJECTED":
             if position is None or position.is_closed:
-                log.info(
-                    f"[P7-L] hard-floor stop {position_key} (coid={coid}) "
-                    f"rejected with code={classified.code}; cache shows "
-                    f"position FLAT — silent cleanup"
-                )
+                if cache_lookup_failed:
+                    log.info(
+                        f"[P7-L] hard-floor stop {position_key} (coid={coid}) "
+                        f"rejected with code={classified.code}; cache lookup "
+                        f"errored (treated as FLAT) — silent cleanup"
+                    )
+                else:
+                    log.info(
+                        f"[P7-L] hard-floor stop {position_key} (coid={coid}) "
+                        f"rejected with code={classified.code}; cache shows "
+                        f"position FLAT — silent cleanup"
+                    )
                 self._hard_floor_stops.pop(position_key, None)
                 return
             log.warning(

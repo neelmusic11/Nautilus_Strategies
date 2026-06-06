@@ -84,13 +84,24 @@ def _resolve_close_pnl(strategy, event: OrderFilled, meta) -> Tuple[float, str]:
     strategy : object exposing ``cache.position(PositionId)`` and ``log``.
     event : OrderFilled  closing fill event.
     meta : object with ``direction: str`` ("long" | "short") and
-        ``entry_price: float`` attributes.
+        ``entry_price: float`` attributes. F-7 (2026-06-06 fleet audit):
+        S2 / S3 / S8 ``_EntryMeta`` shapes carry ``entry_price`` but
+        NOT ``direction``. Fall back to inferring from the close-side
+        event (close=SELL implies LONG entry; close=BUY implies SHORT
+        entry) — symmetric with NT-core's own SHORT-open / SHORT-close
+        ordering. Resolves the pre-existing AttributeError on every
+        S2 / S3 / S8 exit.
 
     Returns
     -------
     (pnl_usdt, source_tag) : tuple[float, str]
     """
-    direction_sign = 1.0 if meta.direction == "long" else -1.0
+    direction = getattr(meta, "direction", None)
+    if direction is None:
+        # F-7: SL-port _EntryMeta omits direction. Infer from close side.
+        close_side = getattr(event.order_side, "name", str(event.order_side))
+        direction = "long" if close_side == "SELL" else "short"
+    direction_sign = 1.0 if direction == "long" else -1.0
     last_qty = float(event.last_qty.as_double())
     last_px = float(event.last_px.as_double())
 

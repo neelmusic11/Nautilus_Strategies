@@ -995,6 +995,161 @@ def test_finalize_partial_hard_floor_pct_none_coerced_no_crash(
     assert hard_floor_recorder.submit_calls == []
 
 
+def test_finalize_entry_writes_nui_version_to_strategy_version_column(
+    hard_floor_recorder, record_open_recorder
+):
+    """F-1 (2026-06-06 fleet audit): the fleet's StrategyConfig dataclasses
+    define ``nui_version``, NOT ``strategy_version``. Pre-fix, the shared
+    helper read ``getattr(cfg, "strategy_version", "")`` → silent empty
+    string in ``live_trades.strategy_version`` for every entry on the 5
+    SL-port strategies (S2/S3/S4/S5/S8) already routing through the shared
+    handler. Fix: read ``nui_version`` first, fall back to
+    ``strategy_version`` for forward-compat with any future migration."""
+    import types
+    strategy, fill, order, _ = _wire_finalize_setup()
+    # Cfg with ONLY nui_version set (mirrors fleet shape — no strategy_version field).
+    strategy.config = types.SimpleNamespace(
+        hard_floor_pct=0.0,
+        dry_run=False,
+        nui_strategy_id="test_strategy",
+        nui_version="2.5.1",
+    )
+
+    entry_finalize.finalize_entry(strategy, event=fill, order=order)
+
+    assert record_open_recorder.calls[0]["strategy_version"] == "2.5.1"
+
+
+def test_finalize_entry_falls_back_to_strategy_version_when_nui_version_absent(
+    hard_floor_recorder, record_open_recorder
+):
+    """F-1 forward-compat: a future strategy that defines
+    ``strategy_version`` (matching the live_trades column name) but no
+    ``nui_version`` must still propagate correctly."""
+    import types
+    strategy, fill, order, _ = _wire_finalize_setup()
+    strategy.config = types.SimpleNamespace(
+        hard_floor_pct=0.0,
+        dry_run=False,
+        nui_strategy_id="test_strategy",
+        strategy_version="future-1.0.0",
+    )
+
+    entry_finalize.finalize_entry(strategy, event=fill, order=order)
+
+    assert record_open_recorder.calls[0]["strategy_version"] == "future-1.0.0"
+
+
+def test_finalize_entry_writes_empty_strategy_version_when_neither_field_set(
+    hard_floor_recorder, record_open_recorder
+):
+    """F-1 worst case: cfg with neither nui_version nor strategy_version
+    → record_open gets empty string. Operator can grep PG for empty
+    strategy_version rows to find misconfigured strategies."""
+    import types
+    strategy, fill, order, _ = _wire_finalize_setup()
+    strategy.config = types.SimpleNamespace(
+        hard_floor_pct=0.0,
+        dry_run=False,
+        nui_strategy_id="test_strategy",
+    )
+
+    entry_finalize.finalize_entry(strategy, event=fill, order=order)
+
+    assert record_open_recorder.calls[0]["strategy_version"] == ""
+
+
+def test_finalize_entry_warns_once_when_meta_missing_analytics_fields(
+    hard_floor_recorder, record_open_recorder, caplog
+):
+    """F-2 (2026-06-06 fleet audit): SL-port strategies' ``_EntryMeta``
+    shapes omit theta/alpha/L/is_sharpe/weight/month_key — silently
+    writing 0 / "" to live_trades analytics columns. Fix: one-shot
+    per-strategy INFO log on first finalize listing the absent fields.
+    """
+    import logging
+    from dataclasses import dataclass
+
+    @dataclass
+    class _MinimalMeta:
+        """Mirrors S2/S3/S8 _EntryMeta shape (canon + entry_price only)."""
+        direction: str = "long"
+        entry_price: float = 50_000.00
+        entry_time_ns: int = 0
+
+    strategy, fill, order, _ = _wire_finalize_setup(meta=_MinimalMeta())
+
+    with caplog.at_level(logging.INFO, logger="strategy_stub"):
+        entry_finalize.finalize_entry(strategy, event=fill, order=order)
+
+    info_logs = [
+        r.message for r in caplog.records
+        if r.levelno == logging.INFO and "missing analytics fields" in r.message
+    ]
+    assert len(info_logs) == 1
+    # Lists the missing fields.
+    msg = info_logs[0]
+    for field in ("theta", "alpha", "L", "is_sharpe", "weight", "month_key"):
+        assert field in msg
+
+
+def test_finalize_entry_warns_only_once_per_strategy_lifetime(
+    hard_floor_recorder, record_open_recorder, caplog
+):
+    """F-2 sticky semantics: a second finalize on the same strategy must
+    NOT re-emit the INFO log. Sticky via strategy._p7k_analytics_logged."""
+    import logging
+    from dataclasses import dataclass
+
+    @dataclass
+    class _MinimalMeta:
+        direction: str = "long"
+        entry_price: float = 50_000.00
+        entry_time_ns: int = 0
+
+    strategy, fill1, order1, _ = _wire_finalize_setup(meta=_MinimalMeta())
+
+    with caplog.at_level(logging.INFO, logger="strategy_stub"):
+        entry_finalize.finalize_entry(strategy, event=fill1, order=order1)
+
+        # Second finalize on a DIFFERENT coid + position but same strategy.
+        fill2, order2 = make_single_fill_with_filled_order(
+            last_qty=0.001, last_px=51_000.00,
+        )
+        pos2 = make_position_stub(
+            side=PositionSide.LONG, post_fill_qty=0.001, qty_precision=3,
+            avg_px_open=51_000.00, position_id=fill2.position_id,
+        )
+        strategy.cache._positions[fill2.position_id] = pos2
+        strategy.cache._orders[fill2.client_order_id.value] = order2
+        strategy.register_pending_entry(fill2.client_order_id.value, _MinimalMeta())
+        entry_finalize.finalize_entry(strategy, event=fill2, order=order2)
+
+    info_logs = [
+        r for r in caplog.records
+        if r.levelno == logging.INFO and "missing analytics fields" in r.message
+    ]
+    assert len(info_logs) == 1  # only first finalize emitted it
+
+
+def test_finalize_entry_does_not_warn_when_meta_has_all_analytics_fields(
+    hard_floor_recorder, record_open_recorder, caplog
+):
+    """F-2: full S6-style meta (theta/alpha/L/is_sharpe/weight/month_key
+    all present) → no INFO log."""
+    import logging
+    strategy, fill, order, _ = _wire_finalize_setup()  # default meta has all fields
+
+    with caplog.at_level(logging.INFO, logger="strategy_stub"):
+        entry_finalize.finalize_entry(strategy, event=fill, order=order)
+
+    info_logs = [
+        r for r in caplog.records
+        if r.levelno == logging.INFO and "missing analytics fields" in r.message
+    ]
+    assert info_logs == []
+
+
 def test_finalize_partial_avg_px_nan_falls_back_to_meta_entry_price_when_valid(
     hard_floor_recorder, record_open_recorder
 ):

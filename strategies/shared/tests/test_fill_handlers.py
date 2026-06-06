@@ -229,6 +229,67 @@ def test_resolve_close_pnl_short_direction_sign_correct():
     assert source == "arithmetic_fallback"
 
 
+def test_resolve_close_pnl_meta_without_direction_infers_from_event_close_side_long():
+    """F-7 (2026-06-06 fleet audit): S2/S3/S8 _EntryMeta shapes omit
+    ``direction`` field. Pre-fix, ``meta.direction`` raised AttributeError
+    on every exit. Fix: infer direction from the close-side event —
+    close=SELL implies LONG entry. Test: LONG entry closed by SELL fill,
+    meta lacks direction → PnL computed correctly with direction='long'."""
+    from dataclasses import dataclass
+
+    @dataclass
+    class _MinimalMeta:
+        """Mirrors S2/S3/S8 _EntryMeta (no direction field)."""
+        entry_price: float = 50_000.00
+
+    fill, position = make_close_fill_with_position(
+        side=PositionSide.LONG,
+        entry_price=50_000.00,
+        exit_price=51_000.00,
+        pre_fill_qty=0.001,
+        post_fill_qty=0.0,
+        realized_pnl_usdt=None,
+    )
+    cache = make_cache_stub(position)
+    strategy = make_strategy_stub(cache=cache)
+    meta = _MinimalMeta()
+
+    # MUST NOT raise AttributeError.
+    pnl, source = fill_handlers._resolve_close_pnl(strategy, fill, meta)
+
+    # Shadow: (51000 - 50000) * 0.001 * (+1) = +1.0 — direction inferred LONG.
+    assert pnl == pytest.approx(1.0)
+    assert source == "arithmetic_fallback"
+
+
+def test_resolve_close_pnl_meta_without_direction_infers_from_event_close_side_short():
+    """F-7 mirror: SHORT entry closed by BUY fill, meta lacks direction
+    → direction inferred SHORT from event.order_side==BUY."""
+    from dataclasses import dataclass
+
+    @dataclass
+    class _MinimalMeta:
+        entry_price: float = 50_000.00
+
+    fill, position = make_close_fill_with_position(
+        side=PositionSide.SHORT,
+        entry_price=50_000.00,
+        exit_price=49_500.00,
+        pre_fill_qty=0.001,
+        post_fill_qty=0.0,
+        realized_pnl_usdt=None,
+    )
+    cache = make_cache_stub(position)
+    strategy = make_strategy_stub(cache=cache)
+    meta = _MinimalMeta()
+
+    pnl, source = fill_handlers._resolve_close_pnl(strategy, fill, meta)
+
+    # Shadow: (49500 - 50000) * 0.001 * (-1) = +0.50 — direction inferred SHORT.
+    assert pnl == pytest.approx(0.50)
+    assert source == "arithmetic_fallback"
+
+
 # -----------------------------------------------------------------------------
 # handle_entry_fill — §4.2 entry-fill handler
 # -----------------------------------------------------------------------------

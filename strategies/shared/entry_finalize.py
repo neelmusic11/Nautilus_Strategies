@@ -127,6 +127,54 @@ def _resolve_entry_price(strategy, *candidates, where: str) -> Optional[float]:
     return None
 
 
+_ANALYTICS_FIELDS = ("theta", "alpha", "L", "is_sharpe", "weight", "month_key")
+
+
+def _warn_missing_analytics_once(strategy, meta) -> None:
+    """F-2 (2026-06-06 fleet audit): SL-port strategies (S2 / S3 / S4 /
+    S5 / S8) carry ``_EntryMeta`` shapes that don't expose the analytics
+    columns (``theta`` / ``alpha`` / ``L`` / ``is_sharpe`` / ``weight``
+    / ``month_key``) — those are S6 / S11-style regime-detector outputs.
+
+    Pre-this-fix, the shared ``record_open`` call silently wrote 0 / ""
+    into the corresponding ``live_trades`` columns for those strategies'
+    entries. Operator had no signal that data was absent vs zero.
+
+    This helper emits ONE info log per strategy lifetime naming the
+    missing fields, so the operator can either (a) accept the absence as
+    intentional for SL-port strategies, or (b) populate the missing
+    fields per-strategy if analytics are required. Sticky via a strategy
+    instance attribute; survives restart-reset because in-memory
+    attribute resets on container restart.
+
+    Not a WARN: missing analytics is intentional for SL-port strategies,
+    not an error. INFO level + a single emission is the operator-
+    actionable contract.
+    """
+    if getattr(strategy, "_p7k_analytics_logged", False):
+        return
+    missing = [
+        name for name in _ANALYTICS_FIELDS
+        if not hasattr(meta, name)
+    ]
+    if missing:
+        cfg = strategy.config
+        nui_id = getattr(cfg, "nui_strategy_id", "unknown")
+        strategy.log.info(
+            f"[P7-K] strategy={nui_id} metadata missing analytics fields: "
+            f"{missing}. live_trades analytics columns will be 0/empty "
+            f"for entries on this strategy until those fields are "
+            f"populated. Intentional for SL-port strategies; populate "
+            f"via the per-strategy entry-metadata dataclass if analytics "
+            f"are needed. (logged once per strategy lifetime)"
+        )
+    try:
+        strategy._p7k_analytics_logged = True
+    except Exception:
+        # Frozen strategy stub (unusual) — best-effort no-op.
+        pass
+
+
 def _resolve_hard_floor_pct(cfg) -> float:
     """Coerce ``cfg.hard_floor_pct`` to a usable float.
 
@@ -235,11 +283,14 @@ def finalize_entry(
     qty_cum = float(order.filled_qty.as_double())
     # NT-core Order.avg_px is `cdef readonly double` (base.pxd:106),
     # initialized to 0.0 (base.pyx:225) — never None, float() can't raise.
+    # event.last_px is enforced not-None at OrderFilled construction
+    # (events/order.pyx:4583), so .as_double() always returns a float.
     # Fall through to event.last_px when avg_px is still 0.0 (degenerate /
     # pre-final-slice edge).
-    last_px_double = float(event.last_px.as_double()) if event.last_px is not None else 0.0
     avg_px = _resolve_entry_price(
-        strategy, float(order.avg_px), last_px_double,
+        strategy,
+        float(order.avg_px),
+        float(event.last_px.as_double()),
         where="finalize_entry",
     )
     if avg_px is None:
@@ -279,6 +330,7 @@ def finalize_entry(
         return None
 
     strategy.attach_metadata(pid_value, meta)
+    _warn_missing_analytics_once(strategy, meta)
 
     floor_pct = _resolve_hard_floor_pct(cfg)
     if floor_pct > 0.0:
@@ -301,7 +353,9 @@ def finalize_entry(
         entry_price=avg_px,
         qty=qty_cum,
         entry_time_ns=int(event.ts_event),
-        strategy_version=getattr(cfg, "strategy_version", ""),
+        strategy_version=getattr(
+            cfg, "nui_version", getattr(cfg, "strategy_version", ""),
+        ),
         month_key=getattr(meta, "month_key", ""),
         theta=getattr(meta, "theta", 0.0),
         alpha=getattr(meta, "alpha", 0.0),
@@ -424,6 +478,7 @@ def finalize_partial_on_terminal(
         return None
 
     strategy.attach_metadata(pid_value, meta)
+    _warn_missing_analytics_once(strategy, meta)
 
     floor_pct = _resolve_hard_floor_pct(cfg)
     if floor_pct > 0.0:
@@ -446,7 +501,9 @@ def finalize_partial_on_terminal(
         entry_price=avg_px,
         qty=qty_cum,
         entry_time_ns=int(getattr(event, "ts_event", 0)),
-        strategy_version=getattr(cfg, "strategy_version", ""),
+        strategy_version=getattr(
+            cfg, "nui_version", getattr(cfg, "strategy_version", ""),
+        ),
         month_key=getattr(meta, "month_key", ""),
         theta=getattr(meta, "theta", 0.0),
         alpha=getattr(meta, "alpha", 0.0),

@@ -22,11 +22,12 @@ from typing import Optional
 
 import pytest
 
-from nautilus_trader.model.enums import OrderSide, PositionSide
+from nautilus_trader.model.enums import OrderSide, OrderStatus, PositionSide
 
-from strategies.shared import fill_handlers
+from strategies.shared import entry_finalize, fill_handlers
 from strategies.shared.tests._fixtures import (
     StubEntryMetadata,
+    StubOrder,
     make_cache_stub,
     make_close_fill_with_position,
     make_order_canceled,
@@ -35,6 +36,8 @@ from strategies.shared.tests._fixtures import (
     make_order_filled,
     make_order_rejected,
     make_position_stub,
+    make_single_fill_with_filled_order,
+    make_slice_sequence,
     make_strategy_stub,
 )
 
@@ -83,7 +86,9 @@ class _NotifyRejectionRecorder:
 @pytest.fixture
 def hard_floor_recorder(monkeypatch):
     rec = _HardFloorRecorder()
-    monkeypatch.setattr(fill_handlers, "submit_hard_floor_stop", rec.submit)
+    # P7-K (2026-06-06): entry-side submit moved to entry_finalize; exit-side
+    # cancel still imported into fill_handlers. Patch both namespaces.
+    monkeypatch.setattr(entry_finalize, "submit_hard_floor_stop", rec.submit)
     monkeypatch.setattr(fill_handlers, "cancel_hard_floor_stop", rec.cancel)
     return rec
 
@@ -91,6 +96,9 @@ def hard_floor_recorder(monkeypatch):
 @pytest.fixture
 def record_open_recorder(monkeypatch):
     rec = _RecordOpenRecorder(return_value=42)
+    # P7-K: entry record_open moved into entry_finalize; fill_handlers still
+    # imports it for the exit path. Patch both so either path is captured.
+    monkeypatch.setattr(entry_finalize, "record_open", rec)
     monkeypatch.setattr(fill_handlers, "record_open", rec)
     return rec
 
@@ -221,19 +229,121 @@ def test_resolve_close_pnl_short_direction_sign_correct():
     assert source == "arithmetic_fallback"
 
 
+def test_resolve_close_pnl_meta_without_direction_infers_from_event_close_side_long():
+    """F-7 (2026-06-06 fleet audit): S2/S3/S8 _EntryMeta shapes omit
+    ``direction`` field. Pre-fix, ``meta.direction`` raised AttributeError
+    on every exit. Fix: infer direction from the close-side event —
+    close=SELL implies LONG entry. Test: LONG entry closed by SELL fill,
+    meta lacks direction → PnL computed correctly with direction='long'."""
+    from dataclasses import dataclass
+
+    @dataclass
+    class _MinimalMeta:
+        """Mirrors S2/S3/S8 _EntryMeta (no direction field)."""
+        entry_price: float = 50_000.00
+
+    fill, position = make_close_fill_with_position(
+        side=PositionSide.LONG,
+        entry_price=50_000.00,
+        exit_price=51_000.00,
+        pre_fill_qty=0.001,
+        post_fill_qty=0.0,
+        realized_pnl_usdt=None,
+    )
+    cache = make_cache_stub(position)
+    strategy = make_strategy_stub(cache=cache)
+    meta = _MinimalMeta()
+
+    # MUST NOT raise AttributeError.
+    pnl, source = fill_handlers._resolve_close_pnl(strategy, fill, meta)
+
+    # Shadow: (51000 - 50000) * 0.001 * (+1) = +1.0 — direction inferred LONG.
+    assert pnl == pytest.approx(1.0)
+    assert source == "arithmetic_fallback"
+
+
+def test_resolve_close_pnl_meta_without_direction_infers_from_event_close_side_short():
+    """F-7 mirror: SHORT entry closed by BUY fill, meta lacks direction
+    → direction inferred SHORT from event.order_side==BUY."""
+    from dataclasses import dataclass
+
+    @dataclass
+    class _MinimalMeta:
+        entry_price: float = 50_000.00
+
+    fill, position = make_close_fill_with_position(
+        side=PositionSide.SHORT,
+        entry_price=50_000.00,
+        exit_price=49_500.00,
+        pre_fill_qty=0.001,
+        post_fill_qty=0.0,
+        realized_pnl_usdt=None,
+    )
+    cache = make_cache_stub(position)
+    strategy = make_strategy_stub(cache=cache)
+    meta = _MinimalMeta()
+
+    pnl, source = fill_handlers._resolve_close_pnl(strategy, fill, meta)
+
+    # Shadow: (49500 - 50000) * 0.001 * (-1) = +0.50 — direction inferred SHORT.
+    assert pnl == pytest.approx(0.50)
+    assert source == "arithmetic_fallback"
+
+
 # -----------------------------------------------------------------------------
 # handle_entry_fill — §4.2 entry-fill handler
 # -----------------------------------------------------------------------------
 
+def _wire_single_fill(
+    *,
+    hard_floor_pct: float = 0.0,
+    dry_run: bool = False,
+    last_qty: float = 0.001,
+    last_px: float = 50_000.00,
+    order_side: OrderSide = OrderSide.BUY,
+):
+    """Build a single-slice FILLED setup for P7-K dispatcher tests.
+
+    Returns (strategy, fill, meta). The strategy's cache contains the
+    FILLED StubOrder + a matching open StubPosition; the pending entry
+    context is pre-registered with ``meta``.
+    """
+    from strategies.shared.tests._fixtures import _StrategyStubCfg
+
+    fill, order = make_single_fill_with_filled_order(
+        last_qty=last_qty, last_px=last_px, order_side=order_side,
+    )
+    pos_side = PositionSide.LONG if order_side == OrderSide.BUY else PositionSide.SHORT
+    position = make_position_stub(
+        side=pos_side,
+        post_fill_qty=last_qty,
+        qty_precision=3,
+        avg_px_open=last_px,
+        position_id=fill.position_id,
+    )
+    cache = make_cache_stub(position, orders=[order])
+    strategy = make_strategy_stub(
+        cache=cache,
+        cfg=_StrategyStubCfg(hard_floor_pct=hard_floor_pct, dry_run=dry_run),
+    )
+    direction = "long" if order_side == OrderSide.BUY else "short"
+    meta = StubEntryMetadata(
+        direction=direction,
+        entry_price=last_px,
+        entry_time_ns=1_700_000_000_000_000_000,
+    )
+    strategy.register_pending_entry(fill.client_order_id.value, meta)
+    return strategy, fill, meta
+
+
 def test_handle_entry_fill_happy_path_attaches_metadata_and_logs_to_pg(
     hard_floor_recorder, record_open_recorder
 ):
-    """Entry fill with pending context: attaches metadata, calls record_open,
-    returns PG row id."""
-    fill = make_order_filled(order_side=OrderSide.BUY, last_qty=0.001, last_px=50_000.00)
-    strategy = make_strategy_stub()
-    meta = StubEntryMetadata(direction="long", entry_price=50_000.00, entry_time_ns=1_700_000_000_000_000_000)
-    strategy.register_pending_entry(fill.client_order_id.value, meta)
+    """P7-K final-slice dispatch (single-slice happy path): order at
+    ``OrderStatus.FILLED`` triggers finalize_entry, which attaches
+    metadata, calls record_open with cumulative qty + avg_px, and
+    returns the PG row id."""
+    strategy, fill, meta = _wire_single_fill(last_qty=0.001, last_px=50_000.00)
 
     pg_id = fill_handlers.handle_entry_fill(strategy, fill)
 
@@ -249,32 +359,44 @@ def test_handle_entry_fill_happy_path_attaches_metadata_and_logs_to_pg(
     assert call["dry_run"] is False
 
 
-def test_handle_entry_fill_no_pending_context_returns_none_and_skips_pg(
-    hard_floor_recorder, record_open_recorder
+def test_handle_entry_fill_no_pending_context_logs_error_and_returns_none(
+    hard_floor_recorder, record_open_recorder, caplog
 ):
-    """If no pending entry context for this client_order_id (e.g. a fill for
-    an out-of-band or stale order), return None without side effects."""
-    fill = make_order_filled()
-    strategy = make_strategy_stub()
-    # No register_pending_entry call.
+    """P7-K: the dispatcher passes through to ``finalize_entry`` once
+    ``order.status == FILLED``. finalize_entry's missing-context branch
+    loud-fails ERROR and skips all side-effects so a double-invocation
+    or restart-mid-cascade does not produce a double-INSERT."""
+    import logging
+    fill, order = make_single_fill_with_filled_order(last_qty=0.001, last_px=50_000.00)
+    position = make_position_stub(
+        side=PositionSide.LONG, post_fill_qty=0.001, qty_precision=3,
+        avg_px_open=50_000.00, position_id=fill.position_id,
+    )
+    cache = make_cache_stub(position, orders=[order])
+    strategy = make_strategy_stub(cache=cache)
+    # Deliberately omit register_pending_entry.
 
-    result = fill_handlers.handle_entry_fill(strategy, fill)
+    with caplog.at_level(logging.ERROR, logger="strategy_stub"):
+        result = fill_handlers.handle_entry_fill(strategy, fill)
 
     assert result is None
     assert record_open_recorder.calls == []
     assert hard_floor_recorder.submit_calls == []
     assert strategy.get_metadata(fill.position_id.value) is None
+    assert any(
+        "finalize_entry: pending entry context missing" in r.message
+        for r in caplog.records
+    )
 
 
 def test_handle_entry_fill_submits_hard_floor_when_configured(
     hard_floor_recorder, record_open_recorder
 ):
-    """cfg.hard_floor_pct > 0 -> submit_hard_floor_stop called with correct args."""
-    from strategies.shared.tests._fixtures import _StrategyStubCfg
-    fill = make_order_filled(order_side=OrderSide.BUY, last_qty=0.001, last_px=50_000.00)
-    strategy = make_strategy_stub(cfg=_StrategyStubCfg(hard_floor_pct=0.15))
-    meta = StubEntryMetadata(direction="long", entry_price=50_000.00)
-    strategy.register_pending_entry(fill.client_order_id.value, meta)
+    """cfg.hard_floor_pct > 0 -> submit_hard_floor_stop called with
+    cumulative qty + volume-weighted avg_px from the FILLED order."""
+    strategy, fill, _ = _wire_single_fill(
+        hard_floor_pct=0.15, last_qty=0.001, last_px=50_000.00,
+    )
 
     fill_handlers.handle_entry_fill(strategy, fill)
 
@@ -290,26 +412,21 @@ def test_handle_entry_fill_submits_hard_floor_when_configured(
 def test_handle_entry_fill_skips_hard_floor_when_pct_zero(
     hard_floor_recorder, record_open_recorder
 ):
-    """cfg.hard_floor_pct == 0 -> no submit_hard_floor_stop call."""
-    fill = make_order_filled()
-    strategy = make_strategy_stub()  # default cfg has hard_floor_pct=0.0
-    meta = StubEntryMetadata(direction="long", entry_price=50_000.00)
-    strategy.register_pending_entry(fill.client_order_id.value, meta)
+    """cfg.hard_floor_pct == 0 -> no submit_hard_floor_stop call (the
+    record_open still happens)."""
+    strategy, fill, _ = _wire_single_fill(hard_floor_pct=0.0)
 
     fill_handlers.handle_entry_fill(strategy, fill)
 
     assert hard_floor_recorder.submit_calls == []
+    assert len(record_open_recorder.calls) == 1
 
 
 def test_handle_entry_fill_dry_run_passes_dry_run_true_to_record_open(
     hard_floor_recorder, record_open_recorder
 ):
-    """dry_run=True must be propagated to record_open."""
-    from strategies.shared.tests._fixtures import _StrategyStubCfg
-    fill = make_order_filled()
-    strategy = make_strategy_stub(cfg=_StrategyStubCfg(dry_run=True))
-    meta = StubEntryMetadata(direction="long", entry_price=50_000.00)
-    strategy.register_pending_entry(fill.client_order_id.value, meta)
+    """dry_run=True must be propagated through finalize_entry to record_open."""
+    strategy, fill, _ = _wire_single_fill(dry_run=True)
 
     fill_handlers.handle_entry_fill(strategy, fill)
 
@@ -317,371 +434,401 @@ def test_handle_entry_fill_dry_run_passes_dry_run_true_to_record_open(
 
 
 # -----------------------------------------------------------------------------
-# P7-C — hard-floor stop resize-on-each-fill (multi-slice safety)
+# P7-K — final-slice dispatch (supersedes P7-C cumulative resize)
 #
-# Audit 2026-06-04 (S4 RalliV1) surfaced two related CRITs:
-#   - P7-CRIT-A1: hard-floor stop submitted at intended_qty before first
-#     fill, denied by RiskEngine, then re-submitted at first-slice qty
-#     only.
-#   - P7-CRIT-C2: multi-slice fills only recorded the FIRST slice's qty
-#     because ``pop_pending_entry_context`` consumed on first OrderFilled.
-# Net result on the audited B trade: 67 of 397 units (17%) had an
-# exchange-side catastrophic stop; the other 330 units were unprotected.
-# See project_telegram_killswitch_incident_2026_06_04.md §11.3.
+# Architectural shift: P7-C tried to make per-slice handler cumulative
+# but two filters dropped slices 2+ to the orphan branch in production
+# (see docs/P7_K_SYSTEMWIDE_DEFER_FINAL_SLICE.md §1 + project_p7_k_handover
+# files). P7-K defers ALL side-effects to the FINAL slice, gated by
+# NT-core's canonical FSM transition ``order.status == OrderStatus.FILLED``
+# (per base.pyx:117-157). Intermediate slices return None without
+# touching the cache.
 #
-# The fix in fill_handlers.handle_entry_fill cancels any prior stop for
-# this position_key and resubmits a new stop sized to cumulative
-# ``cache.position(pid).quantity``. On the first fill the cancel is a
-# no-op; on subsequent fills it removes the prior stop before the new one
-# is submitted so the venue carries exactly one stop matching current
-# position size.
+# This section exercises the dispatcher contract:
+#   - reconciliation gate (H1) returns early without finalize
+#   - commission check (H5) fires on every observable slice, intermediate
+#     or final, so the sticky one-shot is set early
+#   - cache.order lookup loud-fails ERROR on None (NT-core invariant)
+#   - status gate suppresses intermediate slices
+#   - final slice delegates to finalize_entry with cumulative qty + vol-
+#     weighted avg_px sourced from the StubOrder (mutated BEFORE the event
+#     publishes, mirroring engine.pyx:1310-1324)
+#
+# finalize_entry's own contract (meta, FLAT-guard, hard-floor args,
+# record_open args, SHORT direction, dry-run propagation, ordering of
+# FLAT-guard vs attach_metadata, double-invocation loud-fail) is covered
+# in tests/test_entry_finalize.py — keep this section focused on the
+# dispatcher layer.
 # -----------------------------------------------------------------------------
 
-def test_p7c_first_fill_cancels_then_submits_at_fill_qty_when_cache_empty(
+def test_handle_entry_fill_reconciliation_event_returns_none_early(
     hard_floor_recorder, record_open_recorder
 ):
-    """First fill with empty cache: cancel is a no-op, submit happens at
-    ``last_qty`` (the only signal available). Confirms cancel-then-submit
-    ordering and the fill_qty fallback path."""
-    from strategies.shared.tests._fixtures import _StrategyStubCfg
-    fill = make_order_filled(
-        order_side=OrderSide.BUY, last_qty=0.067, last_px=0.42,
+    """H1 reconciliation gate: ``event.reconciliation == True`` skips
+    everything (the NUI bridge owns reconciliation, not the fill handler).
+    Even with a fully-wired FILLED order + pending context, no commission
+    check, no cache.order lookup, no finalize."""
+    strategy, _, _ = _wire_single_fill(hard_floor_pct=0.15)
+    recon_fill = make_order_filled(
+        order_side=OrderSide.BUY,
+        last_qty=0.001,
+        last_px=50_000.00,
+        reconciliation=True,
     )
-    # Default make_strategy_stub provides an empty StubCache where
-    # cache.position(pid) returns None.
-    strategy = make_strategy_stub(cfg=_StrategyStubCfg(hard_floor_pct=0.15))
-    meta = StubEntryMetadata(direction="long", entry_price=0.42)
-    strategy.register_pending_entry(fill.client_order_id.value, meta)
+    strategy.register_pending_entry(
+        recon_fill.client_order_id.value,
+        StubEntryMetadata(direction="long", entry_price=50_000.00),
+    )
 
-    fill_handlers.handle_entry_fill(strategy, fill)
+    result = fill_handlers.handle_entry_fill(strategy, recon_fill)
 
-    assert len(hard_floor_recorder.cancel_calls) == 1
-    assert hard_floor_recorder.cancel_calls[0]["position_key"] == fill.instrument_id.symbol.value
-    assert len(hard_floor_recorder.submit_calls) == 1
-    call = hard_floor_recorder.submit_calls[0]
-    assert call["quantity"] == pytest.approx(0.067)
-    assert call["position_key"] == fill.instrument_id.symbol.value
-    # R1-H2: assertion on cancel-before-submit ordering. A bad
-    # implementation that submitted first then cancelled would silently
-    # produce zero-protection between the two calls; counts alone don't
-    # catch it.
-    assert hard_floor_recorder.call_order == ["cancel", "submit"]
+    assert result is None
+    assert record_open_recorder.calls == []
+    assert hard_floor_recorder.submit_calls == []
+    assert getattr(strategy, "_commission_ccy_checked", False) is False
 
 
-def test_p7c_first_fill_uses_cumulative_qty_from_cache_when_available(
+def test_handle_entry_fill_intermediate_slice_returns_none_no_side_effects(
     hard_floor_recorder, record_open_recorder
 ):
-    """If the NT cache has already been updated with the first-slice
-    quantity before handle_entry_fill is invoked, the stop must be sized
-    to the cumulative cache quantity (not the per-fill last_qty)."""
+    """Status gate: ``order.status == PARTIALLY_FILLED`` returns None
+    without invoking finalize_entry. The pending context stays registered
+    so the FINAL slice can still pop it."""
     from strategies.shared.tests._fixtures import _StrategyStubCfg
-    from nautilus_trader.model.enums import PositionSide
-    fill = make_order_filled(
-        order_side=OrderSide.BUY, last_qty=0.067, last_px=0.42,
+    order, events = make_slice_sequence(
+        slice_qtys=[0.0005, 0.0005],
+        slice_prices=[50_000.00, 50_100.00],
+        qty_precision=4,
     )
-    # Cache reports the position at the cumulative size already.
-    position = make_position_stub(
-        side=PositionSide.LONG,
-        post_fill_qty=0.397,
-        qty_precision=3,
-        avg_px_open=0.42,
-        position_id=fill.position_id,
+    # Advance only the first slice — order.status flips to PARTIALLY_FILLED.
+    order.apply_slice(
+        0.0005, 50_000.00, qty_precision=4, position_id=events[0].position_id,
     )
-    cache = make_cache_stub(position)
+    assert order.status == OrderStatus.PARTIALLY_FILLED
+    cache = make_cache_stub(orders=[order])
     strategy = make_strategy_stub(
         cache=cache,
         cfg=_StrategyStubCfg(hard_floor_pct=0.15),
     )
-    meta = StubEntryMetadata(direction="long", entry_price=0.42)
-    strategy.register_pending_entry(fill.client_order_id.value, meta)
+    meta = StubEntryMetadata(direction="long", entry_price=50_000.00)
+    strategy.register_pending_entry(events[0].client_order_id.value, meta)
 
-    fill_handlers.handle_entry_fill(strategy, fill)
+    result = fill_handlers.handle_entry_fill(strategy, events[0])
 
-    assert len(hard_floor_recorder.submit_calls) == 1
-    assert hard_floor_recorder.submit_calls[0]["quantity"] == pytest.approx(0.397)
+    assert result is None
+    assert record_open_recorder.calls == []
+    assert hard_floor_recorder.submit_calls == []
+    # Pending context retained for the final slice.
+    assert events[0].client_order_id.value in strategy._pending_entry_ctx
 
 
-def test_p7c_three_slice_sequence_each_fill_resizes_to_cumulative(
-    hard_floor_recorder, record_open_recorder
+def test_handle_entry_fill_cache_order_none_logs_error_and_returns_none(
+    hard_floor_recorder, record_open_recorder, caplog
 ):
-    """Reproduces the audited B trade: slice fills 67 / 67 / 263 with
-    cumulative position 67 -> 134 -> 397. Each fill must produce one
-    cancel + one submit; the final submit must be sized to the full
-    cumulative qty 397 (NOT the first-slice 67 which was the audited bug).
-    """
+    """NT-core invariant: ``cache.order(coid)`` is always populated when
+    an OrderFilled event publishes. If it returns None the handler cannot
+    determine final-slice status and must loud-fail rather than guess."""
+    import logging
     from strategies.shared.tests._fixtures import _StrategyStubCfg
-    from nautilus_trader.model.enums import PositionSide
-    strategy = make_strategy_stub(cfg=_StrategyStubCfg(hard_floor_pct=0.15))
-    # The strategy fixture lazy-rebuilds its cache; capture and reassign
-    # so the same StubCache is mutated across slices.
-    fills_and_cumulative = [
-        (67.0, 67.0, 0.420),
-        (67.0, 134.0, 0.431),
-        (263.0, 397.0, 0.436),
-    ]
-    meta = StubEntryMetadata(direction="long", entry_price=0.42)
-    # Slice 1 — drive cache to qty=67 BEFORE handle_entry_fill runs so
-    # the cumulative read returns 67.
-    for fill_qty, cumulative, fill_px in fills_and_cumulative:
-        fill = make_order_filled(
-            order_side=OrderSide.BUY,
-            last_qty=fill_qty,
-            last_px=fill_px,
-            qty_precision=0,
-            px_precision=3,
-            client_order_id=None,  # auto-mint
-        )
-        position = make_position_stub(
-            side=PositionSide.LONG,
-            post_fill_qty=cumulative,
-            qty_precision=0,
-            avg_px_open=0.42,
-            position_id=fill.position_id,
-        )
-        strategy.cache = make_cache_stub(position)
-        strategy.register_pending_entry(fill.client_order_id.value, meta)
-        fill_handlers.handle_entry_fill(strategy, fill)
-
-    assert len(hard_floor_recorder.cancel_calls) == 3
-    assert len(hard_floor_recorder.submit_calls) == 3
-    submitted_quantities = [c["quantity"] for c in hard_floor_recorder.submit_calls]
-    assert submitted_quantities[0] == pytest.approx(67.0)
-    assert submitted_quantities[1] == pytest.approx(134.0)
-    # Final submit MUST be sized to full cumulative 397 — the audit
-    # discovered a stop sized to 67 protecting only ~17% of the position.
-    assert submitted_quantities[2] == pytest.approx(397.0)
-    # R1-H2: each slice must cancel BEFORE submit. A bad implementation
-    # that submitted first then cancelled would silently leave the
-    # position briefly with TWO stops then ZERO stops on each slice.
-    assert hard_floor_recorder.call_order == [
-        "cancel", "submit",
-        "cancel", "submit",
-        "cancel", "submit",
-    ]
-
-
-def test_p7c_resize_skipped_when_hard_floor_pct_zero(
-    hard_floor_recorder, record_open_recorder
-):
-    """Regression guard: cfg.hard_floor_pct == 0 must skip both cancel
-    and submit. The resize discipline only kicks in when a hard-floor
-    stop is actually configured."""
-    fill = make_order_filled()
-    strategy = make_strategy_stub()  # default cfg has hard_floor_pct=0.0
+    fill = make_order_filled(order_side=OrderSide.BUY, last_qty=0.001, last_px=50_000.00)
+    # Cache deliberately constructed WITHOUT the order — cache.order returns None.
+    cache = make_cache_stub()
+    strategy = make_strategy_stub(
+        cache=cache, cfg=_StrategyStubCfg(hard_floor_pct=0.15),
+    )
     meta = StubEntryMetadata(direction="long", entry_price=50_000.00)
     strategy.register_pending_entry(fill.client_order_id.value, meta)
 
-    fill_handlers.handle_entry_fill(strategy, fill)
+    with caplog.at_level(logging.ERROR, logger="strategy_stub"):
+        result = fill_handlers.handle_entry_fill(strategy, fill)
 
+    assert result is None
+    assert record_open_recorder.calls == []
     assert hard_floor_recorder.submit_calls == []
+    assert any(
+        "handle_entry_fill: cache.order(" in r.message
+        and "returned None for an OrderFilled" in r.message
+        for r in caplog.records
+    )
+
+
+def test_handle_entry_fill_commission_check_runs_on_intermediate_slice(
+    hard_floor_recorder, record_open_recorder, caplog
+):
+    """H5: commission-currency one-shot must fire on every observable
+    slice (intermediate or final) so the sticky
+    ``_commission_ccy_checked`` flag is set early in the cascade. If the
+    check waited for the FILLED gate, an N-slice fill with the wrong
+    currency would only emit the ERROR on slice N — operator misses N-1
+    early signals."""
+    import logging
+    from strategies.shared.tests._fixtures import _StrategyStubCfg
+    from nautilus_trader.model.objects import Currency
+
+    bnb = Currency.from_internal_map("BNB")
+    order, events = make_slice_sequence(
+        slice_qtys=[0.0005, 0.0005],
+        slice_prices=[50_000.00, 50_100.00],
+        qty_precision=4,
+    )
+    # Force the first event's currency to BNB to trip the boot check.
+    events[0] = make_order_filled(
+        order_side=OrderSide.BUY,
+        last_qty=0.0005,
+        last_px=50_000.00,
+        qty_precision=4,
+        client_order_id=order.client_order_id,
+        position_id=events[0].position_id,
+        currency=bnb,
+    )
+    order.apply_slice(
+        0.0005, 50_000.00, qty_precision=4, position_id=events[0].position_id,
+    )
+    cache = make_cache_stub(orders=[order])
+    strategy = make_strategy_stub(cache=cache)
+    import types
+    strategy.cfg = types.SimpleNamespace(
+        hard_floor_pct=0.0,
+        dry_run=False,
+        nui_strategy_id="test_strategy",
+        strategy_version="1.0.0",
+        settlement_currency="USDT",
+    )
+    meta = StubEntryMetadata(direction="long", entry_price=50_000.00)
+    strategy.register_pending_entry(events[0].client_order_id.value, meta)
+
+    with caplog.at_level(logging.ERROR, logger="strategy_stub"):
+        result = fill_handlers.handle_entry_fill(strategy, events[0])
+
+    # Intermediate slice: dispatcher returns None (status gate), but the
+    # commission check ran BEFORE the gate — sticky flag is set + ERROR
+    # is logged.
+    assert result is None
+    assert getattr(strategy, "_commission_ccy_checked", False) is True
+    assert any("COMMISSION CURRENCY MISMATCH" in r.message for r in caplog.records)
+
+
+def test_handle_entry_fill_three_slice_finalizes_once_at_cumulative_qty(
+    hard_floor_recorder, record_open_recorder
+):
+    """The audited B-trade reproduction (3 slices: 67 + 67 + 263 = 397
+    units). Per-slice ``last_qty`` is 67/67/263; per-slice ``last_px`` is
+    0.420/0.431/0.436; volume-weighted ``avg_px`` is
+    (67*0.420 + 67*0.431 + 263*0.436) / 397 ≈ 0.4325. P7-K must invoke
+    finalize_entry EXACTLY ONCE on the final slice, with
+    cumulative_qty=397 + avg_px≈0.4325 — not 3 calls and not first-slice
+    qty (the P7-C bug)."""
+    from strategies.shared.tests._fixtures import _StrategyStubCfg
+    order, events = make_slice_sequence(
+        slice_qtys=[67.0, 67.0, 263.0],
+        slice_prices=[0.420, 0.431, 0.436],
+        qty_precision=0,
+        px_precision=3,
+    )
+    # The mock position_id is stamped on first apply_slice; pre-set in cache.
+    final_pos = make_position_stub(
+        side=PositionSide.LONG,
+        post_fill_qty=397.0,
+        qty_precision=0,
+        avg_px_open=0.4325,
+        position_id=events[0].position_id,
+    )
+    cache = make_cache_stub(final_pos, orders=[order])
+    strategy = make_strategy_stub(
+        cache=cache,
+        cfg=_StrategyStubCfg(hard_floor_pct=0.15),
+    )
+    meta = StubEntryMetadata(direction="long", entry_price=0.4325)
+    strategy.register_pending_entry(events[0].client_order_id.value, meta)
+
+    slice_fill_qtys = [67.0, 67.0, 263.0]
+    slice_fill_prices = [0.420, 0.431, 0.436]
+    for evt, fq, fp in zip(events, slice_fill_qtys, slice_fill_prices):
+        order.apply_slice(
+            fq, fp, qty_precision=0, position_id=evt.position_id,
+        )
+        fill_handlers.handle_entry_fill(strategy, evt)
+
+    # Exactly ONE record_open call — on the final slice — with cumulative
+    # qty + volume-weighted avg_px.
+    assert len(record_open_recorder.calls) == 1
+    call = record_open_recorder.calls[0]
+    assert call["qty"] == pytest.approx(397.0)
+    expected_avg = (67.0 * 0.420 + 67.0 * 0.431 + 263.0 * 0.436) / 397.0
+    assert call["entry_price"] == pytest.approx(expected_avg, abs=1e-6)
+
+
+def test_handle_entry_fill_three_slice_only_one_hard_floor_submit_at_cumulative(
+    hard_floor_recorder, record_open_recorder
+):
+    """Three-slice cascade with hard_floor_pct=0.15: exactly one
+    submit_hard_floor_stop call (on the final slice), sized to
+    cumulative qty (397). Pre-P7-K (P7-C path), this would have produced
+    3 submits at per-slice cumulatives; pre-P7-C, 1 submit at first-slice
+    qty (the audited B-trade bug)."""
+    from strategies.shared.tests._fixtures import _StrategyStubCfg
+    order, events = make_slice_sequence(
+        slice_qtys=[67.0, 67.0, 263.0],
+        slice_prices=[0.420, 0.431, 0.436],
+        qty_precision=0,
+        px_precision=3,
+    )
+    final_pos = make_position_stub(
+        side=PositionSide.LONG, post_fill_qty=397.0, qty_precision=0,
+        avg_px_open=0.4325, position_id=events[0].position_id,
+    )
+    cache = make_cache_stub(final_pos, orders=[order])
+    strategy = make_strategy_stub(
+        cache=cache, cfg=_StrategyStubCfg(hard_floor_pct=0.15),
+    )
+    meta = StubEntryMetadata(direction="long", entry_price=0.4325)
+    strategy.register_pending_entry(events[0].client_order_id.value, meta)
+
+    for evt, fq, fp in zip(events, [67.0, 67.0, 263.0], [0.420, 0.431, 0.436]):
+        order.apply_slice(fq, fp, qty_precision=0, position_id=evt.position_id)
+        fill_handlers.handle_entry_fill(strategy, evt)
+
+    assert len(hard_floor_recorder.submit_calls) == 1
+    sub = hard_floor_recorder.submit_calls[0]
+    assert sub["quantity"] == pytest.approx(397.0)
+    # No cancel-then-submit dance — only the final submit. P7-K eliminates
+    # the resize cancel/resubmit window by construction (closes NS issue #25).
     assert hard_floor_recorder.cancel_calls == []
+    assert hard_floor_recorder.call_order == ["submit"]
 
 
-def test_p7c_falls_back_to_fill_qty_when_cache_position_flat(
+def test_handle_entry_fill_three_slice_intermediate_slices_skip_finalize(
     hard_floor_recorder, record_open_recorder
 ):
-    """Defensive path: if the cache returns a position with qty 0 (e.g.
-    racy state where an exit fill arrived before this entry-fill handler),
-    submit at the per-fill last_qty rather than skipping protection
-    entirely."""
+    """Per-slice assertion: after each of the first N-1 slices, no
+    record_open call and no hard-floor submit. Only the final slice
+    moves the counters."""
     from strategies.shared.tests._fixtures import _StrategyStubCfg
-    from nautilus_trader.model.enums import PositionSide
-    fill = make_order_filled(
-        order_side=OrderSide.BUY, last_qty=0.067, last_px=0.42,
-    )
-    position = make_position_stub(
-        side=PositionSide.LONG,
-        post_fill_qty=0.001,  # near-zero (Quantity rejects exactly 0)
+    order, events = make_slice_sequence(
+        slice_qtys=[0.001, 0.001, 0.001],
+        slice_prices=[50_000.00, 50_010.00, 50_020.00],
         qty_precision=3,
-        avg_px_open=0.42,
-        position_id=fill.position_id,
     )
-    # Manually patch the cached qty to 0 after construction so the
-    # fallback branch is exercised.
-    from nautilus_trader.model.objects import Quantity
-    position.quantity = Quantity(0.0, precision=3)
-    cache = make_cache_stub(position)
+    final_pos = make_position_stub(
+        side=PositionSide.LONG, post_fill_qty=0.003, qty_precision=3,
+        avg_px_open=50_010.00, position_id=events[0].position_id,
+    )
+    cache = make_cache_stub(final_pos, orders=[order])
     strategy = make_strategy_stub(
-        cache=cache,
-        cfg=_StrategyStubCfg(hard_floor_pct=0.15),
+        cache=cache, cfg=_StrategyStubCfg(hard_floor_pct=0.15),
     )
-    meta = StubEntryMetadata(direction="long", entry_price=0.42)
-    strategy.register_pending_entry(fill.client_order_id.value, meta)
+    meta = StubEntryMetadata(direction="long", entry_price=50_010.00)
+    strategy.register_pending_entry(events[0].client_order_id.value, meta)
 
-    fill_handlers.handle_entry_fill(strategy, fill)
+    # Slice 1.
+    order.apply_slice(0.001, 50_000.00, qty_precision=3, position_id=events[0].position_id)
+    fill_handlers.handle_entry_fill(strategy, events[0])
+    assert record_open_recorder.calls == []
+    assert hard_floor_recorder.submit_calls == []
 
+    # Slice 2.
+    order.apply_slice(0.001, 50_010.00, qty_precision=3, position_id=events[1].position_id)
+    fill_handlers.handle_entry_fill(strategy, events[1])
+    assert record_open_recorder.calls == []
+    assert hard_floor_recorder.submit_calls == []
+
+    # Slice 3 = final.
+    order.apply_slice(0.001, 50_020.00, qty_precision=3, position_id=events[2].position_id)
+    fill_handlers.handle_entry_fill(strategy, events[2])
+    assert len(record_open_recorder.calls) == 1
     assert len(hard_floor_recorder.submit_calls) == 1
-    # Fell back to fill_qty rather than the cached zero.
-    assert hard_floor_recorder.submit_calls[0]["quantity"] == pytest.approx(0.067)
 
 
-def test_p7c_l1_fills_back_to_fill_qty_when_cached_smaller_than_slice(
-    hard_floor_recorder, record_open_recorder
-):
-    """R1-L1: if the cached qty is STRICTLY LESS than this slice's
-    last_qty, the cache must be stale (cumulative qty cannot decrease
-    while open). Fall back to the visible per-fill qty rather than
-    silently shipping a smaller stop. The old `cached_qty > 0.0` check
-    would have accepted a stale 0.001 vs an arriving 0.067 slice."""
-    from strategies.shared.tests._fixtures import _StrategyStubCfg
-    from nautilus_trader.model.enums import PositionSide
-    fill = make_order_filled(
-        order_side=OrderSide.BUY, last_qty=0.067, last_px=0.42,
-    )
-    # Cache reports a STALE qty smaller than the current slice.
-    position = make_position_stub(
-        side=PositionSide.LONG,
-        post_fill_qty=0.020,
-        qty_precision=3,
-        avg_px_open=0.42,
-        position_id=fill.position_id,
-    )
-    cache = make_cache_stub(position)
-    strategy = make_strategy_stub(
-        cache=cache,
-        cfg=_StrategyStubCfg(hard_floor_pct=0.15),
-    )
-    meta = StubEntryMetadata(direction="long", entry_price=0.42)
-    strategy.register_pending_entry(fill.client_order_id.value, meta)
+# -----------------------------------------------------------------------------
+# Adversarial-edge tests (operator-requested fuller coverage 2026-06-06)
+# -----------------------------------------------------------------------------
 
-    fill_handlers.handle_entry_fill(strategy, fill)
-
-    assert len(hard_floor_recorder.submit_calls) == 1
-    # Fell back to fill_qty (0.067), NOT the stale cached 0.020.
-    assert hard_floor_recorder.submit_calls[0]["quantity"] == pytest.approx(0.067)
-
-
-def test_p7c_m1_cache_exception_logs_warning_once_per_exception_type(
+def test_handle_entry_fill_final_slice_double_invocation_loud_fails_second_call(
     hard_floor_recorder, record_open_recorder, caplog
 ):
-    """R1-M1: cache.position() raising must emit a one-time WARN log
-    so production sees the silent-fallback signal. Subsequent fills
-    that trip the same exception type must NOT repeat the WARN.
-    """
+    """Adversarial: a buggy strategy could invoke handle_entry_fill TWICE
+    for one final-slice event (e.g. double-registration of on_order_filled
+    via super() + inline dispatch). The first call fully finalizes; the
+    second call's finalize_entry must loud-fail ERROR via the missing-
+    context branch — preventing a double-INSERT or double-stop submit."""
     import logging
-    from strategies.shared.tests._fixtures import _StrategyStubCfg
-    # Reset the module-global once-state so this test sees the WARN.
-    fill_handlers._FLOOR_CACHE_WARN_FIRED.clear()
+    strategy, fill, _ = _wire_single_fill(hard_floor_pct=0.15)
 
-    class _ExplodingCache:
-        def position(self, _pid):
-            raise RuntimeError("simulated cache failure")
-
-    strategy = make_strategy_stub(
-        cache=_ExplodingCache(),
-        cfg=_StrategyStubCfg(hard_floor_pct=0.15),
-    )
-    # Drive 3 fills with the same exception path.
-    with caplog.at_level(logging.WARNING):
-        for _ in range(3):
-            fill = make_order_filled(
-                order_side=OrderSide.BUY,
-                last_qty=0.067,
-                last_px=0.42,
-            )
-            meta = StubEntryMetadata(direction="long", entry_price=0.42)
-            strategy.register_pending_entry(fill.client_order_id.value, meta)
-            fill_handlers.handle_entry_fill(strategy, fill)
-
-    warn_records = [
-        r for r in caplog.records
-        if "hard-floor cumulative-qty cache lookup raised" in r.message
-    ]
-    assert len(warn_records) == 1, (
-        f"expected exactly 1 WARN, got {len(warn_records)}: "
-        f"{[r.message for r in warn_records]}"
-    )
-    # All 3 fills still got their stops (defensive fall-back).
-    assert len(hard_floor_recorder.submit_calls) == 3
-    # Cleanup so other tests aren't affected by leftover state.
-    fill_handlers._FLOOR_CACHE_WARN_FIRED.clear()
-
-
-def test_p7c_m2_quantity_as_double_exception_logs_warning_and_falls_back(
-    hard_floor_recorder, record_open_recorder, caplog
-):
-    """R2-M2 (R2 audit 2026-06-05): the INNER exception path
-    (``position.quantity.as_double()`` raising after a successful
-    ``cache.position()`` lookup) had zero behavioural coverage. A future
-    regression that swapped the inner except for ``pass`` would ship
-    silently. This test wires a position whose ``quantity`` property
-    raises, asserts exactly one WARN is emitted, and asserts the
-    submit falls back to ``fill_qty`` rather than skipping the stop
-    entirely."""
-    import logging
-    from strategies.shared.tests._fixtures import _StrategyStubCfg
-    from strategies.shared.tests._fixtures import StubPosition
-    from nautilus_trader.model.enums import PositionSide
-    fill_handlers._FLOOR_CACHE_WARN_FIRED.clear()
-
-    class _PoisonQuantity:
-        def as_double(self):
-            raise RuntimeError("simulated quantity contract failure")
-
-    fill = make_order_filled(
-        order_side=OrderSide.BUY, last_qty=0.067, last_px=0.42,
-    )
-    position = make_position_stub(
-        side=PositionSide.LONG,
-        post_fill_qty=0.397,
-        qty_precision=3,
-        avg_px_open=0.42,
-        position_id=fill.position_id,
-    )
-    # Replace the well-formed Quantity with the poison object so the
-    # inner ``cached_qty = float(position.quantity.as_double())`` raises.
-    position.quantity = _PoisonQuantity()
-    cache = make_cache_stub(position)
-    strategy = make_strategy_stub(
-        cache=cache,
-        cfg=_StrategyStubCfg(hard_floor_pct=0.15),
-    )
-    meta = StubEntryMetadata(direction="long", entry_price=0.42)
-    strategy.register_pending_entry(fill.client_order_id.value, meta)
-
-    with caplog.at_level(logging.WARNING):
-        fill_handlers.handle_entry_fill(strategy, fill)
-
-    warn_records = [
-        r for r in caplog.records
-        if "hard-floor cumulative-qty cache lookup raised" in r.message
-    ]
-    assert len(warn_records) == 1, (
-        f"expected exactly 1 WARN, got {len(warn_records)}"
-    )
-    # Submit still happened — fell back to fill_qty (0.067) rather than
-    # skipping protection entirely.
+    pg_id_1 = fill_handlers.handle_entry_fill(strategy, fill)
+    assert pg_id_1 == 42
+    assert len(record_open_recorder.calls) == 1
     assert len(hard_floor_recorder.submit_calls) == 1
-    assert hard_floor_recorder.submit_calls[0]["quantity"] == pytest.approx(0.067)
-    fill_handlers._FLOOR_CACHE_WARN_FIRED.clear()
+
+    with caplog.at_level(logging.ERROR, logger="strategy_stub"):
+        pg_id_2 = fill_handlers.handle_entry_fill(strategy, fill)
+
+    assert pg_id_2 is None
+    # Second call must NOT double-INSERT or double-submit.
+    assert len(record_open_recorder.calls) == 1
+    assert len(hard_floor_recorder.submit_calls) == 1
+    assert any(
+        "finalize_entry: pending entry context missing" in r.message
+        for r in caplog.records
+    )
 
 
-def test_p7c_falls_back_to_fill_qty_when_cache_raises(
+def test_handle_entry_fill_register_pending_entry_twice_keeps_latest_meta(
     hard_floor_recorder, record_open_recorder
 ):
-    """Defensive path: cache.position(pid) raising (e.g. stale id, race
-    during shutdown) must not break the protection submit; fall back to
-    per-fill last_qty so the floor still exists."""
-    from strategies.shared.tests._fixtures import _StrategyStubCfg
-    fill = make_order_filled(
-        order_side=OrderSide.BUY, last_qty=0.067, last_px=0.42,
+    """Adversarial: a buggy strategy could call register_pending_entry
+    twice for the same coid (e.g. retry-after-Risk-deny re-stamping
+    metadata). PositionMetadataMixin overwrites — the FINAL registered
+    meta is the one finalize_entry sees. Test that the latest meta's
+    fields propagate to record_open (entry_price + month_key)."""
+    strategy, fill, _ = _wire_single_fill(last_px=50_000.00)
+    later_meta = StubEntryMetadata(
+        direction="long",
+        entry_price=50_500.00,  # different from initial
+        month_key="2026-06",
+        theta=0.77,
     )
-
-    class _ExplodingCache:
-        def position(self, _pid):
-            raise RuntimeError("simulated cache failure")
-
-    strategy = make_strategy_stub(
-        cache=_ExplodingCache(),
-        cfg=_StrategyStubCfg(hard_floor_pct=0.15),
-    )
-    meta = StubEntryMetadata(direction="long", entry_price=0.42)
-    strategy.register_pending_entry(fill.client_order_id.value, meta)
+    # Second registration overwrites the first.
+    strategy.register_pending_entry(fill.client_order_id.value, later_meta)
 
     fill_handlers.handle_entry_fill(strategy, fill)
 
-    assert len(hard_floor_recorder.submit_calls) == 1
-    assert hard_floor_recorder.submit_calls[0]["quantity"] == pytest.approx(0.067)
+    call = record_open_recorder.calls[0]
+    # entry_price comes from order.avg_px (50000.00), not meta.entry_price —
+    # but the meta-sourced fields (month_key, theta) come from the LATEST meta.
+    assert call["month_key"] == "2026-06"
+    assert call["theta"] == pytest.approx(0.77)
+
+
+def test_handle_entry_fill_ts_event_zero_propagates_to_record_open(
+    hard_floor_recorder, record_open_recorder
+):
+    """Edge: an OrderFilled with ts_event=0 (the fixture default) must
+    propagate that exact value to record_open's entry_time_ns. No silent
+    coercion to ``time.time()`` etc. that would mask a missing-timestamp
+    bug in production."""
+    strategy, fill, _ = _wire_single_fill()
+    assert int(fill.ts_event) == 0
+
+    fill_handlers.handle_entry_fill(strategy, fill)
+
+    assert record_open_recorder.calls[0]["entry_time_ns"] == 0
+
+
+def test_handle_entry_fill_final_slice_with_position_id_none_on_event_uses_event_value(
+    hard_floor_recorder, record_open_recorder, caplog
+):
+    """NT-core stamps position_id on the FIRST fill (base.pyx:1181). The
+    event always carries it once published. Test that finalize_entry
+    reads ``event.position_id.value`` (not ``order.position_id``) for the
+    nt_position_id field in record_open — preserves bridge contract even
+    if the StubOrder's position_id were unset for some reason."""
+    strategy, fill, _ = _wire_single_fill()
+
+    fill_handlers.handle_entry_fill(strategy, fill)
+
+    assert record_open_recorder.calls[0]["nt_position_id"] == fill.position_id.value
+
+
 
 
 # -----------------------------------------------------------------------------
@@ -793,6 +940,234 @@ def test_handle_cancel_or_expire_handles_expired(notify_rejection_recorder):
 
     assert strategy._pending_entry_ctx == {}
     assert notify_rejection_recorder.calls == []
+
+
+# -----------------------------------------------------------------------------
+# P7-K partial-fill termination discrimination
+#
+# When a pending ENTRY order partially fills then terminates (cancel /
+# expire / reject) BEFORE reaching FILLED, a real Position exists on the
+# venue at ``order.filled_qty`` < ``order.quantity``. The pre-P7-K flow
+# treated this as "rejected entry" and wiped per-symbol state, which
+# would leave the partial position unprotected by hard-floor +
+# unrecorded in ``live_trades``.
+#
+# P7-K's discriminator (``_try_finalize_partial_entry``) uses NT-core's
+# canonical ``order.filled_qty > 0`` signal to route the cleanup:
+#   - partial-fill termination -> finalize_partial_on_terminal +
+#     skip zero-fill cleanup (no hook, no notify, no
+#     _cleanup_rejected_entry_position)
+#   - zero-fill termination -> existing P7-E flow unchanged
+#
+# These tests verify the routing decision is correct in BOTH directions
+# and that the strategy's per-symbol state stays intact on the partial
+# path (because the entry DID happen).
+# -----------------------------------------------------------------------------
+
+def _spy_finalize_partial_on_terminal(monkeypatch):
+    """Replace ``fill_handlers.finalize_partial_on_terminal`` with a
+    recorder so the test can assert routing without exercising the
+    full finalize logic (covered by test_entry_finalize.py)."""
+    calls: list = []
+
+    def _spy(strategy, *, event, order, reduce_only=True):
+        calls.append({"event": event, "order": order, "reduce_only": reduce_only})
+        return 99  # synthetic pg_id
+
+    monkeypatch.setattr(fill_handlers, "finalize_partial_on_terminal", _spy)
+    return calls
+
+
+def _wire_partial_fill_terminated(
+    *,
+    intended_qty: float = 0.003,
+    filled_qty: float = 0.001,
+    last_px: float = 50_000.00,
+    qty_precision: int = 3,
+):
+    """Build a (strategy, terminated_event, order) tuple representing an
+    entry order that received one slice fill then terminated. The
+    ``order`` is paired into the cache so
+    ``_try_finalize_partial_entry`` can read ``order.filled_qty``."""
+    from strategies.shared.tests._fixtures import _StrategyStubCfg
+    order, events = make_slice_sequence(
+        slice_qtys=[intended_qty],
+        slice_prices=[last_px],
+        qty_precision=qty_precision,
+    )
+    order.apply_slice(
+        filled_qty, last_px,
+        qty_precision=qty_precision, position_id=events[0].position_id,
+    )
+    # The terminal event (cancel/expire/reject) shares the SAME coid as
+    # the order. Build it explicitly below per-test.
+    cache = make_cache_stub(orders=[order])
+    strategy = make_strategy_stub(
+        cache=cache, cfg=_StrategyStubCfg(hard_floor_pct=0.15),
+    )
+    return strategy, order
+
+
+def test_handle_rejection_partial_fill_routes_through_finalize_partial_skip_cleanup(
+    notify_rejection_recorder, monkeypatch
+):
+    """OrderRejected with ``order.filled_qty > 0`` for a pending entry:
+    finalize_partial_on_terminal fires, the rejection hook + notify +
+    _cleanup_rejected_entry_position do NOT fire."""
+    finalize_calls = _spy_finalize_partial_on_terminal(monkeypatch)
+    strategy, order = _wire_partial_fill_terminated(
+        intended_qty=0.003, filled_qty=0.001,
+    )
+    coid = order.client_order_id
+    rej = make_order_rejected(reason="MARGIN_INSUFFICIENT", client_order_id=coid)
+    strategy.register_pending_entry(coid.value, StubEntryMetadata(direction="long"))
+    # Strategy-side per-symbol state (mirrors S4-style pre-submit state set).
+    strategy._positions = {"BTCUSDT": 50_000.00}
+    hook_invocations = []
+    strategy._on_entry_rejected = lambda c, **kw: hook_invocations.append(c)
+
+    fill_handlers.handle_rejection(strategy, rej)
+
+    assert len(finalize_calls) == 1
+    assert finalize_calls[0]["event"] is rej
+    assert finalize_calls[0]["order"] is order
+    # zero-fill flow MUST NOT fire on partial route.
+    assert hook_invocations == []
+    assert notify_rejection_recorder.calls == []
+    # Per-symbol state must STAY populated (entry DID happen).
+    assert strategy._positions == {"BTCUSDT": 50_000.00}
+    # Pending entry context cleared (clear_pending_order after the route).
+    assert coid.value not in strategy._pending_entry_ctx
+
+
+def test_handle_rejection_zero_fill_with_order_in_cache_uses_zero_fill_flow(
+    notify_rejection_recorder, monkeypatch
+):
+    """OrderRejected with ``order.filled_qty == 0`` for a pending entry:
+    routing skips finalize_partial; hook + notify fire as before."""
+    finalize_calls = _spy_finalize_partial_on_terminal(monkeypatch)
+    from strategies.shared.tests._fixtures import _StrategyStubCfg
+    order, events = make_slice_sequence(
+        slice_qtys=[0.001], slice_prices=[50_000.00],
+    )
+    # Order remains at ACCEPTED with filled_qty=0 — terminal happens before any fill.
+    assert float(order.filled_qty.as_double()) == 0.0
+    cache = make_cache_stub(orders=[order])
+    strategy = make_strategy_stub(
+        cache=cache, cfg=_StrategyStubCfg(),
+    )
+    coid = order.client_order_id
+    rej = make_order_rejected(reason="POST_ONLY_VIOLATION", client_order_id=coid)
+    strategy.register_pending_entry(coid.value, StubEntryMetadata(direction="long"))
+
+    fill_handlers.handle_rejection(strategy, rej)
+
+    assert finalize_calls == []
+    assert len(notify_rejection_recorder.calls) == 1
+
+
+def test_handle_rejection_partial_fill_on_pending_exit_skips_partial_routing(
+    notify_rejection_recorder, monkeypatch
+):
+    """Adversarial: ``order.filled_qty > 0`` but coid is a pending EXIT
+    (not entry). Discriminator must NOT route into finalize_partial —
+    that helper assumes entry-side metadata + position keying. Exit
+    rejection takes the zero-fill flow (hook + notify); the existing
+    position stays open and protected by its own metadata + floor."""
+    finalize_calls = _spy_finalize_partial_on_terminal(monkeypatch)
+    strategy, order = _wire_partial_fill_terminated(
+        intended_qty=0.002, filled_qty=0.001,
+    )
+    coid = order.client_order_id
+    rej = make_order_rejected(reason="MARGIN_INSUFFICIENT", client_order_id=coid)
+    # Register the coid as an EXIT, not entry.
+    strategy.register_pending_exit(coid.value, "BTCUSDT")
+
+    fill_handlers.handle_rejection(strategy, rej)
+
+    assert finalize_calls == []
+    assert len(notify_rejection_recorder.calls) == 1
+
+
+def test_handle_rejection_order_denied_skips_partial_routing(
+    notify_rejection_recorder, monkeypatch
+):
+    """OrderDenied is pre-submit by construction (the order never reaches
+    the venue). cache.order(coid) returns None — discriminator must
+    return False; existing notify_rejection + hook flow runs."""
+    finalize_calls = _spy_finalize_partial_on_terminal(monkeypatch)
+    denied = make_order_denied(reason="PRE_TRADE_RISK_BLOCKED")
+    strategy = make_strategy_stub()  # default empty cache
+    strategy.register_pending_entry(
+        denied.client_order_id.value, StubEntryMetadata(direction="long"),
+    )
+
+    fill_handlers.handle_rejection(strategy, denied)
+
+    assert finalize_calls == []
+    assert len(notify_rejection_recorder.calls) == 1
+
+
+def test_handle_cancel_or_expire_partial_fill_routes_through_finalize_partial(
+    notify_rejection_recorder, monkeypatch
+):
+    """OrderCanceled with ``order.filled_qty > 0`` for a pending entry:
+    finalize_partial_on_terminal fires; the cleanup (hook +
+    _cleanup_rejected_entry_position) does NOT fire. notify_rejection is
+    not called on cancel path regardless."""
+    finalize_calls = _spy_finalize_partial_on_terminal(monkeypatch)
+    strategy, order = _wire_partial_fill_terminated()
+    coid = order.client_order_id
+    cancel = make_order_canceled(client_order_id=coid)
+    strategy.register_pending_entry(coid.value, StubEntryMetadata(direction="long"))
+    strategy._positions = {"BTCUSDT": 50_000.00}
+    hook_invocations = []
+    strategy._on_entry_rejected = lambda c, **kw: hook_invocations.append(c)
+
+    fill_handlers.handle_cancel_or_expire(strategy, cancel)
+
+    assert len(finalize_calls) == 1
+    assert hook_invocations == []
+    assert notify_rejection_recorder.calls == []
+    assert strategy._positions == {"BTCUSDT": 50_000.00}
+    assert coid.value not in strategy._pending_entry_ctx
+
+
+def test_handle_cancel_or_expire_partial_fill_on_expire(
+    notify_rejection_recorder, monkeypatch
+):
+    """Same as cancel but for OrderExpired — confirms both terminal types
+    share the discriminator routing."""
+    finalize_calls = _spy_finalize_partial_on_terminal(monkeypatch)
+    strategy, order = _wire_partial_fill_terminated()
+    coid = order.client_order_id
+    expired = make_order_expired(client_order_id=coid)
+    strategy.register_pending_entry(coid.value, StubEntryMetadata(direction="long"))
+
+    fill_handlers.handle_cancel_or_expire(strategy, expired)
+
+    assert len(finalize_calls) == 1
+    assert finalize_calls[0]["event"] is expired
+
+
+def test_handle_cancel_or_expire_zero_fill_uses_existing_flow(
+    notify_rejection_recorder, monkeypatch
+):
+    """Sanity: cancel with no fills (filled_qty == 0) skips finalize_partial."""
+    finalize_calls = _spy_finalize_partial_on_terminal(monkeypatch)
+    order, events = make_slice_sequence(
+        slice_qtys=[0.001], slice_prices=[50_000.00],
+    )
+    cache = make_cache_stub(orders=[order])
+    strategy = make_strategy_stub(cache=cache)
+    coid = order.client_order_id
+    cancel = make_order_canceled(client_order_id=coid)
+    strategy.register_pending_entry(coid.value, StubEntryMetadata())
+
+    fill_handlers.handle_cancel_or_expire(strategy, cancel)
+
+    assert finalize_calls == []
+    assert coid.value not in strategy._pending_entry_ctx
 
 
 # -----------------------------------------------------------------------------
@@ -1347,13 +1722,13 @@ def test_handle_entry_fill_record_open_returns_none_propagates_to_caller(
 ):
     """Lens C HIGH-5: when record_open returns None (PG insert failure,
     e.g. connection drop), handle_entry_fill propagates None — does not
-    synthesize a fake row id or hide the failure."""
+    synthesize a fake row id or hide the failure. Wired through the full
+    P7-K final-slice path (FILLED order + open position) so the test
+    exercises the production code path, not an early-out branch."""
     rec = _RecordOpenRecorder(return_value=None)
+    monkeypatch.setattr(entry_finalize, "record_open", rec)
     monkeypatch.setattr(fill_handlers, "record_open", rec)
-    fill = make_order_filled()
-    strategy = make_strategy_stub()
-    meta = StubEntryMetadata(direction="long", entry_price=50_000.00)
-    strategy.register_pending_entry(fill.client_order_id.value, meta)
+    strategy, fill, _ = _wire_single_fill()
 
     pg_id = fill_handlers.handle_entry_fill(strategy, fill)
 
@@ -1368,17 +1743,37 @@ def test_handle_entry_fill_invokes_commission_currency_first_fill_check(
     check_commission_currency_on_first_fill so the §4.7 HI-5 check fires
     automatically for all SLBT-port strategies without per-strategy L1 wiring.
 
-    Verifies the one-shot semantic by checking that the sticky
-    _commission_ccy_checked flag is set after a single fill, AND that a
-    mismatched commission currency triggers the ERROR log."""
+    Single-fill happy path (final slice) so the commission check runs
+    BEFORE the status gate AND the full finalize completes. Verifies the
+    one-shot semantic by checking that the sticky
+    ``_commission_ccy_checked`` flag is set, AND that a mismatched
+    commission currency triggers the ERROR log."""
     import logging
     import types
 
     from nautilus_trader.model.objects import Currency
 
     bnb = Currency.from_internal_map("BNB")
-    fill = make_order_filled(order_side=OrderSide.BUY, currency=bnb)
-    strategy = make_strategy_stub()
+    fill, order = make_single_fill_with_filled_order(
+        order_side=OrderSide.BUY, last_qty=0.001, last_px=50_000.00,
+    )
+    # Patch the fill's currency: rebuild a fresh OrderFilled with BNB,
+    # then reuse the same coid + position_id so the cached StubOrder still
+    # matches via cache.order(coid).
+    fill = make_order_filled(
+        order_side=OrderSide.BUY,
+        last_qty=0.001,
+        last_px=50_000.00,
+        client_order_id=order.client_order_id,
+        position_id=fill.position_id,
+        currency=bnb,
+    )
+    position = make_position_stub(
+        side=PositionSide.LONG, post_fill_qty=0.001, qty_precision=3,
+        avg_px_open=50_000.00, position_id=fill.position_id,
+    )
+    cache = make_cache_stub(position, orders=[order])
+    strategy = make_strategy_stub(cache=cache)
     strategy.cfg = types.SimpleNamespace(
         hard_floor_pct=0.0,
         dry_run=False,

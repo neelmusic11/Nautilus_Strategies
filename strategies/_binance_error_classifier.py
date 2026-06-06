@@ -102,6 +102,26 @@ def _extract_code(reason: str) -> int | None:
 def classify(reason: str) -> ClassifiedError:
     code = _extract_code(reason)
     if code is None:
+        # P7-L R2-fix-B9: RiskEngine emits plain-text reduce-only deny reasons
+        # without a Binance code (per nautilus_core/risk/engine.pyx:430-435
+        # "Reduce only order would increase position {position_id!r}"). These
+        # need to route through the REDUCE_ONLY_REJECTED branch so the P7-L
+        # retry counter + close_position fallback applies, otherwise an
+        # OrderDenied storm produces operator spam without ever closing the
+        # position. Conservative substring match: only the explicit RiskEngine
+        # phrase "reduce only order" (lowercased) to avoid false positives.
+        reason_lower = reason.lower()
+        if "reduce only order" in reason_lower or "reduceonly order" in reason_lower:
+            return ClassifiedError(
+                code=0,
+                tier=1,
+                event_type="REDUCE_ONLY_REJECTED",
+                summary=(
+                    "RiskEngine denied a reduce-only order locally "
+                    "(position likely already FLAT or short of qty)."
+                ),
+                raw=reason,
+            )
         return ClassifiedError(
             code=0,
             tier=0,

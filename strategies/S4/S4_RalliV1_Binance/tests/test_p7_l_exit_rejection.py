@@ -322,22 +322,45 @@ def test_p7l_b2_dispatch_routes_unknown_coid_to_shared(monkeypatch, patch_notify
     shared_mock.assert_called_once_with(stub, event)
 
 
-def test_p7l_b2_order_denied_routes_through_dispatch(patch_notify):
+def test_p7l_b2_order_denied_routes_through_dispatch_to_flat_branch(patch_notify):
     """on_order_denied calls _dispatch_order_failure with the OrderDenied
-    event. OrderDenied for an exit-side coid routes to _handle_exit_rejection."""
+    event. With B9 in place, "ReduceOnly Order is rejected" now classifies
+    as REDUCE_ONLY_REJECTED → reaches the FLAT-cache branch (test pre-
+    populates is_closed=True) → silent success, no notify.
+
+    (Pre-B9 this reason was misclassified as non-reduce-only and the test
+    expected notify. R2-H2 + TM-3 in the R2 audit identified this as test
+    masking. With B9 the behaviour is now correct.)
+    """
     closed_position = _StubPosition(is_closed=True)
     stub = _setup_stub(position=closed_position)
     event = make_order_denied(reason="ReduceOnly Order is rejected")
     stub._pending_exit_ctx[event.client_order_id.value] = "BTC"
 
-    # Note: OrderDenied has no Binance code in reason; classifier returns
-    # event_type=None → falls into non-reduce-only branch which DOES
-    # notify_rejection + clear coid. Test asserts dispatch routing only.
     RalliV1_NTStrategy._dispatch_order_failure(stub, event)
 
-    # OrderDenied reason has no code → non-reduce-only path → notify fires
-    patch_notify.assert_called_once()
+    # B9 classifies as REDUCE_ONLY_REJECTED → FLAT branch → silent success
+    patch_notify.assert_not_called()
     assert event.client_order_id.value not in stub._pending_exit_ctx
+    assert "BTC" not in stub._pending_exit_retries
+
+
+def test_p7l_b2_order_denied_unknown_reason_falls_to_shared(monkeypatch, patch_notify):
+    """OrderDenied with a reason that classifier can't categorise (no
+    Binance code + no 'reduce only' phrase) falls through to shared
+    handle_rejection."""
+    stub = _S4Stub(position=None)
+    event = make_order_denied(reason="Some unrelated risk-engine reason")
+
+    shared_mock = MagicMock(name="handle_rejection")
+    monkeypatch.setattr(
+        "strategies.shared.fill_handlers.handle_rejection",
+        shared_mock,
+    )
+
+    RalliV1_NTStrategy._dispatch_order_failure(stub, event)
+
+    shared_mock.assert_called_once_with(stub, event)
 
 
 # ─── B3: hard-floor stop coid dispatch + handler ────────────────────────────
@@ -550,8 +573,129 @@ def test_p7l_b5_classifier_handles_all_envelope_shapes(envelope_fn):
 
 
 def test_p7l_b5_classifier_plain_text_reason_no_code():
-    """OrderDenied-style plain text reason returns code=0 event_type=None."""
+    """OrderDenied-style plain text reason WITHOUT the 'reduce only order'
+    phrase returns code=0 event_type=None (catch-all fallback)."""
     from strategies._binance_error_classifier import classify
-    classified = classify("Reduce only order would increase position")
+    classified = classify("Some unrelated rejection reason")
     assert classified.code == 0
     assert classified.event_type is None
+
+
+# ─── B9 (R2-H2): RiskEngine plain-text reduce-only → REDUCE_ONLY_REJECTED ───
+
+
+def test_p7l_b9_classifier_riskengine_reduce_only_text_recognised():
+    """RiskEngine's 'Reduce only order would increase position' deny reason
+    classifies as REDUCE_ONLY_REJECTED so the P7-L retry+fallback applies."""
+    from strategies._binance_error_classifier import classify
+    classified = classify("Reduce only order would increase position PositionId('P-1')")
+    assert classified.event_type == "REDUCE_ONLY_REJECTED"
+    assert classified.tier == 1
+
+
+def test_p7l_b9_classifier_case_insensitive():
+    """The substring match is case-insensitive (handles 'REDUCE ONLY ORDER')."""
+    from strategies._binance_error_classifier import classify
+    classified = classify("REDUCE ONLY ORDER would increase position")
+    assert classified.event_type == "REDUCE_ONLY_REJECTED"
+
+
+def test_p7l_b9_riskengine_deny_triggers_retry_and_fallback(patch_notify):
+    """End-to-end: RiskEngine plain-text reduce-only deny flows through the
+    REDUCE_ONLY_REJECTED branch (retry counter + B1 fallback path)."""
+    open_position = _StubPosition(is_closed=False)
+    stub = _setup_stub(position=open_position)
+    stub._pending_exit_retries["BTC"] = 2  # next is retry==3 → fallback
+
+    # Real RiskEngine OrderDenied reason text (no Binance code)
+    event = make_order_denied(reason="Reduce only order would increase position PositionId('P-1')")
+    stub._pending_exit_ctx[event.client_order_id.value] = "BTC"
+
+    RalliV1_NTStrategy._handle_exit_rejection(stub, event)
+
+    # B9: classifier routed this to REDUCE_ONLY_REJECTED → fallback fires
+    assert stub._close_position_calls != []
+    patch_notify.assert_called()
+
+
+# ─── B8 (R2-H1): st.entry_price=None at retry==3 → NT-core fallback ─────────
+
+
+def test_p7l_b8_force_close_when_state_cleared_at_retry_3(patch_notify):
+    """R2-H1: if st.entry_price is None at retry==3 (state cleared by a
+    parallel path) but cache shows position open, fall through to NT-core
+    self.close_position(position) to avoid orphan-open at venue."""
+    open_position = _StubPosition(is_closed=False)
+    stub = _setup_stub(position=open_position)
+    stub._pending_exit_retries["BTC"] = 2  # next is retry==3
+
+    # Simulate parallel path having cleared st.entry_price
+    stub._states["BTC"].entry_price = None
+
+    event = make_order_rejected(reason=_binance_reason_wrapped(-2022))
+    stub._pending_exit_ctx[event.client_order_id.value] = "BTC"
+
+    RalliV1_NTStrategy._handle_exit_rejection(stub, event)
+
+    # B8: NT-core close_position called (orphan live_trades acceptable
+    # vs stuck-open at venue). _close_position helper NOT called (would
+    # have early-returned silently).
+    assert stub.close_position_calls == [open_position]
+    assert stub._close_position_calls == []
+    assert "BTC" not in stub._pending_exit_retries
+    patch_notify.assert_called()
+
+
+def test_p7l_b8_force_close_exception_does_not_raise(patch_notify):
+    """NT-core close_position fallback exception is swallowed + logged."""
+    open_position = _StubPosition(is_closed=False)
+    stub = _setup_stub(position=open_position)
+    stub._pending_exit_retries["BTC"] = 2
+    stub._states["BTC"].entry_price = None
+
+    def _raise(_pos):
+        raise RuntimeError("simulated NT-core close failure")
+
+    stub.close_position = _raise  # type: ignore[assignment]
+
+    event = make_order_rejected(reason=_binance_reason_wrapped(-2022))
+    stub._pending_exit_ctx[event.client_order_id.value] = "BTC"
+
+    # No raise — handler swallows
+    RalliV1_NTStrategy._handle_exit_rejection(stub, event)
+
+    assert "BTC" not in stub._pending_exit_retries
+
+
+# ─── B10 (R2-H3): orphan close_coid cleanup on _close_position raise ────────
+
+
+def test_p7l_b10_orphan_coid_popped_when_close_position_raises_post_register(patch_notify):
+    """R2-H3: if _close_position registers a close_coid via register_pending_exit
+    then raises in submit_order, the orphan coid is popped from _pending_exit_ctx
+    by the B10 snapshot-diff cleanup."""
+    open_position = _StubPosition(is_closed=False)
+    stub = _setup_stub(position=open_position)
+    stub._pending_exit_retries["BTC"] = 2
+
+    # Custom _close_position that DOES register a pending exit (simulating
+    # the real helper's behavior) then raises (simulating mid-submit error).
+    def _close_position_partial_then_raise(canon, st, *, reason, exit_price):
+        # Mimic register_pending_exit happening BEFORE the raise
+        stub._pending_exit_ctx["ORPHAN-COID-1"] = canon
+        raise RuntimeError("simulated submit_order failure mid-fallback")
+
+    stub._close_position = _close_position_partial_then_raise  # type: ignore[assignment]
+
+    event = make_order_rejected(reason=_binance_reason_wrapped(-2022))
+    stub._pending_exit_ctx[event.client_order_id.value] = "BTC"
+
+    RalliV1_NTStrategy._handle_exit_rejection(stub, event)
+
+    # B10: ORPHAN-COID-1 was registered by the partial _close_position,
+    # then raise → B10 popped it from _pending_exit_ctx
+    assert "ORPHAN-COID-1" not in stub._pending_exit_ctx
+    # Original event coid was also cleared by handler
+    assert event.client_order_id.value not in stub._pending_exit_ctx
+    # State cleanup from B7 still ran
+    assert stub._states["BTC"].entry_price is None

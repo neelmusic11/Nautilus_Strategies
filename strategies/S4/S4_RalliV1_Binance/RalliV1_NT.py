@@ -559,6 +559,34 @@ class RalliV1_NTStrategy(
                 )
                 notify_rejection(event, strategy_id=nui_strategy_id)
 
+                # R2-fix-B8: _close_position early-returns silently if
+                # st.entry_price is None (line 882-883), which can happen
+                # when a parallel path cleared the state (P7-E reject path,
+                # sidecar reconciler, stop-fill). In that case we'd silent-
+                # no-op and leave the position orphan-open at the venue.
+                # Defensive branch: when state was cleared by another path
+                # but cache still shows position open, use NT-core's
+                # close_position directly to avoid the stuck-open scenario.
+                # Accept the known-orphan live_trades row (operator-recoverable).
+                if st is None or st.entry_price is None:
+                    log.error(
+                        f"[P7-L] {sym} retry==3 BUT st.entry_price is None — "
+                        f"state was cleared by another path. Falling through to "
+                        f"NT-core close_position(position) to avoid orphan-open "
+                        f"at venue. NOTE: resulting live_trades row may be orphan; "
+                        f"manual reconciliation may be required."
+                    )
+                    try:
+                        self.close_position(position)
+                    except Exception as exc:
+                        log.error(
+                            f"[P7-L] {sym} NT-core close_position fallback "
+                            f"raised: {exc!r}; manual operator action required"
+                        )
+                    self._pending_exit_retries.pop(sym, None)
+                    self.clear_pending_order(coid)
+                    return
+
                 # B1: use S4's own _close_position helper. It calls
                 # register_pending_exit BEFORE submit_order, so the
                 # resulting OrderFilled lands in `coid in _pending_exit_ctx`
@@ -571,6 +599,13 @@ class RalliV1_NTStrategy(
                     or (st.entry_price if st is not None else None)
                     or 0.0
                 )
+                # R2-fix-B10: snapshot _pending_exit_ctx BEFORE the call so
+                # that, if _close_position raises AFTER register_pending_exit
+                # but BEFORE submit_order completes, we can pop the orphan
+                # close_coid from _pending_exit_ctx in the except block.
+                # Without this, a NUI bridge / NT-core validation error mid-
+                # submit would leak the coid forever.
+                exit_ctx_before = set(self._pending_exit_ctx.keys())
                 try:
                     self._close_position(
                         canon=sym, st=st,
@@ -593,6 +628,18 @@ class RalliV1_NTStrategy(
                         st.entry_tag = ""
                         st.entry_bar_count = 0
                         st.position_id = None
+                    # R2-fix-B10: pop any orphan close_coid registered by
+                    # _close_position before the raise. Without this, the
+                    # next bar's on_order_filled for an unrelated coid would
+                    # see a polluted _pending_exit_ctx, and the orphan would
+                    # never be reaped.
+                    for orphan_coid in set(self._pending_exit_ctx.keys()) - exit_ctx_before:
+                        self._pending_exit_ctx.pop(orphan_coid, None)
+                        log.warning(
+                            f"[P7-L] {sym} popped orphan close_coid "
+                            f"{orphan_coid} from _pending_exit_ctx after "
+                            f"fallback raise"
+                        )
                 self._pending_exit_retries.pop(sym, None)
 
             self.clear_pending_order(coid)

@@ -101,6 +101,7 @@ from nautilus_trader.model.data import Bar, BarSpecification, BarType, QuoteTick
 from nautilus_trader.model.enums import (
     BarAggregation,
     OrderSide,
+    OrderStatus,
     PriceType,
     TimeInForce,
 )
@@ -115,10 +116,8 @@ from nautilus_trader.model.identifiers import InstrumentId, PositionId
 from nautilus_trader.model.objects import Price
 from nautilus_trader.trading.strategy import Strategy
 
-from strategies.shared.hard_floor_stop import (
-    submit_hard_floor_stop,
-    cancel_hard_floor_stop,
-)
+from strategies.shared.hard_floor_stop import cancel_hard_floor_stop
+from strategies.shared import fill_handlers as _fill_handlers
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.risk_state import load_peak, save_peak
 from strategies.shared.trade_logging import record_open
@@ -1336,10 +1335,9 @@ class Newstrategy4dcaCTL_NTFuturesStrategy(PositionMetadataMixin, Strategy):
             fill_price = float(event.last_px)
 
             if coid in self._pending_entries:
-                sym = self._pending_entries.pop(coid)
-                # RR-W1-001: Attach metadata to the position via mixin (live)
-                # or write to shadow dict (dry-run).
                 if self._cfg.dry_run:
+                    # DRY-RUN: no multi-slice in dry-run; inline path unchanged.
+                    sym = self._pending_entries.pop(coid)
                     self._open_positions[sym] = _OpenPosition(
                         symbol=sym,
                         entry_price=fill_price,
@@ -1347,49 +1345,48 @@ class Newstrategy4dcaCTL_NTFuturesStrategy(PositionMetadataMixin, Strategy):
                         size_usdt=float(event.last_qty) * fill_price,
                         peak_price=fill_price,
                     )
-                else:
-                    # Pop metadata from pending context (registered at order submit)
-                    meta = self.pop_pending_entry_context(coid)
-                    if meta is None:
-                        meta = _S11EntryMetadata(
-                            peak_price=fill_price,
-                            size_usdt=float(event.last_qty) * fill_price,
-                        )
-                    else:
-                        # Update with actual fill values
-                        meta.size_usdt = float(event.last_qty) * fill_price
-                        meta.peak_price = fill_price
-                    # Attach to position using NT PositionId
-                    if event.position_id is not None:
-                        self.attach_metadata(event.position_id.value, meta)
-                    else:
-                        log.warning(f"[FILL-ENTRY] {sym}: no position_id on fill event")
-
-                log.info(f"[FILL-ENTRY] {sym} @ {fill_price:.6g}")
-                record_open(
-                    self._pg,
-                    symbol=sym, direction="long",
-                    entry_price=fill_price,
-                    qty=float(event.last_qty),
-                    entry_time_ns=int(event.ts_event),
-                    strategy_version=self._cfg.nui_version,
-                    weight=float(event.last_qty) * fill_price,
-                    dry_run=self._cfg.dry_run,
-                )
-
-                # AL-P1-ORD-001: Submit exchange-level hard floor stop (catastrophic protection)
-                # S11 is SPOT (N-23): dispatched to stop_limit, reduce_only ignored.
-                if self._cfg.hard_floor_pct > 0:
-                    submit_hard_floor_stop(
-                        strategy=self,
-                        instrument_id=event.instrument_id,
-                        direction="long",
+                    log.info(f"[FILL-ENTRY] {sym} @ {fill_price:.6g}")
+                    record_open(
+                        self._pg,
+                        symbol=sym, direction="long",
                         entry_price=fill_price,
-                        quantity=float(event.last_qty),
-                        position_key=sym,
-                        floor_pct=self._cfg.hard_floor_pct,
-                        account_type="spot",
+                        qty=float(event.last_qty),
+                        entry_time_ns=int(event.ts_event),
+                        strategy_version=self._cfg.nui_version,
+                        weight=float(event.last_qty) * fill_price,
+                        dry_run=True,
                     )
+                else:
+                    # P7-K: delegate to shared handle_entry_fill (mirrors
+                    # the spot variant migration). NOTE: file is named
+                    # "_Futures" but historical submit calls passed
+                    # account_type="spot" — the SPOT vs FUTURES separation
+                    # in this file needs re-validation per operator (out
+                    # of P7-K scope; carrying forward existing semantics).
+                    _fill_handlers.handle_entry_fill(self, event)
+
+                    order = self.cache.order(event.client_order_id)
+                    if order is not None and order.status == OrderStatus.FILLED:
+                        sym = self._pending_entries.pop(coid, None)
+                        if sym is not None:
+                            avg_px = float(order.avg_px) if order.avg_px else fill_price
+                            qty_cum = float(order.filled_qty.as_double())
+                            pid_value = (
+                                event.position_id.value if event.position_id is not None else None
+                            )
+                            meta = self.get_metadata(pid_value) if pid_value else None
+                            if meta is not None:
+                                meta.peak_price = avg_px
+                                meta.size_usdt = qty_cum * avg_px
+                            else:
+                                log.warning(
+                                    f"[FILL-ENTRY] {sym}: no metadata attached after "
+                                    f"finalize (pid_value={pid_value})"
+                                )
+                            log.info(
+                                f"[FILL-ENTRY] {sym} @ {avg_px:.6g} "
+                                f"qty={qty_cum:.6g} (cumulative)"
+                            )
 
             elif coid in self._pending_exits:
                 sym = self._pending_exits.pop(coid)
@@ -1444,26 +1441,26 @@ class Newstrategy4dcaCTL_NTFuturesStrategy(PositionMetadataMixin, Strategy):
                     )
 
         elif isinstance(event, (OrderDenied, OrderRejected)):
+            # P7-K: delegate to shared (partial-fill discrimination +
+            # _on_entry_rejected hook + notify_rejection on zero-fill).
             coid = event.client_order_id.value
             self._pending_entries.pop(coid, None)
             self._pending_exits.pop(coid, None)
-            self.clear_pending_order(coid)  # RR-W1-001: clean mixin state
-            log.warning(f"[ORDER REJECTED] {coid}: {event}")
-            from strategies._binance_error_classifier import notify_rejection
-            notify_rejection(event, strategy_id=self._cfg.nui_strategy_id)
+            _fill_handlers.handle_rejection(self, event)
 
         elif isinstance(event, (OrderCanceled, OrderExpired)):
-            # G2 / K-08 NT-core integration — venue-emitted cancels
+            # G2 / K-08 NT-core integration — venue-emitted cancels.
+            # P7-K: delegate to shared (partial-fill discrimination).
             coid = event.client_order_id.value
             sym = self._pending_entries.pop(coid, None) \
                 or self._pending_exits.pop(coid, None)
-            self.clear_pending_order(coid)  # RR-W1-001: clean mixin state
             if sym is None:
                 order = self.cache.order(event.client_order_id)
                 if order is not None:
                     sym = self._sym_from_instrument_id(order.instrument_id)
             label = "EXPIRED" if isinstance(event, OrderExpired) else "CANCELED"
             log.info(f"[ORDER {label}] {coid}: sym={sym}")
+            _fill_handlers.handle_cancel_or_expire(self, event)
 
         elif isinstance(event, TimeEvent) and event.name == "ns4dca_heartbeat":
             heartbeat()                # Docker HEALTHCHECK file

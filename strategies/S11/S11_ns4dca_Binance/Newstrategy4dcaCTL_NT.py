@@ -101,6 +101,7 @@ from nautilus_trader.trading.strategy import Strategy
 
 from strategies.shared.hard_floor_stop import cancel_hard_floor_stop
 from strategies.shared import fill_handlers as _fill_handlers
+from strategies.shared.entry_drift_warn import warn_on_currently_open_drift
 from strategies.shared.log_truth import (
     admit_cache_position as _admit_cache_position,
     fetch_log_truth_keys as _fetch_log_truth_keys,
@@ -334,6 +335,11 @@ class _S11EntryMetadata:
     entry_tag:   str = ""       # signal tag (dca_signal, nfi_7, etc.)
     peak_price:  float = 0.0    # running max for trailing stop
     size_usdt:   float = 0.0    # notional at entry (qty * price)
+    # P7-K F-2 / B-2: live_trades.weight column. Shared finalize_entry reads
+    # getattr(meta, "weight", 0.0); pre-migration explicitly passed notional
+    # here. Populate at submit time mirroring size_usdt to avoid silent 0.0
+    # rows in PG analytics for SL-port strategies.
+    weight:      float = 0.0
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -407,6 +413,7 @@ class Newstrategy4dcaCTL_NTStrategy(
                 entry_tag=pos.entry_tag,
                 peak_price=pos.peak_price,
                 size_usdt=pos.size_usdt,
+                weight=pos.size_usdt,
             )
         iid = self._instrument_ids.get(sym)
         if iid is None:
@@ -707,6 +714,12 @@ class Newstrategy4dcaCTL_NTStrategy(
         # mid-fill from duplicating a position before NT cache catches up.
         self._recovery_complete = True
         self._nui_log("INFO", "[S11] recovery_complete = True")
+
+        # P7-K F-5 / R1-CRIT-3 H8: one-shot startup WARN if any currently-open
+        # PG position carries the legacy bare-form key while the shared
+        # finalize_entry now writes venue-form. Runs after reconcile + recovery
+        # so the helper sees the canonical state.
+        warn_on_currently_open_drift(self)
 
     # ═══════════════════════════════════════════════════════════════════
     # on_bar — main event handler
@@ -1088,6 +1101,7 @@ class Newstrategy4dcaCTL_NTStrategy(
                 entry_tag=tag,
                 peak_price=price,
                 size_usdt=float(qty) * price,
+                weight=float(qty) * price,
             ))
             self.submit_order(order)
             log.info(f"[ENTRY] {sym} @ ~{price:.6g} tag={tag} qty={qty} (order submitted)")
@@ -1403,8 +1417,15 @@ class Newstrategy4dcaCTL_NTStrategy(
                 sym = self._pending_exits.pop(coid)
                 self.pop_pending_exit_context(coid)  # clean mixin state
 
-                # AL-P1-ORD-001: Cancel hard floor stop on normal exit
-                cancel_hard_floor_stop(strategy=self, position_key=sym)
+                # AL-P1-ORD-001 + P7-K R1-CRIT-3: Cancel under venue-form key.
+                # Shared finalize_entry registered the stop under
+                # event.instrument_id.symbol.value (venue-form, e.g.
+                # "BTCUSDT"); prior bare-form `sym` (e.g. "BTC") would miss
+                # the dict lookup → catastrophic stop leak on the venue.
+                cancel_hard_floor_stop(
+                    strategy=self,
+                    position_key=event.instrument_id.symbol.value,
+                )
 
                 if self._cfg.dry_run:
                     pos = self._open_positions.pop(sym, None)

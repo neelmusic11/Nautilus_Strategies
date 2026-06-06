@@ -28,4 +28,26 @@ deadlock, 2026-06-02) that gave rise to it.
 > continuity rule so the 2026-06-02 incident artifacts remain easy
 > to grep against future work.
 
+> **2026-06-06 Phase E added (parallel workstream).** Phase E —
+> Chronic Zero-Trades Resolution — added as a NEW parallel workstream
+> resolving a 4-layer root-cause stack discovered during P7-K session 4
+> (2026-06-06): 6 of 10 fleet strategies have never produced a live
+> trade since first deployment. Root causes: (H1) PG `candles` history
+> depth ~6 months vs strategy filters requiring 12 months; (H2) in-memory
+> `_paused: bool` flag with no PG/Redis persistence — kill_switch_daemon
+> PAUSE_ENTRIES wave never RESUMEd, in-memory pause survives on
+> containers running through it; (H3) Binance `-1003` rate limit on
+> shared egress IP; (H4) per-strategy gates (S8 G1 BTC-bull, S6
+> calibration, S5 warmup, S7 phantom noise) plus a discovered
+> ElliotV5HO_NT-000 commingled strategy_id + live_trades writer-gap
+> bug. Phase E has 5 sub-phases (E.1 PG backfill or filter relax,
+> E.2 PAUSE/RESUME persistence, E.3 -1003 IP partitioning, E.4
+> per-strategy gates, E.5 ElliotV5HO commingled + writer gap), all
+> parallel-shippable. Sequencing: independent of A/B/B+/D + Track 1 +
+> Track 2 — no gating in either direction. **Per-strategy migration
+> ceremony in NT-V3/CLAUDE.md §4 applies to Phase E sub-phases that
+> touch strategy code.** See NT-V3 canonical plan §7.6 (Phase E) +
+> memory `project_phase_e_chronic_zero_trades.md` for the canonical
+> Phase E doc with detailed scope, fix options, and dependencies.
+
 Read NT-V3/CLAUDE.md before starting any meaningful change here.

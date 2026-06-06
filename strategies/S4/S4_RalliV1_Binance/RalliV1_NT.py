@@ -128,6 +128,15 @@ class RalliV1_NTStrategy(
         self._btc_bar_type_1h: Optional[BarType] = None
         self._preloading: bool = False
 
+        # P7-L (2026-06-06): per-symbol consecutive reduce-only rejection
+        # counter. Resets on (a) cache-confirmed FLAT after rejection
+        # (silent success), (b) successful exit fill (handle_exit_fill),
+        # or (c) NT-core close_position() fallback after 3 retries.
+        # In-memory only — survives within-process retries; container
+        # restart resets all counters, which is correct semantics
+        # (post-restart reconciliation re-discovers position state).
+        self._pending_exit_retries: dict[str, int] = {}
+
         # Phase 3c PG-8: PG-primary get_strategy_realized_pnl_today is the
         # durable source for daily-kill equity; the volatile tally is gone.
         self._latest_mark: dict = {}
@@ -404,12 +413,317 @@ class RalliV1_NTStrategy(
         if coid in self._pending_entry_ctx:
             fill_handlers.handle_entry_fill(self, event)
         elif coid in self._pending_exit_ctx:
+            # P7-L: a successful exit fill clears any P7-L retry counter
+            # for this symbol — must run BEFORE handle_exit_fill pops the
+            # coid out of _pending_exit_ctx.
+            sym = self._pending_exit_ctx.get(coid)
+            if sym is not None:
+                self._pending_exit_retries.pop(sym, None)
             fill_handlers.handle_exit_fill(self, event)
 
     def on_order_rejected(self, event) -> None:
         super().on_order_rejected(event)
+        self._dispatch_order_failure(event)
+
+    def on_order_denied(self, event) -> None:
+        # P7-L R1-fix-B2: OrderDenied (RiskEngine local reject) is a
+        # distinct event from OrderRejected (venue reject) per NT-core
+        # trading/strategy.pyx:1928-1942 routing. The shared handle_rejection
+        # accepts Union[OrderRejected, OrderDenied] (fill_handlers.py:482),
+        # but our exit-side handling needs to route the same way for both —
+        # otherwise a denied reduce-only exit (e.g. risk/engine.pyx:430-435
+        # "Reduce only order would increase position") leaks _pending_exit_ctx
+        # and never resets the retry counter.
+        super().on_order_denied(event)
+        self._dispatch_order_failure(event)
+
+    def _dispatch_order_failure(self, event) -> None:
+        """P7-L R1-fix-B2+B3: shared dispatch for OrderRejected + OrderDenied.
+
+        Three-way routing:
+          1. coid in ``self._pending_exit_ctx``        → ``_handle_exit_rejection``
+             (reduce-only retry policy + _close_position fallback).
+          2. coid in ``self._hard_floor_stops`` values → ``_handle_hard_floor_rejection``
+             (silent-success on FLAT cache; operator alert if cache still open).
+          3. otherwise                                 → shared
+             ``fill_handlers.handle_rejection`` (entry-side path).
+        """
+        coid_value = event.client_order_id.value
+
+        if coid_value in self._pending_exit_ctx:
+            self._handle_exit_rejection(event)
+            return
+
+        # B3: hard-floor stop coids live in _hard_floor_stops[position_key]
+        # (shared/hard_floor_stop.py:163), NOT in _pending_exit_ctx. A reject
+        # here usually means the position closed elsewhere and the stale
+        # stop is now redundant. ClientOrderId comparison via .value.
+        floor_keys = [
+            k for k, v in self._hard_floor_stops.items()
+            if getattr(v, "value", str(v)) == coid_value
+        ]
+        if floor_keys:
+            self._handle_hard_floor_rejection(event, floor_keys[0])
+            return
+
         from strategies.shared import fill_handlers
         fill_handlers.handle_rejection(self, event)
+
+    def _handle_exit_rejection(self, event) -> None:
+        """P7-L exit-rejection handler with reduce-only family awareness.
+
+        Decision tree for a rejected (or denied) exit order:
+
+          1. If reason is reduce-only family (-2022 / -2024 / -4028):
+             a. If cache shows position FLAT → silent success (venue
+                already closed; race is resolved). Reset retry counter.
+                No operator alert — venue resolved cleanly.
+             b. Else (cache shows position still open):
+                - Increment per-symbol retry counter.
+                - On retry==1 → emit ``notify_rejection`` so operator
+                  sees the FIRST rejection. Retry==2 suppresses the
+                  alert to avoid Telegram spam during cascading storms.
+                - If counter < 3 → log WARN, clean up coid; let next bar's
+                  exit logic re-attempt.
+                - If counter == 3 → emit ``notify_rejection`` again and
+                  fall back to ``self._close_position`` (S4's own helper
+                  which calls ``register_pending_exit`` so the OrderFilled
+                  routes through ``handle_exit_fill`` — closes R1-fix-A1
+                  orphan-coid bug). Reset counter. On exception, a
+                  defensive state-cleanup block resets ``st.entry_price``
+                  + ``position_id`` to prevent the phantom-open state
+                  surfaced by R1-fix-A4.
+
+          2. Non-reduce-only exit rejection → emit ``notify_rejection``
+             (operator visibility on a different rejection class) +
+             log WARN + clean up coid; let next bar's exit logic decide.
+
+        Always clears the rejected coid from pending-exit context. State on
+        ``self._states[sym]`` is intentionally preserved when the cache
+        shows the position still open, so the next bar's exit-decision
+        logic can re-attempt cleanly.
+        """
+        from strategies._binance_error_classifier import classify, notify_rejection
+
+        coid = event.client_order_id.value
+        reason = getattr(event, "reason", "unknown")
+        sym = self._pending_exit_ctx.pop(coid, None)
+        if sym is None:
+            log.warning(
+                f"[P7-L] exit rejection for coid={coid} but no symbol in "
+                f"pending-exit context; reason={reason!r}"
+            )
+            return
+
+        classified = classify(reason)
+        nui_strategy_id = self.cfg.nui_strategy_id
+
+        if classified.event_type == "REDUCE_ONLY_REJECTED":
+            st = self._states.get(sym)
+            position = None
+            if st is not None and st.position_id is not None:
+                try:
+                    position = self.cache.position(st.position_id)
+                except Exception:
+                    position = None
+
+            if position is None or position.is_closed:
+                log.info(
+                    f"[P7-L] {sym} reduce-only rejection (code={classified.code}) "
+                    f"resolved by FLAT cache; position closed cleanly, "
+                    f"retries reset"
+                )
+                self._pending_exit_retries.pop(sym, None)
+                self.clear_pending_order(coid)
+                return
+
+            retries = self._pending_exit_retries.get(sym, 0) + 1
+            self._pending_exit_retries[sym] = retries
+
+            # B4: notify operator on retry==1 (first rejection in cycle)
+            # and on retry==3 (fallback boundary). Skip retry==2 to avoid
+            # alert spam during cascading storms.
+            if retries == 1:
+                notify_rejection(event, strategy_id=nui_strategy_id)
+
+            log.warning(
+                f"[P7-L] {sym} reduce-only rejection (code={classified.code}) "
+                f"retry {retries}/3 — cache shows position still open; "
+                f"next bar will re-attempt close"
+            )
+
+            if retries >= 3:
+                log.warning(
+                    f"[P7-L] {sym} 3 consecutive reduce-only rejections — "
+                    f"falling back to _close_position(reason=p7l_fallback_retry_exhausted)"
+                )
+                notify_rejection(event, strategy_id=nui_strategy_id)
+
+                # R2-fix-B8: _close_position early-returns silently if
+                # st.entry_price is None (line 882-883), which can happen
+                # when a parallel path cleared the state (P7-E reject path,
+                # sidecar reconciler, stop-fill). In that case we'd silent-
+                # no-op and leave the position orphan-open at the venue.
+                # Defensive branch: when state was cleared by another path
+                # but cache still shows position open, use NT-core's
+                # close_position directly to avoid the stuck-open scenario.
+                # Accept the known-orphan live_trades row (operator-recoverable).
+                if st is None or st.entry_price is None:
+                    log.error(
+                        f"[P7-L] {sym} retry==3 BUT st.entry_price is None — "
+                        f"state was cleared by another path. Falling through to "
+                        f"NT-core close_position(position) to avoid orphan-open "
+                        f"at venue. NOTE: resulting live_trades row may be orphan; "
+                        f"manual reconciliation may be required."
+                    )
+                    try:
+                        self.close_position(position)
+                    except Exception as exc:
+                        log.error(
+                            f"[P7-L] {sym} NT-core close_position fallback "
+                            f"raised: {exc!r}; manual operator action required"
+                        )
+                    self._pending_exit_retries.pop(sym, None)
+                    self.clear_pending_order(coid)
+                    return
+
+                # B1: use S4's own _close_position helper. It calls
+                # register_pending_exit BEFORE submit_order, so the
+                # resulting OrderFilled lands in `coid in _pending_exit_ctx`
+                # branch of on_order_filled and routes through
+                # handle_exit_fill (cancel_hard_floor_stop + detach_metadata
+                # + log_trade_close all run). Also unconditionally clears
+                # st state at lines 922-926 — closes R1-fix-A4.
+                latest_mark = (
+                    self._latest_mark.get(sym)
+                    or (st.entry_price if st is not None else None)
+                    or 0.0
+                )
+                # R2-fix-B10: snapshot _pending_exit_ctx BEFORE the call so
+                # that, if _close_position raises AFTER register_pending_exit
+                # but BEFORE submit_order completes, we can pop the orphan
+                # close_coid from _pending_exit_ctx in the except block.
+                # Without this, a NUI bridge / NT-core validation error mid-
+                # submit would leak the coid forever.
+                exit_ctx_before = set(self._pending_exit_ctx.keys())
+                try:
+                    self._close_position(
+                        canon=sym, st=st,
+                        reason="p7l_fallback_retry_exhausted",
+                        exit_price=float(latest_mark),
+                    )
+                except Exception as exc:
+                    log.error(
+                        f"[P7-L] {sym} _close_position fallback raised: "
+                        f"{exc!r}; defensively clearing state to avoid "
+                        f"phantom-open; manual operator action may be required"
+                    )
+                    # B7: defensive state cleanup if fallback raises.
+                    # _close_position normally clears these at lines 922-926;
+                    # if it raised before reaching that block, state would
+                    # stay populated → next bar's _close_position silent-skip
+                    # → phantom-open. Mirror lines 922-926 cleanup defensively.
+                    if st is not None:
+                        st.entry_price = None
+                        st.entry_tag = ""
+                        st.entry_bar_count = 0
+                        st.position_id = None
+                    # R2-fix-B10: pop any orphan close_coid registered by
+                    # _close_position before the raise. Without this, the
+                    # next bar's on_order_filled for an unrelated coid would
+                    # see a polluted _pending_exit_ctx, and the orphan would
+                    # never be reaped.
+                    for orphan_coid in set(self._pending_exit_ctx.keys()) - exit_ctx_before:
+                        self._pending_exit_ctx.pop(orphan_coid, None)
+                        log.warning(
+                            f"[P7-L] {sym} popped orphan close_coid "
+                            f"{orphan_coid} from _pending_exit_ctx after "
+                            f"fallback raise"
+                        )
+                self._pending_exit_retries.pop(sym, None)
+
+            self.clear_pending_order(coid)
+            return
+
+        # B4: notify operator on non-reduce-only exit rejections too —
+        # different rejection class but still operator-actionable.
+        notify_rejection(event, strategy_id=nui_strategy_id)
+        log.warning(
+            f"[P7-L] {sym} exit rejection (code={classified.code}): "
+            f"{classified.summary or reason!r}"
+        )
+        self.clear_pending_order(coid)
+
+    def _handle_hard_floor_rejection(self, event, position_key: str) -> None:
+        """P7-L R1-fix-B3: handler for hard-floor stop coid rejections.
+
+        Hard-floor stops live in ``strategy._hard_floor_stops[position_key]``
+        (set by ``shared/hard_floor_stop.py:163``), NOT in
+        ``_pending_exit_ctx``. A rejection on a hard-floor stop coid
+        typically means:
+          (a) The position closed via another path (manual close, ROI exit,
+              strategy close) and the venue rejected the stale stop.
+          (b) The stop is structurally broken (instrument filter, etc.).
+
+        Behaviour:
+          - Reduce-only family rejection + cache shows position FLAT (or
+            absent) → silent success: pop stop entry, log INFO, no
+            operator alert (lifecycle event, not a bug).
+          - Reduce-only family rejection + cache shows position still open
+            → log WARN + ``notify_rejection`` (stop is rejecting while
+            position is real — surface to operator).
+          - Non-reduce-only rejection → log WARN + ``notify_rejection`` +
+            pop stop entry (structurally broken stop).
+        """
+        from strategies._binance_error_classifier import classify, notify_rejection
+
+        coid = event.client_order_id.value
+        reason = getattr(event, "reason", "unknown")
+        classified = classify(reason)
+        nui_strategy_id = self.cfg.nui_strategy_id
+
+        # Resolve cache position from any _SymState matching position_key.
+        # position_key is the venue-form symbol per shared/hard_floor_stop.py
+        # registration site.
+        position = None
+        for sym, st in self._states.items():
+            floor_key = (
+                st.instrument_id.symbol.value
+                if st.instrument_id is not None
+                else sym
+            )
+            if floor_key == position_key and st.position_id is not None:
+                try:
+                    position = self.cache.position(st.position_id)
+                except Exception:
+                    position = None
+                break
+
+        if classified.event_type == "REDUCE_ONLY_REJECTED":
+            if position is None or position.is_closed:
+                log.info(
+                    f"[P7-L] hard-floor stop {position_key} (coid={coid}) "
+                    f"rejected with code={classified.code}; cache shows "
+                    f"position FLAT — silent cleanup"
+                )
+                self._hard_floor_stops.pop(position_key, None)
+                return
+            log.warning(
+                f"[P7-L] hard-floor stop {position_key} (coid={coid}) "
+                f"rejected with code={classified.code} but cache shows "
+                f"position STILL OPEN — investigate; stop entry preserved "
+                f"so cancel_hard_floor_stop can clean up later"
+            )
+            notify_rejection(event, strategy_id=nui_strategy_id)
+            return
+
+        log.warning(
+            f"[P7-L] hard-floor stop {position_key} (coid={coid}) "
+            f"non-reduce-only rejection (code={classified.code}): "
+            f"{classified.summary or reason!r}"
+        )
+        notify_rejection(event, strategy_id=nui_strategy_id)
+        self._hard_floor_stops.pop(position_key, None)
 
     def on_order_canceled(self, event) -> None:
         super().on_order_canceled(event)

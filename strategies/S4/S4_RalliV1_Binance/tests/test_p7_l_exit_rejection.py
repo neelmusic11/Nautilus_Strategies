@@ -1,52 +1,55 @@
 """P7-L (2026-06-06) — S4 RalliV1 exit-rejection handler tests.
 
-Behavioural tests covering the new ``_handle_exit_rejection`` method and
-the ``on_order_rejected`` exit-vs-entry dispatch in S4. The new logic
-must:
+Behavioural tests covering:
 
-  1. Detect exit-side rejections via ``coid in _pending_exit_ctx`` and
-     route them through ``_handle_exit_rejection``; entry-side rejections
-     still delegate to ``strategies.shared.fill_handlers.handle_rejection``.
-  2. On a reduce-only family rejection (-2022 / -2024 / -4028) with the
-     cache showing the position as FLAT (or absent): log INFO, reset the
-     retry counter, clear the pending coid. No retry — venue is the
-     authority.
-  3. On a reduce-only family rejection with the cache still showing the
-     position open: increment the per-symbol retry counter; if < 3,
-     log WARN and clear the coid (next bar's exit logic re-attempts);
-     if == 3, fall back to ``self.close_position(position)`` (the
-     NT-core canonical close primitive) and reset the counter.
-  4. On a non-reduce-only exit rejection (e.g. -1003 rate limit):
-     log WARN with the classified summary, clear the coid; no retry
-     counter touched.
-  5. On a successful exit fill (handle_exit_fill path): the symbol's
-     retry counter is cleared before the shared handler runs.
-  6. Unknown coid (not in either pending map): log WARN safely; do not
-     raise.
+  - on_order_rejected + on_order_denied dispatch routing (B2): exit-side
+    rejections → _handle_exit_rejection; hard-floor stop rejections →
+    _handle_hard_floor_rejection; entry-side rejections → shared
+    handle_rejection.
 
-Tests use a minimal strategy stub matching the surface
-``_handle_exit_rejection`` reads from (``_pending_exit_ctx``, ``_states``,
-``_pending_exit_retries``, ``cache.position``, ``close_position``,
-``clear_pending_order``, ``log``). The new method is called via the
-class descriptor pattern so we exercise the real implementation without
-booting a full ``RalliV1_NTStrategy`` instance.
+  - _handle_exit_rejection decision tree (B1+B4):
+      * REDUCE_ONLY_REJECTED + cache FLAT → silent success, no notify,
+        reset retry counter.
+      * REDUCE_ONLY_REJECTED + cache open, retry==1 → notify, log WARN.
+      * REDUCE_ONLY_REJECTED + cache open, retry==3 → notify, fall back
+        to _close_position (NOT close_position — closes A1 orphan-coid bug)
+        with `latest_mark` resolved from _latest_mark dict or st.entry_price
+        or 0.0. State cleared by _close_position natively (closes A4).
+      * _close_position fallback exception → log ERROR + defensive
+        finally-block state cleanup (B7) preventing phantom-open.
+      * Non-reduce-only exit rejection → notify, log WARN, clear coid.
 
-Source-of-truth for the spec:
-  - strategies/S4/S4_RalliV1_Binance/RalliV1_NT.py::on_order_rejected
-  - strategies/S4/S4_RalliV1_Binance/RalliV1_NT.py::_handle_exit_rejection
-  - strategies/_binance_error_classifier.py (classify())
-  - NT-core trading/strategy.pyx:1351 (close_position primitive)
+  - _handle_hard_floor_rejection (B3):
+      * REDUCE_ONLY_REJECTED + cache FLAT → silent cleanup, no notify.
+      * REDUCE_ONLY_REJECTED + cache open → notify + WARN + preserve entry.
+      * Non-reduce-only → notify + WARN + cleanup entry.
+
+  - on_order_filled retry-counter clear (existing pre-R1 behavior).
+
+  - Binance classifier reason envelope coverage (B5).
+
+Tests use a strategy stub with the surface S4's P7-L methods touch.
+The unbound RalliV1_NTStrategy methods are called via the class
+descriptor pattern so tests exercise the real implementation without
+booting a full strategy instance.
+
+R1-fix bundle: B1 (_close_position fallback) + B2 (on_order_denied)
++ B3 (hard-floor coid dispatch) + B4 (notify_rejection) + B5 (envelope
+shapes) + B7 (defensive cleanup).
 """
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
 from typing import Optional
+from unittest.mock import MagicMock
 
 import pytest
 
+import strategies._binance_error_classifier as _classifier
 from strategies.S4.S4_RalliV1_Binance.RalliV1_NT import RalliV1_NTStrategy
 from strategies.shared.tests._fixtures import (
+    make_order_denied,
     make_order_rejected,
 )
 
@@ -55,26 +58,43 @@ from strategies.shared.tests._fixtures import (
 
 
 @dataclass
-class _StubSymState:
-    """Minimal _SymState surface — only what _handle_exit_rejection reads."""
+class _StubInstrumentId:
+    symbol_value: str = "BTCUSDT-PERP"
 
+    @property
+    def symbol(self):
+        return type("_Sym", (), {"value": self.symbol_value})()
+
+
+@dataclass
+class _StubSymState:
     entry_price: Optional[float] = 100.0
     entry_tag: str = "test"
     entry_bar_count: int = 0
+    bar_count_5m: int = 0
     position_id: Optional[object] = "POS-1"
+    instrument_id: Optional[_StubInstrumentId] = field(
+        default_factory=lambda: _StubInstrumentId(symbol_value="BTCUSDT-PERP")
+    )
 
 
 @dataclass
 class _StubPosition:
-    """Minimal Position surface for cache.position() return.
-
-    ``is_closed`` is the only attribute _handle_exit_rejection inspects;
-    its truthy value gates the FLAT silent-success branch.
-    """
-
     is_closed: bool = False
     side: str = "LONG"
     quantity: float = 0.01
+
+
+@dataclass
+class _StubCfg:
+    nui_strategy_id: str = "s4_ralli_v1_test"
+    paper_mode: bool = False
+    dry_run: bool = False
+
+
+@dataclass
+class _StubClientOrderId:
+    value: str = "STOP-1"
 
 
 class _StubCache:
@@ -86,23 +106,23 @@ class _StubCache:
 
 
 class _S4Stub:
-    """Strategy stub matching the S4 surface ``_handle_exit_rejection`` touches.
-
-    Real attributes match RalliV1_NTStrategy field names so the unbound
-    method called on this stub behaves identically.
-    """
+    """Strategy stub matching the S4 attribute surface for P7-L."""
 
     def __init__(self, *, position: Optional[_StubPosition] = None) -> None:
+        self._pending_entry_ctx: dict[str, str] = {}
         self._pending_exit_ctx: dict[str, str] = {}
         self._pending_exit_retries: dict[str, int] = {}
         self._states: dict[str, _StubSymState] = {}
+        self._latest_mark: dict[str, float] = {}
+        self._hard_floor_stops: dict[str, _StubClientOrderId] = {}
         self._cache = _StubCache(
             position_by_id={"POS-1": position} if position is not None else {}
         )
-        self.close_position_calls: list[_StubPosition] = []
+        self.cfg = _StubCfg()
+        self.close_position_calls: list = []
+        self._close_position_calls: list[tuple[str, str, float]] = []
+        self._close_position_raises: Optional[Exception] = None
         self.log = logging.getLogger("p7l-test")
-
-    # ── attributes the new code reads ────────────────────────────────────
 
     @property
     def cache(self):
@@ -112,199 +132,426 @@ class _S4Stub:
 
     def clear_pending_order(self, coid: str) -> None:
         self._pending_exit_ctx.pop(coid, None)
+        self._pending_entry_ctx.pop(coid, None)
 
-    # NT-core Strategy.close_position surface ------------------------------
+    # NT-core Strategy.close_position surface — should NOT be called by
+    # the new B1 fallback. Recorded so we can ASSERT non-calls.
 
     def close_position(self, position) -> None:
         self.close_position_calls.append(position)
+
+    # S4-native _close_position helper (the new B1 fallback target).
+    # Mimics the real helper at RalliV1_NT.py:879 by clearing st state
+    # the same way (lines 922-926).
+
+    def _close_position(self, canon: str, st: _StubSymState, *,
+                        reason: str, exit_price: float) -> None:
+        self._close_position_calls.append((canon, reason, exit_price))
+        if self._close_position_raises is not None:
+            raise self._close_position_raises
+        # Real _close_position clears state at lines 922-926
+        st.entry_price = None
+        st.entry_tag = ""
+        st.entry_bar_count = 0
+        st.position_id = None
+
+    # Delegates so _dispatch_order_failure can call these by name on the stub.
+    # The unbound class methods are invoked via the descriptor pattern; this
+    # exercises the real implementation against the stub's attribute surface.
+
+    def _handle_exit_rejection(self, event) -> None:
+        return RalliV1_NTStrategy._handle_exit_rejection(self, event)
+
+    def _handle_hard_floor_rejection(self, event, position_key: str) -> None:
+        return RalliV1_NTStrategy._handle_hard_floor_rejection(
+            self, event, position_key,
+        )
 
 
 # ─── Helpers ────────────────────────────────────────────────────────────────
 
 
-def _binance_reason(code: int, msg: str = "test") -> str:
-    """Format the venue rejection reason string the way Binance + NT-core
-    propagate it. The classifier's regex matches on the ``code`` token.
+def _binance_reason_dict_repr(code: int, msg: str = "test") -> str:
+    """Python dict-repr format from `str(BinanceClientError(dict_msg))` —
+    the format real S4 production logs show per audit memo.
     """
+    return f"{{'code': {code}, 'msg': '{msg}'}}"
+
+
+def _binance_reason_json(code: int, msg: str = "test") -> str:
+    """JSON envelope format from `bytes.decode()` fallback path."""
+    return f'{{"code":{code},"msg":"{msg}"}}'
+
+
+def _binance_reason_wrapped(code: int, msg: str = "test") -> str:
+    """Wrapped BinanceClientError format observed in nautilus logs."""
     return f"BinanceClientError({{'code': {code}, 'msg': '{msg}'}})"
 
 
-def _setup_stub(*, position: Optional[_StubPosition], sym: str = "BTC", coid: str = "C-1") -> _S4Stub:
+def _setup_stub(*, position: Optional[_StubPosition], sym: str = "BTC",
+                coid: str = "C-1") -> _S4Stub:
     stub = _S4Stub(position=position)
     stub._pending_exit_ctx[coid] = sym
-    stub._states[sym] = _StubSymState(position_id="POS-1")
+    stub._states[sym] = _StubSymState(
+        position_id="POS-1",
+        instrument_id=_StubInstrumentId(symbol_value="BTCUSDT-PERP"),
+    )
+    stub._latest_mark[sym] = 95.0
     return stub
 
 
-# ─── Reduce-only family: FLAT silent-success ────────────────────────────────
+@pytest.fixture
+def patch_notify(monkeypatch):
+    """Patch the classifier's notify_rejection so tests can assert calls."""
+    mock = MagicMock(name="notify_rejection")
+    monkeypatch.setattr(_classifier, "notify_rejection", mock)
+    return mock
 
 
-def test_p7l_minus_2022_flat_cache_is_silent_success():
-    """When cache shows position closed, -2022 is treated as silent success."""
-    closed_position = _StubPosition(is_closed=True)
-    stub = _setup_stub(position=closed_position)
-    event = make_order_rejected(reason=_binance_reason(-2022, "ReduceOnly rejected"))
-    stub._pending_exit_ctx[event.client_order_id.value] = "BTC"
-
-    RalliV1_NTStrategy._handle_exit_rejection(stub, event)
-
-    assert event.client_order_id.value not in stub._pending_exit_ctx
-    assert "BTC" not in stub._pending_exit_retries
-    assert stub.close_position_calls == []
+# ─── B1: _close_position fallback (closes A1 + A4) ──────────────────────────
 
 
-def test_p7l_minus_2022_cache_returns_none_is_silent_success():
-    """When cache.position() returns None, treat as already-closed."""
-    stub = _S4Stub(position=None)  # cache has no entry for POS-1
-    event = make_order_rejected(reason=_binance_reason(-2022))
-    coid = event.client_order_id.value
-    stub._pending_exit_ctx[coid] = "BTC"
-    stub._states["BTC"] = _StubSymState(position_id="POS-1")
-
-    RalliV1_NTStrategy._handle_exit_rejection(stub, event)
-
-    assert coid not in stub._pending_exit_ctx
-    assert "BTC" not in stub._pending_exit_retries
-    assert stub.close_position_calls == []
-
-
-def test_p7l_minus_2022_flat_resets_existing_retries():
-    """Existing retry count for the symbol is wiped on FLAT silent-success."""
-    closed_position = _StubPosition(is_closed=True)
-    stub = _setup_stub(position=closed_position)
-    stub._pending_exit_retries["BTC"] = 2  # accumulated from prior rejects
-    event = make_order_rejected(reason=_binance_reason(-2024))
-    stub._pending_exit_ctx[event.client_order_id.value] = "BTC"
-
-    RalliV1_NTStrategy._handle_exit_rejection(stub, event)
-
-    assert "BTC" not in stub._pending_exit_retries
-
-
-# ─── Reduce-only family: cache still open → retry counter ───────────────────
-
-
-def test_p7l_minus_2022_open_increments_retry():
-    """Position open in cache → counter increments, coid cleared, no close_position()."""
+def test_p7l_b1_three_retries_fall_back_to_close_position_helper(patch_notify):
+    """3rd consecutive REDUCE_ONLY_REJECTED triggers self._close_position()
+    (NOT self.close_position) — closes A1 orphan-coid bug."""
     open_position = _StubPosition(is_closed=False)
     stub = _setup_stub(position=open_position)
-    event = make_order_rejected(reason=_binance_reason(-2022))
+    stub._pending_exit_retries["BTC"] = 2
+    event = make_order_rejected(reason=_binance_reason_wrapped(-2022))
     coid = event.client_order_id.value
     stub._pending_exit_ctx[coid] = "BTC"
+
+    RalliV1_NTStrategy._handle_exit_rejection(stub, event)
+
+    # B1 assertion: _close_position was called, NOT close_position
+    assert stub._close_position_calls == [
+        ("BTC", "p7l_fallback_retry_exhausted", 95.0),
+    ]
+    assert stub.close_position_calls == []
+    # Counter reset, coid cleared
+    assert "BTC" not in stub._pending_exit_retries
+    assert coid not in stub._pending_exit_ctx
+
+
+def test_p7l_b1_fallback_uses_latest_mark_when_available(patch_notify):
+    """exit_price resolution prefers _latest_mark over st.entry_price."""
+    open_position = _StubPosition(is_closed=False)
+    stub = _setup_stub(position=open_position)
+    stub._pending_exit_retries["BTC"] = 2
+    stub._latest_mark["BTC"] = 123.45
+    event = make_order_rejected(reason=_binance_reason_wrapped(-2022))
+    stub._pending_exit_ctx[event.client_order_id.value] = "BTC"
+
+    RalliV1_NTStrategy._handle_exit_rejection(stub, event)
+
+    assert stub._close_position_calls[0][2] == 123.45
+
+
+def test_p7l_b1_fallback_falls_back_to_entry_price_when_mark_missing(patch_notify):
+    """exit_price falls back to st.entry_price when _latest_mark absent."""
+    open_position = _StubPosition(is_closed=False)
+    stub = _setup_stub(position=open_position)
+    stub._pending_exit_retries["BTC"] = 2
+    stub._latest_mark.pop("BTC", None)  # no mark
+    stub._states["BTC"].entry_price = 88.8
+    event = make_order_rejected(reason=_binance_reason_wrapped(-2022))
+    stub._pending_exit_ctx[event.client_order_id.value] = "BTC"
+
+    RalliV1_NTStrategy._handle_exit_rejection(stub, event)
+
+    assert stub._close_position_calls[0][2] == 88.8
+
+
+# ─── B7: defensive cleanup if fallback raises (closes A4 on exception path) ─
+
+
+def test_p7l_b7_fallback_exception_clears_state_defensively(patch_notify):
+    """If _close_position raises, st.entry_price/position_id are force-
+    cleared by the defensive finally-block (B7), preventing phantom-open."""
+    open_position = _StubPosition(is_closed=False)
+    stub = _setup_stub(position=open_position)
+    stub._pending_exit_retries["BTC"] = 2
+    stub._close_position_raises = RuntimeError("simulated venue failure")
+
+    event = make_order_rejected(reason=_binance_reason_wrapped(-2022))
+    stub._pending_exit_ctx[event.client_order_id.value] = "BTC"
+
+    # No raise; handler swallows + defensively cleans up
+    RalliV1_NTStrategy._handle_exit_rejection(stub, event)
+
+    st = stub._states["BTC"]
+    assert st.entry_price is None
+    assert st.entry_tag == ""
+    assert st.entry_bar_count == 0
+    assert st.position_id is None
+    assert "BTC" not in stub._pending_exit_retries
+
+
+# ─── B2: on_order_denied dispatches identically to on_order_rejected ────────
+
+
+def test_p7l_b2_dispatch_order_failure_routes_exit_ctx_to_handler(patch_notify):
+    """_dispatch_order_failure routes coid-in-_pending_exit_ctx to
+    _handle_exit_rejection."""
+    closed_position = _StubPosition(is_closed=True)
+    stub = _setup_stub(position=closed_position)
+    event = make_order_rejected(reason=_binance_reason_wrapped(-2022))
+    stub._pending_exit_ctx[event.client_order_id.value] = "BTC"
+
+    RalliV1_NTStrategy._dispatch_order_failure(stub, event)
+
+    # Reached the FLAT silent-success branch of _handle_exit_rejection
+    assert event.client_order_id.value not in stub._pending_exit_ctx
+    assert "BTC" not in stub._pending_exit_retries
+    patch_notify.assert_not_called()  # FLAT silent success → no notify
+
+
+def test_p7l_b2_dispatch_routes_unknown_coid_to_shared(monkeypatch, patch_notify):
+    """_dispatch_order_failure routes unknown coids to shared handle_rejection."""
+    stub = _S4Stub(position=None)
+    event = make_order_rejected(reason=_binance_reason_wrapped(-2019))
+
+    shared_mock = MagicMock(name="handle_rejection")
+    monkeypatch.setattr(
+        "strategies.shared.fill_handlers.handle_rejection",
+        shared_mock,
+    )
+
+    RalliV1_NTStrategy._dispatch_order_failure(stub, event)
+
+    shared_mock.assert_called_once_with(stub, event)
+
+
+def test_p7l_b2_order_denied_routes_through_dispatch(patch_notify):
+    """on_order_denied calls _dispatch_order_failure with the OrderDenied
+    event. OrderDenied for an exit-side coid routes to _handle_exit_rejection."""
+    closed_position = _StubPosition(is_closed=True)
+    stub = _setup_stub(position=closed_position)
+    event = make_order_denied(reason="ReduceOnly Order is rejected")
+    stub._pending_exit_ctx[event.client_order_id.value] = "BTC"
+
+    # Note: OrderDenied has no Binance code in reason; classifier returns
+    # event_type=None → falls into non-reduce-only branch which DOES
+    # notify_rejection + clear coid. Test asserts dispatch routing only.
+    RalliV1_NTStrategy._dispatch_order_failure(stub, event)
+
+    # OrderDenied reason has no code → non-reduce-only path → notify fires
+    patch_notify.assert_called_once()
+    assert event.client_order_id.value not in stub._pending_exit_ctx
+
+
+# ─── B3: hard-floor stop coid dispatch + handler ────────────────────────────
+
+
+def test_p7l_b3_hard_floor_stop_flat_cache_silent_cleanup(patch_notify):
+    """Hard-floor stop reject with cache FLAT → silent INFO + pop entry.
+    No operator notify."""
+    closed_position = _StubPosition(is_closed=True)
+    stub = _S4Stub(position=closed_position)
+    stub._states["BTC"] = _StubSymState(
+        position_id="POS-1",
+        instrument_id=_StubInstrumentId(symbol_value="BTCUSDT-PERP"),
+    )
+    stub._hard_floor_stops["BTCUSDT-PERP"] = _StubClientOrderId(value="STOP-1")
+
+    event = make_order_rejected(reason=_binance_reason_wrapped(-2022))
+    # Coid matches the hard-floor stop
+    stub._hard_floor_stops["BTCUSDT-PERP"] = _StubClientOrderId(
+        value=event.client_order_id.value
+    )
+
+    RalliV1_NTStrategy._dispatch_order_failure(stub, event)
+
+    assert "BTCUSDT-PERP" not in stub._hard_floor_stops
+    patch_notify.assert_not_called()
+
+
+def test_p7l_b3_hard_floor_stop_open_cache_alerts_operator(patch_notify):
+    """Hard-floor stop reject with cache open → WARN + notify + PRESERVE entry."""
+    open_position = _StubPosition(is_closed=False)
+    stub = _S4Stub(position=open_position)
+    stub._states["BTC"] = _StubSymState(
+        position_id="POS-1",
+        instrument_id=_StubInstrumentId(symbol_value="BTCUSDT-PERP"),
+    )
+    event = make_order_rejected(reason=_binance_reason_wrapped(-2022))
+    stub._hard_floor_stops["BTCUSDT-PERP"] = _StubClientOrderId(
+        value=event.client_order_id.value
+    )
+
+    RalliV1_NTStrategy._dispatch_order_failure(stub, event)
+
+    # Entry preserved so cancel_hard_floor_stop can clean up later
+    assert "BTCUSDT-PERP" in stub._hard_floor_stops
+    patch_notify.assert_called_once()
+
+
+def test_p7l_b3_hard_floor_stop_non_reduce_only_pop_and_alert(patch_notify):
+    """Non-reduce-only hard-floor stop reject (e.g. instrument filter) →
+    WARN + notify + pop entry (structurally broken stop)."""
+    open_position = _StubPosition(is_closed=False)
+    stub = _S4Stub(position=open_position)
+    stub._states["BTC"] = _StubSymState(
+        position_id="POS-1",
+        instrument_id=_StubInstrumentId(symbol_value="BTCUSDT-PERP"),
+    )
+    event = make_order_rejected(reason=_binance_reason_wrapped(-1013))
+    stub._hard_floor_stops["BTCUSDT-PERP"] = _StubClientOrderId(
+        value=event.client_order_id.value
+    )
+
+    RalliV1_NTStrategy._dispatch_order_failure(stub, event)
+
+    assert "BTCUSDT-PERP" not in stub._hard_floor_stops
+    patch_notify.assert_called_once()
+
+
+# ─── B4: notify_rejection at correct boundaries ─────────────────────────────
+
+
+def test_p7l_b4_notify_on_first_retry(patch_notify):
+    """notify_rejection fires on retry==1 (first rejection in cycle)."""
+    open_position = _StubPosition(is_closed=False)
+    stub = _setup_stub(position=open_position)
+    event = make_order_rejected(reason=_binance_reason_wrapped(-2022))
+    stub._pending_exit_ctx[event.client_order_id.value] = "BTC"
 
     RalliV1_NTStrategy._handle_exit_rejection(stub, event)
 
     assert stub._pending_exit_retries["BTC"] == 1
-    assert coid not in stub._pending_exit_ctx
-    assert stub.close_position_calls == []
+    patch_notify.assert_called_once()
 
 
-def test_p7l_minus_2022_three_consecutive_falls_back_to_close_position():
-    """3rd consecutive rejection triggers NT-core close_position() fallback."""
+def test_p7l_b4_no_notify_on_retry_2(patch_notify):
+    """notify_rejection does NOT fire on retry==2 (avoid spam)."""
     open_position = _StubPosition(is_closed=False)
     stub = _setup_stub(position=open_position)
-    stub._pending_exit_retries["BTC"] = 2  # already 2 prior rejects
-
-    event = make_order_rejected(reason=_binance_reason(-2022))
-    coid = event.client_order_id.value
-    stub._pending_exit_ctx[coid] = "BTC"
-
-    RalliV1_NTStrategy._handle_exit_rejection(stub, event)
-
-    assert stub.close_position_calls == [open_position]
-    assert "BTC" not in stub._pending_exit_retries  # reset after fallback
-    assert coid not in stub._pending_exit_ctx
-
-
-def test_p7l_close_position_exception_does_not_raise():
-    """If close_position() itself raises, the handler logs ERROR and
-    swallows the exception so NT-core's event loop is not crashed."""
-    open_position = _StubPosition(is_closed=False)
-    stub = _setup_stub(position=open_position)
-    stub._pending_exit_retries["BTC"] = 2
-
-    # Make close_position raise
-    def _raise(_pos):
-        raise RuntimeError("simulated venue failure")
-
-    stub.close_position = _raise  # type: ignore[assignment]
-
-    event = make_order_rejected(reason=_binance_reason(-2022))
-    coid = event.client_order_id.value
-    stub._pending_exit_ctx[coid] = "BTC"
-
-    # No raise — handler swallows
-    RalliV1_NTStrategy._handle_exit_rejection(stub, event)
-
-    assert "BTC" not in stub._pending_exit_retries
-    assert coid not in stub._pending_exit_ctx
-
-
-# ─── Reduce-only family classifier coverage ─────────────────────────────────
-
-
-@pytest.mark.parametrize("code", [-2022, -2024, -4028])
-def test_p7l_reduce_only_family_recognised(code: int):
-    """All three reduce-only family codes route through the FLAT/retry logic."""
-    closed_position = _StubPosition(is_closed=True)
-    stub = _setup_stub(position=closed_position)
-    event = make_order_rejected(reason=_binance_reason(code))
+    stub._pending_exit_retries["BTC"] = 1  # already had retry 1
+    event = make_order_rejected(reason=_binance_reason_wrapped(-2022))
     stub._pending_exit_ctx[event.client_order_id.value] = "BTC"
 
     RalliV1_NTStrategy._handle_exit_rejection(stub, event)
 
-    # FLAT silent-success path taken for all three codes
-    assert event.client_order_id.value not in stub._pending_exit_ctx
+    assert stub._pending_exit_retries["BTC"] == 2
+    patch_notify.assert_not_called()
 
 
-# ─── Non-reduce-only exit rejection ─────────────────────────────────────────
-
-
-def test_p7l_minus_1003_rate_limit_no_retry_counter():
-    """Non-reduce-only exit rejection clears coid but does NOT touch retry counter."""
+def test_p7l_b4_notify_on_fallback_boundary(patch_notify):
+    """notify_rejection fires on retry==3 (fallback boundary)."""
     open_position = _StubPosition(is_closed=False)
     stub = _setup_stub(position=open_position)
-    event = make_order_rejected(reason=_binance_reason(-1003, "Too many requests"))
-    coid = event.client_order_id.value
-    stub._pending_exit_ctx[coid] = "BTC"
+    stub._pending_exit_retries["BTC"] = 2  # next is retry 3 → fallback
+    event = make_order_rejected(reason=_binance_reason_wrapped(-2022))
+    stub._pending_exit_ctx[event.client_order_id.value] = "BTC"
 
     RalliV1_NTStrategy._handle_exit_rejection(stub, event)
 
-    assert coid not in stub._pending_exit_ctx
+    patch_notify.assert_called_once()
+    assert stub._close_position_calls != []
+
+
+def test_p7l_b4_no_notify_on_flat_silent_success(patch_notify):
+    """notify_rejection does NOT fire on FLAT silent-success."""
+    closed_position = _StubPosition(is_closed=True)
+    stub = _setup_stub(position=closed_position)
+    event = make_order_rejected(reason=_binance_reason_wrapped(-2022))
+    stub._pending_exit_ctx[event.client_order_id.value] = "BTC"
+
+    RalliV1_NTStrategy._handle_exit_rejection(stub, event)
+
+    patch_notify.assert_not_called()
+
+
+def test_p7l_b4_notify_on_non_reduce_only_exit_rejection(patch_notify):
+    """notify_rejection fires on non-reduce-only exit rejection (-1003)."""
+    open_position = _StubPosition(is_closed=False)
+    stub = _setup_stub(position=open_position)
+    event = make_order_rejected(reason=_binance_reason_wrapped(-1003))
+    stub._pending_exit_ctx[event.client_order_id.value] = "BTC"
+
+    RalliV1_NTStrategy._handle_exit_rejection(stub, event)
+
+    patch_notify.assert_called_once()
+
+
+# ─── Existing P7-L semantics preserved (FLAT, retry counter, etc.) ──────────
+
+
+def test_p7l_flat_silent_success_still_works(patch_notify):
+    """FLAT silent-success unchanged from original P7-L design."""
+    closed_position = _StubPosition(is_closed=True)
+    stub = _setup_stub(position=closed_position)
+    stub._pending_exit_retries["BTC"] = 2
+    event = make_order_rejected(reason=_binance_reason_wrapped(-2022))
+    stub._pending_exit_ctx[event.client_order_id.value] = "BTC"
+
+    RalliV1_NTStrategy._handle_exit_rejection(stub, event)
+
     assert "BTC" not in stub._pending_exit_retries
+    assert stub._close_position_calls == []
     assert stub.close_position_calls == []
 
 
-# ─── Unknown coid (defensive) ───────────────────────────────────────────────
+def test_p7l_retry_counter_increments_on_open_cache(patch_notify):
+    """First rejection with cache open increments counter to 1."""
+    open_position = _StubPosition(is_closed=False)
+    stub = _setup_stub(position=open_position)
+    event = make_order_rejected(reason=_binance_reason_wrapped(-2022))
+    stub._pending_exit_ctx[event.client_order_id.value] = "BTC"
+
+    RalliV1_NTStrategy._handle_exit_rejection(stub, event)
+
+    assert stub._pending_exit_retries["BTC"] == 1
+    assert stub._close_position_calls == []
 
 
-def test_p7l_unknown_coid_does_not_raise():
-    """Rejection for a coid not in _pending_exit_ctx logs and returns."""
+def test_p7l_unknown_coid_does_not_raise(patch_notify):
+    """Rejection for an unknown coid logs WARN safely."""
     stub = _S4Stub(position=None)
-    event = make_order_rejected(reason=_binance_reason(-2022))
-    # Note: coid is NOT registered in _pending_exit_ctx
+    event = make_order_rejected(reason=_binance_reason_wrapped(-2022))
 
     RalliV1_NTStrategy._handle_exit_rejection(stub, event)
 
     assert stub._pending_exit_retries == {}
-    assert stub.close_position_calls == []
+    assert stub._close_position_calls == []
+    patch_notify.assert_not_called()
 
 
-# ─── State without position_id (defensive) ──────────────────────────────────
-
-
-def test_p7l_state_without_position_id_falls_through_to_retry():
-    """If sym state has no position_id, cache.position lookup returns None;
-    handler treats as FLAT silent-success per existing FLAT branch."""
-    stub = _S4Stub(position=None)
-    event = make_order_rejected(reason=_binance_reason(-2022))
-    coid = event.client_order_id.value
-    stub._pending_exit_ctx[coid] = "BTC"
-    stub._states["BTC"] = _StubSymState(position_id=None)
+@pytest.mark.parametrize("code", [-2022, -2024, -4028])
+def test_p7l_reduce_only_family_codes_recognised(patch_notify, code):
+    """All three reduce-only family codes route through the FLAT/retry logic."""
+    closed_position = _StubPosition(is_closed=True)
+    stub = _setup_stub(position=closed_position)
+    event = make_order_rejected(reason=_binance_reason_wrapped(code))
+    stub._pending_exit_ctx[event.client_order_id.value] = "BTC"
 
     RalliV1_NTStrategy._handle_exit_rejection(stub, event)
 
-    # No position resolvable → FLAT branch → silent success
-    assert coid not in stub._pending_exit_ctx
-    assert "BTC" not in stub._pending_exit_retries
-    assert stub.close_position_calls == []
+    # FLAT silent-success for all three
+    assert event.client_order_id.value not in stub._pending_exit_ctx
+    patch_notify.assert_not_called()
+
+
+# ─── B5: Binance classifier envelope-shape coverage ─────────────────────────
+
+
+@pytest.mark.parametrize("envelope_fn", [
+    _binance_reason_dict_repr,   # str(BinanceClientError(dict_msg))
+    _binance_reason_json,        # bytes.decode() JSON fallback
+    _binance_reason_wrapped,     # nautilus log format
+])
+def test_p7l_b5_classifier_handles_all_envelope_shapes(envelope_fn):
+    """Classifier extracts code -2022 from all 3 production envelope shapes."""
+    from strategies._binance_error_classifier import classify
+    reason = envelope_fn(-2022)
+    classified = classify(reason)
+    assert classified.code == -2022
+    assert classified.event_type == "REDUCE_ONLY_REJECTED"
+
+
+def test_p7l_b5_classifier_plain_text_reason_no_code():
+    """OrderDenied-style plain text reason returns code=0 event_type=None."""
+    from strategies._binance_error_classifier import classify
+    classified = classify("Reduce only order would increase position")
+    assert classified.code == 0
+    assert classified.event_type is None

@@ -699,3 +699,76 @@ def test_p7l_b10_orphan_coid_popped_when_close_position_raises_post_register(pat
     assert event.client_order_id.value not in stub._pending_exit_ctx
     # State cleanup from B7 still ran
     assert stub._states["BTC"].entry_price is None
+
+
+# ─── P7-M R3 B-3: B10 multi-orphan diff coverage ────────────────────────────
+
+
+def test_p7m_b10_multi_orphan_coids_all_popped(patch_notify):
+    """P7-M R3 B-3 polish: if _close_position registers MULTIPLE coids
+    via register_pending_exit then raises, B10's snapshot-diff pops ALL
+    of them (set difference catches every new key)."""
+    open_position = _StubPosition(is_closed=False)
+    stub = _setup_stub(position=open_position)
+    stub._pending_exit_retries["BTC"] = 2
+
+    def _close_position_multi_register_then_raise(canon, st, *, reason, exit_price):
+        # Pre-existing entry from another symbol — B10 must NOT touch it
+        stub._pending_exit_ctx["UNRELATED-COID-FROM-ETH"] = "ETH"
+        # NOTE: the test setup puts UNRELATED-COID-FROM-ETH AFTER the
+        # snapshot, simulating it as "newly registered during the call".
+        # Real-world: this would be an unusual partial-success pattern,
+        # but tests B10's set-difference semantics directly.
+        stub._pending_exit_ctx["ORPHAN-1"] = canon
+        stub._pending_exit_ctx["ORPHAN-2"] = canon
+        raise RuntimeError("simulated multi-register failure")
+
+    # Setup: pre-populate the snapshot with an existing coid that B10 must
+    # NOT pop (it was there BEFORE the try-block snapshot).
+    stub._pending_exit_ctx["PRE-EXISTING-COID"] = "ETH"
+
+    stub._close_position = _close_position_multi_register_then_raise  # type: ignore[assignment]
+
+    event = make_order_rejected(reason=_binance_reason_wrapped(-2022))
+    stub._pending_exit_ctx[event.client_order_id.value] = "BTC"
+
+    RalliV1_NTStrategy._handle_exit_rejection(stub, event)
+
+    # All orphan coids registered during the failing call are popped
+    assert "ORPHAN-1" not in stub._pending_exit_ctx
+    assert "ORPHAN-2" not in stub._pending_exit_ctx
+    assert "UNRELATED-COID-FROM-ETH" not in stub._pending_exit_ctx
+    # PRE-EXISTING-COID was in the snapshot before the try → NOT popped
+    assert "PRE-EXISTING-COID" in stub._pending_exit_ctx
+
+
+# ─── P7-M R3 B-2: cascading rejection on a follow-on coid ───────────────────
+
+
+def test_p7m_cascading_rejection_starts_fresh_counter(patch_notify):
+    """P7-M R3 B-2 polish: after a successful exit fill clears the retry
+    counter (on_order_filled clears _pending_exit_retries[sym]), a new
+    rejection on a DIFFERENT coid for the same symbol starts at retry==1,
+    not where the prior cycle left off. Notify fires (it's a fresh
+    retry==1)."""
+    open_position = _StubPosition(is_closed=False)
+    stub = _setup_stub(position=open_position)
+
+    # Simulate prior cycle: counter was at 2 then cleared by an exit fill.
+    # We don't drive on_order_filled here (separate path); we just clear
+    # the counter to mirror the post-fill state.
+    stub._pending_exit_retries.pop("BTC", None)
+
+    # NEW rejection arrives for a DIFFERENT coid (the same symbol's next
+    # exit attempt).
+    new_event = make_order_rejected(reason=_binance_reason_wrapped(-2022))
+    stub._pending_exit_ctx[new_event.client_order_id.value] = "BTC"
+
+    RalliV1_NTStrategy._handle_exit_rejection(stub, new_event)
+
+    # Counter starts at 1 (fresh cycle)
+    assert stub._pending_exit_retries["BTC"] == 1
+    # Notify fires because retry==1
+    patch_notify.assert_called_once()
+    # Fallback NOT triggered (counter < 3)
+    assert stub._close_position_calls == []

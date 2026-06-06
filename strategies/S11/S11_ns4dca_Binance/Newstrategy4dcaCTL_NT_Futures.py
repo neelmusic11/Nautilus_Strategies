@@ -334,11 +334,6 @@ class _S11EntryMetadata:
     entry_tag:   str = ""       # signal tag (dca_signal, nfi_7, etc.)
     peak_price:  float = 0.0    # running max for trailing stop
     size_usdt:   float = 0.0    # notional at entry (qty * price)
-    # P7-K F-2 / C-3: live_trades.weight column. Shared finalize_entry reads
-    # getattr(meta, "weight", 0.0); pre-migration explicitly passed notional
-    # here. Populate at submit time mirroring size_usdt to avoid silent 0.0
-    # rows in PG analytics for SL-port strategies.
-    weight:      float = 0.0
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -406,7 +401,6 @@ class Newstrategy4dcaCTL_NTFuturesStrategy(PositionMetadataMixin, Strategy):
                 entry_tag=pos.entry_tag,
                 peak_price=pos.peak_price,
                 size_usdt=pos.size_usdt,
-                weight=pos.size_usdt,
             )
         iid = self._instrument_ids.get(sym)
         if iid is None:
@@ -1092,7 +1086,6 @@ class Newstrategy4dcaCTL_NTFuturesStrategy(PositionMetadataMixin, Strategy):
                 entry_tag=tag,
                 peak_price=price,
                 size_usdt=float(qty) * price,
-                weight=float(qty) * price,
             ))
             self.submit_order(order)
             log.info(f"[ENTRY] {sym} @ ~{price:.6g} tag={tag} qty={qty} (order submitted)")

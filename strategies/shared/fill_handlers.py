@@ -52,6 +52,7 @@ from strategies.shared.boot_checks import check_commission_currency_on_first_fil
 from strategies.shared.entry_finalize import (
     finalize_entry,
     finalize_partial_on_terminal,
+    resolve_strategy_cfg,
 )
 from strategies.shared.hard_floor_stop import cancel_hard_floor_stop
 from strategies.shared.trade_logging import record_open
@@ -481,10 +482,12 @@ def handle_rejection(strategy, event: Union[OrderRejected, OrderDenied]) -> None
     # The OrderRejected/Denied event is NT-core dataclass (frozen), so
     # we can't mutate reason on the event itself — the WARN line is the
     # operator's only signal beyond the normal Telegram alert.
+    cfg = resolve_strategy_cfg(strategy)
+    nui_strategy_id = getattr(cfg, "nui_strategy_id", "unknown")
     if not hook_ok:
         strategy.log.warning(
             f"[P7-E STATE RESTORATION FAILED] {coid} reason={reason!r} "
-            f"strategy={strategy.cfg.nui_strategy_id} — manual reset "
+            f"strategy={nui_strategy_id} — manual reset "
             f"of strategy state may be required; next-bar entry signal "
             f"may be blocked on this symbol"
         )
@@ -493,7 +496,7 @@ def handle_rejection(strategy, event: Union[OrderRejected, OrderDenied]) -> None
     # call time (not import time), giving strategies a chance to upgrade
     # without breaking module load.
     from strategies._binance_error_classifier import notify_rejection
-    notify_rejection(event, strategy_id=strategy.cfg.nui_strategy_id)
+    notify_rejection(event, strategy_id=nui_strategy_id)
 
 
 def handle_cancel_or_expire(
@@ -535,10 +538,11 @@ def handle_cancel_or_expire(
     # "normal lifecycle" only when the strategy's state machine handles
     # it — for S4/S5 the phantom-state risk is identical to rejection.
     if not hook_ok:
+        cfg = resolve_strategy_cfg(strategy)
         strategy.log.warning(
             f"[P7-E STATE RESTORATION FAILED] {coid} "
             f"event={event_type_name} "
-            f"strategy={strategy.cfg.nui_strategy_id} — manual reset "
+            f"strategy={getattr(cfg, 'nui_strategy_id', 'unknown')} — manual reset "
             f"of strategy state may be required; next-bar entry signal "
             f"may be blocked on this symbol"
         )

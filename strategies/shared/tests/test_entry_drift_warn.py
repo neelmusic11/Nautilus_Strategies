@@ -18,6 +18,7 @@ from nautilus_trader.model.enums import PositionSide
 from strategies.shared import entry_drift_warn
 from strategies.shared.tests._fixtures import (
     DEFAULT_STRATEGY_ID,
+    _StrategyStubCfg,
     make_position_stub,
     make_strategy_stub,
 )
@@ -336,7 +337,10 @@ def test_pg_query_executes_with_strategy_id_and_status_open_filter():
     assert "WHERE strategy_id = %s" in sql
     assert "status = 'open'" in sql
     assert "nt_position_id IS NOT NULL" in sql
-    assert params == (str(DEFAULT_STRATEGY_ID),)
+    # R1-CRIT-1: filter key is the PG write-side ``cfg.nui_strategy_id``
+    # (default ``"test_strategy"`` in _StrategyStubCfg), NOT NT-core's
+    # ``StrategyId.value`` (``"S4-RalliV1-001"``).
+    assert params == (_StrategyStubCfg().nui_strategy_id,)
 
 
 def test_pg_query_rollback_runs_in_finally_after_success():
@@ -361,6 +365,50 @@ def test_pg_query_rollback_runs_in_finally_after_failure():
     entry_drift_warn.warn_on_currently_open_drift(strategy)
 
     assert pg._conn.rollback_called is True
+
+
+def test_h8_uses_cfg_underscore_attribute_when_only_underscore_present(caplog):
+    """R1-CRIT-2: S6/S11/S1V1C use ``self._cfg`` (NT-Strategy base reserves
+    ``self.config``). The H8 helper must resolve via ``_cfg`` too — not
+    silently short-circuit when ``self.cfg`` is absent."""
+    pos = make_position_stub(
+        side=PositionSide.LONG, post_fill_qty=397.0, qty_precision=0,
+    )
+    pg = _StubPg(rows=[(pos.id.value, 67.0)])
+    strategy = _make_strategy_with_positions([pos], pg=pg)
+    # Move cfg to _cfg, mirroring S6 / S11 / S1V1C convention.
+    strategy._cfg = strategy.cfg
+    del strategy.cfg
+
+    with caplog.at_level(logging.WARNING, logger="strategy_stub"):
+        result = entry_drift_warn.warn_on_currently_open_drift(strategy)
+
+    assert result == 1
+    # Query filtered on _cfg's nui_strategy_id (still "test_strategy" since
+    # _StrategyStubCfg sets it as default).
+    sql, params = pg._conn._cursor.executed[0]
+    assert params == (_StrategyStubCfg().nui_strategy_id,)
+
+
+def test_h8_short_circuits_when_strategy_has_no_cfg_attribute_at_all(caplog):
+    """R1-CRIT-2 defence-in-depth: a strategy that exposes none of
+    cfg/_cfg/config must short-circuit cleanly rather than crash. The
+    resolver loud-fails with AttributeError; the H8 helper catches it
+    and returns 0 (since the helper cannot determine the PG key
+    without the cfg)."""
+    pos = make_position_stub(post_fill_qty=0.001, qty_precision=3)
+    pg = _StubPg(rows=[])
+    strategy = _make_strategy_with_positions([pos], pg=pg)
+    del strategy.cfg
+    # Ensure neither fallback exists either.
+    if hasattr(strategy, "_cfg"):
+        del strategy._cfg
+    if hasattr(strategy, "config"):
+        del strategy.config
+
+    result = entry_drift_warn.warn_on_currently_open_drift(strategy)
+
+    assert result == 0
 
 
 def test_positions_open_with_strategy_id_kwarg_fallback_to_no_arg(caplog):

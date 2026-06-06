@@ -42,9 +42,39 @@ hook wipes per-symbol state for an "entry that didn't happen", and here
 the entry partially happened, so the hook must NOT fire.
 
 Design memo: ``docs/P7_K_SYSTEMWIDE_DEFER_FINAL_SLICE.md`` (§3 + §4).
+
+Standing contracts (R1 audit 2026-06-06)
+----------------------------------------
+* **Strategy config attribute** — the helper resolves ``strategy.cfg`` /
+  ``strategy._cfg`` / ``strategy.config`` in that order via
+  :func:`resolve_strategy_cfg`. Fleet strategies split between
+  ``cfg`` (S4 / S5 / S2 / S3 / S8 / Demo) and ``_cfg`` (S6 / S7 / S11 /
+  S1V1C / S1V1_2). Loud-fails when none are set rather than silently
+  defaulting (the B.0.2.S6 reference incident pattern).
+
+* **Hard-floor position key convention** — the helper passes
+  ``position_key=event.instrument_id.symbol.value`` (venue-form, e.g.
+  ``"BTCUSDT-PERP"``) to ``submit_hard_floor_stop``. Strategies
+  migrating to this helper MUST update their exit-side
+  ``cancel_hard_floor_stop`` calls to use the SAME venue-form key
+  (typically ``event.instrument_id.symbol.value`` in ``on_order_filled``
+  or ``order.instrument_id.symbol.value`` from a cache lookup). The
+  fleet-wide convention is venue-form per operator decision 2026-06-06
+  (R1 CRIT-3). Bare-form exit-side cancels (e.g.
+  ``cancel_hard_floor_stop(position_key=sym)`` where ``sym`` is
+  ``"BTC"``) WILL silently leak stops on the venue after migration.
+
+* **Entry-price resolution** — :func:`_resolve_entry_price` validates
+  ``order.avg_px`` and ``event.last_px`` for positive finiteness (CRIT-6).
+  NaN / inf / non-positive both candidates → loud-fail ERROR + return None.
+
+* **hard_floor_pct coercion** — :func:`_resolve_hard_floor_pct` treats
+  None / missing / non-numeric as 0.0 (CRIT-5). Prevents a TypeError
+  mid-finalize that would leave a position registered but stopless.
 """
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 from nautilus_trader.model.events import OrderFilled
@@ -57,6 +87,88 @@ def _resolve_direction(side) -> str:
     """OrderSide → ``"long"`` | ``"short"`` (matches L2 metadata convention)."""
     name = getattr(side, "name", str(side))
     return "long" if name == "BUY" else "short"
+
+
+def resolve_strategy_cfg(strategy):
+    """Resolve a strategy's config dataclass across fleet conventions.
+
+    Fleet variation:
+      - S4 / S5 / S2 / S3 / S8 / Demo store config as ``self.cfg``
+      - S6 / S11 / S1V1C / S1V1_2 / S7 store config as ``self._cfg``
+        (NT ``Strategy`` base class reserves ``self.config`` as a
+        read-only proxy attribute)
+
+    Resolution order: ``cfg`` → ``_cfg`` → ``config``. Returns the first
+    non-None attribute found.
+
+    Raises
+    ------
+    AttributeError
+        If none of the three attributes are set. This is the exact
+        failure mode of the B.0.2.S6 reference incident (CLAUDE.md §1)
+        — silently defaulting to None caused production deadlock.
+        Loud-failing here turns a silent integration bug into an
+        immediately-visible startup error.
+    """
+    for attr in ("cfg", "_cfg", "config"):
+        value = getattr(strategy, attr, None)
+        if value is not None:
+            return value
+    raise AttributeError(
+        f"Strategy {type(strategy).__name__!r} exposes none of "
+        f"(cfg, _cfg, config). The P7-K shared module cannot resolve "
+        f"hard_floor_pct / dry_run / nui_strategy_id without it. "
+        f"Audit the strategy's __init__ to confirm one of these is set."
+    )
+
+
+def _resolve_entry_price(strategy, order, event) -> Optional[float]:
+    """Return a positive finite entry price or None.
+
+    Per memo §5: the canonical anchor is volume-weighted ``order.avg_px``.
+    NT-core's ``_calculate_avg_px`` (base.pyx:1203) guarantees it is set
+    for any non-degenerate FILLED order. The fallback to
+    ``event.last_px`` covers adapter edge cases; if both are non-finite
+    or non-positive we loud-fail rather than submit a stop at NaN.
+    """
+    candidates: list[float] = []
+    raw_avg = getattr(order, "avg_px", 0.0)
+    try:
+        candidates.append(float(raw_avg) if raw_avg is not None else 0.0)
+    except (TypeError, ValueError):
+        candidates.append(0.0)
+    last_px = getattr(event, "last_px", None)
+    if last_px is not None:
+        try:
+            candidates.append(float(last_px.as_double()))
+        except (AttributeError, TypeError, ValueError):
+            pass
+    for value in candidates:
+        if math.isfinite(value) and value > 0.0:
+            return value
+    strategy.log.error(
+        f"[P7-K] cannot resolve a valid finite entry price "
+        f"(order.avg_px={raw_avg!r}, event.last_px={last_px!r}). "
+        f"Skipping finalize to avoid corrupt stop + INSERT."
+    )
+    return None
+
+
+def _resolve_hard_floor_pct(cfg) -> float:
+    """Coerce ``cfg.hard_floor_pct`` to a usable float.
+
+    Treats None / missing as 0.0. Explicit cast guards against operator
+    configs that set the field to None as an opt-out sentinel —
+    ``None > 0.0`` would raise TypeError mid-finalize, leaving the
+    position registered but stopless and unrecorded.
+    """
+    raw = getattr(cfg, "hard_floor_pct", 0.0)
+    if raw is None:
+        return 0.0
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def finalize_entry(
@@ -108,6 +220,7 @@ def finalize_entry(
         tripped or pending context was missing.
     """
     coid = event.client_order_id.value
+    cfg = resolve_strategy_cfg(strategy)
     meta = strategy.pop_pending_entry_context(coid)
     if meta is None:
         strategy.log.error(
@@ -121,11 +234,22 @@ def finalize_entry(
         )
         return None
 
-    pid = event.position_id
+    pid = getattr(event, "position_id", None)
+    if pid is None:
+        strategy.log.error(
+            f"[P7-K] finalize_entry: event.position_id is None for "
+            f"coid={coid} on a FILLED order. NT-core normally stamps "
+            f"position_id on the first fill (base.pyx:1181); a None here "
+            f"indicates an inferred-fill reconciliation or an adapter "
+            f"edge-case. Skipping finalize to avoid AttributeError."
+        )
+        return None
     pid_value = pid.value
 
     qty_cum = float(order.filled_qty.as_double())
-    avg_px = float(order.avg_px) if order.avg_px else float(event.last_px.as_double())
+    avg_px = _resolve_entry_price(strategy, order, event)
+    if avg_px is None:
+        return None
     direction = _resolve_direction(event.order_side)
     symbol = event.instrument_id.symbol.value
 
@@ -159,7 +283,7 @@ def finalize_entry(
 
     strategy.attach_metadata(pid_value, meta)
 
-    floor_pct = getattr(strategy.cfg, "hard_floor_pct", 0.0)
+    floor_pct = _resolve_hard_floor_pct(cfg)
     if floor_pct > 0.0:
         submit_hard_floor_stop(
             strategy=strategy,
@@ -180,14 +304,14 @@ def finalize_entry(
         entry_price=avg_px,
         qty=qty_cum,
         entry_time_ns=int(event.ts_event),
-        strategy_version=getattr(strategy.cfg, "strategy_version", ""),
+        strategy_version=getattr(cfg, "strategy_version", ""),
         month_key=getattr(meta, "month_key", ""),
         theta=getattr(meta, "theta", 0.0),
         alpha=getattr(meta, "alpha", 0.0),
         l_val=getattr(meta, "L", 0.0),
         is_sharpe=getattr(meta, "is_sharpe", 0.0),
         weight=getattr(meta, "weight", 0.0),
-        dry_run=bool(getattr(strategy.cfg, "dry_run", False)),
+        dry_run=bool(getattr(cfg, "dry_run", False)),
         nt_position_id=pid_value,
         venue_order_id=event.venue_order_id.value if event.venue_order_id else None,
         trade_id=event.trade_id.value if event.trade_id else None,
@@ -240,6 +364,8 @@ def finalize_partial_on_terminal(
     if qty_cum <= 0.0:
         return None
 
+    cfg = resolve_strategy_cfg(strategy)
+
     pid = getattr(order, "position_id", None)
     if pid is None:
         strategy.log.error(
@@ -261,12 +387,31 @@ def finalize_partial_on_terminal(
 
     pid_value = pid.value
     direction = _resolve_direction(order.side)
-    avg_px = float(order.avg_px) if order.avg_px else float(getattr(meta, "entry_price", 0.0) or 0.0)
-    if avg_px <= 0.0:
+    # Three candidates for entry price: order.avg_px (volume-weighted across
+    # the partial fills), then meta.entry_price (caller-supplied intent
+    # price), then None. Validates positive + finite per CRIT-6.
+    raw_avg = getattr(order, "avg_px", 0.0)
+    candidates: list[float] = []
+    try:
+        candidates.append(float(raw_avg) if raw_avg is not None else 0.0)
+    except (TypeError, ValueError):
+        candidates.append(0.0)
+    meta_entry = getattr(meta, "entry_price", None)
+    if meta_entry is not None:
+        try:
+            candidates.append(float(meta_entry))
+        except (TypeError, ValueError):
+            pass
+    avg_px: Optional[float] = None
+    for value in candidates:
+        if math.isfinite(value) and value > 0.0:
+            avg_px = value
+            break
+    if avg_px is None:
         strategy.log.error(
             f"[P7-K] finalize_partial_on_terminal: cannot resolve entry "
-            f"price for coid={coid} (order.avg_px=0 and meta.entry_price "
-            f"absent). Skipping finalize."
+            f"price for coid={coid} (order.avg_px={raw_avg!r} and "
+            f"meta.entry_price={meta_entry!r} both invalid). Skipping finalize."
         )
         return None
     symbol = order.instrument_id.symbol.value
@@ -297,7 +442,7 @@ def finalize_partial_on_terminal(
 
     strategy.attach_metadata(pid_value, meta)
 
-    floor_pct = getattr(strategy.cfg, "hard_floor_pct", 0.0)
+    floor_pct = _resolve_hard_floor_pct(cfg)
     if floor_pct > 0.0:
         submit_hard_floor_stop(
             strategy=strategy,
@@ -318,14 +463,14 @@ def finalize_partial_on_terminal(
         entry_price=avg_px,
         qty=qty_cum,
         entry_time_ns=int(getattr(event, "ts_event", 0)),
-        strategy_version=getattr(strategy.cfg, "strategy_version", ""),
+        strategy_version=getattr(cfg, "strategy_version", ""),
         month_key=getattr(meta, "month_key", ""),
         theta=getattr(meta, "theta", 0.0),
         alpha=getattr(meta, "alpha", 0.0),
         l_val=getattr(meta, "L", 0.0),
         is_sharpe=getattr(meta, "is_sharpe", 0.0),
         weight=getattr(meta, "weight", 0.0),
-        dry_run=bool(getattr(strategy.cfg, "dry_run", False)),
+        dry_run=bool(getattr(cfg, "dry_run", False)),
         nt_position_id=pid_value,
         venue_order_id=event.venue_order_id.value if getattr(event, "venue_order_id", None) else None,
         trade_id=None,

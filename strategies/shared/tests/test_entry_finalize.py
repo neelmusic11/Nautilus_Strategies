@@ -790,3 +790,272 @@ def test_finalize_partial_ts_event_propagates_to_entry_time_ns(
     )
 
     assert record_open_recorder.calls[0]["entry_time_ns"] == 1_700_000_000_555_000_000
+
+
+# -----------------------------------------------------------------------------
+# R1 audit fixes (2026-06-06) — resolve_strategy_cfg helper + numeric guards
+# -----------------------------------------------------------------------------
+
+def test_resolve_strategy_cfg_prefers_cfg_when_both_cfg_and_underscore_set():
+    """Resolution order: cfg → _cfg → config. When both cfg and _cfg are
+    set (unusual, but possible during a refactor), cfg wins."""
+    s = type("S", (), {})()
+    s.cfg = "from_cfg"
+    s._cfg = "from_underscore"
+    assert entry_finalize.resolve_strategy_cfg(s) == "from_cfg"
+
+
+def test_resolve_strategy_cfg_falls_back_to_underscore_for_S6_S11_S1V1C_pattern():
+    """The S6 / S11 / S1V1C / S1V1_2 / S7 fleet convention: ``self._cfg``
+    is set, ``self.cfg`` is not (NT-Strategy base reserves
+    ``self.config`` as read-only)."""
+    s = type("S", (), {})()
+    s._cfg = "from_underscore"
+    assert entry_finalize.resolve_strategy_cfg(s) == "from_underscore"
+
+
+def test_resolve_strategy_cfg_falls_back_to_config_when_underscore_absent():
+    """Last-resort fallback: read ``strategy.config`` (NT-Strategy base
+    proxy). Future-proofs against strategies that only set the base
+    attribute."""
+    s = type("S", (), {})()
+    s.config = "from_config"
+    assert entry_finalize.resolve_strategy_cfg(s) == "from_config"
+
+
+def test_resolve_strategy_cfg_loud_fails_when_no_attribute_set():
+    """B.0.2.S6 reference incident pattern: silently defaulting to None
+    when neither cfg nor _cfg is set caused production deadlock. Helper
+    must loud-fail with a clear AttributeError message naming the
+    strategy class."""
+    s = type("BrokenStrategy", (), {})()
+    with pytest.raises(AttributeError) as exc_info:
+        entry_finalize.resolve_strategy_cfg(s)
+    assert "BrokenStrategy" in str(exc_info.value)
+    assert "cfg" in str(exc_info.value).lower()
+
+
+def test_finalize_entry_resolves_cfg_via_underscore_for_s6_style_strategy(
+    hard_floor_recorder, record_open_recorder
+):
+    """End-to-end: a strategy that exposes only ``self._cfg`` (S6 / S11
+    convention) must still get its hard_floor_pct read correctly.
+    Before the R1 fix this silently defaulted to 0.0 → no stop submit.
+    """
+    strategy, fill, order, _ = _wire_finalize_setup(hard_floor_pct=0.15)
+    # Move cfg to _cfg, mirroring S6 / S11 fleet convention.
+    strategy._cfg = strategy.cfg
+    del strategy.cfg
+
+    entry_finalize.finalize_entry(strategy, event=fill, order=order)
+
+    # Stop WAS submitted because the resolver found _cfg.
+    assert len(hard_floor_recorder.submit_calls) == 1
+    assert hard_floor_recorder.submit_calls[0]["floor_pct"] == pytest.approx(0.15)
+
+
+def test_finalize_entry_loud_fails_when_strategy_has_no_cfg_attribute(
+    hard_floor_recorder, record_open_recorder
+):
+    """No cfg / _cfg / config on the strategy → AttributeError bubbles
+    up rather than silently submitting zero-protected position."""
+    strategy, fill, order, _ = _wire_finalize_setup()
+    del strategy.cfg
+    if hasattr(strategy, "_cfg"):
+        del strategy._cfg
+    if hasattr(strategy, "config"):
+        del strategy.config
+
+    with pytest.raises(AttributeError):
+        entry_finalize.finalize_entry(strategy, event=fill, order=order)
+
+
+def test_finalize_entry_hard_floor_pct_none_coerced_to_zero_no_crash(
+    hard_floor_recorder, record_open_recorder
+):
+    """CRIT-5: operator sets ``cfg.hard_floor_pct = None`` as an opt-out
+    sentinel. ``None > 0.0`` raises TypeError → leaves position
+    registered but stopless. Helper coerces None to 0.0 and skips
+    hard-floor submission gracefully."""
+    strategy, fill, order, _ = _wire_finalize_setup(hard_floor_pct=0.0)
+    strategy.cfg.hard_floor_pct = None
+
+    # Must NOT raise.
+    pg_id = entry_finalize.finalize_entry(strategy, event=fill, order=order)
+
+    assert pg_id == 42
+    assert hard_floor_recorder.submit_calls == []
+    assert len(record_open_recorder.calls) == 1
+
+
+def test_finalize_entry_hard_floor_pct_string_coerced_to_zero(
+    hard_floor_recorder, record_open_recorder
+):
+    """Defensive: a misconfigured cfg with ``hard_floor_pct = "bad"``
+    coerces to 0.0 rather than crashing."""
+    strategy, fill, order, _ = _wire_finalize_setup(hard_floor_pct=0.0)
+    strategy.cfg.hard_floor_pct = "bad-value"
+
+    entry_finalize.finalize_entry(strategy, event=fill, order=order)
+
+    assert hard_floor_recorder.submit_calls == []
+
+
+def _make_mutable_fill_like(fill, **overrides):
+    """Build a plain SimpleNamespace mirroring the OrderFilled surface
+    that the helper reads (NT-core's OrderFilled is immutable Cython,
+    so we can't override fields in-place). Defaults pull from ``fill``;
+    pass kwargs to override specific attributes."""
+    import types
+    return types.SimpleNamespace(
+        client_order_id=overrides.get("client_order_id", fill.client_order_id),
+        instrument_id=overrides.get("instrument_id", fill.instrument_id),
+        position_id=overrides.get("position_id", fill.position_id),
+        order_side=overrides.get("order_side", fill.order_side),
+        last_px=overrides.get("last_px", fill.last_px),
+        last_qty=overrides.get("last_qty", fill.last_qty),
+        venue_order_id=overrides.get("venue_order_id", fill.venue_order_id),
+        trade_id=overrides.get("trade_id", fill.trade_id),
+        ts_event=overrides.get("ts_event", fill.ts_event),
+        reconciliation=overrides.get("reconciliation", fill.reconciliation),
+    )
+
+
+def test_finalize_entry_avg_px_nan_loud_fails_returns_none_no_submit(
+    hard_floor_recorder, record_open_recorder, caplog
+):
+    """CRIT-6: ``order.avg_px = nan`` is truthy in pre-R1 code. Helper
+    must reject non-finite values rather than submit a stop at NaN."""
+    import logging
+    strategy, fill, order, _ = _wire_finalize_setup(hard_floor_pct=0.15)
+    order.avg_px = float("nan")
+    # Blank out event.last_px fallback to force the loud-fail.
+    fill_stub = _make_mutable_fill_like(fill, last_px=None)
+
+    with caplog.at_level(logging.ERROR, logger="strategy_stub"):
+        result = entry_finalize.finalize_entry(strategy, event=fill_stub, order=order)
+
+    assert result is None
+    assert hard_floor_recorder.submit_calls == []
+    assert record_open_recorder.calls == []
+    assert any(
+        "cannot resolve a valid finite entry price" in r.message
+        for r in caplog.records
+    )
+
+
+def test_finalize_entry_avg_px_inf_loud_fails_returns_none(
+    hard_floor_recorder, record_open_recorder, caplog
+):
+    """CRIT-6: +inf avg_px would compute a stop at +inf * (1-pct) → still
+    inf → either accepted by venue (immediate fire) or silently rejected.
+    Helper must reject."""
+    import logging
+    strategy, fill, order, _ = _wire_finalize_setup(hard_floor_pct=0.15)
+    order.avg_px = float("inf")
+    fill_stub = _make_mutable_fill_like(fill, last_px=None)
+
+    with caplog.at_level(logging.ERROR, logger="strategy_stub"):
+        result = entry_finalize.finalize_entry(strategy, event=fill_stub, order=order)
+
+    assert result is None
+    assert hard_floor_recorder.submit_calls == []
+
+
+def test_finalize_entry_avg_px_zero_falls_back_to_event_last_px_when_finite(
+    hard_floor_recorder, record_open_recorder
+):
+    """Existing fallback path stays intact post-R1: order.avg_px == 0
+    → use event.last_px as anchor (assumes finite + positive)."""
+    strategy, fill, order, _ = _wire_finalize_setup(last_px=50_000.00)
+    order.avg_px = 0.0
+
+    entry_finalize.finalize_entry(strategy, event=fill, order=order)
+
+    assert record_open_recorder.calls[0]["entry_price"] == pytest.approx(50_000.00)
+
+
+def test_finalize_entry_event_position_id_none_loud_fails_returns_none(
+    hard_floor_recorder, record_open_recorder, caplog
+):
+    """R1-H6: inferred-fill reconciliation can publish OrderFilled with
+    ``event.position_id = None``. Pre-R1 code would AttributeError on
+    ``pid.value``. Helper now logs ERROR and returns None."""
+    import logging
+    strategy, fill, order, _ = _wire_finalize_setup()
+    fill_stub = _make_mutable_fill_like(fill, position_id=None)
+
+    with caplog.at_level(logging.ERROR, logger="strategy_stub"):
+        result = entry_finalize.finalize_entry(strategy, event=fill_stub, order=order)
+
+    assert result is None
+    assert hard_floor_recorder.submit_calls == []
+    assert record_open_recorder.calls == []
+    assert any(
+        "event.position_id is None" in r.message for r in caplog.records
+    )
+
+
+def test_venue_form_position_key_contract_used_in_hard_floor_submit(
+    hard_floor_recorder, record_open_recorder
+):
+    """R1-CRIT-3 fleet contract (operator decision 2026-06-06):
+    finalize_entry passes ``position_key=event.instrument_id.symbol.value``
+    (venue-form). Strategies migrating to the helper MUST align their
+    exit-side ``cancel_hard_floor_stop`` keying. Test pins the contract."""
+    strategy, fill, order, _ = _wire_finalize_setup(hard_floor_pct=0.15)
+    # Fixture default instrument is BTCUSDT (venue-form == bare-form for
+    # this symbol — but the contract is the venue-form .value attribute).
+    expected_key = fill.instrument_id.symbol.value
+    assert expected_key == "BTCUSDT"
+
+    entry_finalize.finalize_entry(strategy, event=fill, order=order)
+
+    assert hard_floor_recorder.submit_calls[0]["position_key"] == expected_key
+
+
+def test_finalize_partial_resolves_cfg_via_underscore_for_s6_style_strategy(
+    hard_floor_recorder, record_open_recorder
+):
+    """Same R1-CRIT-2 fix applies on the partial-fill path."""
+    strategy, event, order, _ = _wire_partial_finalize_setup()
+    strategy._cfg = strategy.cfg
+    del strategy.cfg
+
+    entry_finalize.finalize_partial_on_terminal(
+        strategy, event=event, order=order,
+    )
+
+    assert len(hard_floor_recorder.submit_calls) == 1
+
+
+def test_finalize_partial_hard_floor_pct_none_coerced_no_crash(
+    hard_floor_recorder, record_open_recorder
+):
+    """CRIT-5 on partial-fill path."""
+    strategy, event, order, _ = _wire_partial_finalize_setup()
+    strategy.cfg.hard_floor_pct = None
+
+    pg_id = entry_finalize.finalize_partial_on_terminal(
+        strategy, event=event, order=order,
+    )
+
+    assert pg_id == 42
+    assert hard_floor_recorder.submit_calls == []
+
+
+def test_finalize_partial_avg_px_nan_falls_back_to_meta_entry_price_when_valid(
+    hard_floor_recorder, record_open_recorder
+):
+    """CRIT-6 on partial-fill path: NaN order.avg_px must be rejected;
+    fall back to meta.entry_price if it's positive + finite."""
+    strategy, event, order, _ = _wire_partial_finalize_setup()
+    order.avg_px = float("nan")
+    # Default meta has entry_price=50_000.00 from _wire_partial_finalize_setup.
+
+    entry_finalize.finalize_partial_on_terminal(
+        strategy, event=event, order=order,
+    )
+
+    # Fell back to meta.entry_price.
+    assert record_open_recorder.calls[0]["entry_price"] == pytest.approx(50_000.00)

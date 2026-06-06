@@ -42,6 +42,8 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
+from strategies.shared.entry_finalize import resolve_strategy_cfg
+
 logger = logging.getLogger(__name__)
 
 # Absolute float fuzz below which a positive drift is treated as rounding
@@ -85,10 +87,23 @@ def warn_on_currently_open_drift(strategy) -> int:
     if not connected:
         return 0
 
-    strategy_id_obj = getattr(strategy, "id", None)
-    strategy_id = str(strategy_id_obj) if strategy_id_obj is not None else None
-    if not strategy_id:
+    # R1-CRIT-1 (2026-06-06 audit): the PG ``live_trades.strategy_id``
+    # column is written by ``PgTradeWriter`` (nui/sdk/pg_trade_writer.py)
+    # using ``cfg.nui_strategy_id`` (e.g. ``"s4_ralli_v1_binance_nt"``),
+    # NOT NT-core's ``StrategyId.value`` (e.g. ``"S4-RalliV1-001"``).
+    # Filter on the canonical write-side key so the join actually matches.
+    try:
+        cfg = resolve_strategy_cfg(strategy)
+    except AttributeError:
         return 0
+    nui_strategy_id = getattr(cfg, "nui_strategy_id", None)
+    if not nui_strategy_id:
+        return 0
+    nui_strategy_id = str(nui_strategy_id)
+
+    # Cache filter still uses the NT-core StrategyId object (the cache is
+    # keyed against NT-core's own indexing). Separate from the PG join key.
+    strategy_id_obj = getattr(strategy, "id", None)
 
     cache = getattr(strategy, "cache", None)
     if cache is None:
@@ -108,7 +123,7 @@ def warn_on_currently_open_drift(strategy) -> int:
     if not open_positions:
         return 0
 
-    pg_qty_by_id = _fetch_pg_open_qty_by_nt_position_id(pg, strategy_id)
+    pg_qty_by_id = _fetch_pg_open_qty_by_nt_position_id(pg, nui_strategy_id)
     if pg_qty_by_id is None:
         # PG query failed; the helper already logged the error.
         return 0
@@ -136,15 +151,17 @@ def warn_on_currently_open_drift(strategy) -> int:
         strategy.log.warning(
             f"[P7-K H8] startup drift detected on position "
             f"{pid_value} ({symbol}): NT cache shows quantity="
-            f"{cache_qty} but live_trades.qty={pg_qty}. This is the "
-            f"P7-C-era multi-slice under-recording pattern; the venue "
-            f"hard-floor stop on this position is sized to {pg_qty} "
-            f"units, leaving {cache_qty - pg_qty} units unprotected. "
-            f"P7-K fixes the bug class for NEW entries; existing open "
-            f"positions are not auto-corrected. Operator action: either "
-            f"close this position to clear the drift, or issue a manual "
-            f"SQL UPDATE on live_trades to backfill qty (analytics-only "
-            f"— does not change venue exposure)."
+            f"{cache_qty} but live_trades.qty={pg_qty} (strategy_id="
+            f"{nui_strategy_id!r}). This is the P7-C-era multi-slice "
+            f"under-recording pattern; the venue hard-floor stop on "
+            f"this position is sized to {pg_qty} units, leaving "
+            f"{cache_qty - pg_qty} units unprotected. P7-K fixes the "
+            f"bug class for NEW entries; existing open positions are "
+            f"not auto-corrected. Operator action: either close this "
+            f"position to clear the drift, or issue a manual SQL "
+            f"UPDATE live_trades SET qty=%s WHERE strategy_id=%s AND "
+            f"nt_position_id=%s AND status='open' (analytics-only — "
+            f"does not change venue exposure)."
         )
         drift_count += 1
     return drift_count

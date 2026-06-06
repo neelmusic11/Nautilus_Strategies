@@ -13,15 +13,26 @@ attributes wired by the §4.5 SDK bootstrap (``strategy._pg``,
 
 Reuses (do not duplicate):
   - ``record_open``                from strategies/shared/trade_logging.py
-  - ``submit_hard_floor_stop``     from strategies/shared/hard_floor_stop.py
+                                   (called by handle_exit_fill via record-paths;
+                                   entry-fill INSERTs now route through
+                                   ``strategies.shared.entry_finalize.finalize_entry``)
   - ``cancel_hard_floor_stop``     from strategies/shared/hard_floor_stop.py
+                                   (called by handle_exit_fill)
+  - ``finalize_entry``             from strategies/shared/entry_finalize.py
+                                   (called by handle_entry_fill on final slice)
   - ``notify_rejection``           from strategies/_binance_error_classifier.py
                                    (lazy import inside handle_rejection)
   - ``PgTradeWriter.log_trade_close``  via strategy._pg
 
+P7-K (2026-06-05): entry-fill side-effects moved to entry_finalize.py and
+deferred to the final slice (``order.status == OrderStatus.FILLED``).
+See ``docs/P7_K_SYSTEMWIDE_DEFER_FINAL_SLICE.md`` for the design.
+
 Pattern source: S6 AdaptiveTrendV11_NT.on_order_filled at
 strategies/S6/.../AdaptiveTrendV11_NT.py:2198-2351 (gold-standard reference
-per the unified plan §2 fleet integration matrix).
+per the unified plan §2 fleet integration matrix). S6 / S7 / S11 retain
+inline dispatchers; their P7-K patches mirror the shared dispatcher
+flow (reconciliation gate → commission check → status gate → finalize).
 """
 from __future__ import annotations
 
@@ -35,46 +46,19 @@ from nautilus_trader.model.events import (
     OrderRejected,
 )
 
+from nautilus_trader.model.enums import OrderStatus
+
 from strategies.shared.boot_checks import check_commission_currency_on_first_fill
-from strategies.shared.hard_floor_stop import (
-    cancel_hard_floor_stop,
-    submit_hard_floor_stop,
+from strategies.shared.entry_finalize import (
+    finalize_entry,
+    finalize_partial_on_terminal,
 )
+from strategies.shared.hard_floor_stop import cancel_hard_floor_stop
 from strategies.shared.trade_logging import record_open
 
 
 # Tolerance for §4.3 hybrid PnL divergence warning (NT-core vs arithmetic shadow).
 _PNL_DIVERGENCE_WARN_THRESHOLD = 0.005  # 0.5%
-
-
-# R1-M1 (audit 2026-06-05): emit a single WARN per process when the
-# hard-floor cumulative-qty cache lookup falls back to per-fill last_qty
-# because the cache raised. Bounds noise so production logs aren't flooded
-# but a silent contract violation still produces an operator-actionable
-# signal.
-_FLOOR_CACHE_WARN_FIRED: dict = {}
-
-
-def _log_floor_cache_warning_once(strategy, exc: BaseException) -> None:
-    """Log a WARN once per (strategy_id, exception-type) pair."""
-    try:
-        strategy_id = str(strategy.id) if hasattr(strategy, "id") else "unknown"
-    except Exception:
-        strategy_id = "unknown"
-    key = (strategy_id, type(exc).__name__)
-    if key in _FLOOR_CACHE_WARN_FIRED:
-        return
-    _FLOOR_CACHE_WARN_FIRED[key] = True
-    try:
-        strategy.log.warning(
-            f"[fill_handlers] hard-floor cumulative-qty cache lookup raised "
-            f"{type(exc).__name__}: {exc!r} — falling back to per-fill last_qty. "
-            f"Production may be running with under-sized hard-floor stops on "
-            f"multi-slice entries until the cache contract is restored. This "
-            f"WARN fires once per (strategy, exception-type)."
-        )
-    except Exception:
-        pass  # never let the WARN path itself break the fill handler
 
 
 def _resolve_close_pnl(strategy, event: OrderFilled, meta) -> Tuple[float, str]:
@@ -145,142 +129,71 @@ def _resolve_close_pnl(strategy, event: OrderFilled, meta) -> Tuple[float, str]:
 
 
 def handle_entry_fill(strategy, event: OrderFilled) -> Optional[int]:
-    """L2 entry-fill handler.
+    """L2 entry-fill dispatcher (P7-K, supersedes P7-C).
 
-    Looks up the pending entry context via ``PositionMetadataMixin
-    .pop_pending_entry_context`` and, if found:
-      1. Attaches the metadata to the position (keyed by ``event.position_id.value``).
-      2. Submits a hard-floor stop when ``cfg.hard_floor_pct > 0``.
-      3. Records the open via ``record_open(strategy._pg, ...)``
-         (the wrapper handles the ``self._pg is None`` no-op guard +
-         qty validation).
+    Defers ALL side-effects (hard-floor stop submit, ``live_trades`` INSERT,
+    metadata attach) to the **final slice** of the order. Detects the final
+    slice via NT-core's canonical FSM transition
+    ``order.status == OrderStatus.FILLED``. Intermediate slices return None.
 
-    Returns the PG row id from ``record_open`` on success, or ``None`` if
-    no pending context was registered (event is for an unknown order —
-    e.g. an out-of-band fill or post-restart cache rebuild).
+    Why the change
+    --------------
+    P7-C's per-slice resize-cancel-resubmit was non-functional in production
+    because the per-strategy ``on_order_filled`` dispatch gate
+    (``coid in self._pending_entry_ctx``) AND the shared
+    ``pop_pending_entry_context`` on slice 1 dropped slices 2+ into the
+    orphan branch. P7-K solves this at the architectural level: one
+    finalize per logical entry, on the final slice, sized to
+    ``order.filled_qty`` (cumulative) anchored at ``order.avg_px``
+    (volume-weighted). Eliminates NS issue #25 (cancel/resubmit atomicity)
+    + NS issue #26 (dual-stop reconciler) by construction.
+
+    Flow
+    ----
+    1. Reconciliation gate (H1) — return early on replay events; the
+       NUI bridge owns reconciliation, not the fill handler.
+    2. Commission-currency one-shot check (H5) — must fire on every fill
+       the handler sees so it triggers on the first observable slice
+       regardless of cumulative status; sticky via
+       ``strategy._commission_ccy_checked``.
+    3. Cache.order(coid) lookup — loud-fail ERROR on None (NT-core should
+       always have the order present when emitting OrderFilled).
+    4. Status gate — return None when ``order.status != OrderStatus.FILLED``
+       (intermediate slice — defer to final slice).
+    5. Delegate to ``finalize_entry`` for the side-effects.
+
+    Partial-fill termination (cancel / expire / reject mid-cascade with
+    ``order.filled_qty > 0``) is owned by ``handle_cancel_or_expire`` and
+    ``handle_rejection`` via ``finalize_partial_on_terminal``.
+
+    Returns
+    -------
+    Optional[int]
+        PG row id from ``finalize_entry``, or ``None`` if any of:
+        reconciliation event, order absent from cache, intermediate slice,
+        FLAT-guard tripped inside ``finalize_entry``.
     """
-    coid = event.client_order_id.value
-    meta = strategy.pop_pending_entry_context(coid)
-    if meta is None:
-        strategy.log.info(
-            f"handle_entry_fill: no pending entry context for client_order_id={coid}; "
-            f"skipping (likely out-of-band or stale)"
+    if getattr(event, "reconciliation", False):
+        return None
+
+    # H5: commission check before the status gate so it fires on every
+    # observable fill (sticky one-shot semantic preserved across slices).
+    check_commission_currency_on_first_fill(strategy, event)
+
+    order = strategy.cache.order(event.client_order_id)
+    if order is None:
+        strategy.log.error(
+            f"[P7-K] handle_entry_fill: cache.order({event.client_order_id.value}) "
+            f"returned None for an OrderFilled event. NT-core should always have "
+            f"the order present when emitting OrderFilled. Cannot determine final-"
+            f"slice status; skipping finalize to avoid double-INSERT / double-stop."
         )
         return None
 
-    pid_value = event.position_id.value
-    strategy.attach_metadata(pid_value, meta)
+    if order.status != OrderStatus.FILLED:
+        return None  # intermediate slice — defer to final slice
 
-    # §4.7 HI-5 first-fill commission-currency check (one-shot via
-    # _commission_ccy_checked sticky flag). Centralized in L2 so all 5
-    # SLBT-port strategies get the check automatically rather than each
-    # wiring it in their L1 on_order_filled override.
-    check_commission_currency_on_first_fill(strategy, event)
-
-    fill_qty = float(event.last_qty.as_double())
-    fill_px = float(event.last_px.as_double())
-    direction = "long" if event.order_side.name == "BUY" else "short"
-    symbol = event.instrument_id.symbol.value
-
-    # Hard-floor stop (catastrophic protection); skipped when not configured.
-    #
-    # P7-C (audit 2026-06-04 CRIT-A1 / CRIT-C2): resize-on-each-fill discipline.
-    # The venue may split a single entry order into multiple partial fills
-    # ("slice fills") when the order's qty exceeds available liquidity at the
-    # top of book. Each slice triggers a separate ``handle_entry_fill`` call.
-    # The prior implementation submitted ONE stop on the first fill sized to
-    # ``last_qty`` and the per-position dedup in ``submit_hard_floor_stop``
-    # blocked subsequent submissions, so the stop covered only the
-    # first-slice qty (~17% of intended position in the audited B trade).
-    # The fix below cancels any prior stop for this ``position_key`` and
-    # resubmits a new stop sized to the CUMULATIVE ``position.quantity``
-    # from the NT cache. On the first fill ``cancel`` is a no-op; on
-    # subsequent fills it removes the prior stop before the new one is
-    # submitted so the venue carries exactly one stop matching current
-    # position size. See ``project_telegram_killswitch_incident_2026_06_04.md``
-    # §11.3 P7-CRIT-A1 + P7-CRIT-C2 for the forensic record.
-    #
-    # Standing assumptions (R1 audit 2026-06-05 H4 + M2):
-    #   - ``cfg.hard_floor_pct`` is IMMUTABLE across the multi-slice entry
-    #     cascade. Hot-reconfig that flips it 0 → N or N → 0 mid-cascade
-    #     leaves an orphaned stop (only cleaned at exit). Strategies must
-    #     not mutate this field after first fill.
-    #   - ``cancel_hard_floor_stop`` pops ``_hard_floor_stops[key]`` BEFORE
-    #     issuing the venue cancel, so the immediately-following
-    #     ``submit_hard_floor_stop`` dedup check at line 104 of
-    #     ``hard_floor_stop.py`` always sees the slot empty. This invariant
-    #     is what makes the cancel-then-resubmit pattern work.
-    #   - The cancel-then-resubmit window is not atomic — venue briefly
-    #     holds zero stops between cancel-ack and submit-ack. On a flash-
-    #     crash mid-window the position is unprotected. R1-C2 documents
-    #     this as a known follow-up (sequence the submit BEFORE the cancel
-    #     to flip the failure mode to "venue briefly holds two stops").
-    floor_pct = getattr(strategy.cfg, "hard_floor_pct", 0.0)
-    if floor_pct > 0.0:
-        # Read cumulative position qty from NT cache. Falls back to the
-        # per-fill ``last_qty`` if the cache is unexpectedly stale or the
-        # position is already flat — preserves the "stop somewhere" floor
-        # rather than skipping protection entirely. Duck-typed on
-        # ``position.quantity`` so the test ``StubPosition`` works without
-        # an ``is_closed`` attribute.
-        #
-        # R1-M1: exception type/repr is logged once per process when the
-        # cache-fallback path is taken, so production has a signal if the
-        # cache contract is silently violated.
-        # R1-L1: only adopt the cached qty if it is STRICTLY GREATER than
-        # this fill's ``last_qty`` (cumulative is by definition >= the
-        # current slice; a smaller cached value would indicate the cache
-        # is stale and the safer fall-back is the visible fill_qty).
-        cumulative_qty: float = fill_qty
-        try:
-            position = strategy.cache.position(event.position_id)
-        except Exception as exc:
-            position = None
-            _log_floor_cache_warning_once(strategy, exc)
-        if position is not None:
-            try:
-                cached_qty = float(position.quantity.as_double())
-                if cached_qty > fill_qty:
-                    cumulative_qty = cached_qty
-            except Exception as exc:
-                _log_floor_cache_warning_once(strategy, exc)
-        # Cancel-then-resubmit. ``cancel_hard_floor_stop`` is a safe no-op
-        # when nothing is tracked for this key (first fill, or after a prior
-        # close). After cancel the dedup in ``submit_hard_floor_stop`` lets
-        # the new submission through.
-        cancel_hard_floor_stop(strategy=strategy, position_key=symbol)
-        submit_hard_floor_stop(
-            strategy=strategy,
-            instrument_id=event.instrument_id,
-            direction=direction,
-            entry_price=fill_px,
-            quantity=cumulative_qty,
-            position_id=event.position_id,
-            position_key=symbol,
-            floor_pct=floor_pct,
-            reduce_only=True,
-        )
-
-    # PG persistence (record_open is a no-op when strategy._pg is None).
-    return record_open(
-        strategy._pg,
-        symbol=symbol,
-        direction=direction,
-        entry_price=fill_px,
-        qty=fill_qty,
-        entry_time_ns=int(event.ts_event),
-        strategy_version=getattr(strategy.cfg, "strategy_version", ""),
-        month_key=getattr(meta, "month_key", ""),
-        theta=getattr(meta, "theta", 0.0),
-        alpha=getattr(meta, "alpha", 0.0),
-        l_val=getattr(meta, "L", 0.0),
-        is_sharpe=getattr(meta, "is_sharpe", 0.0),
-        weight=getattr(meta, "weight", 0.0),
-        dry_run=bool(getattr(strategy.cfg, "dry_run", False)),
-        nt_position_id=pid_value,
-        venue_order_id=event.venue_order_id.value if event.venue_order_id else None,
-        trade_id=event.trade_id.value if event.trade_id else None,
-    )
+    return finalize_entry(strategy, event=event, order=order)
 
 
 def handle_exit_fill(
@@ -479,29 +392,84 @@ def _invoke_entry_failed_hook(strategy, coid: str, reason: str) -> bool:
         return False
 
 
+def _try_finalize_partial_entry(strategy, event) -> bool:
+    """P7-K discriminator: route partially-filled pending ENTRY terminations
+    through ``finalize_partial_on_terminal`` (registers + protects the real
+    partial position) instead of the zero-fill cleanup flow (which would
+    wipe per-symbol state for an entry that DID happen).
+
+    Returns ``True`` when the partial-fill path was entered — caller MUST
+    skip ``_cleanup_rejected_entry_position`` + ``_invoke_entry_failed_hook``
+    + ``notify_rejection`` (the entry partially happened, none of those
+    apply). The boolean reflects routing decision, NOT whether
+    ``finalize_partial_on_terminal``'s internal logic succeeded: if its H9
+    FLAT-guard trips (position closed between fills and the terminal
+    event), we still bypass cleanup because the entry was real even though
+    the position is now FLAT.
+
+    Returns ``False`` for any of:
+      - coid not in ``strategy._pending_entry_ctx`` (not a pending entry —
+        could be a pending exit or an out-of-band order).
+      - ``cache.order(coid)`` returns None (e.g. ``OrderDenied`` which is
+        pre-submit by construction).
+      - ``order.filled_qty == 0`` (true zero-fill termination — existing
+        cleanup flow is correct).
+
+    The discriminator uses NT-core's canonical ``order.filled_qty`` signal
+    rather than inferring from positions / metadata heuristics. Per
+    NT-core (engine.pyx + base.pyx), a partial fill leaves a real
+    Position in cache that does NOT roll back on parent-order
+    cancel/expire/reject; routing on ``filled_qty > 0`` matches NT-core's
+    own state model.
+    """
+    coid = event.client_order_id.value
+    pending = getattr(strategy, "_pending_entry_ctx", None)
+    if not isinstance(pending, dict) or coid not in pending:
+        return False
+    order = strategy.cache.order(event.client_order_id)
+    if order is None:
+        return False
+    if float(order.filled_qty.as_double()) <= 0.0:
+        return False
+    finalize_partial_on_terminal(strategy, event=event, order=order)
+    return True
+
+
 def handle_rejection(strategy, event: Union[OrderRejected, OrderDenied]) -> None:
     """L2 handler for OrderRejected and OrderDenied.
 
-    Both event types signal that the order WILL NOT fill — pending state
-    must be cleared so the strategy can re-attempt on the next bar without
-    a phantom in-flight reservation. Operator visibility comes via
-    ``notify_rejection`` (lazy-imported to mirror S6 pattern at
-    AdaptiveTrendV11_NT.py:2358 and avoid circular imports).
+    Both event types signal that the parent order WILL NOT progress.
+    Discrimination required (P7-K, 2026-06-05):
 
-    P7-E (2026-06-05): strategies that set per-symbol state BEFORE
-    ``submit_order`` (S4 RalliV1, S5 Elliot V5HO 30m) must also restore
-    that state on rejection — otherwise ``st.entry_price`` etc. stay
-    populated from the never-filled attempt and next-bar entry signal is
-    blocked indefinitely. The strategy-side hook ``_on_entry_rejected``
-    is invoked here (opt-in via ``hasattr``); strategies whose state
-    pattern does not bleed across submits omit the hook and the call is
-    a no-op.
+      * **Partial-fill termination** (``order.filled_qty > 0`` AND coid was
+        a pending entry): the entry DID partially happen. NT-core leaves
+        the real position open in cache; route through
+        ``finalize_partial_on_terminal`` to register + protect it. Skip
+        all zero-fill cleanup (state restore + dup-entry-lock cleanup +
+        operator-alert). Operator visibility comes via the normal
+        entry-recorded log + Telegram entry-open notifications.
+
+      * **Zero-fill termination** (default): the entry didn't happen.
+        Existing P7-E flow — invoke ``_on_entry_rejected`` to restore
+        per-symbol state, ``_cleanup_rejected_entry_position`` to clear
+        SL-port dup-entry locks, ``notify_rejection`` to alert operator.
+
+    P7-E (2026-06-05) standing notes preserved on zero-fill path: S4/S5
+    set per-symbol state BEFORE ``submit_order``; the
+    ``_on_entry_rejected`` hook is opt-in via ``hasattr`` and a no-op for
+    strategies that don't need state restoration. ``notify_rejection`` is
+    lazy-imported to mirror S6 pattern + avoid circular imports.
     """
     coid = event.client_order_id.value
     reason = getattr(event, "reason", "unknown")
     strategy.log.warning(
         f"[{type(event).__name__.upper()}] {coid} reason={reason}"
     )
+
+    if _try_finalize_partial_entry(strategy, event):
+        strategy.clear_pending_order(coid)
+        return
+
     _cleanup_rejected_entry_position(strategy, coid)
 
     hook_ok = _invoke_entry_failed_hook(strategy, coid, str(reason))
@@ -534,23 +502,30 @@ def handle_cancel_or_expire(
 ) -> None:
     """L2 handler for OrderCanceled and OrderExpired.
 
-    These are normal lifecycle events (operator cancel, TTL expire) — clear
-    pending state but DO NOT call ``notify_rejection`` (which is reserved
-    for failure modes that warrant operator alerts).
+    Discrimination required (P7-K, 2026-06-05) — same shape as
+    ``handle_rejection`` but never emits ``notify_rejection`` on the
+    zero-fill path (cancel/expire are normal lifecycle, not failures).
 
-    P7-E R1-H1 (2026-06-05): the state-restoration hook
-    ``_on_entry_rejected`` IS invoked here too. S4/S5 set per-symbol
-    state BEFORE ``submit_order`` regardless of which lifecycle event
-    eventually ends the order. Cancel + Expire produce the same phantom
-    state as Rejection — operator-initiated cancel, IOC TTL expiry, or
-    NT-core lifecycle race all leave ``st.entry_price`` etc. populated
-    without a fill. Original R1 framing ("normal lifecycle, retry on
-    next bar") was wrong for S4/S5; only the SL-port ``_positions[canon]``
-    pattern was retry-safe and that's already covered by
-    ``_cleanup_rejected_entry_position``.
+      * **Partial-fill termination** (``order.filled_qty > 0`` AND coid was
+        a pending entry): route through ``finalize_partial_on_terminal``
+        to register + protect the real partial position. Skip the
+        zero-fill cleanup.
+
+      * **Zero-fill termination** (default): existing flow.
+        ``_cleanup_rejected_entry_position`` clears SL-port dup-entry
+        locks; ``_invoke_entry_failed_hook`` runs ``_on_entry_rejected``
+        per P7-E R1-H1 — S4/S5 set per-symbol state BEFORE submit
+        regardless of which lifecycle event eventually ends the order
+        (operator cancel, IOC TTL expiry, NT-core lifecycle race all
+        leave ``st.entry_price`` populated without a fill).
     """
     coid = event.client_order_id.value
     strategy.log.info(f"[{type(event).__name__.upper()}] {coid}")
+
+    if _try_finalize_partial_entry(strategy, event):
+        strategy.clear_pending_order(coid)
+        return
+
     _cleanup_rejected_entry_position(strategy, coid)
     event_type_name = type(event).__name__
     hook_ok = _invoke_entry_failed_hook(strategy, coid, event_type_name)

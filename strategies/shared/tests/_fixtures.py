@@ -396,11 +396,16 @@ def make_position_stub(
 class StubOrder:
     """Lightweight stand-in for nautilus_trader.model.orders.Order.
 
-    Exposes only the read interface the L2 entry-finalize path uses:
+    Exposes the read interface the L2 entry-finalize path uses:
     ``quantity`` / ``filled_qty`` / ``leaves_qty`` / ``avg_px`` / ``status`` /
-    ``client_order_id``. State mutation is via ``apply_slice`` (which mirrors
-    NT-core's ``Order._filled`` at base.pyx:1173) and the terminal-state
-    helpers ``apply_cancel`` / ``apply_reject`` / ``apply_expire``.
+    ``client_order_id`` / ``side`` / ``instrument_id`` / ``position_id``.
+    The latter three mirror NT-core's ``Order`` attributes at
+    base.pyx:194-197 / base.pxd:78-84.
+
+    State mutation is via ``apply_slice`` (mirrors NT-core's
+    ``Order._filled`` at base.pyx:1173 — also sets ``position_id`` on
+    first fill per base.pyx:1181) and the terminal-state helpers
+    ``apply_cancel`` / ``apply_reject`` / ``apply_expire``.
 
     Multi-slice tests advance the StubOrder via ``apply_slice`` BEFORE
     invoking the handler on the corresponding OrderFilled event, matching
@@ -413,12 +418,27 @@ class StubOrder:
     leaves_qty: Quantity
     avg_px: float = 0.0
     status: OrderStatus = OrderStatus.ACCEPTED
+    side: OrderSide = OrderSide.BUY
+    instrument_id: InstrumentId = DEFAULT_INSTRUMENT_ID
+    position_id: Optional[PositionId] = None
 
-    def apply_slice(self, last_qty: float, last_px: float, *, qty_precision: int) -> None:
+    def apply_slice(
+        self,
+        last_qty: float,
+        last_px: float,
+        *,
+        qty_precision: int,
+        position_id: Optional[PositionId] = None,
+    ) -> None:
         """Advance state as NT-core would after one partial-fill execution.
 
         Volume-weighted ``avg_px`` matches base.pyx:1222 ``_calculate_avg_px``;
         status flips to ``FILLED`` only when ``leaves_qty`` reaches zero.
+
+        ``position_id`` is set on the first fill (per base.pyx:1181). Pass
+        an explicit ``position_id=`` to override what gets stamped on first
+        fill; if absent, the StubOrder's existing ``position_id`` (if any)
+        is preserved.
         """
         prev_filled = self.filled_qty.as_double()
         prev_avg_x_qty = prev_filled * self.avg_px
@@ -430,6 +450,10 @@ class StubOrder:
         self.status = (
             OrderStatus.FILLED if new_leaves <= 0 else OrderStatus.PARTIALLY_FILLED
         )
+        if prev_filled == 0.0:
+            # First fill: NT-core stamps position_id here (base.pyx:1181).
+            if position_id is not None:
+                self.position_id = position_id
 
     def apply_cancel(self) -> None:
         self.status = OrderStatus.CANCELED
@@ -604,6 +628,9 @@ def make_slice_sequence(
         leaves_qty=Quantity(total_qty, precision=qty_precision),
         avg_px=0.0,
         status=OrderStatus.ACCEPTED,
+        side=order_side,
+        instrument_id=instrument_id,
+        position_id=None,  # set by apply_slice on first fill (mirrors base.pyx:1181)
     )
 
     events = []

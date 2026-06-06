@@ -214,6 +214,7 @@ from strategies.shared.futures_risk import (
 )
 from strategies.shared.hard_floor_stop import cancel_hard_floor_stop
 from strategies.shared import fill_handlers as _fill_handlers
+from strategies.shared.entry_drift_warn import warn_on_currently_open_drift
 from strategies.shared.log_truth import (
     admit_cache_position as _admit_cache_position,
     fetch_log_truth_keys as _fetch_log_truth_keys,
@@ -2123,6 +2124,12 @@ class AdaptiveTrendV11_NTStrategy(
         self._recovery_complete = True
         log.info("[NT] recovery_complete = True")
 
+        # P7-K F-5 / R1-CRIT-3 H8: one-shot startup WARN if any currently-open
+        # PG position carries the legacy bare-form key while the shared
+        # finalize_entry now writes venue-form. Runs after _init_pg + cache
+        # recovery so the helper sees the canonical state.
+        warn_on_currently_open_drift(self)
+
     # ── on_bar ─────────────────────────────────────────────────────────────
 
     def on_bar(self, bar: Bar) -> None:
@@ -2218,6 +2225,30 @@ class AdaptiveTrendV11_NTStrategy(
                     str(evt_pid) if evt_pid is not None
                     else (pending.get("nt_position_id", "") if isinstance(pending, dict) else "")
                 )
+                if not pid_str:
+                    # P7-K F-A2: HEDGING+MARKET usually populates
+                    # event.position_id, but legacy paths may leave it None
+                    # AND pending may not carry nt_position_id. Resolve from
+                    # the cache filtered by side so meta update + report
+                    # below don't silently skip.
+                    _side_filter = (
+                        PositionSide.LONG if event.order_side == OrderSide.BUY
+                        else PositionSide.SHORT
+                    )
+                    _candidates = [
+                        p for p in self.cache.positions_open(
+                            strategy_id=self.id, instrument_id=event.instrument_id,
+                        )
+                        if p.side == _side_filter
+                    ]
+                    if _candidates:
+                        pid_str = str(_candidates[0].id)
+                    else:
+                        log.warning(
+                            f"[NT] on_order_filled: cannot resolve position_id "
+                            f"for {sym} side={event.order_side} — meta update "
+                            f"+ report will skip"
+                        )
                 avg_px = float(order.avg_px) if order.avg_px else float(event.last_px)
                 qty_cum = float(order.filled_qty.as_double())
                 direction = "long" if event.order_side == OrderSide.BUY else "short"
@@ -2253,8 +2284,16 @@ class AdaptiveTrendV11_NTStrategy(
 
         elif coid in self._pending_exits:
             sym = self._pending_exits.pop(coid)
-            # AL-P1-ORD-001: Cancel hard floor stop on normal exit
-            cancel_hard_floor_stop(strategy=self, position_key=sym)
+            # AL-P1-ORD-001 + P7-K R1-CRIT-3: Cancel under venue-form key.
+            # Shared finalize_entry registered the stop under
+            # event.instrument_id.symbol.value (venue-form, e.g.
+            # "BTCUSDT-PERP"); prior bare-form `sym` (e.g. "BTC" via
+            # _sym_from_*) would miss the dict lookup → catastrophic stop
+            # leak on the venue.
+            cancel_hard_floor_stop(
+                strategy=self,
+                position_key=event.instrument_id.symbol.value,
+            )
             # RR-W1-001: detach metadata on exit fill (live mode)
             evt_pid = getattr(event, "position_id", None)
             pid_str = str(evt_pid) if evt_pid is not None else ""

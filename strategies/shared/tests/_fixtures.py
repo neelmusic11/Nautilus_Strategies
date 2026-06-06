@@ -650,6 +650,56 @@ def make_slice_sequence(
     return order, events
 
 
+def make_single_fill_with_filled_order(
+    *,
+    last_qty: float = 0.001,
+    last_px: float = 50_000.00,
+    qty_precision: int = 3,
+    px_precision: int = 2,
+    order_side: OrderSide = OrderSide.BUY,
+    client_order_id: Optional[ClientOrderId] = None,
+    position_id: Optional[PositionId] = None,
+    instrument_id: InstrumentId = DEFAULT_INSTRUMENT_ID,
+    strategy_id: StrategyId = DEFAULT_STRATEGY_ID,
+    reconciliation: bool = False,
+):
+    """Convenience wrapper for the common P7-K test setup: ONE fill paired
+    with a StubOrder already at ``OrderStatus.FILLED`` (single-slice happy
+    path). The handler's status gate
+    (``order.status == OrderStatus.FILLED``) passes immediately so the
+    test exercises the full dispatcher + finalize_entry flow.
+
+    For multi-slice scenarios use :func:`make_slice_sequence` directly and
+    call ``order.apply_slice`` between events.
+
+    Returns
+    -------
+    (OrderFilled, StubOrder)
+        Both share the same ``client_order_id`` and ``position_id``;
+        the StubOrder is pre-advanced to ``FILLED`` with ``filled_qty ==
+        last_qty`` and ``avg_px == last_px``.
+    """
+    order, events = make_slice_sequence(
+        slice_qtys=[last_qty],
+        slice_prices=[last_px],
+        order_side=order_side,
+        qty_precision=qty_precision,
+        px_precision=px_precision,
+        client_order_id=client_order_id,
+        position_id=position_id,
+        instrument_id=instrument_id,
+        strategy_id=strategy_id,
+        reconciliation=reconciliation,
+    )
+    order.apply_slice(
+        last_qty,
+        last_px,
+        qty_precision=qty_precision,
+        position_id=events[0].position_id,
+    )
+    return events[0], order
+
+
 def make_close_fill_with_position(
     *,
     side: PositionSide = PositionSide.LONG,

@@ -4,7 +4,8 @@ import pytest
 
 def test_build_pair_indicators_returns_full_set():
     """SL-08 per pair: 5 EMAs (buy/sell/50/100/200) + HMA(50) + SMA(9) +
-    3 RSIs (14, 4, 20) + EWO(low-divisor) = 10 NT-core + 1 custom."""
+    3 RSIs (14, 4, 20) + EWO(prev_low-divisor) = 10 NT-core + 1 custom.
+    Divisor changed from "low" to "prev_low" per P7-F (2026-06-07)."""
     from strategies.S4.S4_RalliV1_Binance.core.config import RalliV1_NTConfig
     from strategies.S4.S4_RalliV1_Binance.core.indicators import (
         build_pair_indicators,

@@ -225,11 +225,29 @@ def recover_max_position_id_seq(
             out[sym] = seq
 
     # Closed position snapshots — only attempt if the cache exposes them.
+    # R1-H2 (2026-06-07): narrow except to AttributeError (older NT-core
+    # cache versions may omit the method). Other exception classes (e.g.
+    # serialisation errors, schema drift) are REAL bugs that must surface
+    # loudly rather than silently degrade recovery to open-only. Without
+    # this, a broken snapshot read silently masks venue-occupied seq slots
+    # and re-introduces the exact collision bug this helper exists to
+    # prevent.
     snapshots_fn = getattr(strategy.cache, "position_snapshots", None)
     if callable(snapshots_fn):
         try:
             snapshots = snapshots_fn()
-        except Exception:
+        except AttributeError:
+            snapshots = []
+        except Exception as exc:
+            # Loud-fail: log the exception with traceback so operator + CI
+            # see the degraded mode. Then fall through to open-only (no
+            # snapshots) so the strategy still boots.
+            import logging
+            logging.getLogger(__name__).warning(
+                "position_snapshots() raised %r — recovery degraded to "
+                "open-only; investigate cache schema drift",
+                exc, exc_info=True,
+            )
             snapshots = []
         for snap in snapshots or []:
             pid_str = str(getattr(snap, "id", "") or "")

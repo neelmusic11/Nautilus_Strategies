@@ -248,25 +248,53 @@ class RalliV1_NTStrategy(
         # cache to survive container restart. After restart, in-memory
         # ``_SymState.entry_sequence`` resets to 0; if existing positions
         # occupy seq 0, 1, 2, ..., the next ``build_hedging_position_id``
-        # call would mint a colliding PositionId (e.g. ``S4-RALLI-BTC-0-LONG``
-        # already-exists at the venue) → silent mis-routing or fill
-        # attribution to the wrong logical entry. Scan the cache for our
-        # PositionId prefix; seed each known symbol's seq to max+1.
+        # call would mint a colliding PositionId.
+        #
+        # R1-C1 (2026-06-07): PositionIds are minted with the venue-form
+        # symbol (e.g. ``BTCUSDT-PERP`` per line 1066-1067 via
+        # ``st.instrument_id.symbol.value``), so the parser extracts a
+        # venue-form key. But ``_states`` is keyed by ``canon`` (e.g.
+        # ``BTC`` per line 239 ``_states[canon] = st``). Without
+        # translating venue → canon, the ``_states.get(sym)`` lookup
+        # always returned None and the seeding was a silent no-op.
         prefix = self.cfg.position_id_prefix.rstrip("-")
         recovered = recover_max_position_id_seq(
             self,
             parse_position_id=hedging_position_id_parser(prefix),
         )
-        for sym, max_seq in recovered.items():
-            st = self._states.get(sym)
+        actually_seeded: dict[str, int] = {}
+        for venue_sym, max_seq in recovered.items():
+            # Translate venue-form back to canon. Strip the USDT-PERP
+            # suffix, then reverse the futures-prefix map (e.g.
+            # ``1000PEPE`` → ``PEPE``). For S4 futures the venue form is
+            # always ``{base}USDT-PERP``.
+            base = venue_sym
+            if base.endswith("USDT-PERP"):
+                base = base[: -len("USDT-PERP")]
+            canon = _FR.get(base, base)
+            st = self._states.get(canon)
             if st is not None:
                 st.entry_sequence = max_seq + 1
-        if recovered:
+                actually_seeded[canon] = max_seq + 1
+
+        # R1-H1 (2026-06-07): loud-fail if recovery extracted PositionIds
+        # but NONE matched a live ``_states`` key — that signals a key-shape
+        # mismatch (canon vs venue) and means recovery is a silent no-op.
+        # Operator visibility is the only defence against the bug class.
+        if recovered and not actually_seeded:
+            log.warning(
+                "[SL-08 P7-I] recovered %d PositionIds from cache but NONE "
+                "matched a live _states key — possible canon/venue-form "
+                "mismatch; entry_sequence NOT seeded; manual investigation "
+                "required to avoid post-restart PositionId collisions. "
+                "Recovered keys: %s",
+                len(recovered), sorted(recovered.keys()),
+            )
+        elif actually_seeded:
             log.info(
                 "[SL-08 P7-I] seeded entry_sequence from cache for %d "
                 "symbols: %s",
-                len(recovered),
-                {s: max_seq + 1 for s, max_seq in sorted(recovered.items())},
+                len(actually_seeded), dict(sorted(actually_seeded.items())),
             )
 
         # Phase 3c PG-2: trigger if PG marketdata DSN is configured (live /

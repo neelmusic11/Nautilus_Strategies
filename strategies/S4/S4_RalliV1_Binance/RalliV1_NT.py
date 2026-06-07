@@ -50,6 +50,10 @@ from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
 from strategies.shared.position_id import build_hedging_position_id
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.risk_state import load_peak
+from strategies.shared.seq_recovery import (
+    hedging_position_id_parser,
+    recover_max_position_id_seq,
+)
 from strategies.shared.sl_gate_mixin import SLGateMixin
 
 from strategies.S4.S4_RalliV1_Binance.core.config import (
@@ -239,6 +243,31 @@ class RalliV1_NTStrategy(
             "[SL-08] on_start: %d pairs (5m only); %d indicators registered",
             len(self._states), sum(1 for _ in self._registry.items()),
         )
+
+        # P7-I (2026-06-07): seed entry_sequence per symbol from NT-core
+        # cache to survive container restart. After restart, in-memory
+        # ``_SymState.entry_sequence`` resets to 0; if existing positions
+        # occupy seq 0, 1, 2, ..., the next ``build_hedging_position_id``
+        # call would mint a colliding PositionId (e.g. ``S4-RALLI-BTC-0-LONG``
+        # already-exists at the venue) → silent mis-routing or fill
+        # attribution to the wrong logical entry. Scan the cache for our
+        # PositionId prefix; seed each known symbol's seq to max+1.
+        prefix = self.cfg.position_id_prefix.rstrip("-")
+        recovered = recover_max_position_id_seq(
+            self,
+            parse_position_id=hedging_position_id_parser(prefix),
+        )
+        for sym, max_seq in recovered.items():
+            st = self._states.get(sym)
+            if st is not None:
+                st.entry_sequence = max_seq + 1
+        if recovered:
+            log.info(
+                "[SL-08 P7-I] seeded entry_sequence from cache for %d "
+                "symbols: %s",
+                len(recovered),
+                {s: max_seq + 1 for s, max_seq in sorted(recovered.items())},
+            )
 
         # Phase 3c PG-2: trigger if PG marketdata DSN is configured (live /
         # paper mode) OR a point-in-time backtest replay is requested via

@@ -143,3 +143,146 @@ def prefix_sym_seq_parser(*prefixes: str) -> CidParser:
         return None
 
     return _parse
+
+
+# ─── P7-I (2026-06-07): position_id seq recovery for HEDGING strategies ─────
+#
+# Some strategies (S4, S5) mint structured ``PositionId`` values of the form
+# ``{PREFIX}-{sym}-{seq}-{LONG|SHORT}`` via ``shared/position_id.py`` and keep
+# ``entry_sequence`` as a per-symbol counter in ``_SymState``. On container
+# restart the counter resets to 0; the next entry mints a PositionId that may
+# collide with an existing position's id (e.g. ``S4-RALLI-BTC-0-LONG``
+# already-exists), which silently mis-routes fills or makes the strategy think
+# a brand-new entry already has open quantity.
+#
+# This is a different surface from CID seq recovery (orders vs positions) and
+# requires a parallel pair of helpers: a parser factory for the HEDGING
+# PositionId shape and a cache-walker that scans positions instead of orders.
+
+# Public type alias: a PositionId parser returns (symbol, sequence) or None.
+PositionIdParser = Callable[[str], Optional[tuple[str, int]]]
+
+
+def recover_max_position_id_seq(
+    strategy,
+    parse_position_id: PositionIdParser,
+) -> dict[str, int]:
+    """Return ``{symbol: max_seq_seen}`` by walking this strategy's cache
+    positions (open AND closed).
+
+    Mirror of :func:`recover_max_order_seq` but for positions instead of
+    orders. Scans every PositionId in NT-core's cache filtered by
+    ``strategy_id``; the union of open + closed positions is required
+    because a closed PositionId still counts as "used" and must not be
+    re-minted by a post-restart entry on the same symbol.
+
+    Parameters
+    ----------
+    strategy : nautilus_trader.trading.Strategy
+        The live strategy instance. Only ``strategy.cache`` and ``strategy.id``
+        are accessed, so any duck-typed stand-in works in tests.
+    parse_position_id : Callable[[str], tuple[str, int] | None]
+        Called with each PositionId string. Return ``(symbol, seq)`` to
+        record, or ``None`` to skip. Use :func:`hedging_position_id_parser`
+        for the standard ``{prefix}-{sym}-{seq}-{LONG|SHORT}`` shape minted
+        by ``shared/position_id.build_hedging_position_id``.
+
+    Returns
+    -------
+    dict[str, int]
+        Max sequence number observed per symbol. Empty dict if no matching
+        PositionIds are found.
+
+    Notes
+    -----
+    - Caller is responsible for the ``+1`` when seeding the live counter.
+    - Both open positions and closed positions (snapshots) are scanned
+      because a closed position's id still occupies that seq slot — re-using
+      it would silently mis-route a venue-side reconciliation event.
+    - If ``strategy.cache.position_snapshots`` is unavailable (older
+      NT-core or test stub), only open positions are scanned. Document at
+      the call site.
+    """
+    out: dict[str, int] = {}
+    seen: set[str] = set()
+
+    # Open positions
+    try:
+        positions = strategy.cache.positions(strategy_id=strategy.id)
+    except TypeError:
+        # Defensive: duck-typed test stubs may not accept the kwarg.
+        positions = strategy.cache.positions()
+    for pos in positions:
+        pid_str = str(pos.id)
+        if pid_str in seen:
+            continue
+        seen.add(pid_str)
+        parsed = parse_position_id(pid_str)
+        if parsed is None:
+            continue
+        sym, seq = parsed
+        if seq > out.get(sym, -1):
+            out[sym] = seq
+
+    # Closed position snapshots — only attempt if the cache exposes them.
+    snapshots_fn = getattr(strategy.cache, "position_snapshots", None)
+    if callable(snapshots_fn):
+        try:
+            snapshots = snapshots_fn()
+        except Exception:
+            snapshots = []
+        for snap in snapshots or []:
+            pid_str = str(getattr(snap, "id", "") or "")
+            if not pid_str or pid_str in seen:
+                continue
+            seen.add(pid_str)
+            parsed = parse_position_id(pid_str)
+            if parsed is None:
+                continue
+            sym, seq = parsed
+            if seq > out.get(sym, -1):
+                out[sym] = seq
+
+    return out
+
+
+def hedging_position_id_parser(prefix: str) -> PositionIdParser:
+    """Build a parser for HEDGING PositionIds of shape
+    ``{prefix}-{sym}-{seq}-{LONG|SHORT}``.
+
+    The prefix is matched literally with a trailing ``-`` separator. The
+    sym/seq/side triple is extracted by partitioning on the last two
+    hyphens (defensive against future ticker shape changes).
+
+    Parameters
+    ----------
+    prefix : str
+        The strategy's PositionId prefix (e.g. ``"S4-RALLI"``). The
+        trailing ``-`` is added automatically.
+
+    Returns
+    -------
+    PositionIdParser
+        Callable suitable to hand to :func:`recover_max_position_id_seq`.
+    """
+    sep = f"{prefix}-"
+
+    def _parse(pid: str) -> Optional[tuple[str, int]]:
+        if not pid.startswith(sep):
+            return None
+        rest = pid[len(sep):]
+        # The string MUST end with -LONG or -SHORT (HEDGING contract per
+        # shared/position_id.py:38-46). Split off the suffix first.
+        head1, _, side = rest.rpartition("-")
+        if side not in ("LONG", "SHORT"):
+            return None
+        # Then split off the seq (last token) from the sym (everything else).
+        sym_part, _, seq_str = head1.rpartition("-")
+        if not sym_part or not seq_str:
+            return None
+        try:
+            return sym_part, int(seq_str)
+        except ValueError:
+            return None
+
+    return _parse

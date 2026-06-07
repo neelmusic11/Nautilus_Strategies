@@ -60,6 +60,7 @@ class _StubStrategy:
             parse_position_id=hedging_position_id_parser(prefix),
         )
         actually_seeded: dict[str, int] = {}
+        unseeded_keys: list[str] = []
         warns: list[str] = []
 
         for venue_sym, max_seq in recovered.items():
@@ -71,11 +72,21 @@ class _StubStrategy:
             if st is not None:
                 st.entry_sequence = max_seq + 1
                 actually_seeded[canon] = max_seq + 1
+            else:
+                unseeded_keys.append(venue_sym)
 
-        if recovered and not actually_seeded:
+        if unseeded_keys and not actually_seeded:
             warns.append(
                 f"recovered {len(recovered)} but seeded 0 — keys: "
                 f"{sorted(recovered.keys())}"
+            )
+        elif unseeded_keys:
+            warns.append(
+                f"partial seeding: {len(unseeded_keys)} of {len(recovered)} "
+                f"recovered PositionIds had no matching live _states key "
+                f"(likely universe drift). "
+                f"Seeded: {dict(sorted(actually_seeded.items()))}. "
+                f"Unseeded venue keys: {sorted(unseeded_keys)}"
             )
 
         return actually_seeded, warns
@@ -158,6 +169,30 @@ def test_p7i_warns_on_zero_states_match():
     assert actually_seeded == {}
     assert len(warns) == 1
     assert "seeded 0" in warns[0]
+
+
+def test_p7i_partial_mismatch_warns_for_unseeded():
+    """R1-A1 (2026-06-07): if some recovered venue keys match a live
+    ``_states`` key and others don't (universe drift dropped a symbol),
+    the wiring MUST emit a partial-mismatch WARN listing the unseeded
+    venue keys — silent partial seeding hides a real venue-side leak
+    that will silently re-collide when the dropped symbol returns to
+    the discovered universe.
+    """
+    states = {"BTC": _SymState()}  # ETH dropped from today's universe
+    positions = [
+        _StubPosition(id="S4-RALLI-BTCUSDT-PERP-7-LONG"),   # in universe
+        _StubPosition(id="S4-RALLI-ETHUSDT-PERP-3-LONG"),   # dropped from universe
+    ]
+
+    stub = _StubStrategy(positions, states)
+    actually_seeded, warns = stub.run_p7i_block()
+
+    assert states["BTC"].entry_sequence == 8
+    assert actually_seeded == {"BTC": 8}
+    assert len(warns) == 1
+    assert "partial seeding" in warns[0]
+    assert "ETHUSDT-PERP" in warns[0]
 
 
 def test_p7i_empty_cache_no_warn_no_seed():

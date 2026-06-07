@@ -34,9 +34,15 @@ def test_build_pair_indicators_uses_config_periods_for_ema_buy_sell():
     assert inds["ema_sell_5m"].period == 44
 
 
-def test_build_pair_indicators_uses_low_divisor_ewo():
-    """SL-08 EWO MUST use divisor='low' (CRITICAL preservation per
-    SLBT RalliV1_NT.py:392)."""
+def test_build_pair_indicators_uses_prev_low_divisor_ewo():
+    """SL-08 EWO MUST use divisor='prev_low' to match the canonical
+    strategy_league NT-V3 backtest at research_NTC/strategy_league/
+    strategies/RalliV1_NT.py:392 which computes
+    ``(ema50 - ema200) / st.prev_low * 100`` using the PREVIOUS bar's low.
+
+    P7-F (2026-06-07) changed this from divisor='low' (current bar's low).
+    See fleet-audit-sweep handover §3.2 for the original divergence finding.
+    """
     from strategies.shared.custom_indicators import EWO
 
     from strategies.S4.S4_RalliV1_Binance.core.config import RalliV1_NTConfig
@@ -47,7 +53,7 @@ def test_build_pair_indicators_uses_low_divisor_ewo():
     cfg = RalliV1_NTConfig(strategy_id="S4-test")
     inds = build_pair_indicators(cfg)
     assert isinstance(inds["ewo_5m"], EWO)
-    assert inds["ewo_5m"]._divisor == "low"
+    assert inds["ewo_5m"]._divisor == "prev_low"
 
 
 def test_register_pair_with_registry_adds_all_under_symbol():

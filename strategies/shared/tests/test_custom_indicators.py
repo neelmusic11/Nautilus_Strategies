@@ -221,10 +221,12 @@ def test_p7g_hma50_nt_core_matches_canonical_wma_chain():
 
     assert nt_hma.initialized
     assert canonical_value is not None
-    # Locked agreement: NT-core and canonical match to floating-point precision.
-    # Generous relative tolerance (1bp) since both use IEEE 754 doubles but the
-    # operation orders differ slightly. In practice agreement is ~1e-12.
-    assert nt_hma.value == pytest.approx(canonical_value, rel=1e-4), (
+    # Locked agreement: NT-core HullMovingAverage and the canonical
+    # WMA(25)/WMA(50)→raw→WMA(7) chain agree to **machine precision**
+    # (measured ~3e-16 rel on a 120-bar synthetic series). The 1e-12
+    # tolerance is a tight regression signal — any future NT-core refactor
+    # that breaks Hull MA math would surface here immediately.
+    assert nt_hma.value == pytest.approx(canonical_value, rel=1e-12), (
         f"NT-core HullMovingAverage(50)={nt_hma.value} diverges from canonical "
         f"WMA(25)/WMA(50)→raw→WMA(7) chain={canonical_value} on a 120-bar series"
     )
@@ -232,12 +234,22 @@ def test_p7g_hma50_nt_core_matches_canonical_wma_chain():
 
 def test_p7g_wilder_rsi_nt_core_matches_hand_rolled():
     """P7-G: confirm NT-core ``RelativeStrengthIndex(period, ma_type=WILDER)``
-    produces the same output as a hand-rolled Wilder RSI matching the
-    canonical strategy_league backtest's running-sum implementation at
-    research_NTC/strategy_league/strategies/RalliV1_NT.py:174-189.
+    produces output **behaviourally close** to a hand-rolled Wilder RSI
+    matching the canonical strategy_league backtest's running-sum
+    implementation at research_NTC/strategy_league/strategies/RalliV1_NT.py:174-189.
 
     Wilder smoothing: smoothed_avg_new = (smoothed_avg_prev * (n-1) + curr) / n.
-    Both LIVE (NT-core MovingAverageType.WILDER) and CANONICAL use this.
+
+    **Note on precision** (measured 2026-06-07): on a 100-bar synthetic
+    series, NT-core's Wilder RSI agrees with the hand-rolled implementation
+    to ~8e-05 relative error — close but NOT bit-identical. NT-core's
+    seeding semantic differs subtly from the documented Wilder "first n
+    gains/losses averaged" approach used here. The 1e-4 tolerance gives
+    a tight regression signal while accommodating the seeding difference.
+
+    If a future strategy or backtest finds the seeding-induced gap large
+    enough to matter at production scale, file as P7-G-FOLLOWUP and
+    investigate NT-core's specific Wilder seeding implementation.
     """
     from nautilus_trader.indicators.averages import MovingAverageType
     from nautilus_trader.indicators.momentum import RelativeStrengthIndex
@@ -296,8 +308,10 @@ def test_p7g_wilder_rsi_nt_core_matches_hand_rolled():
     # RSI gates silently fail because thresholds like ``rsi < 35`` are never
     # crossed (NT-core values stay in [0, 1]).
     nt_rsi_100 = nt_rsi.value * 100.0
-    # Wilder is sensitive to seeding semantics; allow 1bp tolerance.
-    assert nt_rsi_100 == pytest.approx(canonical_rsi, rel=1e-3), (
+    # Wilder is sensitive to seeding semantics; measured ~8e-05 rel diff.
+    # 1e-4 tolerance is a tight regression signal that catches any drift
+    # beyond the existing seeding-induced offset while accommodating it.
+    assert nt_rsi_100 == pytest.approx(canonical_rsi, rel=1e-4), (
         f"NT-core Wilder RSI(14)*100={nt_rsi_100} diverges from hand-rolled "
         f"Wilder RSI(14)={canonical_rsi} on a 100-bar series"
     )

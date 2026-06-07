@@ -36,6 +36,10 @@ from nautilus_trader.model.identifiers import InstrumentId, PositionId
 from nautilus_trader.trading.strategy import Strategy
 
 from strategies.shared.position_id import build_hedging_position_id
+from strategies.shared.seq_recovery import (
+    hedging_position_id_parser,
+    recover_max_position_id_seq,
+)
 
 from strategies.shared.boot_checks import (
     BootCheckError,
@@ -308,6 +312,74 @@ class ElliotV5HO_30m_NTStrategy(
             "BTC 1h bar subscribed; %d indicators registered",
             len(self._states), sum(1 for _ in self._registry.items()),
         )
+
+        # P7-I (2026-06-07): seed entry_sequence per symbol from NT-core
+        # cache to survive container restart. After restart, in-memory
+        # ``_SymState.entry_sequence`` resets to 0; if existing positions
+        # occupy seq 0, 1, 2, ..., the next ``build_hedging_position_id``
+        # call would mint a colliding PositionId.
+        #
+        # PositionIds are minted with the venue-form symbol (e.g.
+        # ``BTCUSDT-PERP`` per line 948 via ``st.instrument_id.symbol.value``),
+        # so the parser extracts a venue-form key. But ``_states`` is keyed
+        # by ``canon`` (e.g. ``BTC`` per line 302 ``_states[canon] = st``).
+        # Without translating venue → canon, the ``_states.get(sym)`` lookup
+        # always returns None and the seeding is a silent no-op — the exact
+        # R1-C1 failure shape caught in S4's integration tests.
+        prefix = self.cfg.position_id_prefix.rstrip("-")
+        recovered = recover_max_position_id_seq(
+            self,
+            parse_position_id=hedging_position_id_parser(prefix),
+        )
+        actually_seeded: dict[str, int] = {}
+        unseeded_keys: list[str] = []
+        for venue_sym, max_seq in recovered.items():
+            # Translate venue-form back to canon. Strip the USDT-PERP
+            # suffix, then reverse the futures-prefix map (e.g.
+            # ``1000PEPE`` → ``PEPE``). For S5 futures the venue form is
+            # always ``{base}USDT-PERP``.
+            base = venue_sym
+            if base.endswith("USDT-PERP"):
+                base = base[: -len("USDT-PERP")]
+            canon = _FR.get(base, base)
+            st = self._states.get(canon)
+            if st is not None:
+                st.entry_sequence = max_seq + 1
+                actually_seeded[canon] = max_seq + 1
+            else:
+                unseeded_keys.append(venue_sym)
+
+        # Loud-fail visibility (R1-H1 + R1-A1 cross-strategy parity 2026-06-07):
+        #  - Full mismatch (recovered non-empty, actually_seeded empty) →
+        #    signals canon/venue-form key-shape bug. Original R1-H1 guard.
+        #  - Partial mismatch (some recovered keys unseeded while others
+        #    succeed) → signals universe drift dropped a symbol that still
+        #    has venue-side positions. Operator must reconcile or risk
+        #    silent re-collision on next universe re-add of that symbol.
+        if unseeded_keys and not actually_seeded:
+            log.warning(
+                "[SL-11 P7-I] recovered %d PositionIds from cache but NONE "
+                "matched a live _states key — possible canon/venue-form "
+                "mismatch; entry_sequence NOT seeded; manual investigation "
+                "required to avoid post-restart PositionId collisions. "
+                "Recovered keys: %s",
+                len(recovered), sorted(recovered.keys()),
+            )
+        elif unseeded_keys:
+            log.warning(
+                "[SL-11 P7-I] partial seeding: %d of %d recovered PositionIds "
+                "had no matching live _states key (likely universe drift). "
+                "Seeded: %s. Unseeded venue keys: %s",
+                len(unseeded_keys), len(recovered),
+                dict(sorted(actually_seeded.items())),
+                sorted(unseeded_keys),
+            )
+        elif actually_seeded:
+            log.info(
+                "[SL-11 P7-I] seeded entry_sequence from cache for %d "
+                "symbols: %s",
+                len(actually_seeded), dict(sorted(actually_seeded.items())),
+            )
 
         # Cold-start preload — replay historical candles to warm indicators.
         # Phase 3a PG-2: trigger if PG marketdata DSN is configured (live /

@@ -263,6 +263,7 @@ class RalliV1_NTStrategy(
             parse_position_id=hedging_position_id_parser(prefix),
         )
         actually_seeded: dict[str, int] = {}
+        unseeded_keys: list[str] = []
         for venue_sym, max_seq in recovered.items():
             # Translate venue-form back to canon. Strip the USDT-PERP
             # suffix, then reverse the futures-prefix map (e.g.
@@ -276,12 +277,17 @@ class RalliV1_NTStrategy(
             if st is not None:
                 st.entry_sequence = max_seq + 1
                 actually_seeded[canon] = max_seq + 1
+            else:
+                unseeded_keys.append(venue_sym)
 
-        # R1-H1 (2026-06-07): loud-fail if recovery extracted PositionIds
-        # but NONE matched a live ``_states`` key — that signals a key-shape
-        # mismatch (canon vs venue) and means recovery is a silent no-op.
-        # Operator visibility is the only defence against the bug class.
-        if recovered and not actually_seeded:
+        # Loud-fail visibility (R1-H1 + R1-A1 cross-strategy parity 2026-06-07):
+        #  - Full mismatch (recovered non-empty, actually_seeded empty) →
+        #    signals canon/venue-form key-shape bug. Original R1-H1 guard.
+        #  - Partial mismatch (some recovered keys unseeded while others
+        #    succeed) → signals universe drift dropped a symbol that still
+        #    has venue-side positions. Operator must reconcile or risk
+        #    silent re-collision on next universe re-add of that symbol.
+        if unseeded_keys and not actually_seeded:
             log.warning(
                 "[SL-08 P7-I] recovered %d PositionIds from cache but NONE "
                 "matched a live _states key — possible canon/venue-form "
@@ -289,6 +295,15 @@ class RalliV1_NTStrategy(
                 "required to avoid post-restart PositionId collisions. "
                 "Recovered keys: %s",
                 len(recovered), sorted(recovered.keys()),
+            )
+        elif unseeded_keys:
+            log.warning(
+                "[SL-08 P7-I] partial seeding: %d of %d recovered PositionIds "
+                "had no matching live _states key (likely universe drift). "
+                "Seeded: %s. Unseeded venue keys: %s",
+                len(unseeded_keys), len(recovered),
+                dict(sorted(actually_seeded.items())),
+                sorted(unseeded_keys),
             )
         elif actually_seeded:
             log.info(

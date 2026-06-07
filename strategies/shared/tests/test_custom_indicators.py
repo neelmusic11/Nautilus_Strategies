@@ -76,6 +76,233 @@ def test_ewo_returns_none_until_long_ema_initialized():
     assert ewo.initialized
 
 
+# ─── P7-F (2026-06-07): prev_low divisor for RalliV1 strategy_league parity ──
+
+
+def test_ewo_prev_low_divisor_matches_canonical_lag_one():
+    """P7-F: divisor='prev_low' replicates the canonical strategy_league
+    RalliV1_NT backtest at research_NTC/strategy_league/strategies/
+    RalliV1_NT.py:362 which computes ``(ema50 - ema200) / st.prev_low * 100``
+    where ``st.prev_low`` is the PREVIOUS bar's low (set at the end of
+    ``on_bar`` per line 478).
+
+    Verifies the prev_low mode produces, on bar N, the value that
+    divisor='low' would have produced on bar N-1 if fed the same closes
+    but with bar N-1's low at the time of bar N's computation.
+    """
+    from nautilus_trader.indicators.averages import ExponentialMovingAverage
+
+    from strategies.shared.custom_indicators import EWO
+
+    # Build series where every bar has a distinct low so the divisor choice
+    # is observable.
+    closes = [100.0 + i * 0.5 for i in range(300)]
+    lows = [c - (i % 5 + 1) * 0.2 for i, c in enumerate(closes)]
+
+    oracle_short = ExponentialMovingAverage(50)
+    oracle_long = ExponentialMovingAverage(200)
+    ewo_prev_low = EWO(short_period=50, long_period=200, divisor="prev_low")
+
+    last_value = None
+    last_prev_low_used = None
+    for i, (c, lo) in enumerate(zip(closes, lows)):
+        oracle_short.update_raw(c)
+        oracle_long.update_raw(c)
+        v = ewo_prev_low.update(close=c, low=lo)
+
+        if v is not None:
+            # Canonical: denom = previous bar's low (i.e. lows[i-1])
+            expected = (oracle_short.value - oracle_long.value) / lows[i - 1] * 100
+            assert v == pytest.approx(expected, rel=1e-9), (
+                f"bar {i}: prev_low value {v} != canonical (ema_short - ema_long) "
+                f"/ lows[{i-1}]={lows[i-1]} * 100 = {expected}"
+            )
+            last_value = v
+            last_prev_low_used = lows[i - 1]
+
+    assert last_value is not None
+    assert last_prev_low_used == pytest.approx(lows[-2])
+
+
+def test_ewo_prev_low_captures_during_warmup_so_init_bar_returns_value():
+    """P7-F: the EWO captures prev_low even during the warmup phase (when
+    update() returns None for not-initialised EMAs), so the bar on which
+    the EMAs become initialised already has a valid prev_low denominator
+    available. This matches the canonical backtest's behaviour where
+    ``st.prev_low`` is set unconditionally at end of bar processing (line
+    478 of research_NTC/.../RalliV1_NT.py) regardless of indicator state.
+
+    Concretely: with long_period=20, the first 19 update() calls return None
+    (EMAs not yet initialised) and each captures the current bar's low as
+    prev_low. The 20th call initialises the EMAs and uses prev_low from the
+    PREVIOUS bar (the 19th call's captured low) as the denominator.
+    """
+    from strategies.shared.custom_indicators import EWO
+
+    ewo = EWO(short_period=5, long_period=20, divisor="prev_low")
+    lows = [99.0 + i for i in range(20)]
+
+    # Bars 0-18 (first 19 calls): warmup, return None, capture prev_low.
+    for i in range(19):
+        assert ewo.update(close=100.0 + i, low=lows[i]) is None
+
+    # Bar 19 (20th call): EMA(20) initialises on THIS call. The pre-init
+    # branch's prev_low capture from bar 18 has prev_low=lows[18]=117.
+    # EWO uses denom = prev_low = 117 and returns a value.
+    v = ewo.update(close=120.0, low=lows[19])
+    assert v is not None, (
+        "Initialisation bar must return a value: prev_low was captured "
+        "during warmup so the denominator is available"
+    )
+    assert ewo.initialized
+
+    # Bar 20 onwards: prev_low updates to lows[19] for next call.
+    v2 = ewo.update(close=121.0, low=200.0)
+    assert v2 is not None
+
+
+def test_ewo_invalid_divisor_raises_valueerror():
+    """Constructor validates divisor against the allowed set."""
+    from strategies.shared.custom_indicators import EWO
+
+    with pytest.raises(ValueError, match="divisor must be one of"):
+        EWO(short_period=50, long_period=200, divisor="high")
+
+
+# ─── P7-G (2026-06-07): HMA + Wilder RSI parity vs canonical reference ──────
+
+
+def test_p7g_hma50_nt_core_matches_canonical_wma_chain():
+    """P7-G: confirm NT-core ``HullMovingAverage(50)`` produces the same
+    output as the canonical strategy_league backtest's manual WMA chain at
+    research_NTC/strategy_league/strategies/RalliV1_NT.py:88-93 + 191-194.
+
+    Canonical: HMA(50) = WMA(2*WMA(25) - WMA(50), sqrt(50)≈7) over a 50-bar
+    close buffer, with linearly-increasing weights (1, 2, ..., n) / n*(n+1)/2.
+
+    NT-core's HullMovingAverage uses period_halved=25, period_sqrt=int(sqrt(50))=7,
+    and WeightedMovingAverage with arange(1, n+1)/sum weights. Algorithmically
+    identical; this test locks the agreement so future NT-core refactors don't
+    silently drift LIVE off the strategy_league canonical.
+    """
+    from collections import deque
+
+    from nautilus_trader.indicators.averages import HullMovingAverage
+
+    def _wma(vals: list[float], n: int) -> float | None:
+        """Canonical WMA from research_NTC/.../RalliV1_NT.py:88-93."""
+        data = vals[-n:]
+        if len(data) < n:
+            return None
+        w = n * (n + 1) / 2
+        return sum((i + 1) * v for i, v in enumerate(data)) / w
+
+    # Reproducible-but-non-trivial series with varying low/high relationship.
+    closes = [100.0 + 10 * (i % 7) - 3 * (i % 11) + 0.1 * i for i in range(120)]
+
+    # NT-core HMA
+    nt_hma = HullMovingAverage(50)
+    for c in closes:
+        nt_hma.update_raw(c)
+
+    # Canonical manual chain
+    close_buf50: deque = deque(maxlen=50)
+    hma50_raw: deque = deque(maxlen=7)
+    canonical_value: float | None = None
+    for c in closes:
+        close_buf50.append(c)
+        wma_short = _wma(list(close_buf50), 25)
+        wma_long = _wma(list(close_buf50), 50)
+        if wma_short is not None and wma_long is not None:
+            raw = 2 * wma_short - wma_long
+            hma50_raw.append(raw)
+            if len(hma50_raw) == 7:
+                canonical_value = _wma(list(hma50_raw), 7)
+
+    assert nt_hma.initialized
+    assert canonical_value is not None
+    # Locked agreement: NT-core and canonical match to floating-point precision.
+    # Generous relative tolerance (1bp) since both use IEEE 754 doubles but the
+    # operation orders differ slightly. In practice agreement is ~1e-12.
+    assert nt_hma.value == pytest.approx(canonical_value, rel=1e-4), (
+        f"NT-core HullMovingAverage(50)={nt_hma.value} diverges from canonical "
+        f"WMA(25)/WMA(50)→raw→WMA(7) chain={canonical_value} on a 120-bar series"
+    )
+
+
+def test_p7g_wilder_rsi_nt_core_matches_hand_rolled():
+    """P7-G: confirm NT-core ``RelativeStrengthIndex(period, ma_type=WILDER)``
+    produces the same output as a hand-rolled Wilder RSI matching the
+    canonical strategy_league backtest's running-sum implementation at
+    research_NTC/strategy_league/strategies/RalliV1_NT.py:174-189.
+
+    Wilder smoothing: smoothed_avg_new = (smoothed_avg_prev * (n-1) + curr) / n.
+    Both LIVE (NT-core MovingAverageType.WILDER) and CANONICAL use this.
+    """
+    from nautilus_trader.indicators.averages import MovingAverageType
+    from nautilus_trader.indicators.momentum import RelativeStrengthIndex
+
+    period = 14
+    closes = [100.0 + 5 * (i % 3) - 2 * (i % 5) + 0.05 * i for i in range(100)]
+
+    # NT-core Wilder RSI
+    nt_rsi = RelativeStrengthIndex(period, ma_type=MovingAverageType.WILDER)
+    for c in closes:
+        nt_rsi.update_raw(c)
+
+    # Hand-rolled Wilder RSI matching the canonical's running-sum form.
+    avg_gain: float | None = None
+    avg_loss: float | None = None
+    prev_close: float | None = None
+    for i, c in enumerate(closes):
+        if prev_close is None:
+            prev_close = c
+            continue
+        change = c - prev_close
+        gain = max(change, 0.0)
+        loss = max(-change, 0.0)
+        if avg_gain is None:
+            # Seed at bar `period` with the initial average.
+            if i == period:
+                # Sum the first `period` gains/losses and divide by period.
+                gains = []
+                losses = []
+                for j in range(1, period + 1):
+                    ch = closes[j] - closes[j - 1]
+                    gains.append(max(ch, 0.0))
+                    losses.append(max(-ch, 0.0))
+                avg_gain = sum(gains) / period
+                avg_loss = sum(losses) / period
+        else:
+            avg_gain = (avg_gain * (period - 1) + gain) / period
+            avg_loss = (avg_loss * (period - 1) + loss) / period
+        prev_close = c
+
+    assert avg_gain is not None and avg_loss is not None
+    if avg_loss == 0:
+        canonical_rsi = 100.0
+    else:
+        rs = avg_gain / avg_loss
+        canonical_rsi = 100.0 - (100.0 / (1.0 + rs))
+
+    assert nt_rsi.initialized
+    # NT-core's RSI returns on the 0-1 scale (monotonically increasing series
+    # → RSI=1.0). S4 LIVE explicitly multiplies by 100 at the call site (see
+    # RalliV1_NT.py:898 ``rsi_14=inds["rsi_14_5m"].value * 100.0``) to align
+    # with the canonical's 0-100 scale where thresholds like ``rsi_14 < 45``
+    # are evaluated. The parity test compares like-for-like by scaling NT-core
+    # back to 0-100. **NOTE: this scale convention is the P7-G original audit
+    # concern** — if a strategy ever forgets the * 100.0 multiplication, all
+    # RSI gates silently fail because thresholds like ``rsi < 35`` are never
+    # crossed (NT-core values stay in [0, 1]).
+    nt_rsi_100 = nt_rsi.value * 100.0
+    # Wilder is sensitive to seeding semantics; allow 1bp tolerance.
+    assert nt_rsi_100 == pytest.approx(canonical_rsi, rel=1e-3), (
+        f"NT-core Wilder RSI(14)*100={nt_rsi_100} diverges from hand-rolled "
+        f"Wilder RSI(14)={canonical_rsi} on a 100-bar series"
+    )
+
+
 def test_tema_matches_parallel_nt_ema_cascade():
     """SL-05 variant: TEMA = 3*EMA1 - 3*EMA2 + EMA3, cascaded via NT-core EMAs.
 

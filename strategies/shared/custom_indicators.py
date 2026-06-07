@@ -21,12 +21,33 @@ from nautilus_trader.indicators.volatility import (
 
 
 class EWO:
-    """Elder Wave Oscillator: (EMA(short) - EMA(long)) / divisor * 100."""
+    """Elder Wave Oscillator: (EMA(short) - EMA(long)) / divisor * 100.
+
+    Divisor modes:
+      - ``"close"`` (default): divide by the current bar's close.
+      - ``"low"``: divide by the current bar's low.
+      - ``"prev_low"``: divide by the PREVIOUS bar's low. This is the
+        canonical RalliV1 convention per the strategy_league NT-V3
+        backtest at ``research_NTC/strategy_league/strategies/RalliV1_NT.py:362``
+        (``ewo = (ema50 - ema200) / st.prev_low * 100``). Required for
+        P7-F LIVE/BACKTEST parity on S4 RalliV1. Returns ``None`` on the
+        first bar after the EMAs are initialised (no prev_low yet); the
+        previous-bar low is captured at the end of each update.
+    """
+
+    _VALID_DIVISORS = ("close", "low", "prev_low")
 
     def __init__(self, short_period: int = 50, long_period: int = 200, divisor: str = "close"):
+        if divisor not in self._VALID_DIVISORS:
+            raise ValueError(
+                f"divisor must be one of {self._VALID_DIVISORS}, got {divisor!r}"
+            )
         self._ema_short = ExponentialMovingAverage(short_period)
         self._ema_long = ExponentialMovingAverage(long_period)
         self._divisor = divisor
+        # P7-F prev_low state: prior bar's low captured at end of update().
+        # None until at least one update() has run with the EMAs initialised.
+        self._prev_low: float | None = None
         self.value: float | None = None
 
     @property
@@ -37,9 +58,28 @@ class EWO:
         self._ema_short.update_raw(close)
         self._ema_long.update_raw(close)
         if not self.initialized:
+            # Track prev_low even pre-warmup so the first post-warmup bar
+            # has a valid prev_low denominator immediately.
+            self._prev_low = low
             return None
-        denom = low if self._divisor == "low" else close
+
+        if self._divisor == "prev_low":
+            # Canonical RalliV1 convention. First call after warmup has
+            # no prev_low yet (the warmup-final bar's low was captured at
+            # the end of the PREVIOUS update); subsequent calls divide by
+            # _prev_low set at the end of the prior update.
+            if self._prev_low is None:
+                self._prev_low = low
+                return None
+            denom = self._prev_low
+        elif self._divisor == "low":
+            denom = low
+        else:
+            denom = close
+
         self.value = (self._ema_short.value - self._ema_long.value) / denom * 100.0
+        # Update prev_low at END of update so next call sees this bar's low.
+        self._prev_low = low
         return self.value
 
 

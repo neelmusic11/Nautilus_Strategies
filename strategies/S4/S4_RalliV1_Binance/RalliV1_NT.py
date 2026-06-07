@@ -865,7 +865,10 @@ class RalliV1_NTStrategy(
     ) -> None:
         inds = st.indicators
         # Update indicators. NT-core EMA/SMA/HMA take close; RSI takes close;
-        # EWO takes (close, low) — low-divisor variant.
+        # EWO takes (close, low) — prev_low-divisor variant per P7-F
+        # (2026-06-07), aligning LIVE with the canonical strategy_league
+        # NT-V3 backtest at research_NTC/.../RalliV1_NT.py:362 which
+        # divides by the previous bar's low.
         inds["ema_buy_5m"].update_raw(c)
         inds["ema_sell_5m"].update_raw(c)
         inds["ema_50_5m"].update_raw(c)

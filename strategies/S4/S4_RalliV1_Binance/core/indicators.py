@@ -4,7 +4,11 @@ Per pair (5m bars):
   5 EMAs: buy (default 14), sell (default 24), 50, 100, 200
   HMA(50), SMA(9)
   3 RSIs (Wilder): 14, 4, 20  — RSI(4) is the rsi_fast filter, RSI(20) rsi_slow
-  EWO(50, 200, divisor='low')  — CRITICAL preservation per SLBT:392
+  EWO(50, 200, divisor='prev_low')  — P7-F (2026-06-07) aligns LIVE with
+    the canonical strategy_league NT-V3 backtest at research_NTC/
+    strategy_league/strategies/RalliV1_NT.py:362 which computes
+    ``(ema50 - ema200) / st.prev_low * 100`` using the PREVIOUS bar's low.
+    Pre-P7-F LIVE used the current bar's low (single-bar lag divergence).
 
 SLBT note: per-pair 1h is declared but unused (docstring line 6). BTC 1h is
 consumed by SLGateMixin only (G1, S13/S14), no per-strategy informative
@@ -36,7 +40,7 @@ def build_pair_indicators(cfg: RalliV1_NTConfig) -> dict:
         "rsi_14_5m": RelativeStrengthIndex(14, ma_type=MovingAverageType.WILDER),
         "rsi_4_5m": RelativeStrengthIndex(4, ma_type=MovingAverageType.WILDER),
         "rsi_20_5m": RelativeStrengthIndex(20, ma_type=MovingAverageType.WILDER),
-        "ewo_5m": EWO(short_period=50, long_period=200, divisor="low"),
+        "ewo_5m": EWO(short_period=50, long_period=200, divisor="prev_low"),
     }
 
 

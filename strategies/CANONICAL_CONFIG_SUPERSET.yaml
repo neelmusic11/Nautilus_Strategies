@@ -1,0 +1,185 @@
+# ===== CANONICAL STRATEGY CONFIG SUPERSET (generated — do not hand-edit) =====
+# Source of truth: the live strategy Config dataclasses (msgspec.structs.fields).
+# Regenerate: ntv3 strategy gen-template
+# Strategies covered (9): S1, S11, S2, S3, S4, S5, S6, S7, S8
+# Fields: 173 total - 37 shared+uniform (active), 9 shared-but-divergent (commented), 127 strategy-specific (commented).
+# Each strategy config is a SUBSET of this template: copy it, then keep the lines you need.
+
+# ---- Shared core: declared by ALL strategies, same default - active ----
+daily_kill_threshold: 0.08   # all strategies
+db_path: ''   # all strategies
+dry_run: true   # all strategies
+external_order_claims: null   # all strategies
+g2_enabled: false   # all strategies
+g2_ho_enabled: false   # all strategies
+g7_volume_sort: false   # all strategies
+g9_liq_enabled: false   # all strategies
+gamma_enabled: false   # all strategies
+gvwap_dev_enabled: false   # all strategies
+gvwap_macro_enabled: false   # all strategies
+gvwap_width_enabled: false   # all strategies
+log_commands: true   # all strategies
+log_events: true   # all strategies
+log_rejected_due_post_only_as_warning: true   # all strategies
+manage_contingent_orders: false   # all strategies
+manage_gtd_expiry: false   # all strategies
+manage_stop: false   # all strategies
+market_exit_interval_ms: 100   # all strategies
+market_exit_max_attempts: 100   # all strategies
+market_exit_reduce_only: true   # all strategies
+market_exit_time_in_force: 1   # all strategies
+nui_db_path: ''   # all strategies
+nui_heartbeat_interval_m: 3   # all strategies
+nui_upnl_stream_enabled: true   # all strategies
+nui_upnl_stream_interval_ms: 5000   # all strategies
+oms_type: null   # all strategies
+order_id_tag: null   # all strategies
+rc1_enabled: false   # all strategies
+reg_v11_enabled: false   # all strategies
+s13_enabled: false   # all strategies
+s14_enabled: false   # all strategies
+strategy_id: null   # all strategies
+universe: []   # all strategies
+use_hyphens_in_client_order_ids: true   # all strategies
+use_uuid_client_order_ids: false   # all strategies
+vscore_enabled: false   # all strategies
+
+# ---- Shared but DIVERGENT defaults: commented so each strategy keeps its own value ----
+#g1_enabled: false   # varies by strategy (keep each strategy's own): False=S1,S1,S11,S11,S2,S3,S4,S5,S6,S8; True=S7
+#g9_enabled: false   # varies by strategy (keep each strategy's own): False=S1,S1,S11,S11,S2,S4,S5,S6,S8; True=S3,S7
+#hard_floor_pct: 0.12   # varies by strategy (keep each strategy's own): 0.12=S11,S11,S2,S3,S4,S5,S7,S8; 0.2=S1,S6
+#initial_equity: 1000.0   # varies by strategy (keep each strategy's own): 1000.0=S1,S1,S4,S5,S7; 10000.0=S2,S3,S8; 1500.0=S6; 4097.0=S11,S11
+#nui_display_name: VisionDonchian V1 (NT)   # varies by strategy (keep each strategy's own): 'AdaptiveTrend V11 HO (NT)'=S6; 'S2 ZvwapStrategy'=S2; 'S3 MacheteV8b'=S3; 'S4 RalliV1'=S4; 'S5 ElliotV5HO 30m'=S5; 'S7 VisionDonchianChand'=S7; 'S8 ElliotV5HO-5m'=S8; 'VisionDonchian V1 (NT)'=S1; 'VisionDonchian V1.2 (NT)'=S1; 'ns4dca CTL (NT Futures)'=S11; 'ns4dca CTL (NT Spot)'=S11
+#nui_mode: live   # varies by strategy (keep each strategy's own): 'dry'=S1,S1,S11,S11,S6; 'live'=S2,S3,S4,S5,S7,S8
+#nui_strategy_id: s1_vd_binance_nt   # varies by strategy (keep each strategy's own): 'at_v11_ho_binance_nt'=S6; 'ns4dca_ctl_binance_nt'=S11; 'ns4dca_ctl_binance_nt_futures'=S11; 's1_vd_binance_nt'=S1; 's1_vd_v12_bidir_binance_nt'=S1; 's2_zvwap_binance_nt'=S2; 's3_machete_v8b_binance_nt'=S3; 's4_ralli_v1_binance_nt'=S4; 's5_elliotv5ho_30m_binance_nt'=S5; 's7_visiondonchand_binance_nt'=S7; 's8_elliotv5ho_5m_binance_nt'=S8
+#nui_version: 1.0.0   # varies by strategy (keep each strategy's own): '1.0.0'=S1,S11,S2,S3,S4,S5,S6,S8; '1.0.0-futures'=S11; '1.2.0'=S1,S7
+#venue: binance   # varies by strategy (keep each strategy's own): 'BINANCE'=S2,S3,S4,S5,S8; 'binance'=S1,S1,S11,S11,S6,S7
+
+# ---- Strategy-specific: commented = disabled; uncomment to use ----
+#allow_bnb_discount: false   # used by: S2, S3, S4, S5, S7, S8
+#atr_len: 72   # used by: S1, S7
+#atr_mult: 3.5   # used by: S1, S7
+#backtest_mode: false   # used by: S7
+#base_nb_candles_buy: 14   # used by: S4, S5, S8
+#base_nb_candles_sell: 24   # used by: S4, S5, S8
+#bear_persist_days: 14   # used by: S1, S7
+#btc_momentum_bars: 168   # used by: S1, S7
+#btc_momentum_gate: false   # used by: S1, S7
+#btc_sma_bars: 4800   # used by: S1, S11, S2, S3, S4, S5, S7, S8
+#buy_rsi: 35   # used by: S2
+#carry_dn: 0.7   # used by: S6
+#carry_hi: 0.8   # used by: S6
+#carry_lo: 0.4   # used by: S6
+#carry_up: 1.3   # used by: S6
+#chandelier_atr_mult: 3.0   # used by: S7
+#chandelier_lookback_bars: 22   # used by: S7
+#cti_thresh: -0.087   # used by: S2
+#custom_sl_bars: 28   # used by: S4, S5
+#custom_sl_profit: 0.001   # used by: S4, S5
+#custom_sl_value: 0.005   # used by: S4, S5
+#deadfish_bb_factor: 1.002   # used by: S2
+#deadfish_bb_width: 0.031   # used by: S2
+#deadfish_profit: -0.109   # used by: S2
+#donchian_n: 1200   # used by: S1, S7
+#ewo_high: 2.327   # used by: S4, S5, S8
+#ewo_high_2: -2.327   # used by: S4
+#ewo_low: -20.988   # used by: S4, S5, S8
+#fee: 0.0005   # used by: S1, S11, S2, S3, S4, S5, S7, S8
+#fixed_regime_leverage: 0.0   # used by: S1, S7
+#fixed_regime_state: ''   # used by: S1, S7
+#funding_db_path: ''   # used by: S1, S7
+#funding_gate_contract: null   # used by: S1, S7
+#funding_pct: 0.99   # used by: S1, S7
+#funding_persist: 6   # used by: S1, S7
+#funding_rolling_win: 2000   # used by: S1, S7
+#funding_tight_pct: 0.95   # used by: S1, S7
+#g2_fail_mode: closed   # used by: S7
+#g2_thresholds: {}   # used by: S2, S3, S7, S8
+#g9_mode: rolling   # used by: S1, S7
+#g9_monthly_universes: null   # used by: S1, S7
+#heartbeat_interval_secs: 180   # used by: S2, S3, S4, S5, S8
+#high_offset: 0.991   # used by: S4, S5, S8
+#high_offset_2: 0.997   # used by: S4
+#leverage: 1.0   # used by: S11
+#leverage_a: 3.0   # used by: S1, S7
+#leverage_b: 1.5   # used by: S1, S7
+#leverage_buffer: 0.2   # used by: S1, S7
+#leverage_c: 1.5   # used by: S1, S7
+#leverage_d: 1.0   # used by: S1, S7
+#leverage_enabled: true   # used by: S1, S6, S7
+#leverage_margin_type: ISOLATED   # used by: S1, S6, S7
+#leverage_state_a: 3   # used by: S6
+#leverage_state_b: 3   # used by: S6
+#leverage_state_c: 2   # used by: S6
+#leverage_state_d: 1   # used by: S6
+#low_offset: 0.975   # used by: S4, S5, S8
+#low_offset_2: 0.955   # used by: S4
+#margin_buffer_pct: 0.3   # used by: S6
+#mark_price_enabled: true   # used by: S1, S6, S7
+#max_atr_pct: 0.1   # used by: S5
+#max_candle_range_pct: 0.12   # used by: S5
+#max_leverage: 3.0   # used by: S1, S7
+#max_long_trades: 10   # used by: S6
+#max_open_trades: 10   # used by: S1, S11, S2, S3, S4, S5, S7, S8
+#max_short_trades: 5   # used by: S1, S6, S7
+#mcap_db_path: ''   # used by: S6
+#mcap_max_age_days: 14   # used by: S11
+#meme_blacklist: []   # used by: S11
+#min_daily_notional_usdt: 1000000.0   # used by: S1, S11, S2, S3, S4, S5, S7, S8
+#min_history_months: 12   # used by: S1, S11, S2, S3, S4, S5, S7, S8
+#min_market_cap_usd: 0   # used by: S11
+#min_quote_vol_24h: 200000.0   # used by: S5
+#paper_mode: false   # used by: S4, S5
+#pg_dsn: ''   # used by: S2, S3, S4, S5, S8
+#pg_marketdata_dsn: ''   # used by: S2, S3, S4, S5, S8
+#pg_nt_position_id_enabled: true   # used by: S1, S6, S7
+#position_id_prefix: S2-ZVWAP-   # used by: S2, S3, S4, S5, S7, S8
+#preload_end_ts_ns: null   # used by: S1, S2, S3, S4, S5, S7, S8
+#profit_exit_cmf: -0.4   # used by: S2
+#profit_exit_min: 0.05   # used by: S2
+#profit_exit_rsi: 42.0   # used by: S2
+#quote_tick_enabled: true   # used by: S11
+#regime_atr_bars: 168   # used by: S1, S7
+#regime_atr_hist_bars: 8760   # used by: S1, S7
+#regime_sma_bars: 4800   # used by: S1, S7
+#regime_vol_threshold: 0.4   # used by: S1, S7
+#risk_state_persistence_enabled: false   # used by: S1, S11, S2, S3, S4, S6, S7, S8
+#roi_0: 0.04   # used by: S4, S5
+#roi_201: 0.0   # used by: S4, S5
+#roi_40: 0.032   # used by: S4, S5
+#roi_87: 0.018   # used by: S4, S5
+#rsi_buy: 60   # used by: S4, S5, S8
+#rsi_buy_2: 45   # used by: S4
+#settlement_currency: USDT   # used by: S2, S3, S4, S5, S7, S8
+#short_atr_mult: 3.5   # used by: S1, S7
+#short_donchian_n: 1200   # used by: S1, S7
+#short_funding_pct: 0.01   # used by: S1, S7
+#short_funding_tight_pct: 0.05   # used by: S1, S7
+#short_leverage_c: 1.5   # used by: S1, S7
+#short_leverage_d: 3.0   # used by: S1, S7
+#short_max_hold_gate: false   # used by: S1, S7
+#short_max_hold_hours: 168   # used by: S1, S7
+#short_min_daily_notional_usdt: 2000000.0   # used by: S1, S7
+#short_pair_sma_bars: 4800   # used by: S1, S7
+#short_pair_sma_gate: true   # used by: S1, S7
+#short_stoploss: 0.2   # used by: S1, S7
+#sl_candles_db_path: ''   # used by: S7
+#startup_bars: 168   # used by: S2, S4, S5, S8
+#startup_bars_15m: 500   # used by: S3
+#stoploss: 0.2   # used by: S1, S2, S3, S4, S5, S7, S8
+#tcp_percent_4_value: 0.04   # used by: S2
+#time_exit_bars: 24   # used by: S5
+#time_exit_profit: -0.01   # used by: S5
+#timeframe: 1h   # used by: S1, S11, S6, S7
+#trades_db_path: ''   # used by: S1, S11, S6, S7
+#trailing_offset: 0.03   # used by: S5, S8
+#trailing_positive: 0.005   # used by: S5, S8
+#vol_k: 0.02   # used by: S5
+#volume_lookback_days: 30   # used by: S1, S11, S2, S3, S7, S8
+#vscore_bars_per_year: 17520   # used by: S5
+#vscore_lookback_bars: 30   # used by: S5
+#vscore_score_floor: 0.5   # used by: S5
+#vwap_dev_min_sigma: 0.35   # used by: S4, S5
+#vwap_macro_declining_sessions: 3   # used by: S4, S5
+#vwap_roll_bars: 288   # used by: S4, S5
+#vwap_width_min_pct: 0.005   # used by: S4, S5

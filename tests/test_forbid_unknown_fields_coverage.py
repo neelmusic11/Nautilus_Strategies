@@ -1,8 +1,8 @@
 """W1.T1 / AUD-035 + A1.T7 / LD-18 (a) coverage gate.
 
 For every live strategy Config (10 strategy classes + 1 dormant S11 Futures
-variant + 1 shared NUIBridgeConfig = 12 total), assert that
-`Config.__struct_config__.forbid_unknown_fields is True`.
+variant + 1 shared NUIBridgeConfig) plus the demo template Config = 13 total,
+assert that `Config.__struct_config__.forbid_unknown_fields is True`.
 
 This is the static structural assertion that complements
 `test_yaml_typo_loud_fail.py` (which exercises the dynamic decode path).
@@ -25,7 +25,8 @@ if str(REPO) not in sys.path:
 from strategies.shared.validate_yamls import import_from_file  # noqa: E402
 
 # (module_relative_path, class_name) for every Config that must carry the
-# flag post-W1.T1. Strategy Configs first (11), then shared (1).
+# flag post-W1.T1. Strategy Configs first (11), then shared (1), then the
+# demo template Config (1) = 13.
 COVERAGE_TARGETS: list[tuple[str, str]] = [
     ("strategies/S1/S1_VisionDonchian_Binance/VisionDonchianV1C_NT.py",
      "VisionDonchianV1C_NTConfig"),
@@ -51,6 +52,11 @@ COVERAGE_TARGETS: list[tuple[str, str]] = [
      "Newstrategy4dcaCTL_NTFuturesConfig"),
     ("strategies/shared/nui_bridge_actor.py",
      "NUIBridgeConfig"),
+    # The demo template Config — the seed `ntv3 strategy new` copies. It must
+    # ship the flag so every fresh scaffold starts compliant (closes the
+    # 2026-06-08 gap: it previously shipped forbid_unknown_fields=False).
+    ("strategies/demo_strategy/DemoStrategy_NT.py",
+     "DemoStrategyConfig"),
 ]
 
 

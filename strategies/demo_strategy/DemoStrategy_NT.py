@@ -142,7 +142,7 @@ _DAYS_PER_MONTH_NS: int = int(30.4375 * 86400 * 1_000_000_000)
 # Config
 # ═══════════════════════════════════════════════════════════════════════════════
 
-class DemoStrategyConfig(StrategyConfig, frozen=True):
+class DemoStrategyConfig(StrategyConfig, frozen=True, forbid_unknown_fields=True):
     """
     Config for DemoStrategy.
 

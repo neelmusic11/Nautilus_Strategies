@@ -126,6 +126,17 @@ class SLGateMixin:
         # that falls out when the deque is at capacity.
         self._sl_reg_atr_sorted: list[float] = []
 
+        # REG-V11 warmup visibility (2026-06-08). The regime classifier needs
+        # ~365 days of BTC 1h history (atr_hist_len=8760) before it can leave the
+        # most-defensive warmup state, and that history is fed only by live BTC
+        # bars (preload does NOT seed it — see the seeding gap that silently
+        # blocked all entries for ~a year). Until the regime is warm,
+        # _sl_regime_state returns long_mult=0.0 → SIZE=0 → every entry blocked.
+        # These fields turn that previously-SILENT no-trade into an operator-
+        # visible warning + counter so it can never recur unnoticed.
+        self._sl_reg_warmup_warned: bool = False
+        self._sl_reg_warmup_block_count: int = 0
+
         # If closes deque already has pre-loaded bars, seed SMA sum
         if btc_closes is not None and len(btc_closes) > 0:
             existing = list(btc_closes)
@@ -483,14 +494,17 @@ class SLGateMixin:
         """
         closes = self._sl_btc_closes
         if closes is None:
+            self._sl_reg_warn_warmup(0, 0)
             return "D", 0.0, 0.5
 
         sma_bars = self._sl_reg_sma_bars
         if len(closes) < sma_bars:
+            self._sl_reg_warn_warmup(len(closes), 0)
             return "D", 0.0, 0.5
 
         atr_hist = self._sl_reg_atr_hist
         if len(atr_hist) < self._sl_reg_atr_hist_len + 1:
+            self._sl_reg_warn_warmup(len(closes), len(atr_hist))
             return "D", 0.0, 0.5
 
         # Trend
@@ -518,6 +532,36 @@ class SLGateMixin:
             return "C", 0.50, 1.00
         else:
             return "D", 0.00, 0.50
+
+    def _sl_reg_warn_warmup(self, n_closes: int, n_atr_hist: int) -> None:
+        """Make the REG-V11 warmup no-trade VISIBLE (2026-06-08).
+
+        REG-V11 returns the most-defensive regime (long size ×0 → every entry
+        blocked with SIZE=0) until its volatility history is warm. That history
+        is fed only by live BTC bars and needs ~365 days (atr_hist_len) to fill,
+        so a freshly-started strategy with this gate ON silently stops trading
+        for up to a year. This logs that condition loudly the first time it
+        blocks, and counts every block for NUI/ops visibility, so the silent
+        no-trade can never recur unnoticed.
+        """
+        self._sl_reg_warmup_block_count += 1
+        if self._sl_reg_warmup_warned:
+            return
+        self._sl_reg_warmup_warned = True
+        need_sma = self._sl_reg_sma_bars
+        need_atr = self._sl_reg_atr_hist_len + 1
+        log.warning(
+            "REG-V11 regime size-scaler is enabled but its history is not warm "
+            "(have %d of %d BTC trend bars and %d of %d volatility bars). Until "
+            "it warms it reports the most-defensive regime and BLOCKS ALL ENTRIES "
+            "(size x0). The volatility history needs about 365 days of BTC 1h bars "
+            "and is built only from live bars (it is not seeded from preloaded "
+            "history), so this strategy will not trade until that much uptime "
+            "accrues. To trade now, set reg_v11_enabled: false; to use REG-V11, "
+            "backfill 365 days of BTC 1h candles and seed the regime history at "
+            "boot.",
+            n_closes, need_sma, n_atr_hist, need_atr,
+        )
 
     @staticmethod
     def _sl_wilder_atr(highs: list, lows: list, closes: list, period: int) -> float:

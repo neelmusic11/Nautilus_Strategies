@@ -192,3 +192,53 @@ def test_late_init_warns(caplog) -> None:
     assert any("G8/F15.2" in m for m in messages), (
         f"expected late-init warning; got messages={messages}"
     )
+
+
+# ── REG-V11 warmup no-trade visibility (2026-06-08) ─────────────────────────
+# Before this fix, an enabled-but-unwarmed REG-V11 returned the most-defensive
+# regime (long size x0 → every entry blocked) SILENTLY for ~365 days. These
+# tests pin that the no-trade is now (a) still correct (blocks), and (b) loud
+# + counted, so it can never recur unnoticed.
+
+def test_reg_v11_warmup_blocks_and_warns_once_then_counts(caplog) -> None:
+    import logging
+
+    s = _make_strategy()
+    # No BTC bars fed → the ATR history is empty → regime is in warmup.
+    caplog.set_level(logging.WARNING, logger="sl_gate_mixin_cache_test")
+
+    state, long_mult, _short = s._sl_regime_state()
+    # Still the most-defensive regime → long size x0 → entries blocked.
+    assert state == "D" and long_mult == 0.0
+    assert s._sl_reg_warmup_block_count == 1
+
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("REG-V11" in m and "BLOCKS ALL ENTRIES" in m for m in msgs), msgs
+
+    # Subsequent warmup blocks keep counting but do NOT spam the log.
+    for _ in range(4):
+        s._sl_regime_state()
+    assert s._sl_reg_warmup_block_count == 5
+    reg_warns = [m for m in (r.getMessage() for r in caplog.records) if "REG-V11" in m]
+    assert len(reg_warns) == 1, reg_warns
+
+
+def test_reg_v11_warm_returns_real_state_without_warning(caplog) -> None:
+    import logging
+
+    s = _make_strategy()  # small windows: atr_period=4, atr_hist_len=50
+    # Feed enough BTC bars (with TR variation) to fill the ATR history past
+    # atr_hist_len+1 so the classifier leaves warmup.
+    rng = random.Random(99)
+    for _ in range(150):
+        c = rng.uniform(90.0, 110.0)
+        s._btc_closes.append(c)
+        s._sl_on_btc_bar(high=c + rng.uniform(0.5, 5.0), low=c - rng.uniform(0.5, 5.0))
+    assert len(s._sl_reg_atr_hist) >= s._sl_reg_atr_hist_len + 1  # warm
+
+    caplog.set_level(logging.WARNING, logger="sl_gate_mixin_cache_test")
+    state, _long, _short = s._sl_regime_state()
+    assert state in ("A", "B", "C", "D")
+    # Warm → no warmup block, no warmup warning.
+    assert s._sl_reg_warmup_block_count == 0
+    assert not any("REG-V11" in r.getMessage() for r in caplog.records)

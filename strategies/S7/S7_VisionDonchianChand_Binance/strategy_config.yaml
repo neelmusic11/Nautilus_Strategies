@@ -96,7 +96,7 @@ strategy:
   rc1_enabled: false
   min_history_months: 0   # RC1 deferred to Phase 2 (instrument_listing_dates table not ready)
   g9_liq_enabled: false
-  reg_v11_enabled: true
+  reg_v11_enabled: false   # DISABLED 2026-06-08 (reverts drift from the canonical deployment plan, which kept REG-V11 OFF). The shared-mixin REG-V11 needs ~365d BTC 1h history + boot-seeding; ON + unseeded it reported size x0 and silently blocked ALL entries. (S7 also has its own regime classifier, which is unaffected.) Re-enable only after the 365d BTC backfill + REG-V11 seeding land.
   g7_volume_sort: true
   g2_ho_enabled: false
   s13_enabled: false

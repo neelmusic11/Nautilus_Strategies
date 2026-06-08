@@ -106,8 +106,12 @@ strategy:
   rc1_enabled: false
   min_history_months: 0   # set to 6 or 12 once instrument_listing_dates ready
 
-  # REG-V11: 4-state BTC regime size scaler
-  reg_v11_enabled: true
+  # REG-V11: 4-state BTC regime size scaler.
+  # OFF by default: it needs ~365d of BTC 1h history + boot-seeding; enabled
+  # without that, it reports size x0 and blocks ALL entries. A fresh scaffold
+  # should start tradeable. Enable only after backfilling 365d BTC 1h candles
+  # and wiring REG-V11 seeding (see strategies/shared/sl_gate_mixin.py).
+  reg_v11_enabled: false
 
   # S13/S14: BTC EMA-200 soft suppress gates
   s13_enabled: false

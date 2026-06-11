@@ -4699,19 +4699,41 @@ class NUIBridgeActor(Actor):
                 pass
 
     def _poll_recon_adopt_commands(self, _event=None) -> None:
-        """Poll nui_commands for pending recon_adopt commands for this strategy."""
+        """Poll nui_commands for pending recon_adopt commands for this strategy.
+
+        F-003: CLAIMS each row atomically (UPDATE ... WHERE status='pending' ...
+        RETURNING) BEFORE dispatching ``_execute_recon_adopt``. The prior code
+        did SELECT ... WHERE status='pending' then executed with NO claim, so a
+        concurrent poll / restart-overlap could adopt the same unmanaged
+        position twice. Mirrors the _poll_pending_nui_commands claim shape
+        (per-row lease_id + 120s lease_expires_ts for reaper recovery); a racing
+        poller's WHERE no longer matches, so exactly one consumer wins the
+        SIMULTANEOUS race.
+
+        Residual (F-003 R1 audit F003-1): this closes the simultaneous race but
+        NOT reaper-churn re-execution — if _execute_recon_adopt runs >120s or
+        the bridge crashes mid-adopt, the manager reaper resets the row to
+        'pending' and a later poll re-claims + re-runs it. That is tolerated
+        because _adopt_reconciled_position is idempotent (it early-returns when
+        self.cache.position(position_id) already exists — that guard is
+        load-bearing here). Full exactly-once across reaper churn is the op_id
+        idempotency follow-up gated to BP-002.
+        """
         if not self._pg_available:
             return
         try:
             with self._pg_conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT id, payload
-                    FROM nui_commands
-                    WHERE strategy_id = %s
-                      AND command = 'recon_adopt'
-                      AND status = 'pending'
-                    ORDER BY issued_at
+                    UPDATE nui_commands
+                       SET status = 'processing',
+                           lease_id = substring(replace(gen_random_uuid()::text, '-', '') FROM 1 FOR 16),
+                           lease_expires_ts = EXTRACT(EPOCH FROM NOW()) + 120,
+                           acked_at = EXTRACT(EPOCH FROM NOW())
+                     WHERE strategy_id = %s
+                       AND command = 'recon_adopt'
+                       AND status = 'pending'
+                    RETURNING id, payload
                     """,
                     (self._strategy_id,),
                 )

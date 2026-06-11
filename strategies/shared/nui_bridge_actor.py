@@ -5531,7 +5531,15 @@ class NUIBridgeActor(Actor):
             self._reconnect_pg()
 
     def _insert_portfolio_stat(self, row: dict[str, Any]) -> None:
-        """INSERT a portfolio statistic value (AL-P2-STAT-001)."""
+        """UPSERT a portfolio statistic value (AL-P2-STAT-001; F-001).
+
+        ON CONFLICT keeps exactly one current row per (strategy_id, stat_name,
+        currency) — the readers only want the latest — instead of appending
+        forever (the portfolio_stats disk-bomb). The unique key is the
+        expression index uidx_portfolio_stats_key (COALESCE(currency,'')) from
+        init/40_portfolio_stats_covering_indexes.sql; created_at is refreshed so
+        the diagnostics latest-value query still orders correctly.
+        """
         if not self._pg_available:
             return
         try:
@@ -5543,6 +5551,11 @@ class NUIBridgeActor(Actor):
                     VALUES
                         (%(strategy_id)s, %(stat_name)s, %(stat_value)s,
                          %(currency)s, %(ts_calculated)s)
+                    ON CONFLICT (strategy_id, stat_name, COALESCE(currency, ''))
+                    DO UPDATE SET
+                        stat_value    = EXCLUDED.stat_value,
+                        ts_calculated = EXCLUDED.ts_calculated,
+                        created_at    = now()
                     """,
                     row,
                 )
@@ -5551,7 +5564,12 @@ class NUIBridgeActor(Actor):
             self._reconnect_pg()
 
     def _insert_portfolio_stats_batch(self, rows: list[dict[str, Any]]) -> None:
-        """INSERT multiple portfolio stat rows in a single round-trip."""
+        """UPSERT multiple portfolio stat rows in a single round-trip (F-001).
+
+        Same ON CONFLICT upsert-to-latest as _insert_portfolio_stat — one
+        current row per (strategy_id, stat_name, currency), not unbounded
+        history.
+        """
         if not self._pg_available or not rows:
             return
         try:
@@ -5563,6 +5581,11 @@ class NUIBridgeActor(Actor):
                     VALUES
                         (%(strategy_id)s, %(stat_name)s, %(stat_value)s,
                          %(currency)s, %(ts_calculated)s)
+                    ON CONFLICT (strategy_id, stat_name, COALESCE(currency, ''))
+                    DO UPDATE SET
+                        stat_value    = EXCLUDED.stat_value,
+                        ts_calculated = EXCLUDED.ts_calculated,
+                        created_at    = now()
                     """,
                     rows,
                 )

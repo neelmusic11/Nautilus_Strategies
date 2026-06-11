@@ -49,7 +49,9 @@ from strategies.shared.nui_pg_wiring import (
 from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
 from strategies.shared.position_id import build_hedging_position_id
 from strategies.shared.position_metadata_mixin import PositionMetadataMixin
-from strategies.shared.risk_state import load_peak
+from strategies.shared import recon_health
+from strategies.shared import health_state
+from strategies.shared.risk_state import load_peak, save_peak
 from strategies.shared.seq_recovery import (
     hedging_position_id_parser,
     recover_max_position_id_seq,
@@ -75,10 +77,35 @@ log = logging.getLogger(__name__)
 _HEALTH_FILE = _Path("/tmp/ralliv1_5m_health")
 
 
-def _heartbeat() -> None:
+def _heartbeat(payload: "dict | None" = None) -> None:
+    """Write the liveness/recon heartbeat file.
+
+    RC-004: the body is now JSON ``{ts, recon_state, mismatches}`` (was a bare
+    timestamp). ``ts`` stays a top-level float so the container healthcheck
+    reads liveness without parsing recon detail — a degraded recon_state does
+    NOT flip the container unhealthy (operator decision 2026-06-11). The
+    overlay healthcheck reader is JSON-aware with a bare-float fallback. A
+    ``None`` payload (e.g. an early call before the first recon compute)
+    degrades safely to a liveness-only ``recon_state="unknown"`` body.
+    """
     try:
-        _HEALTH_FILE.write_text(str(_time.time()))
-    except OSError:
+        import json as _json
+        import os as _os
+        if not isinstance(payload, dict):
+            payload = recon_health.health_payload(_time.time(), None)
+        body = _json.dumps(payload, separators=(",", ":"))
+        # RC-004 R1 audit M1: atomic write — the JSON body (esp. with a
+        # mismatches list) is larger than the old bare timestamp, widening the
+        # window where a healthcheck could read a truncated file. Write to a
+        # temp sibling + os.replace() so the reader only ever sees a complete
+        # body.
+        tmp = _Path(str(_HEALTH_FILE) + ".tmp")
+        tmp.write_text(body)
+        _os.replace(tmp, _HEALTH_FILE)
+    except Exception:
+        # Best-effort liveness write — must NEVER propagate into the bar /
+        # heartbeat path (R2 audit R2-2: on_bar's caller is not wrapped, so a
+        # serialise/replace error here would otherwise kill the bar handler).
         pass
 
 
@@ -145,6 +172,29 @@ class RalliV1_NTStrategy(
         # durable source for daily-kill equity; the volatile tally is gone.
         self._latest_mark: dict = {}
 
+        # RC-004 (2026-06-11): last computed cross-view reconciliation health
+        # ({recon_state, mismatches}). Recomputed on the periodic NUI
+        # heartbeat (which already touches PG); on_bar reuses the cached value
+        # so the bar path stays cheap. ``None`` until first compute → the
+        # heartbeat reports recon_state="unknown" rather than a false "ok".
+        self._last_recon: "dict | None" = None
+        # RC-004 R1 audit H2: require N consecutive degraded periodic computes
+        # before the loud WARN, so the transient ok<->degraded oscillation of
+        # the post-restart reconciliation window and the open/fill window does
+        # not WARN-storm. The health file still reports the instantaneous
+        # state; only the operator alert is gated.
+        self._recon_degraded_streak: int = 0
+        self._recon_warned: bool = False
+
+        # RC-005 (2026-06-11): structured-health tracker. Holds the mutable
+        # health signals (nt_node_started, last_bar_ts per timeframe, bridge
+        # poll status, last critical error) and renders the explicit
+        # health-state contract (strategies/shared/health_state.py) written
+        # into the heartbeat file alongside the RC-004 recon fields. The
+        # framework-free tracker keeps the recovery/snapshot logic unit-provable
+        # offline.
+        self._health = health_state.HealthTracker()
+
         # G1 / G9 / RC1 state.
         self._btc_sma_buf: deque = deque(maxlen=config.btc_sma_bars)
         self._btc_sma: Optional[float] = None
@@ -185,6 +235,30 @@ class RalliV1_NTStrategy(
             else self.cfg.initial_equity
         )
         self._daily_pnl_kill_reset_baseline(_baseline_eq)
+        # F-002: persist the daily-kill baseline so an intraday restart reloads
+        # the real day-start anchor instead of re-anchoring to current equity
+        # (which would erase the day's drawdown memory and defeat the daily
+        # kill). Flag-gated (risk_state_persistence_enabled, default False →
+        # inert until the operator flips it at Re-Arm).
+        #
+        # SEMANTIC NOTE (R1 audit F002-1): S4 has no trailing high-water-mark;
+        # it reuses the shared `risk_state.peak_equity` column to store its
+        # DAILY-KILL BASELINE (which re-anchors DOWN each UTC midnight), unlike
+        # every other strategy which stores a monotonic HWM there. Rows are
+        # strategy_id-keyed (no collision) and no generic peak_equity HWM
+        # reader exists today (verified). Do NOT add a fleet-wide "peak equity"
+        # consumer of this column without special-casing S4 — or migrate S4 to
+        # a dedicated daily_kill_baseline column (deferred: schema change, out
+        # of F-002 scope).
+        #
+        # CROSS-MIDNIGHT (R1 audit F002-2): on_start stamps the loaded baseline
+        # as today's anchor without a boot rollover check. If S4 was down across
+        # a UTC midnight, yesterday's anchor is used until the next rollover —
+        # this OVER-counts drawdown (blocks entries more aggressively), the SAFE
+        # fail direction for a loss kill. Date-precise re-anchoring needs a
+        # persisted date column (deferred follow-up).
+        if self.cfg.risk_state_persistence_enabled:
+            save_peak(self.cfg.nui_strategy_id, _baseline_eq)
 
         # Phase 3c PG-6: HI-5 BNB-burn preflight + L3 SDK bootstrap.
         self._run_pg6_bootstrap()
@@ -243,6 +317,8 @@ class RalliV1_NTStrategy(
             "[SL-08] on_start: %d pairs (5m only); %d indicators registered",
             len(self._states), sum(1 for _ in self._registry.items()),
         )
+        # RC-005: NT node + strategy on_start reached this point.
+        self._health.mark_started()
 
         # P7-I (2026-06-07): seed entry_sequence per symbol from NT-core
         # cache to survive container restart. After restart, in-memory
@@ -439,6 +515,126 @@ class RalliV1_NTStrategy(
             "before flipping dry_run=False AND paper_mode=False."
         )
 
+    # ── RC-004: cross-view reconciliation health ──────────────────────────
+    #
+    # Surfaces the captured S4 divergence (venue HUSDT 578 reconciled under
+    # the venue-form/-000 ghost id while the durable ledger row id=61 carries
+    # the canonical S4-RALLI-HUSDT-PERP-8-LONG) as an explicit health state in
+    # the heartbeat file + a loud WARN. NO entry/exit behaviour is changed —
+    # this is observability only. The pure comparison lives in
+    # strategies/shared/recon_health.py (unit-proven from forensic fixtures);
+    # RC-005 generalises the same helper across the fleet.
+
+    @staticmethod
+    def _pos_direction(pos) -> str:
+        # R2 audit R2-1: delegate to the duck-typed classifier (is_short /
+        # signed_qty) — str(pos.side) yields the enum value, not "SHORT".
+        return recon_health.direction_of(pos)
+
+    def _gather_cache_positions(self, db_rows: list) -> list[dict]:
+        """Cache view: this strategy's open positions plus any NON-CANONICAL
+        (ghost / -000 / -EXTERNAL) claims sitting on one of this strategy's
+        *db-open* symbols.
+
+        RC-004 R1 audit M2: the global scan is restricted to positions whose
+        id does NOT carry this strategy's canonical prefix — i.e. genuine
+        ghost claims — so a legitimately-owned position (this or any other
+        strategy in the node) is never mis-attributed as a ghost. Combined
+        with the db-symbol scoping this targets exactly the captured ``-000``
+        ghost-claim pattern.
+        """
+        prefix = self.cfg.position_id_prefix.rstrip("-").upper()
+        out: list[dict] = []
+        seen: set[str] = set()
+        try:
+            for pos in self.cache.positions_open(strategy_id=self.id):
+                seen.add(str(pos.id))
+                out.append({
+                    "position_id": str(pos.id),
+                    "symbol": pos.instrument_id.symbol.value,
+                    "direction": self._pos_direction(pos),
+                    "qty": abs(float(pos.quantity)),
+                })
+        except Exception:  # pragma: no cover - cache always present at runtime
+            return out
+
+        db_syms = {recon_health.default_base_symbol(r[0]) for r in db_rows}
+        if not db_syms:
+            return out
+        try:
+            for pos in self.cache.positions_open():
+                pid = str(pos.id)
+                if pid in seen or pid.upper().startswith(prefix):
+                    continue  # already counted, or a legitimately-owned pos
+                base = recon_health.default_base_symbol(pos.instrument_id.symbol.value)
+                if base in db_syms:
+                    out.append({
+                        "position_id": pid,
+                        "symbol": pos.instrument_id.symbol.value,
+                        "direction": self._pos_direction(pos),
+                        "qty": abs(float(pos.quantity)),
+                    })
+        except Exception:  # pragma: no cover
+            pass
+        return out
+
+    # Consecutive degraded periodic computes required before the loud WARN.
+    _RECON_WARN_STREAK = 2
+
+    def _compute_recon_state(self) -> dict:
+        """Recompute + cache the cache/venue/DB reconciliation health.
+
+        Loud-WARNs only after _RECON_WARN_STREAK consecutive degraded periodic
+        computes (H2 audit fix — suppress reconciliation/open-window blips) and
+        only once per degraded episode; logs a recovery INFO when it clears.
+        """
+        db_rows = self._fetch_pg_open_trade_rows()
+        cache_positions = self._gather_cache_positions(db_rows)
+        recon = recon_health.compute_recon_state(
+            cache_positions,
+            # carry direction (r[1]) so a cache LONG vs ledger SHORT is not
+            # cancelled out (C2 audit fix).
+            [{"symbol": r[0], "direction": r[1], "qty": r[3]} for r in db_rows],
+            self.cfg.position_id_prefix,
+        )
+        self._last_recon = recon
+        if recon["recon_state"] == recon_health.STATE_DEGRADED:
+            self._recon_degraded_streak += 1
+            if self._recon_degraded_streak >= self._RECON_WARN_STREAK and not self._recon_warned:
+                log.warning(
+                    "[RC-004] S4 recon DEGRADED — cache/venue/DB disagree (%d "
+                    "mismatch(es)) across %d consecutive checks; container "
+                    "stays healthy, manual reconciliation may be required: %s",
+                    len(recon["mismatches"]), self._recon_degraded_streak,
+                    recon["mismatches"],
+                )
+                self._recon_warned = True
+        else:
+            self._recon_degraded_streak = 0
+            if self._recon_warned:
+                log.info("[RC-004] S4 recon RECOVERED — cache/venue/DB agree again.")
+                self._recon_warned = False
+        return recon
+
+    def _write_health(self, *, recompute: bool) -> None:
+        """Write the structured health document (RC-005) into the heartbeat
+        file. ``recompute`` recomputes the recon state (periodic NUI path); the
+        bar path reuses the cached value.
+
+        RC-005 R1 audit F2: the WHOLE body is wrapped — this is called from
+        on_bar (the trading hot path, whose caller does NOT wrap it). An
+        observability gather/serialise error must NEVER propagate into the bar
+        handler; on any failure fall back to the minimal liveness write so the
+        container healthcheck still sees a fresh ts.
+        """
+        try:
+            recon = self._compute_recon_state() if recompute else self._last_recon
+            db_writer_ok = getattr(getattr(self, "_pg", None), "connected", None)
+            _heartbeat(self._health.snapshot(
+                ts=_time.time(), recon=recon, db_writer_ok=db_writer_ok))
+        except Exception:
+            _heartbeat()  # liveness must survive any health-gather failure
+
     def _nui_heartbeat(self, _) -> None:
         """Periodic heartbeat callback scheduled by init_nui_and_pg.
 
@@ -447,8 +643,12 @@ class RalliV1_NTStrategy(
         """
         # Liveness file write — decoupled from bar flow so the 600s container
         # healthcheck stays green even when universe is empty and only BTC 1h
-        # bars (3600s interval) reach on_bar.
-        _heartbeat()
+        # bars (3600s interval) reach on_bar. RC-004: also recompute + embed
+        # the cross-view recon health here (this path already touches PG).
+        try:
+            self._write_health(recompute=True)
+        except Exception:
+            _heartbeat()  # liveness must never be lost to a recon error
         try:
             self._nui_client.poll(
                 equity=get_strategy_equity(self),
@@ -456,8 +656,12 @@ class RalliV1_NTStrategy(
                 open_positions=self._count_open_positions(),
                 drawdown_pct=0.0,
             )
-        except Exception:
-            pass
+            # RC-005: last bridge poll succeeded (also clears any stale error).
+            self._health.record_poll_ok()
+        except Exception as exc:
+            # RC-005: bridge poll failed → bridge_connected="down" + record the
+            # critical error string for the structured health doc.
+            self._health.record_poll_error(exc)
 
     def _run_pg6_bootstrap(self) -> None:
         """HI-5 BNB-burn preflight + L3 SDK bootstrap (Phase 3c PG-6).
@@ -879,10 +1083,19 @@ class RalliV1_NTStrategy(
     # ── Bar dispatch ──────────────────────────────────────────────────────
 
     def on_bar(self, bar: Bar) -> None:
-        _heartbeat()
+        # RC-005: record data freshness per subscribed bar-type (epoch sec).
+        self._health.record_bar(bar.bar_type, bar.ts_event / 1e9)
+        # RC-004: cheap path — reuse the recon state cached by the periodic
+        # NUI heartbeat (no PG/cache scan on the bar hot path).
+        self._write_health(recompute=False)
         self._sl_current_bar_ts_ns = bar.ts_event
         # PG-8: PG-primary realized PnL source (durable across restarts).
-        self._daily_pnl_kill_check_reset(current_equity=self._daily_kill_equity())
+        _rolled = self._daily_pnl_kill_check_reset(current_equity=self._daily_kill_equity())
+        # F-002: on a UTC day-rollover the baseline was re-anchored to current
+        # equity — persist the new day baseline so a later intraday restart
+        # reloads it (flag-gated; inert until Re-Arm).
+        if _rolled and self.cfg.risk_state_persistence_enabled:
+            save_peak(self.cfg.nui_strategy_id, self._today_baseline_equity)
 
         bt = bar.bar_type
         if self._btc_bar_type_1h is not None and bt == self._btc_bar_type_1h:

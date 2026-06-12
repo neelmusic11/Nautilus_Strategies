@@ -1142,6 +1142,7 @@ class Newstrategy4dcaCTL_NTFuturesStrategy(PositionMetadataMixin, Strategy):
                     exit_time_ns=self.clock.timestamp_ns(),
                     exit_reason=reason,
                     pnl_pct=profit_pct,
+                    pnl_abs=pnl,  # F-002: realized PnL → non-NULL live_trades.pnl_usdt
                 )
             return True
         else:
@@ -1452,6 +1453,11 @@ class Newstrategy4dcaCTL_NTFuturesStrategy(PositionMetadataMixin, Strategy):
                         exit_time_ns=int(event.ts_event),
                         exit_reason="fill",
                         pnl_pct=pnl_pct,
+                        # F-002: realized PnL → non-NULL live_trades.pnl_usdt.
+                        # Keep NULL (not a fabricated 0) when size is unknown
+                        # (metadata lost on crash-restart) so daily-kill's
+                        # SUM(pnl_usdt) skips it rather than counting a false 0.
+                        pnl_abs=(pnl if size_usdt > 0 else None),
                     )
 
         elif isinstance(event, (OrderDenied, OrderRejected)):

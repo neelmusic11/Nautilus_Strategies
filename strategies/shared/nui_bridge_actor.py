@@ -1276,11 +1276,27 @@ class NUIBridgeActor(Actor):
             return
 
         if isinstance(event, PositionOpened):
+            # NOTE: str() on an NT-core enum yields its integer value
+            # (PositionSide.SHORT -> '3', OrderSide.SELL -> '2'), NEVER the word.
+            # Use .name. (recon_health.direction_of documents this exact trap.)
+            _norm = _import_normalize_symbol()
+            _iid = str(event.instrument_id)
+            try:
+                _sym = _norm(_iid) if _norm is not None else _iid
+            except Exception:
+                _sym = _iid  # never let symbol normalization crash the position handler
+            _avg_px = event.avg_px_open
             self._pg_notify("TRADE_ENTRY", {
                 "strategy_id": str(event.strategy_id),
-                "instrument_id": str(event.instrument_id),
+                "sym": _sym,                       # normalized symbol (consumer contract)
+                "instrument_id": _iid,             # kept for back-compat
                 "position_id": str(event.position_id),
-                "side": str(event.entry),
+                "direction": "short" if getattr(event.side, "name", "") == "SHORT" else "long",
+                "side": getattr(event.entry, "name", str(event.entry)),  # BUY/SELL, not '1'/'2'
+                "quantity": str(event.quantity),
+                "price": str(_avg_px if _avg_px else event.last_px),  # avg_px_open is a double; fall back on 0.0 too
+                "last_px": str(event.last_px),
+                "avg_px_open": str(_avg_px),
             })
             # AL-P3-SCHEMA-001: backfill opening_order_id on the live_trades row
             # (row was inserted by PgTradeWriter at fill time; update by nt_position_id)
@@ -4699,19 +4715,41 @@ class NUIBridgeActor(Actor):
                 pass
 
     def _poll_recon_adopt_commands(self, _event=None) -> None:
-        """Poll nui_commands for pending recon_adopt commands for this strategy."""
+        """Poll nui_commands for pending recon_adopt commands for this strategy.
+
+        F-003: CLAIMS each row atomically (UPDATE ... WHERE status='pending' ...
+        RETURNING) BEFORE dispatching ``_execute_recon_adopt``. The prior code
+        did SELECT ... WHERE status='pending' then executed with NO claim, so a
+        concurrent poll / restart-overlap could adopt the same unmanaged
+        position twice. Mirrors the _poll_pending_nui_commands claim shape
+        (per-row lease_id + 120s lease_expires_ts for reaper recovery); a racing
+        poller's WHERE no longer matches, so exactly one consumer wins the
+        SIMULTANEOUS race.
+
+        Residual (F-003 R1 audit F003-1): this closes the simultaneous race but
+        NOT reaper-churn re-execution — if _execute_recon_adopt runs >120s or
+        the bridge crashes mid-adopt, the manager reaper resets the row to
+        'pending' and a later poll re-claims + re-runs it. That is tolerated
+        because _adopt_reconciled_position is idempotent (it early-returns when
+        self.cache.position(position_id) already exists — that guard is
+        load-bearing here). Full exactly-once across reaper churn is the op_id
+        idempotency follow-up gated to BP-002.
+        """
         if not self._pg_available:
             return
         try:
             with self._pg_conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT id, payload
-                    FROM nui_commands
-                    WHERE strategy_id = %s
-                      AND command = 'recon_adopt'
-                      AND status = 'pending'
-                    ORDER BY issued_at
+                    UPDATE nui_commands
+                       SET status = 'processing',
+                           lease_id = substring(replace(gen_random_uuid()::text, '-', '') FROM 1 FOR 16),
+                           lease_expires_ts = EXTRACT(EPOCH FROM NOW()) + 120,
+                           acked_at = EXTRACT(EPOCH FROM NOW())
+                     WHERE strategy_id = %s
+                       AND command = 'recon_adopt'
+                       AND status = 'pending'
+                    RETURNING id, payload
                     """,
                     (self._strategy_id,),
                 )
@@ -5531,7 +5569,15 @@ class NUIBridgeActor(Actor):
             self._reconnect_pg()
 
     def _insert_portfolio_stat(self, row: dict[str, Any]) -> None:
-        """INSERT a portfolio statistic value (AL-P2-STAT-001)."""
+        """UPSERT a portfolio statistic value (AL-P2-STAT-001; F-001).
+
+        ON CONFLICT keeps exactly one current row per (strategy_id, stat_name,
+        currency) — the readers only want the latest — instead of appending
+        forever (the portfolio_stats disk-bomb). The unique key is the
+        expression index uidx_portfolio_stats_key (COALESCE(currency,'')) from
+        init/40_portfolio_stats_covering_indexes.sql; created_at is refreshed so
+        the diagnostics latest-value query still orders correctly.
+        """
         if not self._pg_available:
             return
         try:
@@ -5543,6 +5589,11 @@ class NUIBridgeActor(Actor):
                     VALUES
                         (%(strategy_id)s, %(stat_name)s, %(stat_value)s,
                          %(currency)s, %(ts_calculated)s)
+                    ON CONFLICT (strategy_id, stat_name, COALESCE(currency, ''))
+                    DO UPDATE SET
+                        stat_value    = EXCLUDED.stat_value,
+                        ts_calculated = EXCLUDED.ts_calculated,
+                        created_at    = now()
                     """,
                     row,
                 )
@@ -5551,7 +5602,12 @@ class NUIBridgeActor(Actor):
             self._reconnect_pg()
 
     def _insert_portfolio_stats_batch(self, rows: list[dict[str, Any]]) -> None:
-        """INSERT multiple portfolio stat rows in a single round-trip."""
+        """UPSERT multiple portfolio stat rows in a single round-trip (F-001).
+
+        Same ON CONFLICT upsert-to-latest as _insert_portfolio_stat — one
+        current row per (strategy_id, stat_name, currency), not unbounded
+        history.
+        """
         if not self._pg_available or not rows:
             return
         try:
@@ -5563,6 +5619,11 @@ class NUIBridgeActor(Actor):
                     VALUES
                         (%(strategy_id)s, %(stat_name)s, %(stat_value)s,
                          %(currency)s, %(ts_calculated)s)
+                    ON CONFLICT (strategy_id, stat_name, COALESCE(currency, ''))
+                    DO UPDATE SET
+                        stat_value    = EXCLUDED.stat_value,
+                        ts_calculated = EXCLUDED.ts_calculated,
+                        created_at    = now()
                     """,
                     rows,
                 )

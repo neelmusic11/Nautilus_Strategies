@@ -322,6 +322,23 @@ def test_p7l_b2_dispatch_routes_unknown_coid_to_shared(monkeypatch, patch_notify
     shared_mock.assert_called_once_with(stub, event)
 
 
+def test_p7l_b2_dispatch_handles_missing_hard_floor_state(monkeypatch, patch_notify):
+    """Unknown coids delegate even before hard-floor state is initialized."""
+    stub = _S4Stub(position=None)
+    delattr(stub, "_hard_floor_stops")
+    event = make_order_rejected(reason=_binance_reason_wrapped(-4131))
+
+    shared_mock = MagicMock(name="handle_rejection")
+    monkeypatch.setattr(
+        "strategies.shared.fill_handlers.handle_rejection",
+        shared_mock,
+    )
+
+    RalliV1_NTStrategy._dispatch_order_failure(stub, event)
+
+    shared_mock.assert_called_once_with(stub, event)
+
+
 def test_p7l_b2_order_denied_routes_through_dispatch_to_flat_branch(patch_notify):
     """on_order_denied calls _dispatch_order_failure with the OrderDenied
     event. With B9 in place, "ReduceOnly Order is rejected" now classifies

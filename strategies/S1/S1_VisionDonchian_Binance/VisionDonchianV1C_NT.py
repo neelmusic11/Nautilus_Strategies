@@ -310,10 +310,19 @@ from strategies.shared.log_truth import (
 _STRATEGY_PREFIX_TOKENS = frozenset({"S1-", "VISION", "-EXTERNAL"})
 
 from strategies.shared.order_sizing import quantize_qty_to_step
-from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
-from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
-from strategies.shared.position_metadata_mixin import PositionMetadataMixin
-from strategies.shared.sl_gate_mixin import SLGateMixin
+# B-007 (M6, 2nd deletion): S1V1C no longer inherits the 4 shared mixins. The two
+# that carried behavior (OrderLifecycle = pure logging+super-chain;
+# PositionMetadata = stateful overlay) are now held by COMPOSITION via the
+# faithful 1:1 services below (the SAME services proven by B-006/S6). SLGateMixin
+# + DailyPnLKillMixin were dormant in S1V1C (zero call sites; all gate toggles
+# default-false; S1V1C uses its own inline G1/G2/G9 gates + regime leverage) and
+# are dropped entirely — their config fields stay on the dataclass above for NUI
+# schema parity. The four mixin modules remain in strategies/shared/ as
+# deprecated shims for the rest of the fleet migration.
+from strategies.shared.services import (
+    OrderLogService,
+    PositionMetadataService,
+)
 from strategies.shared.futures_risk import (
     FuturesRiskError,
     configure as _fr_configure,
@@ -500,18 +509,24 @@ _PERSISTED_STATE_KEYS = frozenset(
 # SECTION D — NautilusTrader Strategy
 # ═══════════════════════════════════════════════════════════════════════════
 
-class VisionDonchianV1C_NTStrategy(
-    OrderLifecycleMixin,
-    PositionMetadataMixin,
-    SLGateMixin,         # A1.T6 PR2 retrofit: dormant; gates default false (LD-36)
-    DailyPnLKillMixin,   # A1.T6 PR2 retrofit: dormant until _daily_pnl_kill_reset_baseline() is called
-    Strategy,
-):
+class VisionDonchianV1C_NTStrategy(Strategy):
     """
     NautilusTrader execution for S1 VisionDonchian V1.
 
     Self-contained: all signal logic is inline (no external delegate).
     This is a direct event-driven port of the VBT vectorized backtest.
+
+    B-007 (M6, 2nd deletion): this class no longer inherits OrderLifecycleMixin /
+    PositionMetadataMixin / SLGateMixin / DailyPnLKillMixin. Order-event logging is
+    held by ``self._order_log`` (OrderLogService) and position metadata by
+    ``self._pos_meta`` (PositionMetadataService); the strategy keeps thin
+    delegating shims (``attach_metadata`` / ``detach_metadata`` / ``get_metadata`` /
+    ``has_metadata`` / ``iter_open_positions`` / ``open_position_count`` /
+    ``reconcile_metadata_with_cache`` / ``_save_metadata_state`` /
+    ``_load_metadata_state`` …) so S1V1C's own call sites and the fleet-wide
+    shared modules keep working unchanged. Behavior is byte-identical to the
+    pre-migration 4-mixin class (proven by the LD-22 parity gate against
+    ``_visiondonchian_v1c_v1_frozen.py``).
 
     Flow per bar:
       1. Buffer the bar (close, high, low, volume)
@@ -520,6 +535,91 @@ class VisionDonchianV1C_NTStrategy(
       4. For each open position: update peak, check ATR trailing stop + Donchian mid exit
       5. For no-position symbols: G9 volume → G2 funding → max_open_trades capacity → Donchian entry signal → open if clear
     """
+
+    # B-007 (M6) migration marker. Recognized by nui/sdk/strategy_checks.py
+    # check #3 (check_canonical_mro), NT-V3 tests/test_mixin_mro_canonical.py, and
+    # NS strategies/shared/tests/test_mixin_mro.py: a composed-service strategy is
+    # asserted to hold these services and to NOT inherit the deprecated 4-mixin
+    # chain, in place of matching the canonical 4-mixin MRO tail.
+    _NTV3_COMPOSED_SERVICES: tuple[str, ...] = (
+        "OrderLogService",
+        "PositionMetadataService",
+    )
+
+    # ── B-007: composed-service delegating shims ────────────────────────
+    # These thin shims preserve the exact method/property surface that the
+    # 4-mixin chain used to provide, so that S1V1C's own call sites — and any
+    # defensive getattr introspection by fleet-wide shared code — keep working
+    # unchanged after the mixin inheritance is removed. Each delegates to
+    # self._pos_meta (PositionMetadataService), the faithful 1:1 extraction of
+    # PositionMetadataMixin. self._pos_meta is constructed in __init__ (where
+    # _init_metadata_mixin used to run, H8).
+
+    def attach_metadata(self, position_id_value: str, metadata) -> None:
+        self._pos_meta.attach_metadata(position_id_value, metadata)
+
+    def detach_metadata(self, position_id_value: str):
+        return self._pos_meta.detach_metadata(position_id_value)
+
+    def get_metadata(self, position_id_value: str):
+        # H2: returns the LIVE mutable reference — on_bar mutates
+        # meta.peak_price / exit_pending in place via _get_sym_metadata.
+        return self._pos_meta.get_metadata(position_id_value)
+
+    def has_metadata(self, position_id_value: str) -> bool:
+        return self._pos_meta.has_metadata(position_id_value)
+
+    @property
+    def open_metadata_count(self) -> int:
+        return self._pos_meta.open_metadata_count
+
+    def all_metadata(self) -> dict:
+        return self._pos_meta.all_metadata()
+
+    def open_position_count(self) -> int:
+        return self._pos_meta.open_position_count()
+
+    def is_flat_for(self, instrument_id) -> bool:
+        return self._pos_meta.is_flat_for(instrument_id)
+
+    def get_open_position_for(self, instrument_id):
+        return self._pos_meta.get_open_position_for(instrument_id)
+
+    def iter_open_positions(self):
+        return self._pos_meta.iter_open_positions()
+
+    def reconcile_metadata_with_cache(self) -> tuple[int, int]:
+        return self._pos_meta.reconcile_metadata_with_cache()
+
+    def register_pending_entry(self, client_order_id_value: str, metadata) -> None:
+        self._pos_meta.register_pending_entry(client_order_id_value, metadata)
+
+    def register_pending_exit(self, client_order_id_value: str, symbol: str) -> None:
+        self._pos_meta.register_pending_exit(client_order_id_value, symbol)
+
+    def pop_pending_entry_context(self, client_order_id_value: str):
+        return self._pos_meta.pop_pending_entry_context(client_order_id_value)
+
+    def pop_pending_exit_context(self, client_order_id_value: str):
+        return self._pos_meta.pop_pending_exit_context(client_order_id_value)
+
+    def clear_pending_order(self, client_order_id_value: str) -> None:
+        self._pos_meta.clear_pending_order(client_order_id_value)
+
+    def _save_metadata_state(self) -> dict:
+        # H3: same on_save key "position_metadata" as the mixin.
+        return self._pos_meta.save_state()
+
+    def _load_metadata_state(self, state: dict) -> int:
+        return self._pos_meta.load_state(state)
+
+    # Read-through views of the service's internal dicts under the exact
+    # attribute names the mixin exposed, in case any defensive fleet code
+    # introspects them via getattr (S1V1C itself uses its own
+    # _pending_entry_context / _pending_exit_reasons, not the mixin's).
+    @property
+    def _position_metadata(self) -> dict:
+        return self._pos_meta._position_metadata
 
     def _metadata_class(self) -> type:
         return _S1EntryMetadata
@@ -597,9 +697,12 @@ class VisionDonchianV1C_NTStrategy(
         self._regime_leverage: float = config.leverage_b  # default 1.5×
 
         # ── Open positions (RR-W1-001) ─────────────────────────────────
-        # Live: NT cache is canonical truth. Mixin stores metadata only.
+        # Live: NT cache is canonical truth. Service stores metadata only.
         # Dry-run: still uses _open_positions dict.
-        self._init_metadata_mixin()
+        # B-007: the composed PositionMetadataService replaces the
+        # PositionMetadataMixin; constructed here, where _init_metadata_mixin
+        # used to run (H8). Holds the _position_metadata / _pending_*_ctx dicts.
+        self._pos_meta = PositionMetadataService(self, _S1EntryMetadata)
         self._open_positions: dict[str, OpenPosition] = {}  # dry-run only
 
         # ── G2: Funding rate state (per pair) ───────────────────────────
@@ -691,8 +794,12 @@ class VisionDonchianV1C_NTStrategy(
         # Init PostgreSQL dual-write (DBA C4)
         self._init_pg()
 
-        # G7-2: OLM pending-state dicts (needed before first order submit)
-        self._init_order_lifecycle()
+        # G7-2: order-event logging service (needed before first order submit).
+        # B-007: the composed OrderLogService replaces the OrderLifecycleMixin;
+        # constructed here, where _init_order_lifecycle used to run (H8). It
+        # holds _olm_strategy_id and emits the byte-identical structured log
+        # lines from the order-event handlers below.
+        self._order_log = OrderLogService(strategy_id=str(self.id))
 
         # ── STEP 2: Resolve universe ──────────────────────────────────
         self._nui_log("INFO", "[1/6] Discovering universe...")
@@ -1920,6 +2027,10 @@ class VisionDonchianV1C_NTStrategy(
     # ═══════════════════════════════════════════════════════════════════
 
     def on_order_filled(self, event: OrderFilled) -> None:
+        # B-007: the OrderLifecycleMixin used to emit this DEBUG line from
+        # super().on_order_filled(); the composed OrderLogService now emits the
+        # byte-identical line, then super() reaches Strategy directly.
+        self._order_log.log_event(event, "FILLED")
         super().on_order_filled(event)
         oid = event.client_order_id.value
         if oid in self._pending_entries:
@@ -1930,6 +2041,9 @@ class VisionDonchianV1C_NTStrategy(
             log.info(f"[S1] FILLED exit: {sym} @ {float(event.last_px):.4f}")
 
     def on_order_rejected(self, event: OrderRejected) -> None:
+        # B-007: OrderLogService emits the (byte-identical) WARNING line the
+        # mixin used to emit via super(), then super()→Strategy.
+        self._order_log.log_denial(event, "REJECTED", str(event.reason))
         super().on_order_rejected(event)
         oid = event.client_order_id.value
         sym, kind = self._resolve_order_sym_and_kind(event)
@@ -1940,6 +2054,11 @@ class VisionDonchianV1C_NTStrategy(
         notify_rejection(event, strategy_id=self._cfg.nui_strategy_id)
 
     def on_order_denied(self, event: OrderDenied) -> None:
+        # B-007 / H5 — PRESERVE the v1 asymmetry EXACTLY: S1V1C's pre-migration
+        # on_order_denied OVERRODE the mixin handler WITHOUT calling super(), so
+        # the OrderLifecycleMixin's DENIED log NEVER fired for denied events.
+        # We therefore intentionally do NOT call self._order_log.log_denial(...)
+        # here and do NOT call super() — byte-identical to v1.
         oid = event.client_order_id.value
         sym, kind = self._resolve_order_sym_and_kind(event)
         reason = getattr(event, "reason", "unknown")
@@ -1957,6 +2076,8 @@ class VisionDonchianV1C_NTStrategy(
         live exits use NT-auto-generated cids, so we resolve the symbol via
         the cache when shadow maps miss.
         """
+        # B-007: OrderLogService emits the DEBUG line the mixin used to emit.
+        self._order_log.log_event(event, "CANCELED")
         super().on_order_canceled(event)
         oid = event.client_order_id.value
         sym, kind = self._resolve_order_sym_and_kind(event)
@@ -1965,11 +2086,64 @@ class VisionDonchianV1C_NTStrategy(
 
     def on_order_expired(self, event: OrderExpired) -> None:
         """TIF expiry cleanup — identical to cancel (terminal-but-not-filled)."""
+        # B-007: OrderLogService emits the DEBUG line the mixin used to emit.
+        self._order_log.log_event(event, "EXPIRED")
         super().on_order_expired(event)
         oid = event.client_order_id.value
         sym, kind = self._resolve_order_sym_and_kind(event)
         log.info(f"[S1] Order {oid} expired: {sym} kind={kind}")
         self._cleanup_pending_for_kind(sym, kind)
+
+    # ── B-007: thin order-event overrides (H1) ──────────────────────────
+    # In v1 the OrderLifecycleMixin provided a handler for ALL 16 order events
+    # — each emitting a structured log line and chaining super() to the NT base.
+    # S1V1C overrode only the 5 above. Now that the mixin is removed from the
+    # MRO, re-add thin overrides for the 11 events S1V1C did NOT override so
+    # their DEBUG/WARNING log lines stay byte-identical to v1. Each logs via the
+    # OrderLogService then calls super() → Strategy (the no-op base handler).
+    def on_order_initialized(self, event) -> None:
+        self._order_log.log_event(event, "INITIALIZED")
+        super().on_order_initialized(event)
+
+    def on_order_emulated(self, event) -> None:
+        self._order_log.log_event(event, "EMULATED")
+        super().on_order_emulated(event)
+
+    def on_order_released(self, event) -> None:
+        self._order_log.log_event(event, "RELEASED")
+        super().on_order_released(event)
+
+    def on_order_submitted(self, event) -> None:
+        self._order_log.log_event(event, "SUBMITTED")
+        super().on_order_submitted(event)
+
+    def on_order_accepted(self, event) -> None:
+        self._order_log.log_event(event, "ACCEPTED")
+        super().on_order_accepted(event)
+
+    def on_order_triggered(self, event) -> None:
+        self._order_log.log_event(event, "TRIGGERED")
+        super().on_order_triggered(event)
+
+    def on_order_pending_update(self, event) -> None:
+        self._order_log.log_event(event, "PENDING_UPDATE")
+        super().on_order_pending_update(event)
+
+    def on_order_pending_cancel(self, event) -> None:
+        self._order_log.log_event(event, "PENDING_CANCEL")
+        super().on_order_pending_cancel(event)
+
+    def on_order_updated(self, event) -> None:
+        self._order_log.log_event(event, "UPDATED")
+        super().on_order_updated(event)
+
+    def on_order_cancel_rejected(self, event) -> None:
+        self._order_log.log_denial(event, "CANCEL_REJECTED", str(event.reason))
+        super().on_order_cancel_rejected(event)
+
+    def on_order_modify_rejected(self, event) -> None:
+        self._order_log.log_denial(event, "MODIFY_REJECTED", str(event.reason))
+        super().on_order_modify_rejected(event)
 
     # ── UPL-1: mark-price push handler ─────────────────────────────────
     def on_mark_price(self, mark: MarkPriceUpdate) -> None:

@@ -109,13 +109,13 @@ EXPECTED_MROS: dict[str, tuple[str, list[str]]] = {
             "Strategy",
         ],
     ),
+    # B-006 (M5 first deletion): S6 migrated off the 4-mixin chain to composed
+    # services (OrderLogService + PositionMetadataService). Its base order is now
+    # just `Strategy` (no deprecated mixins). Behavior preservation is proven by
+    # the LD-22 parity gate NT-V3 tests/migration/test_s6_at_v11_parity.py.
     "AdaptiveTrendV11_NTStrategy": (
         "strategies.S6.S6_AdaptiveTrend_V11_HO_Binance.AdaptiveTrendV11_NT.AdaptiveTrendV11_NTStrategy",
         [
-            "OrderLifecycleMixin",
-            "PositionMetadataMixin",
-            "SLGateMixin",
-            "DailyPnLKillMixin",
             "Strategy",
         ],
     ),

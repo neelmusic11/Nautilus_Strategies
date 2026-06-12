@@ -2,6 +2,18 @@
 
 _Last updated: 2026-05-22 (A1.T6 / AUD-006 + AUD-047 PR1). Addresses SLBT remediation findings HI-10 + HI-11 and the canonical-MRO + signature-snapshot CI gates._
 
+## B-006 (M5) — composed-service migration (2026-06-12)
+
+**S6 / AdaptiveTrendV11_NTStrategy has migrated OFF the 4-mixin chain** to composed
+services (`OrderLogService` + `PositionMetadataService`, in `strategies/shared/services/`).
+Its base order is now just `Strategy`; it declares `_NTV3_COMPOSED_SERVICES` and keeps thin
+delegating shims for the fleet-wide `fill_handlers.py`/`entry_finalize.py` surface. Behavior
+preservation is proven by the LD-22 parity gate `NT-V3/tests/migration/test_s6_at_v11_parity.py`.
+The deprecated mixin **files stay** here as shims until all 10 strategies migrate. Both MRO gates
+treat a strategy declaring `_NTV3_COMPOSED_SERVICES` as composed (no canonical-4-mixin assertion;
+they instead assert it inherits no deprecated mixin). The remaining 9 strategies still follow the
+canonical order below.
+
 ## Purpose
 
 NautilusTrader Strategy classes accept mixins via multiple inheritance. The

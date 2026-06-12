@@ -224,8 +224,10 @@ def handle_exit_fill(
 
     Returns ``(pnl_usdt, source_tag)`` or ``(None, "no_metadata")`` if no
     metadata was attached for this position (e.g. post-restart cache rebuild
-    where pending-context was lost — strategy must reconcile via the
-    bridge's _reconcile_open_pg_against_canonical cycle).
+    where pending-context was lost — strategy must reconcile via the bridge's
+    venue-truth orphan-close pass, which closes stale open rows once NT-core's
+    ExecutionMassStatus confirms the venue state). [Plan 14 S6: the former
+    canonical-projection reconcile was removed with the CDC translator.]
     """
     coid = event.client_order_id.value
     symbol = event.instrument_id.symbol.value

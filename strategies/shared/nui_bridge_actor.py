@@ -2135,85 +2135,6 @@ class NUIBridgeActor(Actor):
             self._reconnect_pg()
             return []
 
-    def _reconcile_open_pg_against_canonical(self, strategy_id: str) -> int:
-        """Reconcile bridge WS-2 ``live_trades`` open rows against NT-core's
-        canonical WS-3 ``"position"`` table (populated by the CDC translator).
-
-        Closes any ``live_trades`` row marked ``status='open'`` for this
-        strategy when the canonical position table — keyed by NT-core's
-        unique ``PositionId`` — says the position is flat (``signed_qty=0``)
-        with a populated ``ts_closed``. This handles the shutdown-race case
-        where a ``PositionClosed`` event fires AFTER the in-process bridge
-        actor has stopped on graceful shutdown: the bridge never projected
-        the close into ``live_trades``, but the out-of-process CDC translator
-        captured the same event from the Redis MessageBus stream and updated
-        canonical correctly. On next bridge boot, this method projects the
-        canonical truth into the WS-2 schema, closing any stale rows.
-
-        Idempotent. Safe to run on every projection cycle:
-        - Rows already ``reconciled_closed``/``closed`` are filtered out by
-          ``status='open'`` predicate.
-        - Rows where canonical hasn't seen the close yet (translator lag,
-          or never opened canonically) are no-ops — INNER JOIN excludes them.
-        - Re-open races are guarded by ``live_trades.created_ts < canonical
-          ts_closed`` — only PREDATING rows close, so a fresh open with a
-          re-used PositionId can't be falsely closed by stale canonical state
-          before the translator processes the new ``PositionOpened``.
-
-        EXTERNAL rows are excluded by ``nt_position_id NOT LIKE '%-EXTERNAL'``.
-
-        Returns count of rows closed.
-        """
-        if not self._pg_available:
-            return 0
-        try:
-            with self._pg_conn.cursor() as cur:
-                cur.execute(
-                    """
-                    UPDATE live_trades AS wt
-                       SET status         = 'reconciled_closed',
-                           recon_status   = 'reconciled_closed',
-                           recon_ts       = now(),
-                           exit_ts        = COALESCE(
-                                              wt.exit_ts,
-                                              to_timestamp(canonical.ts_closed::bigint / 1e9)
-                                            )
-                      FROM "position" AS canonical
-                     WHERE wt.strategy_id = %s
-                       AND wt.status = 'open'
-                       AND COALESCE(wt.nt_position_id, '') <> ''
-                       AND COALESCE(wt.nt_position_id, '') NOT LIKE '%%-EXTERNAL'
-                       AND canonical.id = wt.nt_position_id
-                       AND canonical.signed_qty = 0
-                       AND canonical.ts_closed IS NOT NULL
-                       AND canonical.ts_closed NOT IN ('', '0')
-                       AND canonical.ts_closed::bigint > 0
-                       AND extract(epoch from wt.created_ts) * 1e9
-                           < canonical.ts_closed::bigint
-                    RETURNING wt.id, wt.symbol, wt.nt_position_id, wt.exit_ts
-                    """,
-                    (strategy_id,),
-                )
-                closed = cur.fetchall() if cur.description else []
-                for row in closed:
-                    self.log.info(
-                        f"[NUIBridge] bridge↔canonical reconcile: closed "
-                        f"live_trades id={row[0]} symbol={row[1]} "
-                        f"nt_position_id={row[2]} exit_ts={row[3]}",
-                    )
-            self._pg_conn.commit() if hasattr(self._pg_conn, "commit") else None
-            return len(closed)
-        except Exception as exc:
-            self.log.exception(
-                "[NUIBridge] bridge↔canonical reconcile failed (non-fatal): %s",
-                exc,
-            )
-            try:
-                self._pg_conn.rollback() if hasattr(self._pg_conn, "rollback") else None
-            except Exception:
-                pass
-            return 0
-
     def _prepare_reconciliation_open_rows(self, strategy_id: str) -> None:
         """Normalize + deduplicate open live_trades rows before reconciliation.
 
@@ -2962,23 +2883,13 @@ class NUIBridgeActor(Actor):
         # committed independently — if the projection later blew up,
         # a partial dedupe stayed.
         #
-        # Pre-fetch step (2026-05-04, NT-core-aligned shutdown-race fix):
-        # reconcile any live_trades open rows against the canonical NT-core
-        # `"position"` table populated by the out-of-process CDC translator.
-        # If a PositionClosed event fired after the bridge actor stopped on
-        # graceful shutdown, the bridge never projected it into live_trades,
-        # but the translator captured it via Redis. On next boot, project
-        # the canonical truth into WS-2 so the cold-start guard below sees
-        # a fresh PG state. Idempotent + freshness-guarded against re-open
-        # races. See `_reconcile_open_pg_against_canonical` docstring.
-        try:
-            self._reconcile_open_pg_against_canonical(self._strategy_id)
-        except Exception as exc:
-            self.log.warning(
-                f"[NUIBridge] bridge↔canonical reconcile pre-fetch step "
-                f"failed (non-fatal, continuing): {exc}"
-            )
-
+        # Plan 14 S6: the canonical-projection shutdown-race reconcile was
+        # removed (the CDC translator + the "position" table are deleted). The
+        # shutdown-race case — a PositionClosed firing after the bridge stopped
+        # on graceful shutdown — is now handled by the venue-truth orphan-close
+        # pass below, which is strictly more authoritative (NT-core
+        # ExecutionMassStatus against the exchange, gated on
+        # `_native_mass_status_ts_ns > 0`) than the former event-stream mirror.
         try:
             pg_open = list(self._fetch_pg_open_trades(self._strategy_id))
         except Exception as exc:

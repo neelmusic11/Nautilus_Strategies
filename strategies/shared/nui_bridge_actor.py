@@ -1276,11 +1276,27 @@ class NUIBridgeActor(Actor):
             return
 
         if isinstance(event, PositionOpened):
+            # NOTE: str() on an NT-core enum yields its integer value
+            # (PositionSide.SHORT -> '3', OrderSide.SELL -> '2'), NEVER the word.
+            # Use .name. (recon_health.direction_of documents this exact trap.)
+            _norm = _import_normalize_symbol()
+            _iid = str(event.instrument_id)
+            try:
+                _sym = _norm(_iid) if _norm is not None else _iid
+            except Exception:
+                _sym = _iid  # never let symbol normalization crash the position handler
+            _avg_px = event.avg_px_open
             self._pg_notify("TRADE_ENTRY", {
                 "strategy_id": str(event.strategy_id),
-                "instrument_id": str(event.instrument_id),
+                "sym": _sym,                       # normalized symbol (consumer contract)
+                "instrument_id": _iid,             # kept for back-compat
                 "position_id": str(event.position_id),
-                "side": str(event.entry),
+                "direction": "short" if getattr(event.side, "name", "") == "SHORT" else "long",
+                "side": getattr(event.entry, "name", str(event.entry)),  # BUY/SELL, not '1'/'2'
+                "quantity": str(event.quantity),
+                "price": str(_avg_px if _avg_px else event.last_px),  # avg_px_open is a double; fall back on 0.0 too
+                "last_px": str(event.last_px),
+                "avg_px_open": str(_avg_px),
             })
             # AL-P3-SCHEMA-001: backfill opening_order_id on the live_trades row
             # (row was inserted by PgTradeWriter at fill time; update by nt_position_id)

@@ -167,6 +167,7 @@ class RalliV1_NTStrategy(
         # restart resets all counters, which is correct semantics
         # (post-restart reconciliation re-discovers position state).
         self._pending_exit_retries: dict[str, int] = {}
+        self._hard_floor_stops: dict = {}
 
         # Phase 3c PG-8: PG-primary get_strategy_realized_pnl_today is the
         # durable source for daily-kill equity; the volatile tally is gone.
@@ -739,8 +740,9 @@ class RalliV1_NTStrategy(
         # (shared/hard_floor_stop.py:163), NOT in _pending_exit_ctx. A reject
         # here usually means the position closed elsewhere and the stale
         # stop is now redundant. ClientOrderId comparison via .value.
+        hard_floor_stops = getattr(self, "_hard_floor_stops", {})
         floor_keys = [
-            k for k, v in self._hard_floor_stops.items()
+            k for k, v in hard_floor_stops.items()
             if getattr(v, "value", str(v)) == coid_value
         ]
         if floor_keys:
@@ -1051,7 +1053,7 @@ class RalliV1_NTStrategy(
                         f"rejected with code={classified.code}; cache shows "
                         f"position FLAT — silent cleanup"
                     )
-                self._hard_floor_stops.pop(position_key, None)
+                getattr(self, "_hard_floor_stops", {}).pop(position_key, None)
                 return
             log.warning(
                 f"[P7-L] hard-floor stop {position_key} (coid={coid}) "
@@ -1068,7 +1070,7 @@ class RalliV1_NTStrategy(
             f"{classified.summary or reason!r}"
         )
         notify_rejection(event, strategy_id=nui_strategy_id)
-        self._hard_floor_stops.pop(position_key, None)
+        getattr(self, "_hard_floor_stops", {}).pop(position_key, None)
 
     def on_order_canceled(self, event) -> None:
         super().on_order_canceled(event)

@@ -88,14 +88,13 @@ EXPECTED_MROS: dict[str, tuple[str, list[str]]] = {
             "Strategy",
         ],
     ),
-    # ── G7 live-strategy retrofits (2026-05-17) ────────────────────────
+    # B-007 (M6, 2nd deletion): S1V1C migrated off the 4-mixin chain to composed
+    # services (OrderLogService + PositionMetadataService). Its base order is now
+    # just `Strategy` (no deprecated mixins). Behavior preservation is proven by
+    # the LD-22 parity gate NT-V3 tests/migration/test_s1_vd_parity.py.
     "VisionDonchianV1C_NTStrategy": (
         "strategies.S1.S1_VisionDonchian_Binance.VisionDonchianV1C_NT.VisionDonchianV1C_NTStrategy",
         [
-            "OrderLifecycleMixin",
-            "PositionMetadataMixin",
-            "SLGateMixin",
-            "DailyPnLKillMixin",
             "Strategy",
         ],
     ),

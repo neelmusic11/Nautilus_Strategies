@@ -213,13 +213,17 @@ def _publish_pg(strategy_id: str, event_type: str, payload: dict[str, Any]) -> N
             "ts": time.time(),
             "data": payload,
         }
+        # Plan 14 S3: strategy_events → events(category='strategy', NOTIFY via
+        # notify_event() forwarding payload::text). type=event_type; payload is
+        # the existing relay envelope (14b §8). events.ts is omitted → DEFAULT
+        # now(); the envelope keeps its own epoch "ts".
         with conn.cursor() as cursor:
             cursor.execute(
                 """
-                INSERT INTO strategy_events (strategy_id, event_type, payload, ts)
-                VALUES (%s, %s, %s::jsonb, %s)
+                INSERT INTO events (category, type, strategy_id, payload)
+                VALUES ('strategy', %s, %s, %s::jsonb)
                 """,
-                (strategy_id, event_type, json.dumps(envelope), envelope["ts"]),
+                (event_type, strategy_id, json.dumps(envelope)),
             )
     except Exception as exc:
         log.debug("[error_classifier] PG publish failed: %s", exc)

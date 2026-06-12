@@ -2135,85 +2135,6 @@ class NUIBridgeActor(Actor):
             self._reconnect_pg()
             return []
 
-    def _reconcile_open_pg_against_canonical(self, strategy_id: str) -> int:
-        """Reconcile bridge WS-2 ``live_trades`` open rows against NT-core's
-        canonical WS-3 ``"position"`` table (populated by the CDC translator).
-
-        Closes any ``live_trades`` row marked ``status='open'`` for this
-        strategy when the canonical position table — keyed by NT-core's
-        unique ``PositionId`` — says the position is flat (``signed_qty=0``)
-        with a populated ``ts_closed``. This handles the shutdown-race case
-        where a ``PositionClosed`` event fires AFTER the in-process bridge
-        actor has stopped on graceful shutdown: the bridge never projected
-        the close into ``live_trades``, but the out-of-process CDC translator
-        captured the same event from the Redis MessageBus stream and updated
-        canonical correctly. On next bridge boot, this method projects the
-        canonical truth into the WS-2 schema, closing any stale rows.
-
-        Idempotent. Safe to run on every projection cycle:
-        - Rows already ``reconciled_closed``/``closed`` are filtered out by
-          ``status='open'`` predicate.
-        - Rows where canonical hasn't seen the close yet (translator lag,
-          or never opened canonically) are no-ops — INNER JOIN excludes them.
-        - Re-open races are guarded by ``live_trades.created_ts < canonical
-          ts_closed`` — only PREDATING rows close, so a fresh open with a
-          re-used PositionId can't be falsely closed by stale canonical state
-          before the translator processes the new ``PositionOpened``.
-
-        EXTERNAL rows are excluded by ``nt_position_id NOT LIKE '%-EXTERNAL'``.
-
-        Returns count of rows closed.
-        """
-        if not self._pg_available:
-            return 0
-        try:
-            with self._pg_conn.cursor() as cur:
-                cur.execute(
-                    """
-                    UPDATE live_trades AS wt
-                       SET status         = 'reconciled_closed',
-                           recon_status   = 'reconciled_closed',
-                           recon_ts       = now(),
-                           exit_ts        = COALESCE(
-                                              wt.exit_ts,
-                                              to_timestamp(canonical.ts_closed::bigint / 1e9)
-                                            )
-                      FROM "position" AS canonical
-                     WHERE wt.strategy_id = %s
-                       AND wt.status = 'open'
-                       AND COALESCE(wt.nt_position_id, '') <> ''
-                       AND COALESCE(wt.nt_position_id, '') NOT LIKE '%%-EXTERNAL'
-                       AND canonical.id = wt.nt_position_id
-                       AND canonical.signed_qty = 0
-                       AND canonical.ts_closed IS NOT NULL
-                       AND canonical.ts_closed NOT IN ('', '0')
-                       AND canonical.ts_closed::bigint > 0
-                       AND extract(epoch from wt.created_ts) * 1e9
-                           < canonical.ts_closed::bigint
-                    RETURNING wt.id, wt.symbol, wt.nt_position_id, wt.exit_ts
-                    """,
-                    (strategy_id,),
-                )
-                closed = cur.fetchall() if cur.description else []
-                for row in closed:
-                    self.log.info(
-                        f"[NUIBridge] bridge↔canonical reconcile: closed "
-                        f"live_trades id={row[0]} symbol={row[1]} "
-                        f"nt_position_id={row[2]} exit_ts={row[3]}",
-                    )
-            self._pg_conn.commit() if hasattr(self._pg_conn, "commit") else None
-            return len(closed)
-        except Exception as exc:
-            self.log.exception(
-                "[NUIBridge] bridge↔canonical reconcile failed (non-fatal): %s",
-                exc,
-            )
-            try:
-                self._pg_conn.rollback() if hasattr(self._pg_conn, "rollback") else None
-            except Exception:
-                pass
-            return 0
-
     def _prepare_reconciliation_open_rows(self, strategy_id: str) -> None:
         """Normalize + deduplicate open live_trades rows before reconciliation.
 
@@ -2962,23 +2883,13 @@ class NUIBridgeActor(Actor):
         # committed independently — if the projection later blew up,
         # a partial dedupe stayed.
         #
-        # Pre-fetch step (2026-05-04, NT-core-aligned shutdown-race fix):
-        # reconcile any live_trades open rows against the canonical NT-core
-        # `"position"` table populated by the out-of-process CDC translator.
-        # If a PositionClosed event fired after the bridge actor stopped on
-        # graceful shutdown, the bridge never projected it into live_trades,
-        # but the translator captured it via Redis. On next boot, project
-        # the canonical truth into WS-2 so the cold-start guard below sees
-        # a fresh PG state. Idempotent + freshness-guarded against re-open
-        # races. See `_reconcile_open_pg_against_canonical` docstring.
-        try:
-            self._reconcile_open_pg_against_canonical(self._strategy_id)
-        except Exception as exc:
-            self.log.warning(
-                f"[NUIBridge] bridge↔canonical reconcile pre-fetch step "
-                f"failed (non-fatal, continuing): {exc}"
-            )
-
+        # Plan 14 S6: the canonical-projection shutdown-race reconcile was
+        # removed (the CDC translator + the "position" table are deleted). The
+        # shutdown-race case — a PositionClosed firing after the bridge stopped
+        # on graceful shutdown — is now handled by the venue-truth orphan-close
+        # pass below, which is strictly more authoritative (NT-core
+        # ExecutionMassStatus against the exchange, gated on
+        # `_native_mass_status_ts_ns > 0`) than the former event-stream mirror.
         try:
             pg_open = list(self._fetch_pg_open_trades(self._strategy_id))
         except Exception as exc:
@@ -5498,20 +5409,31 @@ class NUIBridgeActor(Actor):
             self._reconnect_pg()
 
     def _insert_component_state(self, row: dict[str, Any]) -> None:
-        """INSERT a component state transition (AL-P2-ARCH-002)."""
+        """INSERT a component state transition (AL-P2-ARCH-002).
+
+        Plan 14 S3: component_state_log → events(category='component_state').
+        type=state; the non-discriminator columns live in payload. Readers
+        (/component-states, /component-health) order by created_at (DEFAULT now())
+        and read ts_event/ts_init from payload as bigint ns (14b §8). events.ts is
+        omitted → DEFAULT now().
+        """
         if not self._pg_available:
             return
         try:
+            payload = json.dumps({
+                "trader_id": row.get("trader_id"),
+                "component_id": row.get("component_id"),
+                "component_type": row.get("component_type"),
+                "ts_event": row.get("ts_event"),
+                "ts_init": row.get("ts_init"),
+            })
             with self._pg_conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO component_state_log
-                        (trader_id, component_id, component_type, state, ts_event, ts_init)
-                    VALUES
-                        (%(trader_id)s, %(component_id)s, %(component_type)s,
-                         %(state)s, %(ts_event)s, %(ts_init)s)
+                    INSERT INTO events (category, type, payload)
+                    VALUES ('component_state', %(state)s, %(payload)s::jsonb)
                     """,
-                    row,
+                    {"state": row.get("state"), "payload": payload},
                 )
         except Exception as exc:
             self.log.warning(f"[NUIBridge] insert component_state failed: {exc}")
@@ -5548,21 +5470,35 @@ class NUIBridgeActor(Actor):
             self._reconnect_pg()
 
     def _insert_instrument_status(self, row: dict[str, Any]) -> None:
-        """INSERT instrument status event (AL-P2-DATA-004)."""
+        """INSERT instrument status event (AL-P2-DATA-004).
+
+        Plan 14 S3: instrument_status_log → events(category='instrument_status').
+        type=action; instrument_id kept as a top-level column; the rest in payload
+        (14b §8). Reader /instrument-status reads is_trading/is_quoting as ::boolean
+        and ts_event as ::bigint from payload, ordered by created_at.
+        """
         if not self._pg_available:
             return
         try:
+            payload = json.dumps({
+                "reason": row.get("reason"),
+                "trading_event": row.get("trading_event"),
+                "is_trading": row.get("is_trading"),
+                "is_quoting": row.get("is_quoting"),
+                "ts_event": row.get("ts_event"),
+            })
             with self._pg_conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO instrument_status_log
-                        (instrument_id, action, reason, trading_event,
-                         is_trading, is_quoting, ts_event)
-                    VALUES
-                        (%(instrument_id)s, %(action)s, %(reason)s, %(trading_event)s,
-                         %(is_trading)s, %(is_quoting)s, %(ts_event)s)
+                    INSERT INTO events (category, type, instrument_id, payload)
+                    VALUES ('instrument_status', %(action)s, %(instrument_id)s,
+                            %(payload)s::jsonb)
                     """,
-                    row,
+                    {
+                        "action": row.get("action"),
+                        "instrument_id": row.get("instrument_id"),
+                        "payload": payload,
+                    },
                 )
         except Exception as exc:
             self.log.warning(f"[NUIBridge] insert instrument_status failed: {exc}")
@@ -5699,65 +5635,139 @@ class NUIBridgeActor(Actor):
         return buckets
 
     def _insert_signal_event(self, row: dict[str, Any]) -> None:
-        """INSERT a signal event (AL-P2-DATA-005)."""
+        """INSERT a signal event (AL-P2-DATA-005).
+
+        Plan 14 S3: signal_events → events(category='signal', NOTIFY via
+        notify_event()). type=signal_type; payload is the FULL relay envelope
+        (14b §8, gate A2) — {type:'SIGNAL_EVENT', …} so the relay's
+        envelope.get("event")/get("type") read resolves. metadata (a JSON string
+        from the caller) is preserved parsed so it is not double-encoded.
+        """
         if not self._pg_available:
             return
         try:
+            ts_event = row.get("ts_event")
+            metadata = row.get("metadata")
+            if isinstance(metadata, str):
+                try:
+                    metadata = json.loads(metadata)
+                except Exception:
+                    pass
+            envelope = json.dumps({
+                "type": "SIGNAL_EVENT",
+                "strategy_id": row.get("strategy_id"),
+                "signal_type": row.get("signal_type"),
+                "signal_name": row.get("signal_name"),
+                "signal_value": row.get("signal_value"),
+                # preserve the pre-cutover COALESCE(instrument_id,'') envelope
+                # contract — relay-side formatters read data["instrument_id"].
+                "instrument_id": row.get("instrument_id") or "",
+                "metadata": metadata,
+                "ts": (ts_event / 1e9) if isinstance(ts_event, (int, float)) else ts_event,
+            })
             with self._pg_conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO signal_events
-                        (strategy_id, signal_type, signal_name, signal_value,
-                         instrument_id, metadata, ts_event)
-                    VALUES
-                        (%(strategy_id)s, %(signal_type)s, %(signal_name)s,
-                         %(signal_value)s, %(instrument_id)s,
-                         %(metadata)s::jsonb, %(ts_event)s)
+                    INSERT INTO events
+                        (category, type, strategy_id, instrument_id, payload)
+                    VALUES ('signal', %(signal_type)s, %(strategy_id)s,
+                            %(instrument_id)s, %(payload)s::jsonb)
                     """,
-                    row,
+                    {
+                        "signal_type": row.get("signal_type"),
+                        "strategy_id": row.get("strategy_id"),
+                        "instrument_id": row.get("instrument_id"),
+                        "payload": envelope,
+                    },
                 )
         except Exception as exc:
             self.log.warning(f"[NUIBridge] insert signal_event failed: {exc}")
             self._reconnect_pg()
 
     def _insert_reconciliation_event(self, row: dict[str, Any]) -> None:
-        """INSERT a reconciliation corrective order event (AL-P2-EXEC-003)."""
+        """INSERT a reconciliation corrective order event (AL-P2-EXEC-003).
+
+        Plan 14 S3: reconciliation_events → events(category='reconciliation',
+        NOTIFY via notify_event()). type=event_type; payload is the FULL relay
+        envelope (14b §8, gate A2) — {type:'RECONCILIATION_EVENT', …} +
+        before_state/after_state. before/after_state (JSON strings or None) are
+        preserved parsed so they are not double-encoded.
+        """
         if not self._pg_available:
             return
         try:
+            ts_event = row.get("ts_event")
+
+            def _maybe_json(v):
+                if isinstance(v, str):
+                    try:
+                        return json.loads(v)
+                    except Exception:
+                        return v
+                return v
+
+            envelope = json.dumps({
+                "type": "RECONCILIATION_EVENT",
+                "strategy_id": row.get("strategy_id"),
+                "instrument_id": row.get("instrument_id"),
+                "event_type": row.get("event_type"),
+                "side": row.get("side"),
+                "quantity": row.get("quantity"),
+                "reason": row.get("reason"),
+                "before_state": _maybe_json(row.get("before_state")),
+                "after_state": _maybe_json(row.get("after_state")),
+                "ts": (ts_event / 1e9) if isinstance(ts_event, (int, float)) else ts_event,
+            })
             with self._pg_conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO reconciliation_events
-                        (strategy_id, instrument_id, event_type, side,
-                         quantity, reason, before_state, after_state, ts_event)
-                    VALUES
-                        (%(strategy_id)s, %(instrument_id)s, %(event_type)s,
-                         %(side)s, %(quantity)s, %(reason)s,
-                         %(before_state)s::jsonb, %(after_state)s::jsonb, %(ts_event)s)
+                    INSERT INTO events
+                        (category, type, strategy_id, instrument_id, payload)
+                    VALUES ('reconciliation', %(event_type)s, %(strategy_id)s,
+                            %(instrument_id)s, %(payload)s::jsonb)
                     """,
-                    row,
+                    {
+                        "event_type": row.get("event_type"),
+                        "strategy_id": row.get("strategy_id"),
+                        "instrument_id": row.get("instrument_id"),
+                        "payload": envelope,
+                    },
                 )
         except Exception as exc:
             self.log.warning(f"[NUIBridge] insert reconciliation_event failed: {exc}")
             self._reconnect_pg()
 
     def _insert_position_check_event(self, row: dict[str, Any]) -> None:
-        """INSERT a position check discrepancy event (AL-P2-MISC-002)."""
+        """INSERT a position check discrepancy event (AL-P2-MISC-002).
+
+        Plan 14 S3: position_check_events → events(category='position_check').
+        type=action_taken; strategy_id/instrument_id kept as top-level columns;
+        the quantities go to payload (14b §8). No NOTIFY — the caller emits a
+        direct POSITION_CHECK_DISCREPANCY alert separately.
+        """
         if not self._pg_available:
             return
         try:
+            payload = json.dumps({
+                "cached_qty": row.get("cached_qty"),
+                "venue_qty": row.get("venue_qty"),
+                "discrepancy": row.get("discrepancy"),
+                "ts_event": row.get("ts_event"),
+            })
             with self._pg_conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO position_check_events
-                        (strategy_id, instrument_id, cached_qty, venue_qty,
-                         discrepancy, action_taken, ts_event)
-                    VALUES
-                        (%(strategy_id)s, %(instrument_id)s, %(cached_qty)s,
-                         %(venue_qty)s, %(discrepancy)s, %(action_taken)s, %(ts_event)s)
+                    INSERT INTO events
+                        (category, type, strategy_id, instrument_id, payload)
+                    VALUES ('position_check', %(action_taken)s, %(strategy_id)s,
+                            %(instrument_id)s, %(payload)s::jsonb)
                     """,
-                    row,
+                    {
+                        "action_taken": row.get("action_taken"),
+                        "strategy_id": row.get("strategy_id"),
+                        "instrument_id": row.get("instrument_id"),
+                        "payload": payload,
+                    },
                 )
         except Exception as exc:
             self.log.warning(f"[NUIBridge] insert position_check_event failed: {exc}")
@@ -5796,40 +5806,67 @@ class NUIBridgeActor(Actor):
             self._reconnect_pg()
 
     def _insert_timestamp_audit(self, row: dict[str, Any]) -> None:
-        """INSERT timestamp precision audit entry (AL-P2-MISC-003)."""
+        """INSERT timestamp precision audit entry (AL-P2-MISC-003).
+
+        Plan 14 S3: timestamp_audit_log → events(category='timestamp_audit').
+        type=event_type; source/original_ts/parsed_ts/description go to payload
+        (14b §8). No strategy_id/instrument_id, no NOTIFY.
+        """
         if not self._pg_available:
             return
         try:
+            payload = json.dumps({
+                "source": row.get("source"),
+                "original_ts": row.get("original_ts"),
+                "parsed_ts": row.get("parsed_ts"),
+                "description": row.get("description"),
+            })
             with self._pg_conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO timestamp_audit_log
-                        (source, event_type, original_ts, parsed_ts, description)
-                    VALUES
-                        (%(source)s, %(event_type)s, %(original_ts)s,
-                         %(parsed_ts)s, %(description)s)
+                    INSERT INTO events (category, type, payload)
+                    VALUES ('timestamp_audit', %(event_type)s, %(payload)s::jsonb)
                     """,
-                    row,
+                    {"event_type": row.get("event_type"), "payload": payload},
                 )
         except Exception as exc:
             self.log.warning(f"[NUIBridge] insert timestamp_audit failed: {exc}")
             self._reconnect_pg()
 
     def _insert_cache_integrity(self, row: dict[str, Any]) -> None:
-        """INSERT cache integrity check result (AL-P2-CACHE-001)."""
+        """INSERT cache integrity check result (AL-P2-CACHE-001).
+
+        Plan 14 S3: cache_integrity_log → events(category='cache_integrity').
+        type=check_type; strategy_id kept as a top-level column; result/details/
+        ts_checked go to payload (14b §8). details (a JSON string from the caller)
+        is preserved parsed so it is not double-encoded. No NOTIFY.
+        """
         if not self._pg_available:
             return
         try:
+            details = row.get("details")
+            if isinstance(details, str):
+                try:
+                    details = json.loads(details)
+                except Exception:
+                    pass
+            payload = json.dumps({
+                "result": row.get("result"),
+                "details": details,
+                "ts_checked": row.get("ts_checked"),
+            })
             with self._pg_conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO cache_integrity_log
-                        (strategy_id, check_type, result, details, ts_checked)
-                    VALUES
-                        (%(strategy_id)s, %(check_type)s, %(result)s,
-                         %(details)s::jsonb, %(ts_checked)s)
+                    INSERT INTO events (category, type, strategy_id, payload)
+                    VALUES ('cache_integrity', %(check_type)s, %(strategy_id)s,
+                            %(payload)s::jsonb)
                     """,
-                    row,
+                    {
+                        "check_type": row.get("check_type"),
+                        "strategy_id": row.get("strategy_id"),
+                        "payload": payload,
+                    },
                 )
         except Exception as exc:
             self.log.warning(f"[NUIBridge] insert cache_integrity failed: {exc}")

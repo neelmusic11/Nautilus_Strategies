@@ -2085,7 +2085,10 @@ def run_dbv3_startup_gates(*, mode: str) -> None:
             "position_snapshots",
             "strategy_state",
             "audit_log",
-            "health_events",
+            # Plan 14 S3: health_events was consolidated into the unified `events`
+            # table (category-discriminated). Verify `events` exists instead — the
+            # post-cutover boot invariant — since health_events no longer exists.
+            "events",
         )
         for table in required_ops_tables:
             exists = _pg_table_exists(ops_conn, table)

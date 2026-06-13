@@ -4,19 +4,24 @@ _Last updated: 2026-05-22 (A1.T6 / AUD-006 + AUD-047 PR1). Addresses SLBT remedi
 
 ## B-006 (M5) / B-007 (M6) — composed-service migration (2026-06-12 →)
 
-**S6 / AdaptiveTrendV11_NTStrategy (B-006, M5 first deletion) and S1V1C /
-VisionDonchianV1C_NTStrategy (B-007, M6 2nd deletion) have migrated OFF the
+**S6 / AdaptiveTrendV11_NTStrategy (B-006, M5 first deletion), S1V1C /
+VisionDonchianV1C_NTStrategy (B-007, M6 2nd deletion), and S11 /
+Newstrategy4dcaCTL_NTStrategy (B-007, M6 3rd deletion) have migrated OFF the
 4-mixin chain** to composed services (`OrderLogService` + `PositionMetadataService`,
 in `strategies/shared/services/`). Their base order is now just `Strategy`; each
 declares `_NTV3_COMPOSED_SERVICES` and keeps thin delegating shims for the
-metadata surface (and, for S6, the fleet-wide `fill_handlers.py`/`entry_finalize.py`
+metadata surface (and, for S6 + S11, the fleet-wide `fill_handlers.py`/`entry_finalize.py`
 callers — S1V1C uses inline order handlers and its own pending-context dicts, so it
-needs only the metadata/order-log shims). Behavior preservation is proven by the
-per-strategy LD-22 parity gates `NT-V3/tests/migration/test_s6_at_v11_parity.py`
-and `NT-V3/tests/migration/test_s1_vd_parity.py`. The deprecated mixin **files
+needs only the metadata/order-log shims). For S11, `SLGateMixin` +
+`DailyPnLKillMixin` were DORMANT (zero call sites; all gates default false) and
+are dropped entirely; their config fields stay on the Config for NUI schema
+parity. Behavior preservation is proven by the per-strategy LD-22 parity gates
+`NT-V3/tests/migration/test_s6_at_v11_parity.py`,
+`NT-V3/tests/migration/test_s1_vd_parity.py`, and
+`NT-V3/tests/migration/test_s11_ns4dca_parity.py`. The deprecated mixin **files
 stay** here as shims until all 10 strategies migrate. Both MRO gates treat a
 strategy declaring `_NTV3_COMPOSED_SERVICES` as composed (no canonical-4-mixin
-assertion; they instead assert it inherits no deprecated mixin). The remaining 8
+assertion; they instead assert it inherits no deprecated mixin). The remaining 7
 strategies still follow the canonical order below.
 
 ## Purpose
@@ -136,7 +141,7 @@ change because:
 | `VisionDonchianV1C_NTStrategy` | `S1/S1_VisionDonchian_Binance/VisionDonchianV1C_NT.py` | **MIGRATED (B-007): `[Strategy]` + composed services** |
 | `VisionDonchianV1_2_NTStrategy` | `S1/S1_VisionDonchian_Binance/VisionDonchianV1_2_NT.py` | `[OrderLifecycleMixin, PositionMetadataMixin, SLGateMixin, DailyPnLKillMixin, Strategy]` |
 | `AdaptiveTrendV11_NTStrategy` | `S6/S6_AdaptiveTrend_V11_HO_Binance/AdaptiveTrendV11_NT.py` | **MIGRATED (B-006): `[Strategy]` + composed services** |
-| `Newstrategy4dcaCTL_NTStrategy` | `S11/S11_ns4dca_Binance/Newstrategy4dcaCTL_NT.py` | `[OrderLifecycleMixin, PositionMetadataMixin, SLGateMixin, DailyPnLKillMixin, Strategy]` |
+| `Newstrategy4dcaCTL_NTStrategy` | `S11/S11_ns4dca_Binance/Newstrategy4dcaCTL_NT.py` | **MIGRATED (B-007): `[Strategy]` + composed services** |
 
 The NT-V3 CI gate `tests/test_mixin_mro_canonical.py` now reports
 **10/10 strategies conforming**; the PR2 progress tracker xfail flipped

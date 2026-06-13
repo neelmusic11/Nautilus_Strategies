@@ -112,11 +112,20 @@ from strategies.shared.log_truth import (
 # an AT-V11 or S1 cache position that happens to carry a generic prefix).
 _STRATEGY_PREFIX_TOKENS = frozenset({"NS4DCA-", "NEWSTRATEGY", "-EXTERNAL"})
 
-from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
-from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
-from strategies.shared.sl_gate_mixin import SLGateMixin
+# B-007 (M6, 3rd deletion): S11 migrated off the 4-mixin chain to composed
+# services. Order-event logging is held by OrderLogService and position
+# metadata by PositionMetadataService (faithful 1:1 extractions of
+# OrderLifecycleMixin / PositionMetadataMixin). SLGateMixin + DailyPnLKillMixin
+# were DORMANT in S11 (zero self._sl_* / self._daily_* call sites; all gates
+# default false) and are dropped entirely — their config fields are kept on the
+# Config for NUI schema parity. Behavior is byte-identical to the pre-migration
+# 4-mixin class, proven by the LD-22 parity gate against
+# _newstrategy4dca_ctl_v1_frozen.py.
+from strategies.shared.services.order_log_service import OrderLogService
+from strategies.shared.services.position_metadata_service import (
+    PositionMetadataService,
+)
 from strategies.shared.order_sizing import quantize_qty_to_step
-from strategies.shared.position_metadata_mixin import PositionMetadataMixin
 from strategies.shared.risk_state import load_peak, save_peak
 from strategies.shared.trade_logging import record_open
 
@@ -341,18 +350,28 @@ class _S11EntryMetadata:
 # SECTION D — NautilusTrader Strategy
 # ═══════════════════════════════════════════════════════════════════════════
 
-class Newstrategy4dcaCTL_NTStrategy(
-    OrderLifecycleMixin,
-    PositionMetadataMixin,
-    SLGateMixin,         # A1.T6 PR2 retrofit: dormant; gates default false (LD-36)
-    DailyPnLKillMixin,   # A1.T6 PR2 retrofit: dormant until _daily_pnl_kill_reset_baseline() is called
-    Strategy,
-):
+class Newstrategy4dcaCTL_NTStrategy(Strategy):
     """
     NautilusTrader execution for ns4dca CTL on Binance Spot.
 
     Self-contained: all signal logic via core/ imports.
     Event-driven: maintains deque buffers per pair, recomputes indicators on each bar.
+
+    B-007 (M6, 3rd deletion): this class no longer inherits OrderLifecycleMixin /
+    PositionMetadataMixin / SLGateMixin / DailyPnLKillMixin. Order-event logging is
+    held by ``self._order_log`` (OrderLogService) and position metadata by
+    ``self._pos_meta`` (PositionMetadataService); the strategy keeps thin
+    delegating shims (``register_pending_entry`` / ``register_pending_exit`` /
+    ``attach_metadata`` / ``detach_metadata`` / ``get_metadata`` /
+    ``pop_pending_entry_context`` / ``pop_pending_exit_context`` /
+    ``clear_pending_order`` / ``open_position_count`` / ``open_metadata_count``
+    / ``iter_open_positions`` …) so the fleet-wide shared modules
+    (fill_handlers.py / entry_finalize.py) that call those names on ``self`` keep
+    working unchanged (parity hazard H10). SLGateMixin + DailyPnLKillMixin were
+    DORMANT in S11 (zero call sites; all gates false) and are dropped; their
+    config fields stay on the Config for NUI schema parity. Behavior is
+    byte-identical to the pre-migration 4-mixin class (proven by the LD-22 parity
+    gate against ``_newstrategy4dca_ctl_v1_frozen.py``).
 
     Flow per 5m bar:
       1. Buffer the bar (OHLCV into deque)
@@ -362,11 +381,186 @@ class Newstrategy4dcaCTL_NTStrategy(
       5. Cap enforcement: max 15 open positions
     """
 
+    # B-007 (M6) migration marker. Recognized by nui/sdk/strategy_checks.py
+    # check #3 (check_canonical_mro), tests/test_mixin_mro_canonical.py, and NS
+    # strategies/shared/tests/test_mixin_mro.py: a composed-service strategy is
+    # asserted to hold these services and to NOT inherit the deprecated 4-mixin
+    # chain, in place of matching the canonical 4-mixin MRO tail.
+    _NTV3_COMPOSED_SERVICES: tuple[str, ...] = (
+        "OrderLogService",
+        "PositionMetadataService",
+    )
+
     SUBSCRIBE_BATCH_SIZE = 50
     _STATE_SCHEMA_VERSION: int = 2  # RR-W1-001: bumped for metadata mixin
 
     def _metadata_class(self) -> type:
         return _S11EntryMetadata
+
+    # ── B-007: composed-service delegating shims ────────────────────────
+    # These thin shims preserve the exact method/property surface that the
+    # 4-mixin chain used to provide, so that (a) S11's own call sites and
+    # (b) the fleet-wide shared modules strategies/shared/fill_handlers.py +
+    # entry_finalize.py — which call attach_metadata / pop_pending_entry_context
+    # / detach_metadata / register_pending_entry / pop_pending_exit_context /
+    # clear_pending_order on ``self`` — keep working unchanged after the mixin
+    # inheritance is removed (parity hazard H10). Each delegates to
+    # self._pos_meta (PositionMetadataService), the faithful 1:1 extraction of
+    # PositionMetadataMixin. self._pos_meta is constructed in __init__ (where
+    # _init_metadata_mixin used to run, H8).
+
+    def register_pending_entry(self, client_order_id_value: str, metadata) -> None:
+        self._pos_meta.register_pending_entry(client_order_id_value, metadata)
+
+    def register_pending_exit(self, client_order_id_value: str, symbol: str) -> None:
+        self._pos_meta.register_pending_exit(client_order_id_value, symbol)
+
+    def pop_pending_entry_context(self, client_order_id_value: str):
+        return self._pos_meta.pop_pending_entry_context(client_order_id_value)
+
+    def pop_pending_exit_context(self, client_order_id_value: str):
+        return self._pos_meta.pop_pending_exit_context(client_order_id_value)
+
+    def clear_pending_order(self, client_order_id_value: str) -> None:
+        self._pos_meta.clear_pending_order(client_order_id_value)
+
+    def attach_metadata(self, position_id_value: str, metadata) -> None:
+        self._pos_meta.attach_metadata(position_id_value, metadata)
+
+    def detach_metadata(self, position_id_value: str):
+        return self._pos_meta.detach_metadata(position_id_value)
+
+    def get_metadata(self, position_id_value: str):
+        # H2: returns the LIVE mutable reference — the on_event OrderFilled
+        # branch and _check_exit mutate meta.peak_price / meta.size_usdt in
+        # place, so the service must NOT copy.
+        return self._pos_meta.get_metadata(position_id_value)
+
+    def has_metadata(self, position_id_value: str) -> bool:
+        return self._pos_meta.has_metadata(position_id_value)
+
+    @property
+    def open_metadata_count(self) -> int:
+        return self._pos_meta.open_metadata_count
+
+    def all_metadata(self) -> dict:
+        return self._pos_meta.all_metadata()
+
+    def open_position_count(self) -> int:
+        return self._pos_meta.open_position_count()
+
+    def is_flat_for(self, instrument_id) -> bool:
+        return self._pos_meta.is_flat_for(instrument_id)
+
+    def get_open_position_for(self, instrument_id):
+        return self._pos_meta.get_open_position_for(instrument_id)
+
+    def iter_open_positions(self):
+        return self._pos_meta.iter_open_positions()
+
+    def reconcile_metadata_with_cache(self) -> tuple[int, int]:
+        return self._pos_meta.reconcile_metadata_with_cache()
+
+    def _save_metadata_state(self) -> dict:
+        # H3: same on_save key "position_metadata" as the mixin.
+        return self._pos_meta.save_state()
+
+    def _load_metadata_state(self, state: dict) -> int:
+        return self._pos_meta.load_state(state)
+
+    # Read-through views of the service's internal dicts under the exact
+    # attribute names the mixin exposed. Shared fleet code introspects these
+    # defensively via getattr (e.g. fill_handlers._cleanup_rejected_entry_position
+    # reads strategy._pending_entry_ctx); exposing the LIVE dict objects keeps
+    # that path byte-identical to the pre-migration class (H10).
+    @property
+    def _position_metadata(self) -> dict:
+        return self._pos_meta._position_metadata
+
+    @property
+    def _pending_entry_ctx(self) -> dict:
+        return self._pos_meta._pending_entry_ctx
+
+    @property
+    def _pending_exit_ctx(self) -> dict:
+        return self._pos_meta._pending_exit_ctx
+
+    # ── B-007: composed-service order-event handlers ────────────────────
+    # In v1 these 16 handlers were provided by OrderLifecycleMixin (log +
+    # super()-chain to the NT base). S11 does NOT override any on_order_*
+    # itself — its real order-event work runs in on_event(event), which NT
+    # dispatches in addition to the specific on_order_*(event) handler (see
+    # nautilus_trader/trading/strategy.pyx handle_event). So in v1 each of these
+    # fired purely to emit the structured DEBUG/WARNING log line then reach the
+    # NT base via super(). Re-added here verbatim so that log line is preserved
+    # (parity hazard H1); the log is now emitted by the composed OrderLogService
+    # and super() reaches Strategy directly (the mixin is no longer in the MRO).
+    # S11 has NO on_order_denied asymmetry (H5): the v1 mixin logged + super'd
+    # on denial just like every other handler, so v2 does the same.
+
+    def on_order_initialized(self, event) -> None:
+        self._order_log.log_event(event, "INITIALIZED")
+        super().on_order_initialized(event)
+
+    def on_order_emulated(self, event) -> None:
+        self._order_log.log_event(event, "EMULATED")
+        super().on_order_emulated(event)
+
+    def on_order_released(self, event) -> None:
+        self._order_log.log_event(event, "RELEASED")
+        super().on_order_released(event)
+
+    def on_order_submitted(self, event) -> None:
+        self._order_log.log_event(event, "SUBMITTED")
+        super().on_order_submitted(event)
+
+    def on_order_accepted(self, event) -> None:
+        self._order_log.log_event(event, "ACCEPTED")
+        super().on_order_accepted(event)
+
+    def on_order_canceled(self, event) -> None:
+        self._order_log.log_event(event, "CANCELED")
+        super().on_order_canceled(event)
+
+    def on_order_expired(self, event) -> None:
+        self._order_log.log_event(event, "EXPIRED")
+        super().on_order_expired(event)
+
+    def on_order_triggered(self, event) -> None:
+        self._order_log.log_event(event, "TRIGGERED")
+        super().on_order_triggered(event)
+
+    def on_order_updated(self, event) -> None:
+        self._order_log.log_event(event, "UPDATED")
+        super().on_order_updated(event)
+
+    def on_order_pending_cancel(self, event) -> None:
+        self._order_log.log_event(event, "PENDING_CANCEL")
+        super().on_order_pending_cancel(event)
+
+    def on_order_pending_update(self, event) -> None:
+        self._order_log.log_event(event, "PENDING_UPDATE")
+        super().on_order_pending_update(event)
+
+    def on_order_filled(self, event) -> None:
+        self._order_log.log_event(event, "FILLED")
+        super().on_order_filled(event)
+
+    def on_order_denied(self, event) -> None:
+        self._order_log.log_denial(event, "DENIED", str(event.reason))
+        super().on_order_denied(event)
+
+    def on_order_rejected(self, event) -> None:
+        self._order_log.log_denial(event, "REJECTED", str(event.reason))
+        super().on_order_rejected(event)
+
+    def on_order_cancel_rejected(self, event) -> None:
+        self._order_log.log_denial(event, "CANCEL_REJECTED", str(event.reason))
+        super().on_order_cancel_rejected(event)
+
+    def on_order_modify_rejected(self, event) -> None:
+        self._order_log.log_denial(event, "MODIFY_REJECTED", str(event.reason))
+        super().on_order_modify_rejected(event)
 
     # ── RR-W1-001: Symbol-based position helpers ────────────────────────
     # S11 logic is symbol-keyed (string). These translate to NT cache queries.
@@ -499,9 +693,12 @@ class Newstrategy4dcaCTL_NTStrategy(
         self._btc_sma200d:          float = float("nan")  # cached SMA(4800) value
 
         # ── Open positions (RR-W1-001) ─────────────────────────────────
-        # Live: NT cache is canonical truth. Mixin stores metadata only.
+        # Live: NT cache is canonical truth. Service stores metadata only.
         # Dry-run: still uses _open_positions dict (no NT cache in dry-run).
-        self._init_metadata_mixin()
+        # B-007 (H8): construct PositionMetadataService where
+        # _init_metadata_mixin() used to run; the delegating shims above route
+        # the former mixin method surface to it.
+        self._pos_meta = PositionMetadataService(self, _S11EntryMetadata)
         self._open_positions: dict[str, _OpenPosition] = {}  # dry-run only
 
         # ── Bar subscription tracking ───────────────────────────────────
@@ -581,8 +778,17 @@ class Newstrategy4dcaCTL_NTStrategy(
         # Init PostgreSQL dual-write (DBA C4)
         self._init_pg()
 
-        # G7-2: OLM pending-state dicts (needed before first order submit)
-        self._init_order_lifecycle()
+        # B-007 (M6, 3rd deletion): order-event structured logging is now held
+        # by composition. Constructed here (on_start, after self.id is valid —
+        # H8), mirroring where _init_order_lifecycle used to run. OrderLogService
+        # is the faithful 1:1 extraction of OrderLifecycleMixin's _olm_log /
+        # _olm_log_denial (same logger name → byte-identical log lines). The
+        # OLM pending-state dicts the comment below referenced were never
+        # provided by _init_order_lifecycle (it only set _olm_strategy_id); the
+        # pending-context dicts live on PositionMetadataService (constructed in
+        # __init__) and are exposed via the _pending_entry_ctx / _pending_exit_ctx
+        # shim properties.
+        self._order_log = OrderLogService(strategy_id=str(self.id))
 
         # ── Init trades DB ──────────────────────────────────────────────
         self._init_trades_db()

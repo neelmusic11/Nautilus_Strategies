@@ -118,13 +118,15 @@ EXPECTED_MROS: dict[str, tuple[str, list[str]]] = {
             "Strategy",
         ],
     ),
+    # B-007 (M6, 3rd deletion): S11 migrated off the 4-mixin chain to composed
+    # services (OrderLogService + PositionMetadataService). SLGateMixin +
+    # DailyPnLKillMixin were DORMANT in S11 (zero call sites; all gates false)
+    # and are dropped entirely. Its base order is now just `Strategy` (no
+    # deprecated mixins). Behavior preservation is proven by the LD-22 parity
+    # gate NT-V3 tests/migration/test_s11_ns4dca_parity.py.
     "Newstrategy4dcaCTL_NTStrategy": (
         "strategies.S11.S11_ns4dca_Binance.Newstrategy4dcaCTL_NT.Newstrategy4dcaCTL_NTStrategy",
         [
-            "OrderLifecycleMixin",
-            "PositionMetadataMixin",
-            "SLGateMixin",
-            "DailyPnLKillMixin",
             "Strategy",
         ],
     ),

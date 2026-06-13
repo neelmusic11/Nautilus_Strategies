@@ -5,23 +5,31 @@ _Last updated: 2026-05-22 (A1.T6 / AUD-006 + AUD-047 PR1). Addresses SLBT remedi
 ## B-006 (M5) / B-007 (M6) — composed-service migration (2026-06-12 →)
 
 **S6 / AdaptiveTrendV11_NTStrategy (B-006, M5 first deletion), S1V1C /
-VisionDonchianV1C_NTStrategy (B-007, M6 2nd deletion), and S11 /
-Newstrategy4dcaCTL_NTStrategy (B-007, M6 3rd deletion) have migrated OFF the
+VisionDonchianV1C_NTStrategy (B-007, M6 2nd deletion), S11 /
+Newstrategy4dcaCTL_NTStrategy (B-007, M6 3rd deletion), and S5 /
+ElliotV5HO_30m_NTStrategy (B-007, 4th deletion) have migrated OFF the
 4-mixin chain** to composed services (`OrderLogService` + `PositionMetadataService`,
 in `strategies/shared/services/`). Their base order is now just `Strategy`; each
 declares `_NTV3_COMPOSED_SERVICES` and keeps thin delegating shims for the
-metadata surface (and, for S6 + S11, the fleet-wide `fill_handlers.py`/`entry_finalize.py`
+metadata surface (and, for S6 + S11 + S5, the fleet-wide `fill_handlers.py`/`entry_finalize.py`
 callers — S1V1C uses inline order handlers and its own pending-context dicts, so it
 needs only the metadata/order-log shims). For S11, `SLGateMixin` +
 `DailyPnLKillMixin` were DORMANT (zero call sites; all gates default false) and
 are dropped entirely; their config fields stay on the Config for NUI schema
-parity. Behavior preservation is proven by the per-strategy LD-22 parity gates
+parity. **S5 is different: it ACTIVELY used SLGateMixin (`_sl_gates_init` /
+`_sl_on_btc_bar` / `_sl_entry_blocked`) + DailyPnLKillMixin
+(`_daily_pnl_kill_reset_baseline` / `_check_reset` / `_blocks_entry`), so B-007
+BUILT the two remaining composed services `SLGateService` + `DailyPnLKillService`
+(in `strategies/shared/services/`) as faithful 1:1 extractions; S5 holds all
+four composed services + thin shims under the exact `_sl_*` / `_daily_pnl_kill_*`
+names.** Behavior preservation is proven by the per-strategy LD-22 parity gates
 `NT-V3/tests/migration/test_s6_at_v11_parity.py`,
-`NT-V3/tests/migration/test_s1_vd_parity.py`, and
-`NT-V3/tests/migration/test_s11_ns4dca_parity.py`. The deprecated mixin **files
+`NT-V3/tests/migration/test_s1_vd_parity.py`,
+`NT-V3/tests/migration/test_s11_ns4dca_parity.py`, and
+`NT-V3/tests/migration/test_s5_elliot_parity.py`. The deprecated mixin **files
 stay** here as shims until all 10 strategies migrate. Both MRO gates treat a
 strategy declaring `_NTV3_COMPOSED_SERVICES` as composed (no canonical-4-mixin
-assertion; they instead assert it inherits no deprecated mixin). The remaining 7
+assertion; they instead assert it inherits no deprecated mixin). The remaining 6
 strategies still follow the canonical order below.
 
 ## Purpose

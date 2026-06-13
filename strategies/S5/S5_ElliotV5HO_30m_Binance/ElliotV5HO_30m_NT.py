@@ -1,11 +1,13 @@
 """ElliotV5HO_30m_NT — NautilusTrader port of SL-11 for slot S5.
 
-Inheritance order (MRO left-to-right):
-  OrderLifecycleMixin -> PositionMetadataMixin -> SLGateMixin
-  -> DailyPnLKillMixin -> Strategy
+Base (B-007, 4th fleet deletion): just ``Strategy``. The former 4-mixin chain
+(OrderLifecycle / PositionMetadata / SLGate / DailyPnLKill) is held by
+COMPOSITION via the four faithful 1:1 services in strategies/shared/services/;
+thin shims under the mixin method/attr names keep S5's call sites + the shared
+fill_handlers/entry_finalize callers byte-identical.
 
 Bar streams:
-  - BTC 1h           -> macro trend EMAs (Entry 2) + SLGateMixin observe
+  - BTC 1h           -> macro trend EMAs (Entry 2) + SLGate observe
   - per-pair 1h      -> informative pair trend EMAs (Entry 2)
   - per-pair 5m      -> push to Agg5to30; on 30m completion run signals
 
@@ -46,7 +48,6 @@ from strategies.shared.boot_checks import (
     assert_bnb_burn_disabled,
 )
 from strategies.shared.daily_kill import get_strategy_realized_pnl_today
-from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
 from strategies.shared.futures_risk import get_strategy_equity
 from strategies.shared.hard_floor_stop import cancel_hard_floor_stop
 from strategies.shared.indicator_health import IndicatorRegistry
@@ -54,9 +55,25 @@ from strategies.shared.nui_pg_wiring import (
     init_nui_and_pg,
     register_force_exit_callback,
 )
-from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
-from strategies.shared.position_metadata_mixin import PositionMetadataMixin
-from strategies.shared.sl_gate_mixin import SLGateMixin
+
+# B-007 (S5, 4th fleet deletion): S5 no longer inherits the 4 shared mixins.
+# All four CARRIED BEHAVIOR in S5 (unlike S6/S1V1C/S11 where SLGate + DailyKill
+# were dormant) — S5 actively calls the SLGate entry-block / BTC-bar observe and
+# the daily-PnL-kill baseline/check/block. They are now held by COMPOSITION via
+# the faithful 1:1 services below. The strategy keeps thin shims under the exact
+# mixin method/attr names (``_init_order_lifecycle`` / ``_init_metadata_mixin``
+# / the metadata surface / ``_sl_*`` / ``_daily_pnl_kill_*``) so S5's own call
+# sites AND the fleet-wide shared modules (fill_handlers.py / entry_finalize.py)
+# keep working unchanged. Behavior is byte-identical to the pre-migration
+# 4-mixin class (proven by the LD-22 parity gate against
+# ``_elliotv5ho_30m_v1_frozen.py``). The four mixin modules remain in
+# strategies/shared/ as deprecated shims for the rest of the fleet migration.
+from strategies.shared.services import (
+    DailyPnLKillService,
+    OrderLogService,
+    PositionMetadataService,
+    SLGateService,
+)
 
 from strategies.S5.S5_ElliotV5HO_30m_Binance.core.aggregation import Agg5to30
 from strategies.S5.S5_ElliotV5HO_30m_Binance.core.config import (
@@ -172,23 +189,235 @@ def _load_aggregators_state(
     return restored
 
 
-class ElliotV5HO_30m_NTStrategy(
-    OrderLifecycleMixin,
-    PositionMetadataMixin,
-    SLGateMixin,
-    DailyPnLKillMixin,
-    Strategy,
-):
-    """SL-11 ElliotV5HO 30m strategy (long-only, futures HEDGING)."""
+class ElliotV5HO_30m_NTStrategy(Strategy):
+    """SL-11 ElliotV5HO 30m strategy (long-only, futures HEDGING).
+
+    B-007 (S5, 4th fleet deletion): this class no longer inherits
+    OrderLifecycleMixin / PositionMetadataMixin / SLGateMixin / DailyPnLKillMixin.
+    Order-event logging is held by ``self._order_log`` (OrderLogService),
+    position metadata by ``self._pos_meta`` (PositionMetadataService), the SL
+    gate stack by ``self._sl_gate`` (SLGateService), and the daily-PnL kill by
+    ``self._daily_kill`` (DailyPnLKillService). The strategy keeps thin
+    delegating shims under the exact mixin method/attr names so (a) S5's own call
+    sites and (b) the fleet-wide shared modules (fill_handlers.py /
+    entry_finalize.py) keep working unchanged after the mixin inheritance is
+    removed. Behavior is byte-identical to the pre-migration 4-mixin class
+    (proven by the LD-22 parity gate against ``_elliotv5ho_30m_v1_frozen.py``).
+    """
 
     _STATE_SCHEMA_VERSION: int = 1
 
-    def _metadata_class(self) -> type:
-        return S5EntryMetadata
+    # B-007 (S5) migration marker. Recognized by nui/sdk/strategy_checks.py
+    # check #3 (check_canonical_mro), NT-V3 tests/test_mixin_mro_canonical.py,
+    # and NS strategies/shared/tests/test_mixin_mro.py: a composed-service
+    # strategy is asserted to hold these services and to NOT inherit the
+    # deprecated 4-mixin chain, in place of matching the canonical 4-mixin MRO
+    # tail. UNLIKE S6/S1V1C/S11, S5 actively used SLGate + DailyKill, so all
+    # FOUR services are listed.
+    _NTV3_COMPOSED_SERVICES: tuple[str, ...] = (
+        "OrderLogService",
+        "PositionMetadataService",
+        "SLGateService",
+        "DailyPnLKillService",
+    )
+
+    # ── B-007: composed-service delegating shims ────────────────────────
+    # Thin shims preserving the exact method/property/attr surface that the
+    # 4-mixin chain used to provide. Each delegates to one of the four faithful
+    # 1:1 services constructed at the lifecycle points the mixin init used to run
+    # (PositionMetadataService + SLGateService + DailyPnLKillService in __init__;
+    # OrderLogService in on_start, after self.id is valid).
+
+    # PositionMetadataMixin surface — delegate to self._pos_meta. Called by S5's
+    # own on_order_filled / _on_entry_rejected / on_save / on_load AND by the
+    # fleet-wide fill_handlers.py / entry_finalize.py on ``self``.
+    def register_pending_entry(self, client_order_id_value: str, metadata) -> None:
+        self._pos_meta.register_pending_entry(client_order_id_value, metadata)
+
+    def register_pending_exit(self, client_order_id_value: str, symbol: str) -> None:
+        self._pos_meta.register_pending_exit(client_order_id_value, symbol)
+
+    def pop_pending_entry_context(self, client_order_id_value: str):
+        return self._pos_meta.pop_pending_entry_context(client_order_id_value)
+
+    def pop_pending_exit_context(self, client_order_id_value: str):
+        return self._pos_meta.pop_pending_exit_context(client_order_id_value)
+
+    def clear_pending_order(self, client_order_id_value: str) -> None:
+        self._pos_meta.clear_pending_order(client_order_id_value)
+
+    def attach_metadata(self, position_id_value: str, metadata) -> None:
+        self._pos_meta.attach_metadata(position_id_value, metadata)
+
+    def detach_metadata(self, position_id_value: str):
+        return self._pos_meta.detach_metadata(position_id_value)
+
+    def get_metadata(self, position_id_value: str):
+        # H2: returns the LIVE mutable reference.
+        return self._pos_meta.get_metadata(position_id_value)
+
+    def has_metadata(self, position_id_value: str) -> bool:
+        return self._pos_meta.has_metadata(position_id_value)
+
+    @property
+    def open_metadata_count(self) -> int:
+        return self._pos_meta.open_metadata_count
+
+    def all_metadata(self) -> dict:
+        return self._pos_meta.all_metadata()
+
+    def open_position_count(self) -> int:
+        return self._pos_meta.open_position_count()
+
+    def is_flat_for(self, instrument_id) -> bool:
+        return self._pos_meta.is_flat_for(instrument_id)
+
+    def get_open_position_for(self, instrument_id):
+        return self._pos_meta.get_open_position_for(instrument_id)
+
+    def iter_open_positions(self):
+        return self._pos_meta.iter_open_positions()
+
+    def reconcile_metadata_with_cache(self) -> tuple[int, int]:
+        return self._pos_meta.reconcile_metadata_with_cache()
+
+    def _save_metadata_state(self) -> dict:
+        # H3: same on_save key "position_metadata" as the mixin.
+        return self._pos_meta.save_state()
+
+    def _load_metadata_state(self, state: dict) -> int:
+        return self._pos_meta.load_state(state)
+
+    # Read-through views of the service's internal dicts under the exact attr
+    # names the mixin exposed. S5 reads self._pending_entry_ctx /
+    # self._pending_exit_ctx directly in on_order_filled + _on_entry_rejected,
+    # and shared fleet code introspects them via getattr — exposing the LIVE
+    # dict objects keeps that byte-identical (H10).
+    @property
+    def _position_metadata(self) -> dict:
+        return self._pos_meta._position_metadata
+
+    @property
+    def _pending_entry_ctx(self) -> dict:
+        return self._pos_meta._pending_entry_ctx
+
+    @property
+    def _pending_exit_ctx(self) -> dict:
+        return self._pos_meta._pending_exit_ctx
+
+    # SLGateMixin surface — delegate to self._sl_gate. S5 calls _sl_gates_init
+    # (on_start), _sl_on_btc_bar (in _update_btc_1h), and _sl_entry_blocked
+    # (in _process_30m_bar). _sl_size_mult is exposed too (called internally by
+    # entry_blocked, and part of the documented surface).
+    def _sl_gates_init(self) -> None:
+        self._sl_gate.init_gates()
+
+    def _sl_on_btc_bar(self, high: float, low: float) -> None:
+        self._sl_gate.on_btc_bar(high, low)
+
+    def _sl_entry_blocked(self, canon: str) -> tuple[bool, str]:
+        return self._sl_gate.entry_blocked(canon)
+
+    def _sl_size_mult(self, canon: str) -> float:
+        return self._sl_gate.size_mult(canon)
+
+    # DailyPnLKillMixin surface — delegate to self._daily_kill. S5 calls
+    # _daily_pnl_kill_reset_baseline (on_start), _daily_pnl_kill_check_reset
+    # (on_bar), and _daily_pnl_kill_blocks_entry (in _process_30m_bar). The
+    # mixin's daily_kill_threshold attribute is exposed read/write via property
+    # so S5's __init__ assignment (`self.daily_kill_threshold = ...`) routes
+    # into the service where blocks_entry reads it.
+    @property
+    def daily_kill_threshold(self) -> float:
+        return self._daily_kill.daily_kill_threshold
+
+    @daily_kill_threshold.setter
+    def daily_kill_threshold(self, value: float) -> None:
+        self._daily_kill.daily_kill_threshold = float(value)
+
+    def _daily_pnl_kill_reset_baseline(self, starting_equity: float, now_utc=None) -> None:
+        self._daily_kill.reset_baseline(starting_equity, now_utc)
+
+    def _daily_pnl_kill_check_reset(self, now_utc=None, current_equity=None) -> bool:
+        return self._daily_kill.check_reset(now_utc=now_utc, current_equity=current_equity)
+
+    def _daily_pnl_kill_blocks_entry(self, current_equity: float) -> bool:
+        return self._daily_kill.blocks_entry(current_equity)
+
+    # ── B-007 / H1: thin overrides for the order events S5 does NOT otherwise
+    # handle. Pre-migration these reached OrderLifecycleMixin via NT dispatch,
+    # which emitted a structured DEBUG line (or WARNING for the *_rejected /
+    # *_denied denial-class events) and chained super() to the NT base. With the
+    # mixin removed from the MRO, NT would dispatch straight to Strategy's no-op
+    # and the per-event log line would vanish. These thin overrides re-emit the
+    # exact same line via OrderLogService, then super()→Strategy — byte-identical
+    # observability. (filled/rejected/canceled/expired are handled below.)
+    def on_order_initialized(self, event) -> None:
+        self._order_log.log_event(event, "INITIALIZED")
+        super().on_order_initialized(event)
+
+    def on_order_emulated(self, event) -> None:
+        self._order_log.log_event(event, "EMULATED")
+        super().on_order_emulated(event)
+
+    def on_order_released(self, event) -> None:
+        self._order_log.log_event(event, "RELEASED")
+        super().on_order_released(event)
+
+    def on_order_submitted(self, event) -> None:
+        self._order_log.log_event(event, "SUBMITTED")
+        super().on_order_submitted(event)
+
+    def on_order_accepted(self, event) -> None:
+        self._order_log.log_event(event, "ACCEPTED")
+        super().on_order_accepted(event)
+
+    def on_order_triggered(self, event) -> None:
+        self._order_log.log_event(event, "TRIGGERED")
+        super().on_order_triggered(event)
+
+    def on_order_updated(self, event) -> None:
+        self._order_log.log_event(event, "UPDATED")
+        super().on_order_updated(event)
+
+    def on_order_pending_cancel(self, event) -> None:
+        self._order_log.log_event(event, "PENDING_CANCEL")
+        super().on_order_pending_cancel(event)
+
+    def on_order_pending_update(self, event) -> None:
+        self._order_log.log_event(event, "PENDING_UPDATE")
+        super().on_order_pending_update(event)
+
+    def on_order_denied(self, event) -> None:
+        # Pre-migration S5 did NOT override on_order_denied, so the mixin's
+        # WARNING denial line fired then chained super()→Strategy. Preserve that
+        # exact behavior (mixin emitted the line; S5 had no shadow cleanup for
+        # denied — that asymmetry vs on_order_rejected is intentional and kept).
+        self._order_log.log_denial(event, "DENIED", str(event.reason))
+        super().on_order_denied(event)
+
+    def on_order_cancel_rejected(self, event) -> None:
+        self._order_log.log_denial(event, "CANCEL_REJECTED", str(event.reason))
+        super().on_order_cancel_rejected(event)
+
+    def on_order_modify_rejected(self, event) -> None:
+        self._order_log.log_denial(event, "MODIFY_REJECTED", str(event.reason))
+        super().on_order_modify_rejected(event)
 
     def __init__(self, config: ElliotV5HO_30m_NTConfig) -> None:
         super().__init__(config)
         self.cfg = config
+
+        # B-007: the four composed services. PositionMetadataService +
+        # SLGateService + DailyPnLKillService are constructed here (__init__),
+        # where _init_metadata_mixin / _sl_gates_init's owner used to be
+        # initialised. OrderLogService is constructed in on_start (after self.id
+        # is valid), but seeded here too (fleet LOW-1 fix) so an order event
+        # before on_start degrades gracefully instead of AttributeError.
+        self._pos_meta = PositionMetadataService(self, S5EntryMetadata)
+        self._sl_gate = SLGateService(strategy=self, cfg=config)
+        self._daily_kill = DailyPnLKillService(threshold=config.daily_kill_threshold)
+        self._order_log = OrderLogService(strategy_id="")
 
         self._registry = IndicatorRegistry()
         self._states: dict[str, _SymState] = {}        # canon -> state
@@ -234,17 +463,19 @@ class ElliotV5HO_30m_NTStrategy(
 
     def on_start(self) -> None:
         super().on_start()
-        # OrderLifecycleMixin: structured logging for all 16 NT order events
-        # via super()-chain (active when strategy overrides call super()).
-        self._init_order_lifecycle()
-        # PositionMetadataMixin: build _position_metadata / _pending_*_ctx
-        # dicts; without this on_save/on_load would AttributeError on
-        # container restart.
-        self._init_metadata_mixin()
+        # B-007: OrderLogService — re-assign with the real strategy id now that
+        # self.id is valid (was OrderLifecycleMixin._init_order_lifecycle, which
+        # set self._olm_strategy_id = str(self.id)). The __init__ seed with id=""
+        # degrades gracefully for any order event arriving before on_start.
+        self._order_log = OrderLogService(strategy_id=str(self.id))
+        # B-007: the PositionMetadataService is already constructed (with its
+        # _position_metadata / _pending_*_ctx dicts) in __init__ — what
+        # PositionMetadataMixin._init_metadata_mixin used to do — so on_save /
+        # on_load have their store available. No re-init needed here.
         # SLGate per-strategy state (funding rates, BTC SMA buffer, etc.).
         self._sl_gates_init()
         # Seed the daily-kill baseline with the configured initial equity. The
-        # mixin handles auto-rollover at 00:00 UTC thereafter.
+        # service handles auto-rollover at 00:00 UTC thereafter.
         self._daily_pnl_kill_reset_baseline(self.cfg.initial_equity)
 
         # Phase 3a PG-6 (SLBT plan §5.1 / STRATEGY_DEVELOPMENT_GUIDE §7.1+§9.1):
@@ -686,26 +917,38 @@ class ElliotV5HO_30m_NTStrategy(
     def on_order_filled(self, event) -> None:
         """Dispatch to L2 handle_entry_fill or handle_exit_fill based on
         the pending dict the order was registered in."""
-        super().on_order_filled(event)   # OLM structured log
+        # B-007: was OrderLifecycleMixin.on_order_filled via super() (logged the
+        # structured DEBUG line then chained to the NT base). Now the log is
+        # emitted by the composed OrderLogService and super() reaches Strategy
+        # directly (mixin no longer in the MRO).
+        self._order_log.log_event(event, "FILLED")
+        super().on_order_filled(event)
         from strategies.shared import fill_handlers
         coid = event.client_order_id.value
         if coid in self._pending_entry_ctx:
             fill_handlers.handle_entry_fill(self, event)
         elif coid in self._pending_exit_ctx:
             fill_handlers.handle_exit_fill(self, event)
-        # else: orphan fill — OLM already logged, no L2 action needed.
+        # else: orphan fill — already logged, no L2 action needed.
 
     def on_order_rejected(self, event) -> None:
+        # B-007: mixin logged the WARNING denial line then chained super();
+        # OrderLogService now emits the (byte-identical) line, super()→Strategy.
+        self._order_log.log_denial(event, "REJECTED", str(event.reason))
         super().on_order_rejected(event)
         from strategies.shared import fill_handlers
         fill_handlers.handle_rejection(self, event)
 
     def on_order_canceled(self, event) -> None:
+        # B-007: mixin logged CANCELED (DEBUG) then chained super(); preserved.
+        self._order_log.log_event(event, "CANCELED")
         super().on_order_canceled(event)
         from strategies.shared import fill_handlers
         fill_handlers.handle_cancel_or_expire(self, event)
 
     def on_order_expired(self, event) -> None:
+        # B-007: mixin logged EXPIRED (DEBUG) then chained super(); preserved.
+        self._order_log.log_event(event, "EXPIRED")
         super().on_order_expired(event)
         from strategies.shared import fill_handlers
         fill_handlers.handle_cancel_or_expire(self, event)

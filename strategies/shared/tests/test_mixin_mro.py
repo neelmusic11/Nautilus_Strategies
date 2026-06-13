@@ -37,13 +37,15 @@ EXPECTED_MROS: dict[str, tuple[str, list[str]]] = {
             "Strategy",
         ],
     ),
+    # B-007 (S5, 4th deletion): S5 migrated off the 4-mixin chain to composed
+    # services. UNLIKE S6/S1V1C/S11, S5 ACTIVELY used SLGateMixin +
+    # DailyPnLKillMixin, so the migration BUILT SLGateService +
+    # DailyPnLKillService (in strategies/shared/services/); S5 holds all four.
+    # Its base order is now just `Strategy`. Behavior preservation is proven by
+    # the LD-22 parity gate NT-V3 tests/migration/test_s5_elliot_parity.py.
     "ElliotV5HO_30m_NTStrategy": (
         "strategies.S5.S5_ElliotV5HO_30m_Binance.ElliotV5HO_30m_NT.ElliotV5HO_30m_NTStrategy",
         [
-            "OrderLifecycleMixin",
-            "PositionMetadataMixin",
-            "SLGateMixin",
-            "DailyPnLKillMixin",
             "Strategy",
         ],
     ),

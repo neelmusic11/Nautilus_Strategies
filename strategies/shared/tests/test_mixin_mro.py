@@ -27,13 +27,16 @@ _TAIL = "Strategy"
 # failure in one strategy does not mask a real MRO break in another.
 EXPECTED_MROS: dict[str, tuple[str, list[str]]] = {
     # class_qualified_name: (import_path, expected_filtered_mro_names)
+    # B-007 (S4, 6th + final deletion): S4 migrated off the 4-mixin chain to
+    # composed services. LIKE S5 (and UNLIKE S6/S1V1C/S11/S1V12), S4 ACTIVELY
+    # used SLGateMixin + DailyPnLKillMixin, so the migration holds all four
+    # composed services (OrderLogService + PositionMetadataService +
+    # SLGateService + DailyPnLKillService in strategies/shared/services/). Its
+    # base order is now just `Strategy`. Behavior preservation is proven by the
+    # LD-22 parity gate NT-V3 tests/migration/test_s4_ralli_parity.py.
     "RalliV1_NTStrategy": (
         "strategies.S4.S4_RalliV1_Binance.RalliV1_NT.RalliV1_NTStrategy",
         [
-            "OrderLifecycleMixin",
-            "PositionMetadataMixin",
-            "SLGateMixin",
-            "DailyPnLKillMixin",
             "Strategy",
         ],
     ),

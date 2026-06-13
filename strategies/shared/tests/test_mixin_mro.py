@@ -100,13 +100,15 @@ EXPECTED_MROS: dict[str, tuple[str, list[str]]] = {
             "Strategy",
         ],
     ),
+    # B-007 (5th deletion): S1V12 migrated off the 4-mixin chain to composed
+    # services (OrderLogService + PositionMetadataService). SLGateMixin +
+    # DailyPnLKillMixin were DORMANT in S1V12 (zero call sites; all gates false)
+    # and are dropped entirely. Its base order is now just `Strategy` (no
+    # deprecated mixins). Behavior preservation is proven by the LD-22 parity
+    # gate NT-V3 tests/migration/test_s1_vd_v12_parity.py.
     "VisionDonchianV1_2_NTStrategy": (
         "strategies.S1.S1_VisionDonchian_Binance.VisionDonchianV1_2_NT.VisionDonchianV1_2_NTStrategy",
         [
-            "OrderLifecycleMixin",
-            "PositionMetadataMixin",
-            "SLGateMixin",
-            "DailyPnLKillMixin",
             "Strategy",
         ],
     ),

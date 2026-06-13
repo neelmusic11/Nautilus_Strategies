@@ -10,9 +10,16 @@ re-export shims until all 10 strategies migrate (canonical plan 04_PHASE_B.md:25
 
 First consumer: S6 / AdaptiveTrendV11 (B-006, the M5 first deletion).
 """
+from strategies.shared.services.daily_pnl_kill_service import DailyPnLKillService
 from strategies.shared.services.order_log_service import OrderLogService
 from strategies.shared.services.position_metadata_service import (
     PositionMetadataService,
 )
+from strategies.shared.services.sl_gate_service import SLGateService
 
-__all__ = ["OrderLogService", "PositionMetadataService"]
+__all__ = [
+    "OrderLogService",
+    "PositionMetadataService",
+    "SLGateService",
+    "DailyPnLKillService",
+]

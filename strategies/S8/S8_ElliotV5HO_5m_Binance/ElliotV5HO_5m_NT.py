@@ -1,19 +1,21 @@
 """
 ElliotV5HO_NT.py — NautilusTrader port of SL-04 ElliotV5HO.
 
-⛔ FIX-SL04-X: THIS FILE WAS PORTED FROM THE WRONG SOURCE.
-   Ported from: Strategy League / 2025.43f.ElliotV5HO_DONE/ElliotV5HO.py (5m original)
-   Should be:   /home/neelesh/freqtrade/user_data/strategies/ElliotV5HO-spot-30m_Neel.py (30m Neel variant)
+S8 role (operator decision 2026-06-14): this is the FAITHFUL 5-minute
+ElliotV5HO port — the plain/aggressive 5m variant, kept as distinct alpha.
+The intended 30m "Neel" variant is a SEPARATE strategy, fully implemented as
+S5 (ElliotV5HO_30m_NT) — do NOT rebuild S8 as 30m (that would duplicate S5).
+The original freqtrade `ElliotV5HO` is a single 5m strategy (one md5-identical
+source file), merely benchmarked at 5m/15m/30m/1h; the
+`ElliotV5HO-spot-30m_Neel.py` file the old banner cited never existed on disk.
 
-   Missing from correct source:
-   - 30m timeframe (not 5m)
-   - Dynamic volatility-adjusted entry offset (low_offset_dyn)
-   - 1H informative pair EMA50/200 trend filter
-   - BTC 1H trend filter on Entry 2
-   - Time-based exit (12h losers)
-   - Full ROI table {0:0.215, 40:0.132, 87:0.086, 201:0.03}
-
-   DO NOT USE for backtesting until rebuilt. See SL_DRIFT_FIX_LOG_2026-04-09.md.
+Faithfulness to the freqtrade source (freqtrade_sources/SL-04_ElliotV5HO/
+ElliotV5HO.py): EWO dip-buy + EMA(39) sell signal + hard stop (-18.9%) +
+trailing (positive 0.005 / offset 0.03) + ROI table {0:0.215, 40:0.132,
+87:0.086, 201:0.03}. custom_stoploss is `use_custom_stoploss=False` in the
+source → disabled here by default (custom_stoploss_enabled=False) to match.
+The 30m-only features (dynamic offset, 1h/BTC trend filters, time exit,
+health filters) belong to S5 and are intentionally ABSENT here.
 
 Source:  Strategy League / 2025.43f.ElliotV5HO_DONE/ElliotV5HO.py
 Alpha:   EWO dip-buy with EMA offset + trailing profit stop
@@ -24,7 +26,9 @@ Signal logic:
   EWO = (EMA(50) - EMA(200)) / close * 100
   Entry 1: close < EMA(17) * 0.978  AND  EWO > 3.34   AND  RSI(14) < 60
   Entry 2: close < EMA(17) * 0.978  AND  EWO < -17.457
-  Exit:    close > EMA(39) * 1.011
+  Exit:    close > EMA(39) * 1.011  (sell signal)
+  ROI:     {0min:21.5%, 40min:13.2%, 87min:8.6%, 201min:3.0%}  (FT minimal_roi)
+           ignore_roi_if_buy_signal=True → skip ROI exit while a buy signal is live
   Stop:    -18.9% hard (stoploss = -0.189 in FT source)
   Trailing: FT uses trailing_stop=True (positive=0.005, offset=0.03, only_offset_is_reached=True)
             In NT port: hard stoploss at -18.9%; trailing from +3% profit (0.5% trail)
@@ -123,6 +127,22 @@ class ElliotV5HOConfig(StrategyConfig, frozen=True, forbid_unknown_fields=True):
     trailing_positive: float = 0.005
     trailing_offset: float = 0.03
 
+    # ── Faithful freqtrade minimal_roi {minutes: min_profit} ──────────────
+    # Exit at market once profit >= the threshold for the elapsed holding
+    # time. Scalar fields (not a dict) to avoid the msgspec.Struct dict
+    # descriptor pitfall noted on g2_thresholds below.
+    roi_0:   float = 0.215   # 0–39 min
+    roi_40:  float = 0.132   # 40–86 min
+    roi_87:  float = 0.086   # 87–200 min
+    roi_201: float = 0.03    # 201+ min
+    ignore_roi_if_buy_signal: bool = True  # FT: ignore_roi_if_buy_signal=True
+    # Original FT source sets use_custom_stoploss=False → OFF by default to
+    # stay faithful. Enable to apply the FT custom_stoploss (-0.5% once a
+    # loser has been open > custom_stoploss_after_mins with profit < 0.1%).
+    custom_stoploss_enabled: bool = False
+    custom_stoploss_after_mins: int = 140
+    custom_stoploss_value: float = 0.005
+
     g1_enabled: bool = False
     btc_sma_bars: int = 4800
     g9_enabled: bool = False
@@ -216,6 +236,7 @@ class ElliotV5HO_NT(
         self._st: dict[str, _S5m] = {}
         self._positions: dict[str, float] = {}
         self._peak: dict[str, float] = {}   # peak price since entry (for trailing)
+        self._entry_ts: dict[str, int] = {}  # entry bar ts_event (ns) for ROI clock
 
         self._btc_sma_buf: deque = deque(maxlen=config.btc_sma_bars)
         self._btc_sma: Optional[float] = None
@@ -375,10 +396,36 @@ class ElliotV5HO_NT(
                     self._close_position(canon, bar, reason="trail_stop")
                     return
 
+            # Custom stoploss (FT custom_stoploss — use_custom_stoploss=False → OFF by default)
+            entry_ts = self._entry_ts.get(canon)
+            if (self.cfg.custom_stoploss_enabled and entry_ts is not None
+                    and profit < 0.001):
+                held_min = (bar.ts_event - entry_ts) / 6.0e10
+                if (held_min > self.cfg.custom_stoploss_after_mins
+                        and close <= entry * (1.0 - self.cfg.custom_stoploss_value)):
+                    log.info("[SL-04] %s CUSTOM-SL close=%.4f entry=%.4f held=%.0fm",
+                             canon, close, entry, held_min)
+                    self._close_position(canon, bar, reason="custom_stop")
+                    return
+
+            # ROI table exit (faithful FT minimal_roi); skip while a buy signal is live
+            if entry_ts is not None:
+                held_min = (bar.ts_event - entry_ts) / 6.0e10
+                roi_thr = self._roi_threshold(held_min)
+                if profit >= roi_thr and not (
+                        self.cfg.ignore_roi_if_buy_signal
+                        and self._buy_signal_active(st, close)):
+                    log.info("[SL-04] %s ROI-EXIT close=%.4f profit=%.3f thr=%.3f held=%.0fm",
+                             canon, close, profit, roi_thr, held_min)
+                    self._close_position(canon, bar, reason="roi")
+                    return
+
         # ── NT cache sync (BUG-3) ─────────────────────────────────────────────
         if nt_has_pos and canon not in self._positions:
             self._positions[canon] = close
             self._peak[canon] = close
+            # Adopted position: real entry time unknown → start the ROI clock now.
+            self._entry_ts.setdefault(canon, bar.ts_event)
 
         # ── Exit signal ───────────────────────────────────────────────────────
         if canon in self._positions and st.ema_sell is not None:
@@ -469,6 +516,28 @@ class ElliotV5HO_NT(
         st.rsi_prev = close
         st.vol_not.append(close * volume)
 
+    def _roi_threshold(self, held_min: float) -> float:
+        """FT minimal_roi step function: min profit to ROI-exit at held_min."""
+        if held_min >= 201:
+            return self.cfg.roi_201
+        if held_min >= 87:
+            return self.cfg.roi_87
+        if held_min >= 40:
+            return self.cfg.roi_40
+        return self.cfg.roi_0
+
+    def _buy_signal_active(self, st: _S5m, close: float) -> bool:
+        """Mirror of the entry-block buy signal (sig1 | sig2), for
+        ignore_roi_if_buy_signal. Keep in sync with the entry block below."""
+        if (st.ema_buy is None or st.ema50 is None
+                or st.ema200 is None or st.rsi_val is None):
+            return False
+        ewo   = (st.ema50 - st.ema200) / close * 100.0
+        below = close < st.ema_buy * self.cfg.low_offset
+        sig1  = below and ewo > self.cfg.ewo_high and st.rsi_val < self.cfg.rsi_buy
+        sig2  = below and ewo < self.cfg.ewo_low
+        return bool(sig1 or sig2)
+
     # ── L1 event hooks ────────────────────────────────────────────────────────
 
     def on_order_filled(self, event) -> None:
@@ -547,6 +616,7 @@ class ElliotV5HO_NT(
         inst_id = InstrumentId.from_str(f"{raw}USDT-PERP.{self.cfg.venue}")
         if self.cache.positions_open(instrument_id=inst_id):
             self._positions[canon] = float(bar.close)
+            self._entry_ts.setdefault(canon, bar.ts_event)
             return
         instrument = self.cache.instrument(inst_id)
         if instrument is None:
@@ -565,6 +635,7 @@ class ElliotV5HO_NT(
         self.register_pending_entry(order.client_order_id.value, _EntryMeta(canon=canon, entry_price=float(bar.close)))
         self.submit_order(order)
         self._positions[canon] = float(bar.close)
+        self._entry_ts[canon] = bar.ts_event
 
     def _close_position(self, canon: str, bar: Bar, reason: str = "") -> None:
         raw     = _FM.get(canon, canon)
@@ -572,6 +643,7 @@ class ElliotV5HO_NT(
         positions = self.cache.positions_open(instrument_id=inst_id)
         if not positions:
             self._positions.pop(canon, None); self._peak.pop(canon, None)
+            self._entry_ts.pop(canon, None)
             return
         for pos in positions:
             close_order = self.order_factory.market(
@@ -581,6 +653,7 @@ class ElliotV5HO_NT(
             self.register_pending_exit(close_order.client_order_id.value, inst_id.symbol.value)
             self.submit_order(close_order, position_id=pos.id)
         self._positions.pop(canon, None); self._peak.pop(canon, None)
+        self._entry_ts.pop(canon, None)
         log.info("[SL-04] %s CLOSE reason=%s", canon, reason)
 
     def _g1_ok(self) -> bool:

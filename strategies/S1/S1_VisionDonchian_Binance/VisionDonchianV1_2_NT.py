@@ -194,6 +194,25 @@ class VisionDonchianV1_2_NTConfig(StrategyConfig, frozen=True, forbid_unknown_fi
     # flag-gated per-strategy for independent canaries.
     risk_state_persistence_enabled: bool = False
 
+    # ── FIX-1: native exchange catastrophic stop (survives container death) ──
+    # short_native_stop_enabled: on every SHORT entry fill, submit a reduce-only
+    #   StopMarketOrder (BUY) at entry_price × (1 + short_native_stop_pct) so the
+    #   position is protected ON THE VENUE even if the strategy process dies
+    #   between bars. The in-memory software trailing stop in _check_short_exit
+    #   remains the primary, tighter exit; this is the crash-survival backstop.
+    #   Default True — the YAML declares capabilities:[native_stop].
+    # long_native_stop_enabled: the symmetric long-side floor. Default FALSE and
+    #   left OFF pending an explicit operator decision, because adding it changes
+    #   the long-leg order flow and would break the LD-22 long-leg golden-parity
+    #   gate (which exercises only the long leg). Flip to True only after the
+    #   operator accepts a re-baselined long-leg parity artifact.
+    # *_native_stop_pct: catastrophic floor distance. Defaults to the existing
+    #   hard stoploss (0.20) so the native stop sits at/with the software floor.
+    short_native_stop_enabled: bool = True
+    long_native_stop_enabled:  bool = False
+    short_native_stop_pct: float = 0.20
+    long_native_stop_pct:  float = 0.20
+
     # ── SLBT Gate Stack (canonical schema — see strategies/GATE_REGISTRY.md) ──
     # Schema is fleet-uniform; presence ≠ wired. In V1.2 today:
     #   - g7_volume_sort: live (defined above at L134, wired at L747/852).
@@ -299,6 +318,15 @@ from strategies.shared.log_truth import (
 _STRATEGY_PREFIX_TOKENS = frozenset({"S1-", "S1V12-", "VISION", "-EXTERNAL"})
 
 from strategies.shared.order_sizing import quantize_qty_to_step
+# FIX-1 (short-leg correction): exchange-level catastrophic stop. Reuses the
+# established fleet pattern in strategies/shared/hard_floor_stop.py (AL-P1-ORD-001),
+# the same StopMarketOrder(reduce_only=True) helper other strategies use. The
+# native stop survives a container death between bars; the in-memory software
+# trailing stop in _check_short_exit stays the primary (tighter) exit.
+from strategies.shared.hard_floor_stop import (
+    submit_hard_floor_stop as _submit_hard_floor_stop,
+    cancel_hard_floor_stop as _cancel_hard_floor_stop,
+)
 # B-007 (5th deletion): S1V12 no longer inherits the 4 shared mixins. The two
 # that carried behavior (OrderLifecycle = pure logging+super-chain;
 # PositionMetadata = stateful overlay) are now held by COMPOSITION via the
@@ -414,7 +442,17 @@ class OpenPosition:
 @dataclass
 class FundingState:
     rates:           deque
-    persist_counter: int = 0
+    # FIX-4 (short-leg correction): the funding crowding persistence used to be
+    # ONE shared `persist_counter` that the LONG check drove positive (bars
+    # above median) and the SHORT check drove negative (bars below median).
+    # Because both legs mutated the same int, a long-accumulated count leaked
+    # into short crowding logic (and vice versa) — e.g. a symbol that had been
+    # long-crowded for many bars carried a large positive counter into the bear
+    # regime, where the short check's `max(persist_counter, 0)` /
+    # `abs(persist_counter)` arithmetic mis-read it. Split into two independent
+    # per-leg counters; each leg's threshold semantics are preserved exactly.
+    long_persist_counter:  int = 0
+    short_persist_counter: int = 0
     future_ts_ns:    list[int] = field(default_factory=list)
     future_rates:    list[float] = field(default_factory=list)
     next_rate_index: int = 0
@@ -938,14 +976,33 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             heartbeat()
 
         # ═══════════════════════════════════════════════════════════════
+        # SHORT EXIT PATH — regime-independent, evaluated every bar
+        # ═══════════════════════════════════════════════════════════════
+        # FIX-6 (short-leg correction): shorts must be managed regardless of
+        # BTC regime so a bull-flip does not leave a short stuck open. Before
+        # this fix the short-exit logic lived INSIDE the bear branch (it only
+        # ran while `not _btc_is_bull`), so a short held when BTC flipped bull
+        # could only be closed by the coarse "force-exit short" line in the
+        # bull branch — which itself never re-pegged the trailing stop or ran
+        # the max-hold / watchdog logic. The dedicated `_check_short_exit`
+        # method (ported from the league SLBT twin, SL-13) handles ATR-trailing
+        # on trough, Donchian-mid recovery, max-hold, an UNCONDITIONAL bull-flip
+        # force-exit ("if BTC flips bull, close all shorts immediately"), and a
+        # stale-watchdog for a stuck exit_pending. On any open SHORT we run it
+        # here and RETURN — this both guarantees exit management every bar and
+        # prevents a same-bar short re-entry on the symbol just exited.
+        if sym in self._open_positions and self._open_positions[sym].direction == "short":
+            self._check_short_exit(sym, c, dc_mid, bar_ts)
+            return
+
+        # ═══════════════════════════════════════════════════════════════
         # BULL REGIME (A/B) — Long only (V1C behavior)
         # ═══════════════════════════════════════════════════════════════
         if self._btc_is_bull:
-            # Force-exit any shorts left over from bear→bull transition
-            if sym in self._open_positions and self._open_positions[sym].direction == "short":
-                log.info(f"[V1.2] Force-exit short {sym} — regime turned BULL")
-                self._exit_position(sym, "regime_bull_force_exit_short")
-                return
+            # NOTE (FIX-6): the leftover-short force-exit that used to live here
+            # is now handled by the regime-independent _check_short_exit
+            # dispatcher above (its unconditional bull-flip branch). Any open
+            # short returns before reaching this point.
 
             # Check long exits
             if sym in self._current_open_position_symbols():
@@ -1022,43 +1079,12 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
                 self._exit_position(sym, "g1_bear_force_exit_long")
                 return
 
-            # Check short exits
-            if sym in self._current_open_position_symbols():
-                pos = self._open_positions.get(sym)
-                if pos is None or pos.direction != "short":
-                    return
-
-                # F5: Max hold duration exit for shorts
-                if self._cfg.short_max_hold_gate and pos.entry_ts is not None:
-                    held_hours = (bar_ts - pos.entry_ts).total_seconds() / 3600.0
-                    if held_hours >= self._cfg.short_max_hold_hours:
-                        log.info(
-                            f"[V1.2] Short max hold exit: {sym} held {held_hours:.0f}h "
-                            f">= {self._cfg.short_max_hold_hours}h"
-                        )
-                        self._exit_position(sym, "short_max_hold_exit", exit_price=c)
-                        return
-
-                # Update trough (lowest price since short entry)
-                if c < pos.trough_price:
-                    pos.trough_price = c
-
-                # Short trailing stop: close >= trough × (1 + stop_fraction)
-                short_stop = pos.trough_price * (1.0 + pos.stop_fraction)
-                if c >= short_stop:
-                    log.info(
-                        f"[V1.2] Short ATR stop: {sym} close={c:.4f} >= "
-                        f"stop={short_stop:.4f} (trough={pos.trough_price:.4f})"
-                    )
-                    self._exit_position(sym, "short_atr_trailing_stop", exit_price=c)
-                    return
-
-                # Short Donchian mid exit: close > dc_mid (price recovered above midpoint)
-                if dc_mid is not None and c > dc_mid:
-                    log.info(f"[V1.2] Short Donchian mid exit: {sym} close={c:.4f} > dc_mid={dc_mid:.4f}")
-                    self._exit_position(sym, "short_donchian_mid_exit")
-                    return
-                return
+            # NOTE (FIX-6): short-EXIT management was moved OUT of this bear
+            # branch and into the regime-independent _check_short_exit
+            # dispatcher at the top of on_bar. Any symbol with an open short
+            # returns before reaching the bear branch, so the block below is
+            # ENTRY-only. (Previously the short ATR-trailing / Donchian-mid /
+            # max-hold logic lived here and could not run after a bull flip.)
 
             # Check short entries — reverse Donchian: close < dc_low
             if dc_low is None:
@@ -1428,7 +1454,8 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             contract = funding_gate_contract.get(sym, {})
             self._funding_states[sym] = FundingState(
                 rates=deque(recent, maxlen=win),
-                persist_counter=0,
+                long_persist_counter=0,
+                short_persist_counter=0,
                 future_ts_ns=future_ts_ns,
                 future_rates=future_rates,
                 pct99=float(contract["pct99"]) if "pct99" in contract else None,
@@ -1469,13 +1496,14 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             pct95 = float(np.percentile(rates, self._cfg.funding_tight_pct * 100))
             median = float(np.median(rates))
 
+        # FIX-4: long leg uses its OWN counter (consecutive bars above median).
         if current_rate > median:
-            fs.persist_counter += 1
+            fs.long_persist_counter += 1
         else:
-            fs.persist_counter = 0
+            fs.long_persist_counter = 0
 
         crowded = current_rate > pct99
-        persistent = fs.persist_counter >= self._cfg.funding_persist
+        persistent = fs.long_persist_counter >= self._cfg.funding_persist
         tight_block = persistent and current_rate > pct95
 
         return crowded or tight_block
@@ -1502,14 +1530,18 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             log.debug(f"[V1.2][G2-short] Funding blocked: {sym} rate={current_rate:.6f} < p1={pct1:.6f}")
             return True
 
-        # Persistence for shorts: if funding below median for 6+ bars, tighten to 5th pctl
+        # Persistence for shorts: if funding below median for 6+ bars, tighten
+        # to 5th pctl. FIX-4: short leg uses its OWN counter (consecutive bars
+        # below median), no longer borrowing/reusing the long leg's int. The
+        # threshold semantics are identical to the prior `abs(counter) >=
+        # funding_persist` test — count up while below median, reset otherwise.
         median = float(np.median(rates))
         if current_rate < median:
-            fs.persist_counter -= 1  # Reuse counter (negative direction)
+            fs.short_persist_counter += 1
         else:
-            fs.persist_counter = max(fs.persist_counter, 0)
+            fs.short_persist_counter = 0
 
-        if abs(fs.persist_counter) >= self._cfg.funding_persist and current_rate < pct5:
+        if fs.short_persist_counter >= self._cfg.funding_persist and current_rate < pct5:
             return True
 
         return False
@@ -1810,6 +1842,100 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
                 nt_position_id=_pg_nt_pid,
             )
 
+    # ═══════════════════════════════════════════════════════════════
+    # Short exit dispatcher (regime-independent, ATR-trail variant)
+    # ═══════════════════════════════════════════════════════════════
+
+    def _check_short_exit(
+        self,
+        sym: str,
+        c: float,
+        dc_mid: float | None,
+        bar_ts: pd.Timestamp,
+    ) -> bool:
+        """FIX-6: dedicated short-exit path. Called every bar from on_bar
+        REGARDLESS of BTC regime (ported faithfully from the league SLBT twin,
+        SL-13). Layered exit triggers (any one fires):
+          1. exit_pending stale-watchdog (clear after 5 bars w/o resolution,
+             then re-submit — prevents a stuck short when an NT close-event
+             never arrives)
+          2. UNCONDITIONAL bull-flip force-exit ("if BTC flips bull, close all
+             shorts immediately" — the documented original intent)
+          3. Max-hold (if short_max_hold_gate enabled)
+          4. ATR-trailing on trough: close >= trough × (1 + stop_fraction)
+          5. Donchian-mid recovery: close > dc_mid
+
+        Returns True if an exit was submitted (or watchdog cleared a stale
+        pending). The caller `return`s after this so the same bar does not also
+        evaluate a new short entry on a symbol that just exited.
+        """
+        pos = self._open_positions.get(sym)
+        if pos is None or pos.direction != "short":
+            return False
+
+        # ── Stale watchdog ──────────────────────────────────────────
+        # If close_position was submitted but the NT close-event never
+        # arrived (engine quirk, partial fill, etc), exit_pending stays
+        # True forever and the position is stuck. After 5 bars, clear
+        # the flag and re-submit.
+        if pos.exit_pending:
+            stale_n = getattr(pos, "_short_exit_pending_bars", 0) + 1
+            pos._short_exit_pending_bars = stale_n  # type: ignore[attr-defined]
+            if stale_n > 5:
+                log.warning(
+                    f"[V1.2] short exit_pending stale-cleared for {sym} "
+                    f"(no close event after {stale_n} bars) — re-submitting"
+                )
+                pos.exit_pending = False
+                pos._short_exit_pending_bars = 0  # type: ignore[attr-defined]
+                # fall through to re-evaluate exit triggers
+            else:
+                return False
+
+        # ── Regime flip force-exit ──────────────────────────────────
+        # Preserve original strategy intent: if BTC flips bull, close all
+        # shorts immediately. Acts as a hard cap on bull-tail exposure.
+        if self._btc_is_bull:
+            log.info(f"[V1.2] Short regime-flip exit: {sym} (BTC bull)")
+            self._exit_position(sym, "regime_bull_force_exit_short", exit_price=c)
+            return True
+
+        # ── Max-hold force exit ─────────────────────────────────────
+        if self._cfg.short_max_hold_gate and pos.entry_ts is not None:
+            held_h = (bar_ts - pos.entry_ts).total_seconds() / 3600.0
+            if held_h >= self._cfg.short_max_hold_hours:
+                log.info(
+                    f"[V1.2] Short max-hold exit: {sym} held {held_h:.0f}h "
+                    f">= {self._cfg.short_max_hold_hours}h"
+                )
+                self._exit_position(sym, "short_max_hold_exit", exit_price=c)
+                return True
+
+        # ── Update trough (lowest price since short entry) ─────────
+        if c < pos.trough_price:
+            pos.trough_price = c
+
+        # ── ATR-trailing stop ───────────────────────────────────────
+        short_stop = pos.trough_price * (1.0 + pos.stop_fraction)
+        if c >= short_stop:
+            log.info(
+                f"[V1.2] Short ATR stop: {sym} close={c:.4f} >= "
+                f"stop={short_stop:.4f} (trough={pos.trough_price:.4f})"
+            )
+            self._exit_position(sym, "short_atr_trailing_stop", exit_price=c)
+            return True
+
+        # ── Donchian-mid recovery exit ──────────────────────────────
+        if dc_mid is not None and c > dc_mid:
+            log.info(
+                f"[V1.2] Short Donchian-mid exit: {sym} close={c:.4f} "
+                f"> dc_mid={dc_mid:.4f}"
+            )
+            self._exit_position(sym, "short_donchian_mid_exit")
+            return True
+
+        return False
+
     def _exit_position(self, sym: str, reason: str, exit_price: float | None = None) -> bool:
         """Submit a market order to close a position (long or short)."""
         pos = self._open_positions.get(sym)
@@ -1998,6 +2124,28 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
 
                     tr = max(h - lo, abs(h - prev_c), abs(lo - prev_c))
                     self._update_wilder_atr(sym, tr)
+
+                    # FIX-2 (short-leg correction): SEED the per-pair short-trend
+                    # EMA from warmup history, exactly mirroring the live on_bar
+                    # recursion. Before this, _pair_ema / _pair_ema_count were
+                    # in-memory only and started empty on EVERY (re)start, so the
+                    # F1 short gate (which needs ema_cnt >= short_pair_sma_bars//2
+                    # = 2400 bars = ~100 days of live uptime) re-imposed a ~100-day
+                    # short blackout after each container restart. Seeding the EMA
+                    # from real history (the way the BTC SMA is already seeded by
+                    # filling the close buffer) preserves the 200-day trend-filter
+                    # intent while removing the restart blackout. Updated for ALL
+                    # symbols except BTC and only when the gate is enabled — same
+                    # condition as the live per-bar update.
+                    if sym != "BTC" and self._cfg.short_pair_sma_gate:
+                        n = self._cfg.short_pair_sma_bars
+                        cnt = self._pair_ema_count.get(sym, 0)
+                        if cnt == 0:
+                            self._pair_ema[sym] = c
+                        else:
+                            alpha = 2.0 / (n + 1)
+                            self._pair_ema[sym] = alpha * c + (1 - alpha) * self._pair_ema[sym]
+                        self._pair_ema_count[sym] = cnt + 1
 
                 loaded += 1
             except Exception as e:
@@ -2708,7 +2856,6 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             entry_ts = entry_ts.tz_convert("UTC")
 
         fill_price = float(event.avg_px_open)
-        direction = pending.direction if pending is not None else "long"
         pid_str = pending.nt_position_id if pending is not None else ""
         # Fallback: NT-side position_id from the event if the pending
         # context lost the mint.
@@ -2716,6 +2863,18 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             evt_pid = getattr(event, "position_id", None)
             if evt_pid is not None:
                 pid_str = str(evt_pid)
+        # FIX-5 (short-leg correction): direction for an ADOPTED / reconstructed
+        # position (one with no pending entry context — e.g. a venue-reconciled
+        # position recovered on restart) must come from the VENUE side, not a
+        # bare "long" default. A mis-classified short would invert the PnL sign
+        # in _exit_position (pnl is direction-aware) AND pick the wrong HEDGING
+        # leg to close. We infer from the position's venue side / the V12 SHORT-
+        # suffixed PositionId, and keep "long" only as a last-resort fallback
+        # with a WARN so the case is visible in the logs.
+        if pending is not None:
+            direction = pending.direction
+        else:
+            direction = self._infer_adopted_direction(event, pid_str, sym)
         self._open_positions[sym] = OpenPosition(
             symbol=sym,
             direction=direction,
@@ -2746,10 +2905,143 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             nt_position_id=_pg_nt_pid,
         )
 
+        # FIX-1: submit the exchange-level catastrophic stop on entry fill.
+        # Short side is enabled by default; long side is gated OFF pending an
+        # operator decision (would change long-leg parity). Live-mode only —
+        # dry-run never submits real orders. Best-effort: a failure here must
+        # NOT abort position bookkeeping (the software stop still protects us).
+        self._maybe_submit_native_stop(event, sym, direction, fill_price, fill_qty)
+
+    def _maybe_submit_native_stop(
+        self, event, sym: str, direction: str, fill_price: float, fill_qty: float,
+    ) -> None:
+        """FIX-1: submit a reduce-only catastrophic StopMarketOrder on the venue.
+
+        Mirrors the established fleet pattern (strategies/shared/hard_floor_stop.py,
+        AL-P1-ORD-001): reduce_only StopMarketOrder, BUY to close a short / SELL
+        to close a long, triggered at entry × (1 ± floor_pct), tracked in
+        ``self._hard_floor_stops`` keyed by symbol and canceled on normal close.
+        The software trailing stop in ``_check_short_exit`` stays the primary,
+        tighter exit; this only fires if the strategy process dies and price
+        runs to the catastrophic floor.
+        """
+        if self._cfg.dry_run:
+            return
+        if direction == "short":
+            if not self._cfg.short_native_stop_enabled:
+                return
+            floor_pct = self._cfg.short_native_stop_pct
+        else:
+            # Long-side native stop is OFF by default (parity gate). Operator
+            # flips long_native_stop_enabled after re-baselining LD-22.
+            if not self._cfg.long_native_stop_enabled:
+                return
+            floor_pct = self._cfg.long_native_stop_pct
+        if fill_qty <= 0.0 or fill_price <= 0.0:
+            return
+        try:
+            _submit_hard_floor_stop(
+                strategy=self,
+                instrument_id=event.instrument_id,
+                direction=direction,
+                entry_price=fill_price,
+                quantity=fill_qty,
+                position_id=getattr(event, "position_id", None),
+                position_key=sym,
+                floor_pct=floor_pct,
+                reduce_only=True,
+                account_type="futures",
+            )
+        except Exception as exc:
+            log.warning(
+                f"[V1.2][FIX-1] native stop submit failed for {sym} "
+                f"dir={direction}: {exc} — software stop remains in force"
+            )
+
+    def _infer_adopted_direction(self, event, pid_str: str, sym: str) -> str:
+        """FIX-5: infer the direction of an adopted/reconstructed position.
+
+        Resolution order (most authoritative first):
+          1. The venue PositionSide on the NT cache position, looked up by the
+             event's PositionId (SHORT -> "short", LONG -> "long").
+          2. The PositionSide carried on the event itself, if present.
+          3. The OrderSide that opened the position (event.entry): SELL -> short.
+          4. The V12 HEDGING PositionId suffix ("...-SHORT" / "...-LONG").
+        Falls back to "long" only as a LAST RESORT, with a WARN so the
+        unresolved case is visible in the logs (it would otherwise silently
+        mis-sign PnL and close the wrong HEDGING leg).
+        """
+        from nautilus_trader.model.enums import PositionSide as _PS, OrderSide as _OS
+
+        def _from_side(side) -> str | None:
+            if side == _PS.SHORT:
+                return "short"
+            if side == _PS.LONG:
+                return "long"
+            return None
+
+        # 1. Authoritative: the NT cache position's venue side.
+        try:
+            evt_pid = getattr(event, "position_id", None)
+            if evt_pid is not None:
+                cache_pos = self.cache.position(evt_pid)
+                if cache_pos is not None:
+                    d = _from_side(getattr(cache_pos, "side", None))
+                    if d is not None:
+                        return d
+        except Exception:
+            pass
+
+        # 2. A PositionSide carried directly on the event, if any. (On a
+        #    PositionOpened the opening side is `event.entry`, an OrderSide,
+        #    handled in step 3; `event.side` is only treated as a PositionSide.)
+        try:
+            d = _from_side(getattr(event, "side", None))
+            if d is not None:
+                return d
+        except Exception:
+            pass
+
+        # 3. The opening OrderSide (PositionOpened.entry is an OrderSide).
+        try:
+            entry_side = getattr(event, "entry", None)
+            if entry_side == _OS.SELL:
+                return "short"
+            if entry_side == _OS.BUY:
+                return "long"
+        except Exception:
+            pass
+
+        # 4. The V12 HEDGING PositionId suffix.
+        pid_upper = (pid_str or "").upper()
+        if pid_upper.endswith("-SHORT") or "SHORT" in pid_upper:
+            return "short"
+        if pid_upper.endswith("-LONG") or "LONG" in pid_upper:
+            return "long"
+
+        # Last resort.
+        log.warning(
+            f"[V1.2][FIX-5] adopted position {sym} pid={pid_str!r} — could not "
+            f"infer venue direction; defaulting to 'long'. Verify the venue "
+            f"PositionSide for this symbol; a mis-signed short corrupts PnL."
+        )
+        return "long"
+
     def on_position_closed(self, event) -> None:
         sym = self._sym_from_instrument_id(event.instrument_id)
         if sym is None:
             return
+
+        # FIX-1: the position closed (by the software stop, Donchian exit, or
+        # the native catastrophic stop itself) — cancel any outstanding native
+        # stop so it does not linger on the venue. Safe no-op if none tracked
+        # or already filled/canceled. Done BEFORE the pos guard so the stop is
+        # always cleaned up even on a position we no longer track in-memory.
+        if not self._cfg.dry_run:
+            try:
+                _cancel_hard_floor_stop(strategy=self, position_key=sym)
+            except Exception as exc:
+                log.warning(f"[V1.2][FIX-1] native stop cancel failed for {sym}: {exc}")
 
         pos = self._open_positions.pop(sym, None)
         reason = self._pending_exit_reasons.pop(sym, None) or "nt_position_closed"

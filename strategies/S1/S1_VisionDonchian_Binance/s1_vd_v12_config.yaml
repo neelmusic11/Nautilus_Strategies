@@ -174,10 +174,14 @@ strategy:
   max_leverage: 3.0
 
   # ── Regime leverage — SHORTS (NEW in V1.2) ───────────────────────────
-  # Bear regimes only: C and D are the only regimes where shorts fire
-  # Start conservative — tune after 2022 bear backtest
-  short_leverage_c: 3.0   # Bear + Stable: 3x (steady downtrend = best short conditions)
-  short_leverage_d: 1.0   # Bear + Chaotic: 1x (high vol = squeeze risk)
+  # Bear regimes only: C and D are the only regimes where shorts fire.
+  # FIX-3 (short-leg correction, operator decision: spec/dataclass is truth):
+  # the live YAML had drifted to C=3.0 / D=1.0, which INVERTS the design
+  # intent. The dataclass defaults (VisionDonchianV1_2_NT.py:150-151) and the
+  # module docstring rationale are C=1.5 / D=3.0 — "Bear+Chaotic: aggressive,
+  # a crash IS short profit". Restored to the spec values below.
+  short_leverage_c: 1.5   # Bear + Stable: 1.5x (steady grind down — modest size)
+  short_leverage_d: 3.0   # Bear + Chaotic: 3x (crash = short profits — lean in)
 
   # ── Bear persistence filter (NEW in V1.2, TUNED in S6c sweep) ────
   bear_persist_days: 14   # 14 consecutive bear days before shorts unlock

@@ -424,8 +424,12 @@ class ElliotV5HO_NT(
         if nt_has_pos and canon not in self._positions:
             self._positions[canon] = close
             self._peak[canon] = close
-            # Adopted position: real entry time unknown → start the ROI clock now.
-            self._entry_ts.setdefault(canon, bar.ts_event)
+            # FIX (audit S8R-1/S8R-2): seed the ROI clock from the venue
+            # position's real open time (ts_opened), and OVERWRITE rather than
+            # setdefault so a stale _entry_ts left by a prior rejected entry can
+            # never apply. Falls back to the current bar only if ts_opened is
+            # unavailable.
+            self._entry_ts[canon] = self._adopted_entry_ts(inst_id, bar.ts_event)
 
         # ── Exit signal ───────────────────────────────────────────────────────
         if canon in self._positions and st.ema_sell is not None:
@@ -515,6 +519,33 @@ class ElliotV5HO_NT(
                 st.rsi_g, st.rsi_l, st.rsi_val = _wilder_rsi(st.rsi_g, st.rsi_l, gain, loss)
         st.rsi_prev = close
         st.vol_not.append(close * volume)
+
+    def _adopted_entry_ts(self, inst_id, fallback_ns: int) -> int:
+        """FIX (audit S8R-1/S8R-2): resolve the real entry time for an
+        adopted/reconciled position so the ROI clock reflects true holding
+        time. Returns the venue position's ts_opened when available; otherwise
+        the fallback (current bar). Used at the cache-sync / already-open
+        adoption sites, where the prior code started the clock at the current
+        bar (over-holding adopted winners) and a setdefault could retain a
+        stale timestamp from an earlier rejected entry on the same symbol.
+        """
+        try:
+            # FIX (audit R2 F1): scope to THIS strategy's positions (HEDGING OMS
+            # can have multiple positions per instrument) and take the OLDEST
+            # real open time — avoids seeding the clock from another position's
+            # ts_opened and biases toward ROI-eligibility (never over-holds).
+            positions = self.cache.positions_open(
+                strategy_id=self.id, instrument_id=inst_id,
+            )
+            opened = [
+                int(getattr(p, "ts_opened", 0) or 0) for p in positions
+            ]
+            opened = [t for t in opened if t > 0]
+            if opened:
+                return min(opened)
+        except Exception:
+            pass
+        return fallback_ns
 
     def _roi_threshold(self, held_min: float) -> float:
         """FT minimal_roi step function: min profit to ROI-exit at held_min."""
@@ -616,7 +647,9 @@ class ElliotV5HO_NT(
         inst_id = InstrumentId.from_str(f"{raw}USDT-PERP.{self.cfg.venue}")
         if self.cache.positions_open(instrument_id=inst_id):
             self._positions[canon] = float(bar.close)
-            self._entry_ts.setdefault(canon, bar.ts_event)
+            # FIX (audit S8R-1/S8R-2): adopted position — seed ROI clock from the
+            # venue ts_opened, overwriting any stale value (see _adopted_entry_ts).
+            self._entry_ts[canon] = self._adopted_entry_ts(inst_id, bar.ts_event)
             return
         instrument = self.cache.instrument(inst_id)
         if instrument is None:

@@ -51,7 +51,7 @@ nt:
     stream_per_topic: false
 
 # ── Strategy config ───────────────────────────────────────────────────────
-config:
+strategy:
   universe: []
   venue: BINANCE
   dry_run: true

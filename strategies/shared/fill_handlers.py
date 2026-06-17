@@ -329,6 +329,14 @@ def _cleanup_rejected_entry_position(strategy, coid: str) -> None:
     if canon not in positions:
         return
     positions.pop(canon, None)
+    # FIX (audit S8R-1): also clear any shadow ROI/holding-time clock keyed by
+    # canon (S8 ElliotV5HO sets self._entry_ts[canon] alongside _positions[canon]
+    # at submit time). Defensive: silent no-op for strategies without it. Without
+    # this, a rejected entry leaves a stale _entry_ts that a later adoption could
+    # trust, corrupting the ROI clock.
+    entry_ts = getattr(strategy, "_entry_ts", None)
+    if isinstance(entry_ts, dict):
+        entry_ts.pop(canon, None)
     strategy.log.info(
         f"[N-13] cleared stuck _positions[{canon}] after rejected/canceled "
         f"entry client_order_id={coid}"

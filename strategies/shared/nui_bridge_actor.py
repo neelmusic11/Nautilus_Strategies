@@ -1414,6 +1414,18 @@ class NUIBridgeActor(Actor):
         elif isinstance(event, PositionClosed):
             # AL-P2-POS-001: extract position detail fields at close time
             self._update_live_trade_close_fields(event)
+            # Phase 15 M-CL3 3e: the POSITION path is the completion authority for
+            # force_exit. A closed target position completes any force_exit command
+            # all of whose target_position_ids are now flat (the just-closed pid is
+            # treated as flat by virtue of THIS event). Projection-owned, restart-
+            # safe, never raises. A command whose targets never all flatten is swept
+            # by the 3f processing-age reaper backstop, not here.
+            if self._command_projection is not None:
+                self._command_projection.project_position_event(
+                    nt_position_id=str(event.position_id),
+                    event_type="PositionClosed",
+                    ts=(event.ts_event / 1e9 if getattr(event, "ts_event", None) is not None else None),
+                )
             self._pg_notify("TRADE_EXIT", {
                 "strategy_id": str(event.strategy_id),
                 "instrument_id": str(event.instrument_id),

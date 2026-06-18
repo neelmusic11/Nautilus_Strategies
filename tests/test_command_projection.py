@@ -332,3 +332,180 @@ def test_projection_null_conn_is_noop():
     assert proj.project_order_event(
         command_id=99, client_order_id="O-1", event_type="FILLED", leaves_qty=0,
     ) is None
+
+
+# ── M-CL3 3e: position-flat completion path ─────────────────────────────────
+#
+# The position path is the COMPLETION AUTHORITY for force_exit: a PositionClosed
+# completes a force_exit command only when every one of its target_position_ids
+# is flat. A SQL-routing fake routes the two distinct SELECTs (commands-targeting
+# a position; any-other-target-still-open) and records UPDATE/AUDIT writes.
+
+class _PosFakeCursor:
+    def __init__(self, conn):
+        self._conn = conn
+        self._mode = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, sql, params=None):
+        self._conn.calls.append((sql, params))
+        s = " ".join(sql.strip().upper().split())
+        if "FROM NUI_COMMANDS" in s and "ANY(TARGET_POSITION_IDS)" in s:
+            self._mode = "commands_targeting"
+        elif "FROM LIVE_TRADES" in s and "STATUS IN ('CLOSED', 'RECONCILED_CLOSED')" in s:
+            # proven-flat probe: returns the OTHER target pids with a
+            # venue-confirmed close status (open / closed_orphan / missing → absent).
+            self._mode = "proven_flat"
+            self._params = params
+        else:
+            self._mode = None  # UPDATE nui_commands / INSERT audit
+
+    def fetchall(self):
+        if self._mode == "proven_flat":
+            asked = list(self._params[0]) if self._params else []
+            return [(pid,) for pid in asked if pid in self._conn.flat_pids]
+        return list(self._conn.commands)
+
+    def fetchone(self):
+        return None
+
+
+class _PosFakeConn:
+    def __init__(self, commands, flat_pids=()):
+        # commands: list of (id, strategy_id, lifecycle_state, status, targets)
+        # flat_pids: pids PROVEN flat (live_trades status closed/reconciled_closed).
+        # A pid that is open / closed_orphan / has-no-row is simply ABSENT here.
+        self.commands = commands
+        self.flat_pids = set(flat_pids)
+        self.calls = []
+
+    def cursor(self):
+        return _PosFakeCursor(self)
+
+
+def test_position_single_target_completes():
+    """One force_exit targeting the just-closed position, no other target open →
+    completed (UPDATE completed + AUDIT)."""
+    conn = _PosFakeConn(
+        commands=[(99, "S11_ns4dca", "submitted_to_exchange", "processing", ["PID-A"])],
+    )
+    proj = CommandProjection(conn_getter=lambda: conn)
+    done = proj.project_position_event(
+        nt_position_id="PID-A", event_type="PositionClosed", ts=123.0)
+    assert done == [99]
+    kinds = _kinds(conn)
+    assert kinds.count("UPDATE") == 1 and kinds.count("AUDIT") == 1
+    update_params = next(p for sql, p in conn.calls if sql.strip().upper().startswith("UPDATE"))
+    assert update_params["lifecycle"] == "completed"
+    assert update_params["status"] == "done"
+    assert update_params["completed_at"] == 123.0  # event ts threads into completed_at
+
+
+def test_position_other_target_still_open_no_complete():
+    """close_all with 2 targets; closing one while the other is still open must
+    NOT complete (completed only when ALL target_position_ids are flat)."""
+    conn = _PosFakeConn(
+        commands=[(99, "S11_ns4dca", "submitted_to_exchange", "processing", ["PID-A", "PID-B"])],
+        flat_pids=(),  # PID-B NOT proven flat (open/orphan/missing are indistinguishable here)
+    )
+    proj = CommandProjection(conn_getter=lambda: conn)
+    done = proj.project_position_event(nt_position_id="PID-A", event_type="PositionClosed")
+    assert done == []
+    assert "UPDATE" not in _kinds(conn) and "AUDIT" not in _kinds(conn)
+
+
+def test_position_multi_target_completes_when_all_proven_flat():
+    """close_all with 2 targets: closing the LAST while the other is PROVEN flat
+    (live_trades closed/reconciled_closed) → completed."""
+    conn = _PosFakeConn(
+        commands=[(99, "S11_ns4dca", "submitted_to_exchange", "processing", ["PID-A", "PID-B"])],
+        flat_pids={"PID-A"},  # the earlier-closed target is venue-confirmed flat
+    )
+    proj = CommandProjection(conn_getter=lambda: conn)
+    done = proj.project_position_event(nt_position_id="PID-B", event_type="PositionClosed")
+    assert done == [99]
+
+
+def test_position_orphan_or_missing_other_target_does_not_complete():
+    """Audit 3e F1/F2: an OTHER target that is closed_orphan (venue may still be
+    live) or has no live_trades row is NOT proven flat → must NOT complete. Both
+    are modelled by the pid simply being ABSENT from flat_pids (only closed /
+    reconciled_closed populate it)."""
+    conn = _PosFakeConn(
+        commands=[(99, "S11_ns4dca", "submitted_to_exchange", "processing", ["PID-A", "PID-ORPHAN"])],
+        flat_pids=set(),  # PID-ORPHAN is closed_orphan/missing → not proven flat
+    )
+    proj = CommandProjection(conn_getter=lambda: conn)
+    assert proj.project_position_event(nt_position_id="PID-A", event_type="PositionClosed") == []
+
+
+def test_position_non_closed_event_is_noop():
+    conn = _PosFakeConn(commands=[(99, "S11_ns4dca", "claimed", "processing", ["PID-A"])])
+    proj = CommandProjection(conn_getter=lambda: conn)
+    assert proj.project_position_event(nt_position_id="PID-A", event_type="PositionChanged") == []
+    assert conn.calls == []  # returns before any query
+
+
+def test_position_empty_pid_is_noop():
+    conn = _PosFakeConn(commands=[])
+    proj = CommandProjection(conn_getter=lambda: conn)
+    assert proj.project_position_event(nt_position_id="", event_type="PositionClosed") == []
+    assert conn.calls == []
+
+
+def test_position_already_completed_not_readvanced():
+    """A force_exit already 'completed' must not be re-completed (no double AUDIT)."""
+    conn = _PosFakeConn(
+        commands=[(99, "S11_ns4dca", "completed", "done", ["PID-A"])],
+    )
+    proj = CommandProjection(conn_getter=lambda: conn)
+    assert proj.project_position_event(nt_position_id="PID-A", event_type="PositionClosed") == []
+    assert "AUDIT" not in _kinds(conn)
+
+
+def test_position_soft_terminal_superseded_by_flat():
+    """A cancelled close (soft terminal, status mirrored 'failed') whose position
+    then actually reaches flat is superseded → completed (matches the order-path
+    should_advance rule that a proven flat beats a soft terminal)."""
+    conn = _PosFakeConn(
+        commands=[(99, "S11_ns4dca", "cancelled", "failed", ["PID-A"])],
+    )
+    proj = CommandProjection(conn_getter=lambda: conn)
+    assert proj.project_position_event(nt_position_id="PID-A", event_type="PositionClosed") == [99]
+
+
+def test_position_legacy_terminal_not_resurrected():
+    """A row a LEGACY completer marked status-terminal ('done') with a non-soft
+    lifecycle must NOT be revived by a late PositionClosed (no-resurrection)."""
+    conn = _PosFakeConn(
+        commands=[(99, "S11_ns4dca", "claimed", "done", ["PID-A"])],
+    )
+    proj = CommandProjection(conn_getter=lambda: conn)
+    assert proj.project_position_event(nt_position_id="PID-A", event_type="PositionClosed") == []
+    assert "UPDATE" not in _kinds(conn)
+
+
+def test_position_no_targeting_command_is_noop():
+    conn = _PosFakeConn(commands=[])  # no force_exit targets this position
+    proj = CommandProjection(conn_getter=lambda: conn)
+    assert proj.project_position_event(nt_position_id="PID-X", event_type="PositionClosed") == []
+    # one SELECT (commands_targeting) then nothing
+    assert _kinds(conn) == ["SELECT"]
+
+
+def test_position_swallows_db_errors():
+    class _Boom:
+        def cursor(self):
+            raise RuntimeError("pg down")
+    proj = CommandProjection(conn_getter=lambda: _Boom())
+    assert proj.project_position_event(nt_position_id="PID-A", event_type="PositionClosed") == []
+
+
+def test_position_null_conn_is_noop():
+    proj = CommandProjection(conn_getter=lambda: None)
+    assert proj.project_position_event(nt_position_id="PID-A", event_type="PositionClosed") == []

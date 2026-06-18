@@ -192,6 +192,11 @@ def lifecycle_for_order_event(event_type: str, leaves_qty: Optional[float]) -> O
 # nt_denied, failed) stay final — you cannot fill a rejected order.
 _SOFT_TERMINAL = frozenset({"cancelled", "timed_out"})
 
+# NT position event types that prove a position reached flat. M-CL3 3e: a
+# force_exit completes ONLY when every one of its target_position_ids is flat,
+# and a position is flat when its NT Position emits PositionClosed.
+_POSITION_CLOSED_EVENTS = frozenset({"PositionClosed"})
+
 
 def should_advance(current: Optional[str], new_state: str) -> bool:
     """True iff `new_state` is strictly more advanced than `current`.
@@ -351,7 +356,153 @@ class CommandProjection:
                     )
             return None
 
+    def project_position_event(
+        self,
+        *,
+        nt_position_id: Optional[str],
+        event_type: str,
+        ts: Optional[float] = None,
+    ) -> list:
+        """Complete force_exit command(s) whose target positions are now all flat.
+
+        M-CL3 3e — the POSITION path is the *completion authority* for force_exit
+        (the order path drives intermediate states + failures). On a PositionClosed
+        for ``nt_position_id``, find every non-terminal force_exit command that
+        targets it and, when every OTHER target is PROVEN flat (a live_trades row
+        with a venue-confirmed close status — see ``_all_other_targets_proven_flat``),
+        advance it to ``completed``. The just-closed position is treated as flat
+        regardless of whether its ``live_trades`` row has been updated yet (the
+        event is ground truth), so we only re-check the OTHER targets — this avoids
+        the position-event-vs-live_trades-writer ordering race. A command whose
+        targets are never all proven flat is swept by the 3f processing-age reaper
+        (→ manual_action_required), NOT here.
+
+        Returns the list of command_ids advanced to ``completed`` (possibly empty).
+        Never raises — projection must not break the bridge's position_events path.
+        """
+        try:
+            if event_type not in _POSITION_CLOSED_EVENTS:
+                return []
+            pid = str(nt_position_id or "").strip()
+            if not pid:
+                return []
+            conn = self._conn_getter()
+            if conn is None:
+                return []
+
+            completed: list = []
+            for command_id, strategy_id, current_state, current_status, targets in (
+                self._commands_targeting(conn, pid)
+            ):
+                # No-resurrection guard (mirror of project_order_event): a LEGACY
+                # completer (bridge mark_done / manager reaper) may have written a
+                # status terminal; do not revive it unless the projection's own soft
+                # terminal is being superseded by this proven flat.
+                if current_status in ("done", "failed") and current_state not in _SOFT_TERMINAL:
+                    continue
+                # Only complete what can legitimately advance to 'completed' (encodes:
+                # non-terminal, or a soft terminal a proven flat may supersede; a hard
+                # terminal like failed/exchange_rejected/manual_action stays final).
+                if not should_advance(current_state, "completed"):
+                    continue
+                # Complete ONLY when every OTHER target is PROVEN flat (the
+                # just-closed pid is flat by virtue of THIS event). Money-safety
+                # polarity: proof-of-flat, not absence-of-open — a 'closed_orphan'
+                # target (NT lost track; the venue position may still be live) or a
+                # target with no live_trades row (writer-gap) is NOT proven flat and
+                # must NOT complete (defer to the 3f reaper → manual_action_required).
+                if not self._all_other_targets_proven_flat(conn, targets, exclude_pid=pid):
+                    continue
+                # All targets flat → completed (terminal; projection is the sole
+                # completer for cmd-tagged force_exit).
+                self._apply(
+                    conn,
+                    command_id=command_id,
+                    client_order_id=None,
+                    advancing=True,
+                    new_state="completed",
+                    reason=None,
+                    venue_order_id=None,
+                    ts=ts,
+                )
+                self._audit(
+                    conn,
+                    command_id=command_id,
+                    strategy_id=strategy_id,
+                    new_state="completed",
+                    client_order_id=None,
+                    venue_order_id=None,
+                    reason=None,
+                    ts=ts,
+                )
+                completed.append(command_id)
+            return completed
+        except Exception as exc:  # never break the bridge's position_events path
+            if self._log is not None:
+                pgcode = str(getattr(exc, "pgcode", "") or "")
+                schema_fault = (
+                    pgcode.startswith("42")
+                    or (not pgcode and "undefined" in exc.__class__.__name__.lower())
+                )
+                if schema_fault:
+                    self._log.error(
+                        f"[CommandProjection] SCHEMA FAULT — position-flat completion is a "
+                        f"NO-OP for position={nt_position_id}: {exc}. The command lifecycle "
+                        f"schema (init 48 + init 49 target_position_ids) is likely NOT applied "
+                        f"to this DB — apply postgres/init/48 + 49. "
+                        f"| error_code=PROJECTION_SCHEMA_FAULT component=CommandProjection severity=ERROR"
+                    )
+                else:
+                    self._log.warning(
+                        f"[CommandProjection] position projection failed for "
+                        f"position={nt_position_id} event={event_type}: {exc} "
+                        f"| error_code=PROJECTION_FAIL component=CommandProjection severity=WARNING"
+                    )
+            return []
+
     # ── internals ───────────────────────────────────────────────────────────
+    def _commands_targeting(self, conn, nt_position_id: str):
+        """Rows of non-purged force_exit commands that target ``nt_position_id``.
+
+        Returns (id, strategy_id, lifecycle_state, status, target_position_ids).
+        Filtered to ``command='force_exit'`` because force_exit is the only command
+        whose semantic completion IS position-flat (a reduce_position, wired in
+        M-CL4, must NOT be completed by a close)."""
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, strategy_id, lifecycle_state, status, target_position_ids "
+                "FROM nui_commands "
+                "WHERE command = 'force_exit' "
+                "  AND target_position_ids IS NOT NULL "
+                "  AND %s = ANY(target_position_ids)",
+                (nt_position_id,),
+            )
+            return cur.fetchall()
+
+    def _all_other_targets_proven_flat(self, conn, targets, *, exclude_pid: str) -> bool:
+        """True iff every target OTHER than ``exclude_pid`` is PROVEN flat.
+
+        Money-safety polarity (audit 3e F1/F2): a target counts as flat ONLY with
+        positive proof — a live_trades row whose status is a venue-confirmed close
+        (``'closed'`` or ``'reconciled_closed'``). A target still ``'open'``, a
+        ``'closed_orphan'`` (NT lost track / operator orphan-close — the venue
+        position MAY still be live), or one with NO live_trades row (writer-gap) is
+        NOT proven flat → we do not complete and let the 3f processing-age reaper
+        escalate to manual_action_required. The just-closed ``exclude_pid`` is flat
+        by virtue of its PositionClosed event regardless of live_trades lag."""
+        others = [t for t in dict.fromkeys(targets or ()) if t and t != exclude_pid]
+        if not others:
+            return True
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT DISTINCT nt_position_id FROM live_trades "
+                "WHERE nt_position_id = ANY(%s) "
+                "  AND status IN ('closed', 'reconciled_closed')",
+                (others,),
+            )
+            proven = {r[0] for r in cur.fetchall()}
+        return all(o in proven for o in others)
+
     def _current(self, conn, command_id: int):
         with conn.cursor() as cur:
             cur.execute(

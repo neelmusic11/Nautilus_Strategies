@@ -14,11 +14,12 @@ helpers callable from `on_start`:
     ``strategy.clock.set_timer``.
 
   • ``register_force_exit_callback(strategy, *, on_cancel_floor,
-    on_pre_close)`` — registers a force_exit command callback that
-    cancels the hard-floor stop for the symbol BEFORE delegating to the
-    SDK's close API. Optional ``on_cancel_floor`` and ``on_pre_close``
-    kwargs let strategies override the default cancel-by-symbol behavior
-    or hook a pre-close observation point.
+    on_pre_close)`` — installs the Phase-15 M-CL3 command-lifecycle
+    subscriber (``commands.exec.{sid}``) with a force_exit handler that
+    cancels the hard-floor stop for the symbol BEFORE submitting the
+    ``cmd:<id>``-tagged close(s). Optional ``on_cancel_floor`` and
+    ``on_pre_close`` kwargs let strategies override the default
+    cancel-by-symbol behavior or hook a pre-close observation point.
 
 Both helpers read from ``strategy.cfg.*`` (per the §4.5 contract — see
 [STRATEGY_ARCHITECTURE.md §4](../STRATEGY_ARCHITECTURE.md)):
@@ -33,16 +34,19 @@ The strategy must also expose:
   • ``clock.set_timer(name, interval, callback)`` — provided by NT-core
     ``Actor``.
 
-SDK ordering invariant (§4.5)
-=============================
-Custom ``set_command_callback`` MUST run BEFORE ``register(actor=self)``
-because ``client.set_actor_ref`` at nui/sdk/client.py:1328 uses
-``setdefault`` to wire the SDK's default handlers — the FIRST-registered
-callback for a given command wins. The wiring helper respects this by
-registering the force_exit callback inside ``init_nui_and_pg`` BEFORE
-the register call. (``register_force_exit_callback`` called AFTER
-init_nui_and_pg also works — set_command_callback at client.py:1314
-uses direct assignment, replacing any prior callback.)
+force_exit path (Phase 15 M-CL3)
+================================
+force_exit is NO LONGER wired on the SDK-daemon command-callback path: the
+daemon excludes force_exit from its claim query (nui/sdk/client.py:1327), so a
+daemon callback would never fire. ``init_nui_and_pg`` therefore registers no
+force_exit callback; ``register_force_exit_callback`` instead installs the
+shared command-lifecycle subscriber (``strategies/shared/command_lifecycle.py``)
+on the in-process msgbus topic ``commands.exec.{sid}`` the bridge publishes
+operator force_exit onto. The strategy submits ``cmd:<id>``-tagged close orders
+and the CommandProjection completes the command from REAL position-flat events.
+Each strategy calls ``init_nui_and_pg(self)`` then
+``register_force_exit_callback(self)`` from ``on_start`` (msgbus + ``_nui_client``
+are both ready by then). The installer is idempotent across restarts.
 """
 from __future__ import annotations
 
@@ -65,6 +69,7 @@ except ImportError:
     PgTradeWriter = None  # type: ignore[assignment,misc]
 
 from strategies.shared.hard_floor_stop import cancel_hard_floor_stop
+from strategies.shared.command_lifecycle import install_command_lifecycle
 
 
 DEFAULT_HEARTBEAT_INTERVAL_SECS = 180
@@ -182,63 +187,58 @@ def _safe_truncated_repr(value: Any) -> str:
     return text
 
 
-def _build_force_exit_callback(
+def _build_force_exit_handler(
     strategy,
     *,
     on_cancel_floor: Optional[Callable[[Any, str], None]] = None,
     on_pre_close: Optional[Callable[[Any, dict], None]] = None,
-) -> Callable[[dict], None]:
-    """Build the force_exit callback used by both ``init_nui_and_pg`` (default
-    behavior) and ``register_force_exit_callback`` (customized behavior).
+) -> Callable[[dict, int], int]:
+    """Build the Phase-15 M-CL3 force_exit *handler* installed on the in-process
+    ``commands.exec.{sid}`` msgbus subscription (NOT the SDK-daemon command
+    callback — the daemon EXCLUDES force_exit at its claim query,
+    ``nui/sdk/client.py:1327``, so a daemon callback would be dead). Shape is the
+    shared command-lifecycle contract (``strategies/shared/command_lifecycle.py``):
+    ``(payload, command_id) -> int`` returning the number of close orders
+    submitted.
 
-    Single source of truth for the callback shape:
-      1) Cancel hard-floor stop for ``symbol`` (custom override or default).
-      2) Optional pre-close hook for state snapshot / observability.
-      3) Delegate to SDK ``close_all_positions`` (tradeid='all') or
-         ``close_position(trade_id=int(...))``.
+      1) Validate the trade reference BEFORE any side effect. The lifecycle's
+         ``resolve_force_exit_targets`` already pre-validates and refuses a
+         malformed payload before this handler is ever reached, so this guard is
+         defense-in-depth for any future caller that skips resolution — but it is
+         the live-safety invariant: a malformed payload returns 0 with NO
+         hard-floor cancel, so the position stays protected (the 2026-06-03 S4
+         ralli-v1 incident where a guard crashing mid-refusal left a position
+         un-closed).
+      2) Cancel the catastrophic hard-floor stop for ``symbol`` (custom override
+         or default) so a post-close orphan stop can't fire phantom SELLs.
+      3) Optional pre-close hook for state snapshot / observability.
+      4) Submit the close(s) via the SDK with ``command_id`` so every order is
+         tagged ``cmd:<command_id>`` and the CommandProjection completes the
+         command from REAL position-flat events. Returns the order count (the
+         lifecycle treats 0 → ``manual_action_required``).
+
+    Completion is owned by the projection — this handler NEVER writes a terminal
+    lifecycle for a tagged submit (M-CL3 precedence rule).
     """
-    def _force_exit_cb(payload: dict) -> None:
+    def _force_exit_handler(payload: dict, command_id: int) -> int:
         # Trade-id resolution: dashboard may send 'tradeid' (UI) or
         # 'trade_row_id' (legacy). 'all' is a sentinel for close-all.
         trade_id_or_all = payload.get("tradeid", payload.get("trade_row_id"))
         symbol = payload.get("symbol")
 
-        # Guard against malformed payloads. The manager.py /force_exit
-        # endpoint at NT-V3/nui/manager/manager.py:1500-1502 rejects
-        # malformed inputs with HTTP 400, but durable-command replay, PG
-        # injection, or third-party tooling could still produce them.
-        # Refuse BEFORE side effects: cancel_hard_floor_stop is
-        # destructive (pops _hard_floor_stops and submits cancel_order
-        # on the exchange per strategies/shared/hard_floor_stop.py:156,
-        # 164), so running it from a corrupt payload leaves the live
-        # position un-protected mid-fail.
-        #
-        # Type guard (Lens C audit 2026-05-17 CRITICAL): the original
-        # None guard (Phase 1.6 closeout c6b750b) caught the
-        # `int(None)` ValueError but not arbitrary non-numeric tradeids
-        # (e.g. "abc", [1, 2], {"id": 1}) which would crash mid-callback
-        # AFTER cancel_hard_floor_stop already fired. Accept only:
-        #   - the literal "all" sentinel (string)
-        #   - int values (close_position(trade_id=int(...)))
-        #   - numeric strings (e.g., "456" from JSON payloads)
-        # Anything else is malformed; refuse loudly with the payload.
-        # NT-core's `strategy.log.error(message, color=LogColor.RED)` is Cython-
-        # backed and rejects extra positional args with `TypeError: an integer
-        # is required` (the second positional is `LogColor`, an int-backed
-        # enum). MUST use a single fully-formatted string — NOT stdlib
-        # printf-style `("msg %s", arg)`. See the 2026-06-03 S4 ralli-v1
-        # FORCE_EXIT incident where the guard itself crashed on a malformed
-        # operator payload and left the position un-closed.
-        #
-        # Both `payload` and `trade_id_or_all` are routed through
-        # `_safe_truncated_repr` because either field can carry an object
-        # with a __repr__ that raises (adversarial / pathological inputs).
-        # The repr call is intentionally lazy — only computed inside the
-        # refusal branches where the value is actually logged, never on
-        # the happy path. `type(...).__name__` relies on the Python
-        # invariant that every type has a `__name__` str attribute (a
-        # metaclass that overrides this would be exotic enough to fail
-        # at a hundred earlier places).
+        # Type guard (Lens C audit 2026-05-17 CRITICAL): refuse a malformed
+        # tradeid BEFORE cancel_hard_floor_stop fires. cancel_hard_floor_stop is
+        # destructive (pops _hard_floor_stops and submits cancel_order on the
+        # exchange per strategies/shared/hard_floor_stop.py:156,164), so running
+        # it from a corrupt payload would leave the live position un-protected.
+        # Accept only: the literal "all" sentinel, int values, or numeric
+        # strings. NT-core's `strategy.log.error(msg, color=LogColor.RED)` is
+        # Cython-backed and rejects extra positional args — MUST pass a single
+        # fully-formatted string (the 2026-06-03 S4 ralli-v1 FORCE_EXIT incident
+        # where the guard itself crashed on a malformed payload). `payload` and
+        # `trade_id_or_all` go through `_safe_truncated_repr` because either may
+        # carry a __repr__ that raises (adversarial inputs); the repr is lazy —
+        # only computed inside the refusal branches.
         if trade_id_or_all is None:
             _payload_repr = _safe_truncated_repr(payload)
             strategy.log.error(
@@ -249,7 +249,7 @@ def _build_force_exit_callback(
                 "or {'trade_row_id': <int>} (legacy form). Received "
                 f"payload: {_payload_repr}"
             )
-            return
+            return 0
         if trade_id_or_all != "all" and not _is_numeric_tradeid(trade_id_or_all):
             _value_repr = _safe_truncated_repr(trade_id_or_all)
             _payload_repr = _safe_truncated_repr(payload)
@@ -259,7 +259,7 @@ def _build_force_exit_callback(
                 f"type={type(trade_id_or_all).__name__} "
                 f"value={_value_repr} payload={_payload_repr}"
             )
-            return
+            return 0
 
         # 1) Cancel hard-floor stop for the symbol (if any tracked).
         if symbol:
@@ -272,16 +272,12 @@ def _build_force_exit_callback(
         if on_pre_close is not None:
             on_pre_close(strategy, payload)
 
-        # 3) Delegate to SDK close — close_all or single-trade.
-        if trade_id_or_all == "all":
-            strategy._nui_client.close_all_positions(order_type="market")
-        else:
-            strategy._nui_client.close_position(
-                trade_id=int(trade_id_or_all),
-                order_type="market",
-            )
+        # 3) Submit tagged close(s) via the SDK — close_all (tradeid='all') or a
+        #    single trade. submit_force_exit threads command_id → cmd:<id> tags
+        #    on every order and returns the number of orders submitted.
+        return int(strategy._nui_client.submit_force_exit(payload, command_id))
 
-    return _force_exit_cb
+    return _force_exit_handler
 
 
 def seed_strategy_config_metadata(client, cfg) -> None:
@@ -383,17 +379,14 @@ def init_nui_and_pg(strategy) -> None:
         account_type=DEFAULT_ACCOUNT_TYPE,
     )
 
-    # 3) Register DEFAULT force_exit callback BEFORE register() so it
-    # wins the setdefault race at client.py:1328 set_actor_ref. The default
-    # cancels the hard-floor stop for the symbol then delegates to the
-    # SDK close API — see _build_force_exit_callback for the payload
-    # routing. Strategies that need on_cancel_floor / on_pre_close
-    # customization call register_force_exit_callback AFTER init_nui_and_pg
-    # (which uses set_command_callback assignment to replace, not setdefault).
-    strategy._nui_client.set_command_callback(
-        "force_exit",
-        _build_force_exit_callback(strategy),
-    )
+    # 3) force_exit is NO LONGER wired on the SDK-daemon command-callback path
+    # (Phase 15 M-CL3): the SDK daemon excludes force_exit from its claim query
+    # (client.py:1327), so a daemon callback would be dead. force_exit now flows
+    # bridge → in-process msgbus `commands.exec.{sid}` → the shared
+    # command-lifecycle subscriber → tagged close → CommandProjection completion.
+    # That subscriber is installed by register_force_exit_callback (below / called
+    # by each strategy right after init_nui_and_pg). Strategies MUST call
+    # register_force_exit_callback to receive operator force_exit commands.
 
     # 4) Register — SDK upserts the strategies row, queries pre-session
     # realized_pnl, wires the remaining default
@@ -438,23 +431,28 @@ def register_force_exit_callback(
     on_cancel_floor: Optional[Callable[[Any, str], None]] = None,
     on_pre_close: Optional[Callable[[Any, dict], None]] = None,
 ) -> None:
-    """Register a force_exit command callback that cancels the hard-floor
-    stop BEFORE delegating to the SDK close API.
+    """Install the Phase-15 M-CL3 command-lifecycle subscriber for this strategy,
+    with a force_exit handler that cancels the hard-floor stop BEFORE submitting
+    the tagged close(s).
 
-    Without this wiring, operators clicking "Force Exit" in the dashboard
-    would trigger the SDK's default close path, which does NOT cancel the
-    catastrophic hard-floor stop tracked at
-    ``strategy._hard_floor_stops[symbol]`` — leaving an orphan stop on
-    the exchange that could fire phantom SELLs after the position closes.
+    Without this wiring the strategy never subscribes to the in-process
+    ``commands.exec.{sid}`` topic the bridge publishes operator force_exit onto,
+    so a "Force Exit" click would publish into the void and the command row would
+    sit ``processing`` until the reaper backstop. The handler also cancels the
+    catastrophic hard-floor stop tracked at ``strategy._hard_floor_stops[symbol]``
+    so a post-close orphan stop can't fire phantom SELLs.
 
     Wire AFTER ``init_nui_and_pg`` (which sets ``strategy._nui_client``).
-    ``set_command_callback`` uses direct assignment (client.py:1314), so
-    this REPLACES the SDK's default callback for ``force_exit``.
+    ``install_command_lifecycle`` is idempotent — a repeated call / restart does
+    not double-subscribe or double-submit. force_exit completion is owned by the
+    CommandProjection (position-flat); this path never marks a tagged force_exit
+    done.
 
     Parameters
     ----------
     strategy
-        Must have ``strategy._nui_client`` set (call after ``init_nui_and_pg``).
+        Must have ``strategy._nui_client`` set (call after ``init_nui_and_pg``)
+        and an in-process ``strategy.msgbus`` (true within ``on_start``).
     on_cancel_floor : Optional[Callable[(strategy, symbol), None]]
         Override the default ``cancel_hard_floor_stop(strategy=...,
         position_key=symbol)`` behavior. Use when the strategy tracks
@@ -462,13 +460,14 @@ def register_force_exit_callback(
         Default: ``cancel_hard_floor_stop`` from
         ``strategies.shared.hard_floor_stop``.
     on_pre_close : Optional[Callable[(strategy, payload), None]]
-        Hook fired AFTER hard-floor cancel + BEFORE the SDK close call.
+        Hook fired AFTER hard-floor cancel + BEFORE the tagged close submit.
         Use for state snapshots, structured logging, or cross-cutting
         observability without touching the close path itself.
     """
-    strategy._nui_client.set_command_callback(
-        "force_exit",
-        _build_force_exit_callback(
+    install_command_lifecycle(
+        strategy,
+        nui_client=strategy._nui_client,
+        force_exit_handler=_build_force_exit_handler(
             strategy,
             on_cancel_floor=on_cancel_floor,
             on_pre_close=on_pre_close,

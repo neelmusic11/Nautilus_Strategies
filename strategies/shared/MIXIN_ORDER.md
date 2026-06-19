@@ -9,12 +9,13 @@ VisionDonchianV1C_NTStrategy (B-007, M6 2nd deletion), S11 /
 Newstrategy4dcaCTL_NTStrategy (B-007, M6 3rd deletion), S5 /
 ElliotV5HO_30m_NTStrategy (B-007, 4th deletion), S1V12 /
 VisionDonchianV1_2_NTStrategy (B-007, 5th deletion), S4 /
-RalliV1_NTStrategy (B-007, 6th deletion), and S3 /
-MacheteV8b_NT (B-007, 7th deletion) have migrated OFF the
+RalliV1_NTStrategy (B-007, 6th deletion), S3 /
+MacheteV8b_NT (B-007, 7th deletion), and S8 /
+ElliotV5HO_NT (the 5m ElliotV5HO, B-007, 8th deletion) have migrated OFF the
 4-mixin chain** to composed services (`OrderLogService` + `PositionMetadataService`,
 in `strategies/shared/services/`). Their base order is now just `Strategy`; each
 declares `_NTV3_COMPOSED_SERVICES` and keeps thin delegating shims for the
-metadata surface (and, for S6 + S11 + S5 + S3, the fleet-wide `fill_handlers.py`/`entry_finalize.py`
+metadata surface (and, for S6 + S11 + S5, the fleet-wide `fill_handlers.py`/`entry_finalize.py`
 callers — S1V1C and S1V12 use inline order handlers and their own pending-context
 dicts, so they need only the metadata/order-log shims). For S11 and S1V12,
 `SLGateMixin` + `DailyPnLKillMixin` were DORMANT (zero call sites; all gates
@@ -31,29 +32,29 @@ names. S4 is the same shape as S5 — it ACTIVELY used SLGate + DailyKill (BTC-b
 observe, entry-block, daily-PnL baseline/check/block) so it likewise holds all
 four composed services + shims; it additionally exposes a read-only
 `_today_baseline_equity` property shim because its on_bar reads that mixin attr
-directly on the F-002 day-rollover persist path. S3 is the same shape as S5/S4 —
-it ACTIVELY used SLGateMixin (`_sl_gates_init` / `_sl_on_btc_bar` /
-`_sl_observe_close` / `_sl_entry_blocked` / `_sl_size_mult`) + DailyPnLKillMixin
-(`_daily_pnl_kill_reset_baseline` / `_check_reset` / `_blocks_entry`), so it
-likewise holds all four composed services + shims under those exact names. Two
-S3-specific notes: (a) S3 never overrode `_metadata_class()`, so the
-PositionMetadataService is constructed with the mixin default `BaseEntryMetadata`
-(S3 only ever registers `_EntryMeta` into the pending-entry dict and never
-round-trips it through `attach_metadata`/on_save/on_load); (b) S3's `__init__`
-used to seed `_pending_entry_ctx`/`_pending_exit_ctx` directly — those are now
-owned by the service and exposed via the read-through shim properties, so the
-direct seed was removed.** Behavior preservation is
-proven by the per-strategy LD-22 parity gates
+directly on the F-002 day-rollover persist path. S3 + S8 are the same shape as
+S5 — both ACTIVELY used SLGate + DailyKill, so they hold all four composed
+services + the `_sl_*` / `_daily_pnl_kill_*` shims (S8 adds `_sl_observe_close`,
+which S3 also uses). Like S3, S8 never overrode `_metadata_class()`, so its
+`PositionMetadataService` is constructed with the mixin default `BaseEntryMetadata`
+(S8 only registers `_EntryMeta` into the pending-entry dict; it never round-trips
+via attach/save/load). S8 + S3 both carry the LD-RD-2 "fix + record" daily-kill
+threshold correction: their v1 never wired `self.daily_kill_threshold` from
+config, so the config field was DEAD (the mixin class default 0.08 was used);
+v2 RESPECTS `config.daily_kill_threshold` — no behavior change at the deployed
+0.08, asserted intentionally at a non-default threshold in the parity test.**
+Behavior preservation is proven by the per-strategy LD-22 parity gates
 `NT-V3/tests/migration/test_s6_at_v11_parity.py`,
 `NT-V3/tests/migration/test_s1_vd_parity.py`,
 `NT-V3/tests/migration/test_s11_ns4dca_parity.py`,
 `NT-V3/tests/migration/test_s5_elliot_parity.py`,
 `NT-V3/tests/migration/test_s1_vd_v12_parity.py`,
-`NT-V3/tests/migration/test_s4_ralli_parity.py`, and
-`NT-V3/tests/migration/test_s3_machete_parity.py`. The deprecated mixin **files
+`NT-V3/tests/migration/test_s4_ralli_parity.py`,
+`NT-V3/tests/migration/test_s3_machete_parity.py`, and
+`NT-V3/tests/migration/test_s8_elliot_5m_parity.py`. The deprecated mixin **files
 stay** here as shims until all 10 strategies migrate. Both MRO gates treat a
 strategy declaring `_NTV3_COMPOSED_SERVICES` as composed (no canonical-4-mixin
-assertion; they instead assert it inherits no deprecated mixin). The remaining 4
+assertion; they instead assert it inherits no deprecated mixin). The remaining
 strategies still follow the canonical order below.
 
 ## Purpose
@@ -148,8 +149,9 @@ test together when adding/removing mixins.
 | Class | File | Expected MRO |
 |---|---|---|
 | `RalliV1_NTStrategy` | `S4/S4_RalliV1_Binance/RalliV1_NT.py` | **MIGRATED (B-007): `[Strategy]` + all four composed services** |
-| `ElliotV5HO_30m_NTStrategy` | `S5/S5_ElliotV5HO_30m_Binance/ElliotV5HO_30m_NT.py` | **MIGRATED (B-007): `[Strategy]` + all four composed services** |
-| `MacheteV8b_NT` | `S3/S3_MacheteV8b_Binance/MacheteV8b_NT.py` | **MIGRATED (B-007): `[Strategy]` + all four composed services** |
+| `ElliotV5HO_30m_NTStrategy` | `S5/S5_ElliotV5HO_30m_Binance/ElliotV5HO_30m_NT.py` | `[OrderLifecycleMixin, PositionMetadataMixin, SLGateMixin, DailyPnLKillMixin, Strategy]` |
+| `MacheteV8b_NT` (S3 / SL-05) | `S3/S3_MacheteV8b_Binance/MacheteV8b_NT.py` | **MIGRATED (B-007, 7th): `[Strategy]` + all four composed services** |
+| `ElliotV5HO_NT` (S8 / SL-04, 5m) | `S8/S8_ElliotV5HO_5m_Binance/ElliotV5HO_5m_NT.py` | **MIGRATED (B-007, 8th): `[Strategy]` + all four composed services** |
 | `S2 (SL-06 port — TBD)` | `S2/...` | _Same as above when ported._ |
 | `S7 (SL-16 port — TBD)` | `S7/...` | _Same as above when ported._ |
 

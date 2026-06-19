@@ -1,0 +1,792 @@
+# ============================================================================
+# B-007 FROZEN v1 SNAPSHOT — DO NOT EDIT FOR BEHAVIOR.
+#
+# This file is a VERBATIM copy of ElliotV5HO_5m_NT.py as it stood at the start
+# of the B-007 (S8, 8th fleet deletion) composed-service migration, with the
+# single mechanical change of renaming the strategy class
+#   ElliotV5HO_NT  ->  ElliotV5HO_NTV1
+# (S8 has no internal `ClassName._method(self, ...)` self-references — the class
+# name appears exactly once, on the class declaration line) so that the
+# pre-migration class (4-mixin inheritance) and the post-migration class
+# (composed services, in ElliotV5HO_5m_NT.py) can BOTH be imported in one test
+# process for the LD-22 golden-parity gate
+# (NT-V3 tests/migration/test_s8_elliot_5m_parity.py). It exists only to prove
+# v1 == v2; it is NOT wired into any container and MUST be deleted once the
+# B-007/S8 parity artifact is signed off. No behavior here may be changed.
+# ============================================================================
+"""
+ElliotV5HO_NT.py — NautilusTrader port of SL-04 ElliotV5HO.
+
+S8 role (operator decision 2026-06-14): this is the FAITHFUL 5-minute
+ElliotV5HO port — the plain/aggressive 5m variant, kept as distinct alpha.
+The intended 30m "Neel" variant is a SEPARATE strategy, fully implemented as
+S5 (ElliotV5HO_30m_NT) — do NOT rebuild S8 as 30m (that would duplicate S5).
+The original freqtrade `ElliotV5HO` is a single 5m strategy (one md5-identical
+source file), merely benchmarked at 5m/15m/30m/1h; the
+`ElliotV5HO-spot-30m_Neel.py` file the old banner cited never existed on disk.
+
+Faithfulness to the freqtrade source (freqtrade_sources/SL-04_ElliotV5HO/
+ElliotV5HO.py): EWO dip-buy + EMA(39) sell signal + hard stop (-18.9%) +
+trailing (positive 0.005 / offset 0.03) + ROI table {0:0.215, 40:0.132,
+87:0.086, 201:0.03}. custom_stoploss is `use_custom_stoploss=False` in the
+source → disabled here by default (custom_stoploss_enabled=False) to match.
+The 30m-only features (dynamic offset, 1h/BTC trend filters, time exit,
+health filters) belong to S5 and are intentionally ABSENT here.
+
+Source:  Strategy League / 2025.43f.ElliotV5HO_DONE/ElliotV5HO.py
+Alpha:   EWO dip-buy with EMA offset + trailing profit stop
+TF:      5m (informative_tf='1h' declared in FT source but NOT used in entry/exit logic — pure 5m)
+Venue:   BINANCE USDT-M Futures
+
+Signal logic:
+  EWO = (EMA(50) - EMA(200)) / close * 100
+  Entry 1: close < EMA(17) * 0.978  AND  EWO > 3.34   AND  RSI(14) < 60
+  Entry 2: close < EMA(17) * 0.978  AND  EWO < -17.457
+  Exit:    close > EMA(39) * 1.011  (sell signal)
+  ROI:     {0min:21.5%, 40min:13.2%, 87min:8.6%, 201min:3.0%}  (FT minimal_roi)
+           ignore_roi_if_buy_signal=True → skip ROI exit while a buy signal is live
+  Stop:    -18.9% hard (stoploss = -0.189 in FT source)
+  Trailing: FT uses trailing_stop=True (positive=0.005, offset=0.03, only_offset_is_reached=True)
+            In NT port: hard stoploss at -18.9%; trailing from +3% profit (0.5% trail)
+
+Params (default from buy_params / sell_params):
+  base_nb_candles_buy  = 17   (EMA for entry)
+  base_nb_candles_sell = 39   (EMA for exit)
+  low_offset           = 0.978
+  high_offset          = 1.011
+  ewo_high             = 3.34
+  ewo_low              = -17.457
+  rsi_buy              = 60
+  fast_ewo             = 50
+  slow_ewo             = 200
+  stoploss             = -0.189
+  startup_candle_count = 79
+
+Development log: Development/research/strategy_league/logs/SL-04_ElliotV5HO.md
+"""
+from __future__ import annotations
+
+import logging
+import sqlite3
+import time as _time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path as _Path
+from typing import Optional
+
+from nautilus_trader.config import StrategyConfig
+from nautilus_trader.model.data import Bar, BarType, MarkPriceUpdate
+from nautilus_trader.model.enums import BarAggregation, OrderSide, TimeInForce
+from nautilus_trader.model.identifiers import InstrumentId
+from nautilus_trader.trading.strategy import Strategy
+from strategies.shared.boot_checks import assert_bnb_burn_disabled
+from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
+from strategies.shared.futures_risk import get_strategy_equity
+from strategies.shared.nui_pg_wiring import init_nui_and_pg, register_force_exit_callback
+from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
+from strategies.shared.position_metadata_mixin import PositionMetadataMixin
+from strategies.shared.sl_gate_mixin import SLGateMixin
+
+log = logging.getLogger(__name__)
+
+_HEALTH_FILE = _Path("/tmp/elliotv5ho_5m_health")
+
+
+@dataclass
+class _EntryMeta:
+    canon: str
+    entry_price: float
+
+
+_FM: dict[str, str] = {
+    "PEPE": "1000PEPE", "BONK": "1000BONK", "SHIB": "1000SHIB",
+    "FLOKI": "1000FLOKI", "SATS": "1000SATS", "XEC": "1000XEC",
+}
+_FR: dict[str, str] = {v: k for k, v in _FM.items()}
+_BL = frozenset(["LUNA", "LUNC", "USTC", "BNB"])
+
+
+def _wilder_rsi(prev_g: float, prev_l: float,
+                gain: float, loss: float, k: int = 14) -> tuple[float, float, float]:
+    alpha = 1.0 / k
+    g  = (1 - alpha) * prev_g + alpha * gain
+    l_ = (1 - alpha) * prev_l + alpha * loss
+    rs = g / l_ if l_ > 1e-10 else 1e9
+    return g, l_, 100.0 - 100.0 / (1.0 + rs)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Config
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class ElliotV5HOConfig(StrategyConfig, frozen=True, forbid_unknown_fields=True):
+    universe: tuple[str, ...] = ()
+    venue: str = "BINANCE"
+    db_path: str = ""
+    preload_end_ts_ns: int = 0
+    initial_equity: float = 10_000.0
+    dry_run: bool = True
+    max_open_trades: int = 10
+    fee: float = 0.0005
+
+    startup_bars: int = 79
+    base_nb_candles_buy: int = 17
+    base_nb_candles_sell: int = 39
+    low_offset: float = 0.978
+    high_offset: float = 1.011
+    ewo_high: float = 3.34
+    ewo_low: float = -17.457
+    rsi_buy: int = 60
+    stoploss: float = 0.189   # 18.9% hard stop
+
+    # Trailing: activate once profit >= trail_offset, trail at trail_positive
+    trailing_positive: float = 0.005
+    trailing_offset: float = 0.03
+
+    # ── Faithful freqtrade minimal_roi {minutes: min_profit} ──────────────
+    # Exit at market once profit >= the threshold for the elapsed holding
+    # time. Scalar fields (not a dict) to avoid the msgspec.Struct dict
+    # descriptor pitfall noted on g2_thresholds below.
+    roi_0:   float = 0.215   # 0–39 min
+    roi_40:  float = 0.132   # 40–86 min
+    roi_87:  float = 0.086   # 87–200 min
+    roi_201: float = 0.03    # 201+ min
+    ignore_roi_if_buy_signal: bool = True  # FT: ignore_roi_if_buy_signal=True
+    # Original FT source sets use_custom_stoploss=False → OFF by default to
+    # stay faithful. Enable to apply the FT custom_stoploss (-0.5% once a
+    # loser has been open > custom_stoploss_after_mins with profit < 0.1%).
+    custom_stoploss_enabled: bool = False
+    custom_stoploss_after_mins: int = 140
+    custom_stoploss_value: float = 0.005
+
+    g1_enabled: bool = False
+    btc_sma_bars: int = 4800
+    g9_enabled: bool = False
+    min_daily_notional_usdt: float = 5_000_000.0  # $5M/day → ~185 symbols (calibrated 2026-05-18)
+    volume_lookback_days: int = 30
+    g7_volume_sort: bool = False
+    rc1_enabled: bool = False
+    min_history_months: int = 0
+
+    g2_enabled: bool = False
+    g2_thresholds: dict = {}  # NOTE: msgspec.Struct — field() stores descriptor, not dict
+    g9_liq_enabled: bool = False
+    reg_v11_enabled: bool = False
+    g2_ho_enabled: bool = False
+    s13_enabled: bool = False
+    s14_enabled: bool = False
+    vscore_enabled: bool = False
+    gamma_enabled: bool = False
+    # G-VWAP gates (3 layers — see strategies/GATE_REGISTRY.md). Unwired in S8 today.
+    gvwap_macro_enabled: bool = False
+    gvwap_dev_enabled:   bool = False
+    gvwap_width_enabled: bool = False
+    nui_db_path: str = ""
+    nui_strategy_id: str = "s8_elliotv5ho_5m_binance_nt"
+    nui_mode: str = "live"
+
+    # ── Production runtime ────────────────────────────────────────────────
+    daily_kill_threshold: float = 0.08
+    hard_floor_pct: float = 0.12
+    position_id_prefix: str = "S8-ELLIOT-"
+    pg_dsn: str = ""
+    pg_marketdata_dsn: str = ""
+    nui_display_name: str = "S8 ElliotV5HO-5m"
+    nui_version: str = "1.0.0"
+    # AUD-035 fleet remediation 2026-05-22: run.py:666-672 unconditionally
+    # injects these from the YAML's `nui:` block; declare them so
+    # forbid_unknown_fields=True doesn't crash boot.
+    nui_heartbeat_interval_m: int = 3
+    nui_upnl_stream_interval_ms: int = 5000
+    nui_upnl_stream_enabled: bool = True
+    heartbeat_interval_secs: int = 180
+    allow_bnb_discount: bool = False
+    settlement_currency: str = "USDT"
+    risk_state_persistence_enabled: bool = False
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Per-symbol indicator state
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@dataclass
+class _S5m:
+    ema_buy: Optional[float] = None
+    ema_sell: Optional[float] = None
+    ema50: Optional[float] = None
+    ema200: Optional[float] = None
+
+    rsi_g: Optional[float] = None
+    rsi_l: Optional[float] = None
+    rsi_prev: Optional[float] = None
+    rsi_n: int = 0
+    rsi_g_sum: float = 0.0
+    rsi_l_sum: float = 0.0
+    rsi_val: Optional[float] = None
+
+    vol_not: deque = field(default_factory=lambda: deque(maxlen=8640))
+
+    bar_count: int = 0
+    entry_price: Optional[float] = None
+    peak_price: Optional[float] = None    # for trailing stop tracking
+    first_bar_ts_ns: Optional[int] = None
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Strategy
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class ElliotV5HO_NTV1(
+    OrderLifecycleMixin,
+    PositionMetadataMixin,
+    SLGateMixin,
+    DailyPnLKillMixin,
+    Strategy,
+):
+    """SL-04 ElliotV5HO — 5m EWO dip-buy (slot S8)."""
+
+    def __init__(self, config: ElliotV5HOConfig) -> None:
+        super().__init__(config)
+        self.cfg = config
+
+        self._st: dict[str, _S5m] = {}
+        self._positions: dict[str, float] = {}
+        self._peak: dict[str, float] = {}   # peak price since entry (for trailing)
+        self._entry_ts: dict[str, int] = {}  # entry bar ts_event (ns) for ROI clock
+
+        self._btc_sma_buf: deque = deque(maxlen=config.btc_sma_bars)
+        self._btc_sma: Optional[float] = None
+        # Required by fill_handlers (populated on order submit in production).
+        self._pending_entry_ctx: dict = {}
+        self._pending_exit_ctx: dict = {}
+        self._preloading: bool = False
+        self._first_bar_ts: dict[str, int] = {}
+        self._latest_mark: dict = {}
+
+        self._a_buy  = 2.0 / (config.base_nb_candles_buy + 1)
+        self._a_sell = 2.0 / (config.base_nb_candles_sell + 1)
+        self._a50    = 2.0 / 51
+        self._a200   = 2.0 / 201
+
+        log.info(
+            "[SL-04] init: %d symbols, startup=%d bars, stop=%.1f%%, "
+            "buy_n=%d sell_n=%d ewo_hi=%.3f ewo_lo=%.3f rsi_buy=%d",
+            len(config.universe), config.startup_bars, config.stoploss * 100,
+            config.base_nb_candles_buy, config.base_nb_candles_sell,
+            config.ewo_high, config.ewo_low, config.rsi_buy,
+        )
+
+    def on_start(self) -> None:
+        super().on_start()
+        self._init_order_lifecycle()
+        self._init_metadata_mixin()
+        self._daily_pnl_kill_reset_baseline(self.cfg.initial_equity)
+
+        # Production L3 bootstrap: PgTradeWriter + NautilusUIClient + heartbeat.
+        assert_bnb_burn_disabled(
+            self._fetch_bnb_burn_status,
+            allow_override=self.cfg.allow_bnb_discount,
+        )
+        init_nui_and_pg(self)
+        register_force_exit_callback(self)
+
+        # ── Resolve dynamic universe ──────────────────────────────────────────
+        if self.cfg.universe:
+            syms = [s for s in self.cfg.universe if s not in _BL]
+        else:
+            from strategies.shared.universe_discovery import discover_symbols_from_pg, filter_by_rc1, read_pg_dsn
+            _raw = discover_symbols_from_pg()
+            if not _raw:
+                raise RuntimeError("[S8] Universe discovery returned 0 symbols — aborting on_start")
+            if self.cfg.rc1_enabled and self.cfg.min_history_months > 0:
+                _raw = set(filter_by_rc1(read_pg_dsn(), sorted(_raw), self.cfg.min_history_months))
+            syms = sorted(s for s in _raw if s not in _BL)
+            log.info("[S8] Dynamic universe: %d symbols after blacklist", len(syms))
+
+        self._signal_queue: dict[int, list[dict]] = {}
+
+        for canon in syms:
+            raw = _FM.get(canon, canon)
+            self._st[canon] = _S5m()
+            bt = BarType.from_str(
+                f"{raw}USDT-PERP.{self.cfg.venue}-5-MINUTE-LAST-EXTERNAL"
+            )
+            self.subscribe_bars(bt)
+            iid = InstrumentId.from_str(f"{raw}USDT-PERP.{self.cfg.venue}")
+            try:
+                self.subscribe_mark_prices(iid)
+            except Exception as exc:
+                log.warning("[SL-04] mark_price subscribe failed for %s: %s", canon, exc)
+
+        if self.cfg.g1_enabled or self.cfg.reg_v11_enabled:
+            self.subscribe_bars(BarType.from_str(
+                f"BTCUSDT-PERP.{self.cfg.venue}-1-HOUR-LAST-EXTERNAL"
+            ))
+
+        self._load_first_bar_ts()
+        if self.cfg.db_path:
+            self._preload_from_db()
+        self._sl_gates_init()
+        log.info("[SL-04] on_start: %d symbols subscribed", len(syms))
+
+    def on_stop(self) -> None:
+        log.info("[SL-04] on_stop")
+        if hasattr(self, "_signal_queue"):
+            self._signal_queue.clear()
+
+    def on_bar(self, bar: Bar) -> None:
+        _HEALTH_FILE.write_text(str(_time.time()))
+        # F-A14 (Item 1): anchor funding-rate lookups to this bar's timestamp.
+        self._sl_current_bar_ts_ns = bar.ts_event
+        # N-12: capture equity once per bar so reset + blocks_entry see the
+        # same snapshot even if a fill arrives between the two mixin calls.
+        self._equity_snap = get_strategy_equity(self)
+        # Daily kill — reset baseline at 00:00 UTC (must run every bar).
+        self._daily_pnl_kill_check_reset(current_equity=self._equity_snap)
+        if self.cfg.g7_volume_sort:
+            self._flush_signal_queue(bar.ts_event)
+        symbol_str = bar.bar_type.instrument_id.symbol.value
+        sym = symbol_str.replace("-PERP", "")
+        if not sym.endswith("USDT"):
+            return
+        base  = sym[:-4]
+        canon = _FR.get(base, base)
+
+        spec = bar.bar_type.spec
+        # NT BarAggregation.HOUR has int value 13 — string check was broken
+        if canon == "BTC" and spec.aggregation == BarAggregation.HOUR:
+            self._btc_sma_buf.append(float(bar.close))
+            self._sl_on_btc_bar(float(bar.high), float(bar.low))
+            if len(self._btc_sma_buf) >= self.cfg.btc_sma_bars:
+                self._btc_sma = sum(self._btc_sma_buf) / self.cfg.btc_sma_bars
+            return
+
+        if canon not in self._st:
+            return
+        self._process_5m(canon, bar)
+
+    def _process_5m(self, canon: str, bar: Bar) -> None:
+        st     = self._st[canon]
+        close  = float(bar.close)
+        high   = float(bar.high)
+        low    = float(bar.low)
+        volume = float(bar.volume)
+
+        if st.first_bar_ts_ns is None:
+            st.first_bar_ts_ns = bar.ts_event
+
+        self._update_indicators(st, close, high, low, volume)
+        # F2 — feed close into mixin-owned VSCORE buffer
+        self._sl_observe_close(canon, close)
+        st.bar_count += 1
+
+        if self._preloading:
+            return
+        if st.bar_count < self.cfg.startup_bars:
+            return
+
+        raw     = _FM.get(canon, canon)
+        inst_id = InstrumentId.from_str(f"{raw}USDT-PERP.{self.cfg.venue}")
+        nt_has_pos = bool(self.cache.positions_open(instrument_id=inst_id))
+
+        # ── Trailing stop update ──────────────────────────────────────────────
+        if canon in self._positions:
+            if close > self._peak.get(canon, close):
+                self._peak[canon] = close
+            entry = self._positions[canon]
+            peak  = self._peak.get(canon, close)
+            profit = (close - entry) / entry
+
+            # Hard stop
+            if close <= entry * (1.0 - self.cfg.stoploss):
+                log.info("[SL-04] %s HARD-STOP close=%.4f entry=%.4f", canon, close, entry)
+                self._close_position(canon, bar, reason="hard_stop")
+                return
+
+            # Trailing stop: once peak profit >= trail_offset, trail at trail_positive
+            if profit >= self.cfg.trailing_offset:
+                trail_level = peak * (1.0 - self.cfg.trailing_positive)
+                if close < trail_level:
+                    log.info("[SL-04] %s TRAIL-STOP close=%.4f trail=%.4f peak=%.4f",
+                             canon, close, trail_level, peak)
+                    self._close_position(canon, bar, reason="trail_stop")
+                    return
+
+            # Custom stoploss (FT custom_stoploss — use_custom_stoploss=False → OFF by default)
+            entry_ts = self._entry_ts.get(canon)
+            if (self.cfg.custom_stoploss_enabled and entry_ts is not None
+                    and profit < 0.001):
+                held_min = (bar.ts_event - entry_ts) / 6.0e10
+                if (held_min > self.cfg.custom_stoploss_after_mins
+                        and close <= entry * (1.0 - self.cfg.custom_stoploss_value)):
+                    log.info("[SL-04] %s CUSTOM-SL close=%.4f entry=%.4f held=%.0fm",
+                             canon, close, entry, held_min)
+                    self._close_position(canon, bar, reason="custom_stop")
+                    return
+
+            # ROI table exit (faithful FT minimal_roi); skip while a buy signal is live
+            if entry_ts is not None:
+                held_min = (bar.ts_event - entry_ts) / 6.0e10
+                roi_thr = self._roi_threshold(held_min)
+                if profit >= roi_thr and not (
+                        self.cfg.ignore_roi_if_buy_signal
+                        and self._buy_signal_active(st, close)):
+                    log.info("[SL-04] %s ROI-EXIT close=%.4f profit=%.3f thr=%.3f held=%.0fm",
+                             canon, close, profit, roi_thr, held_min)
+                    self._close_position(canon, bar, reason="roi")
+                    return
+
+        # ── NT cache sync (BUG-3) ─────────────────────────────────────────────
+        if nt_has_pos and canon not in self._positions:
+            self._positions[canon] = close
+            self._peak[canon] = close
+            # FIX (audit S8R-1/S8R-2): seed the ROI clock from the venue
+            # position's real open time (ts_opened), and OVERWRITE rather than
+            # setdefault so a stale _entry_ts left by a prior rejected entry can
+            # never apply. Falls back to the current bar only if ts_opened is
+            # unavailable.
+            self._entry_ts[canon] = self._adopted_entry_ts(inst_id, bar.ts_event)
+
+        # ── Exit signal ───────────────────────────────────────────────────────
+        if canon in self._positions and st.ema_sell is not None:
+            if close > st.ema_sell * self.cfg.high_offset:
+                log.info("[SL-04] %s EXIT signal close=%.4f ema_sell=%.4f",
+                         canon, close, st.ema_sell)
+                self._close_position(canon, bar, reason="signal")
+                return
+
+        # ── Gate checks ───────────────────────────────────────────────────────
+        if self.cfg.g1_enabled and not self._g1_ok():
+            if canon in self._positions:
+                log.info("[SL-04] G1 force-exit %s — BTC bear regime", canon)
+                self._close_position(canon, bar, "g1_bear_force_exit")
+            return
+        if self.cfg.g9_enabled and not self._g9_ok(st):
+            return
+
+        # ── Daily kill check ──────────────────────────────────────────────────
+        # N-12: reuse the snapshot captured at on_bar top.
+        if self._daily_pnl_kill_blocks_entry(current_equity=self._equity_snap):
+            log.debug("[SL-04] %s daily kill BLOCK", canon)
+            return
+
+        # ── Extended gates (S13/S14/G2/G9-LIQ/GAMMA via mixin) ──────────────
+        _blocked, _reason = self._sl_entry_blocked(canon)
+        if _blocked:
+            log.debug("[SL-04] %s %s BLOCK", canon, _reason)
+            return
+
+        # ── Entry ─────────────────────────────────────────────────────────────
+        if (canon not in self._positions and not nt_has_pos
+                and st.ema_buy is not None and st.ema50 is not None
+                and st.ema200 is not None and st.rsi_val is not None):
+
+            ewo  = (st.ema50 - st.ema200) / close * 100.0
+            sig1 = (close < st.ema_buy * self.cfg.low_offset
+                    and ewo > self.cfg.ewo_high
+                    and st.rsi_val < self.cfg.rsi_buy)
+            sig2 = (close < st.ema_buy * self.cfg.low_offset
+                    and ewo < self.cfg.ewo_low)
+
+            if (sig1 or sig2):
+                if self.cfg.rc1_enabled and not self._rc1_ok(canon, bar.ts_event):
+                    return
+                if len(self._positions) < self.cfg.max_open_trades:
+                    log.info(
+                        "[SL-04] %s ENTRY close=%.4f ewo=%.3f rsi=%.1f "
+                        "sig1=%s sig2=%s open=%d/%d",
+                        canon, close, ewo, st.rsi_val,
+                        sig1, sig2, len(self._positions) + 1, self.cfg.max_open_trades,
+                    )
+                    if self.cfg.g7_volume_sort:
+                        ts_key = int(bar.ts_event)
+                        if ts_key not in self._signal_queue:
+                            self._signal_queue[ts_key] = []
+                        self._signal_queue[ts_key].append({
+                            "sym": canon, "bar": bar,
+                            "volume": close * float(bar.volume),
+                        })
+                    else:
+                        self._open_position(canon, bar)
+                        self._peak[canon] = close
+
+    def _update_indicators(self, st: _S5m, close: float, high: float,
+                           low: float, volume: float) -> None:
+        if st.ema_buy is None:
+            st.ema_buy = st.ema_sell = st.ema50 = st.ema200 = close
+        else:
+            st.ema_buy  += self._a_buy  * (close - st.ema_buy)
+            st.ema_sell += self._a_sell * (close - st.ema_sell)
+            st.ema50    += self._a50    * (close - st.ema50)
+            st.ema200   += self._a200   * (close - st.ema200)
+
+        if st.rsi_prev is not None:
+            chg  = close - st.rsi_prev
+            gain = max(chg, 0.0)
+            loss = max(-chg, 0.0)
+            if st.rsi_n < 14:
+                st.rsi_g_sum += gain; st.rsi_l_sum += loss
+                st.rsi_n += 1
+                if st.rsi_n == 14:
+                    st.rsi_g = st.rsi_g_sum / 14; st.rsi_l = st.rsi_l_sum / 14
+                    rs = st.rsi_g / st.rsi_l if st.rsi_l > 1e-10 else 1e9
+                    st.rsi_val = 100.0 - 100.0 / (1.0 + rs)
+            else:
+                st.rsi_g, st.rsi_l, st.rsi_val = _wilder_rsi(st.rsi_g, st.rsi_l, gain, loss)
+        st.rsi_prev = close
+        st.vol_not.append(close * volume)
+
+    def _adopted_entry_ts(self, inst_id, fallback_ns: int) -> int:
+        """FIX (audit S8R-1/S8R-2): resolve the real entry time for an
+        adopted/reconciled position so the ROI clock reflects true holding
+        time. Returns the venue position's ts_opened when available; otherwise
+        the fallback (current bar). Used at the cache-sync / already-open
+        adoption sites, where the prior code started the clock at the current
+        bar (over-holding adopted winners) and a setdefault could retain a
+        stale timestamp from an earlier rejected entry on the same symbol.
+        """
+        try:
+            # FIX (audit R2 F1): scope to THIS strategy's positions (HEDGING OMS
+            # can have multiple positions per instrument) and take the OLDEST
+            # real open time — avoids seeding the clock from another position's
+            # ts_opened and biases toward ROI-eligibility (never over-holds).
+            positions = self.cache.positions_open(
+                strategy_id=self.id, instrument_id=inst_id,
+            )
+            opened = [
+                int(getattr(p, "ts_opened", 0) or 0) for p in positions
+            ]
+            opened = [t for t in opened if t > 0]
+            if opened:
+                return min(opened)
+        except Exception:
+            pass
+        return fallback_ns
+
+    def _roi_threshold(self, held_min: float) -> float:
+        """FT minimal_roi step function: min profit to ROI-exit at held_min."""
+        if held_min >= 201:
+            return self.cfg.roi_201
+        if held_min >= 87:
+            return self.cfg.roi_87
+        if held_min >= 40:
+            return self.cfg.roi_40
+        return self.cfg.roi_0
+
+    def _buy_signal_active(self, st: _S5m, close: float) -> bool:
+        """Mirror of the entry-block buy signal (sig1 | sig2), for
+        ignore_roi_if_buy_signal. Keep in sync with the entry block below."""
+        if (st.ema_buy is None or st.ema50 is None
+                or st.ema200 is None or st.rsi_val is None):
+            return False
+        ewo   = (st.ema50 - st.ema200) / close * 100.0
+        below = close < st.ema_buy * self.cfg.low_offset
+        sig1  = below and ewo > self.cfg.ewo_high and st.rsi_val < self.cfg.rsi_buy
+        sig2  = below and ewo < self.cfg.ewo_low
+        return bool(sig1 or sig2)
+
+    # ── L1 event hooks ────────────────────────────────────────────────────────
+
+    def on_order_filled(self, event) -> None:
+        super().on_order_filled(event)
+        from strategies.shared import fill_handlers
+        coid = event.client_order_id.value
+        if coid in self._pending_entry_ctx:
+            fill_handlers.handle_entry_fill(self, event)
+        elif coid in self._pending_exit_ctx:
+            fill_handlers.handle_exit_fill(self, event)
+
+    def on_order_rejected(self, event) -> None:
+        super().on_order_rejected(event)
+        from strategies.shared import fill_handlers
+        fill_handlers.handle_rejection(self, event)
+
+    def on_order_canceled(self, event) -> None:
+        super().on_order_canceled(event)
+        from strategies.shared import fill_handlers
+        fill_handlers.handle_cancel_or_expire(self, event)
+
+    def on_order_expired(self, event) -> None:
+        super().on_order_expired(event)
+        from strategies.shared import fill_handlers
+        fill_handlers.handle_cancel_or_expire(self, event)
+
+    def _run_pg6_bootstrap(self) -> None:
+        assert_bnb_burn_disabled(
+            self._fetch_bnb_burn_status,
+            allow_override=self.cfg.allow_bnb_discount,
+        )
+        init_nui_and_pg(self)
+        register_force_exit_callback(self)
+
+    def _fetch_bnb_burn_status(self) -> dict:
+        """Signed GET /sapi/v1/bnbBurn/status — HI-5 BNB-burn preflight.
+        Returns a safe stub (burn disabled) for demo/testnet mode — Binance
+        SAPI endpoints are not accessible with demo credentials. In live mode
+        makes a real signed request via strategies/shared/signing.py.
+        """
+        import os
+        if os.environ.get("STRATEGY_MODE", "demo") != "live":
+            return {"spotBNBBurn": False, "interestBNBBurn": False}
+        import requests
+        from strategies.shared.signing import binance_headers, sign_query
+        api_key = _Path("/run/secrets/binance_api_key").read_text().strip()
+        api_secret = _Path("/run/secrets/binance_api_secret").read_text().strip()
+        qs = sign_query({}, api_secret)
+        url = f"https://api.binance.com/sapi/v1/bnbBurn/status?{qs}"
+        resp = requests.get(url, headers=binance_headers(api_key), timeout=10)
+        resp.raise_for_status()
+        return resp.json()
+
+    def _count_open_positions(self) -> int:
+        try:
+            return len(self.cache.positions_open(strategy_id=self.id))
+        except Exception:
+            return len(self._positions)
+
+    def _nui_heartbeat(self, _) -> None:
+        try:
+            self._nui_client.poll(
+                equity=get_strategy_equity(self),
+                open_pnl=0.0,
+                open_positions=self._count_open_positions(),
+                drawdown_pct=0.0,
+            )
+        except Exception:
+            pass
+
+    def on_mark_price(self, mark: MarkPriceUpdate) -> None:
+        self._latest_mark[mark.instrument_id] = mark.value
+
+    def _open_position(self, canon: str, bar: Bar) -> None:
+        raw     = _FM.get(canon, canon)
+        inst_id = InstrumentId.from_str(f"{raw}USDT-PERP.{self.cfg.venue}")
+        if self.cache.positions_open(instrument_id=inst_id):
+            self._positions[canon] = float(bar.close)
+            # FIX (audit S8R-1/S8R-2): adopted position — seed ROI clock from the
+            # venue ts_opened, overwriting any stale value (see _adopted_entry_ts).
+            self._entry_ts[canon] = self._adopted_entry_ts(inst_id, bar.ts_event)
+            return
+        instrument = self.cache.instrument(inst_id)
+        if instrument is None:
+            return
+        qty_raw = (self.cfg.initial_equity / max(self.cfg.max_open_trades, 1)) \
+            * (1 - self.cfg.fee) / float(bar.close)
+        qty_raw *= self._sl_size_mult(canon)
+        try:
+            qty = instrument.make_qty(qty_raw)
+        except ValueError:
+            return  # qty rounds to 0 for integer-lot instruments after VSCORE scaling
+        order = self.order_factory.market(
+            instrument_id=inst_id, order_side=OrderSide.BUY,
+            quantity=qty, time_in_force=TimeInForce.IOC,
+        )
+        self.register_pending_entry(order.client_order_id.value, _EntryMeta(canon=canon, entry_price=float(bar.close)))
+        self.submit_order(order)
+        self._positions[canon] = float(bar.close)
+        self._entry_ts[canon] = bar.ts_event
+
+    def _close_position(self, canon: str, bar: Bar, reason: str = "") -> None:
+        raw     = _FM.get(canon, canon)
+        inst_id = InstrumentId.from_str(f"{raw}USDT-PERP.{self.cfg.venue}")
+        positions = self.cache.positions_open(instrument_id=inst_id)
+        if not positions:
+            self._positions.pop(canon, None); self._peak.pop(canon, None)
+            self._entry_ts.pop(canon, None)
+            return
+        for pos in positions:
+            close_order = self.order_factory.market(
+                instrument_id=inst_id, order_side=OrderSide.SELL,
+                quantity=pos.quantity, time_in_force=TimeInForce.IOC, reduce_only=True,
+            )
+            self.register_pending_exit(close_order.client_order_id.value, inst_id.symbol.value)
+            self.submit_order(close_order, position_id=pos.id)
+        self._positions.pop(canon, None); self._peak.pop(canon, None)
+        self._entry_ts.pop(canon, None)
+        log.info("[SL-04] %s CLOSE reason=%s", canon, reason)
+
+    def _g1_ok(self) -> bool:
+        if self._btc_sma is None or not self._btc_sma_buf:
+            return True
+        return self._btc_sma_buf[-1] > self._btc_sma
+
+    def _g9_ok(self, st: _S5m) -> bool:
+        lookback = self.cfg.volume_lookback_days * 288  # 5m bars/day
+        n = min(len(st.vol_not), lookback)
+        if n < 288:
+            return True  # less than 1 full day → fail-open during warmup
+        avg_daily = (sum(list(st.vol_not)[-n:]) / n) * 288
+        return avg_daily >= self.cfg.min_daily_notional_usdt
+
+    def _flush_signal_queue(self, current_ts_nanos: int) -> None:
+        stale_keys = [ts for ts in self._signal_queue if ts < current_ts_nanos]
+        if not stale_keys:
+            return
+        pending: list[dict] = []
+        for ts in stale_keys:
+            pending.extend(self._signal_queue.pop(ts))
+        pending.sort(key=lambda x: x["volume"], reverse=True)
+        log.info("[SL-04] G7 flush: %d signals pending (sorted by USDT notional)", len(pending))
+        for sig in pending:
+            sym = sig["sym"]
+            if sym in self._positions:
+                continue
+            if len(self._positions) >= self.cfg.max_open_trades:
+                break
+            self._open_position(sym, sig["bar"])
+            self._peak[sym] = float(sig["bar"].close)
+
+    def _rc1_ok(self, canon: str, ts_event_ns: int) -> bool:
+        first = self._first_bar_ts.get(canon)
+        if first is None:
+            return True
+        return ts_event_ns >= first + self.cfg.min_history_months * 30 * 86400 * 1_000_000_000
+
+    def _load_first_bar_ts(self) -> None:
+        if not self.cfg.db_path:
+            return
+        try:
+            con = sqlite3.connect(self.cfg.db_path)
+            for sym, ts in con.execute(
+                "SELECT symbol, MIN(ts_ns) FROM candles "
+                "WHERE venue='BINANCE' AND timeframe='5m' GROUP BY symbol"
+            ).fetchall():
+                base = sym.replace("USDT", "")
+                canon = _FR.get(base, base)
+                self._first_bar_ts[base] = ts
+                self._first_bar_ts[canon] = ts
+            con.close()
+        except Exception as exc:
+            log.warning("[SL-04] _load_first_bar_ts failed: %s", exc)
+
+    def _preload_from_db(self) -> None:
+        self._preloading = True
+        n_bars = self.cfg.startup_bars + 100
+        cutoff = self.cfg.preload_end_ts_ns
+        log.info("[SL-04] preloading %d 5m bars per symbol", n_bars)
+        try:
+            con = sqlite3.connect(self.cfg.db_path)
+            total = 0
+            for canon in list(self._st.keys()):
+                raw = _FM.get(canon, canon)
+                db_sym = raw  # DB stores bare symbol (ETH, not ETHUSDT)
+                query = (
+                    "SELECT ts_ns, open, high, low, close, volume FROM candles "
+                    "WHERE symbol=? AND venue='BINANCE' AND timeframe='5m' "
+                    + ("AND ts_ns <= ? " if cutoff else "")
+                    + "ORDER BY ts_ns DESC LIMIT ?"
+                )
+                params = (db_sym, cutoff, n_bars) if cutoff else (db_sym, n_bars)
+                rows = con.execute(query, params).fetchall()
+                for _, op, hi, lo, cl, vl in reversed(rows):
+                    self._update_indicators(self._st[canon], cl, hi, lo, vl)
+                    self._st[canon].bar_count += 1
+                    # Item 13 (F-A17): seed G-VWAP + VSCORE buffers from preload
+                    self._sl_observe_close(canon, float(cl))
+                total += len(rows)
+            con.close()
+            log.info("[SL-04] preload complete: %d rows", total)
+        except Exception as exc:
+            log.error("[SL-04] preload failed: %s", exc)
+        finally:
+            self._preloading = False

@@ -63,13 +63,17 @@ EXPECTED_MROS: dict[str, tuple[str, list[str]]] = {
             "Strategy",
         ],
     ),
+    # B-007 (S3, 5th deletion): S3 migrated off the 4-mixin chain to composed
+    # services. LIKE S5/S4 (and UNLIKE S6/S1V1C/S11/S1V12), S3 ACTIVELY used
+    # SLGateMixin (_sl_gates_init / _sl_on_btc_bar / _sl_observe_close /
+    # _sl_entry_blocked / _sl_size_mult) + DailyPnLKillMixin, so the migration
+    # holds all four composed services (OrderLogService + PositionMetadataService
+    # + SLGateService + DailyPnLKillService in strategies/shared/services/). Its
+    # base order is now just `Strategy`. Behavior preservation is proven by the
+    # LD-22 parity gate NT-V3 tests/migration/test_s3_machete_parity.py.
     "MacheteV8b_NT": (
         "strategies.S3.S3_MacheteV8b_Binance.MacheteV8b_NT.MacheteV8b_NT",
         [
-            "OrderLifecycleMixin",
-            "PositionMetadataMixin",
-            "SLGateMixin",
-            "DailyPnLKillMixin",
             "Strategy",
         ],
     ),

@@ -89,6 +89,29 @@ try:
 except ImportError:
     _circuit_breaker = None
 
+# Phase 15 M-CL2: event-sourced command-lifecycle projection. Drives
+# nui_commands.lifecycle_state from REAL NT order events (correlated via the
+# order's cmd:<command_id> tag) so a command's success/failure is never inferred
+# from an optimistic submit-return. Soft import — projection is best-effort and
+# must never break the bridge's order_events persistence.
+try:
+    from strategies.shared.command_projection import (
+        CommandProjection as _CommandProjection,
+        extract_command_id as _extract_command_id,
+        leaves_from_order_state as _leaves_from_order_state,
+    )
+except ImportError:  # pragma: no cover - package-layout fallback
+    try:
+        from .command_projection import (
+            CommandProjection as _CommandProjection,
+            extract_command_id as _extract_command_id,
+            leaves_from_order_state as _leaves_from_order_state,
+        )
+    except ImportError:
+        _CommandProjection = None
+        _extract_command_id = None
+        _leaves_from_order_state = None
+
 # WS-2.1 audit (2026-05-01): STRATEGY_PREFIX_TOKENS is the canonical
 # ownership-marker set used by both the bridge L3 filter (this module)
 # and the strategy log-truth helpers (strategies/shared/log_truth.py).
@@ -471,6 +494,13 @@ class NUIBridgeActor(Actor):
         self._notify_channel = config.notify_channel
         self._pg_conn = None
         self._pg_available = False
+        # Phase 15 M-CL2: command-lifecycle projection. conn_getter is lazy so it
+        # always uses the CURRENT autocommit connection (the bridge reconnects).
+        self._command_projection = (
+            _CommandProjection(conn_getter=lambda: self._pg_conn, logger=self.log)
+            if _CommandProjection is not None
+            else None
+        )
         # AL-P1-SAFE-002/003: separate PG connection for LISTEN (non-autocommit)
         self._pg_listen_conn = None
         self._pg_listen_available = False
@@ -1041,7 +1071,13 @@ class NUIBridgeActor(Actor):
             self._pg_listen_conn.autocommit = True
             with self._pg_listen_conn.cursor() as cur:
                 cur.execute("LISTEN kill_switch")
-                cur.execute("LISTEN force_exit")
+                # Fast-path wake for force_exit (and kill_switch rows): the
+                # manager NOTIFYs 'nui_cmd_pending' (payload=sid) on every
+                # enqueue. Without this the bridge would only see force_exit on
+                # its 30s safety poll. (LISTEN 'force_exit' is intentionally NOT
+                # subscribed — no producer ever NOTIFYs that channel; the row +
+                # nui_cmd_pending wake is the real path.)
+                cur.execute("LISTEN nui_cmd_pending")
             self._pg_listen_available = True
             # Poll for LISTEN notifications every 100ms
             self.clock.set_timer(
@@ -1049,7 +1085,7 @@ class NUIBridgeActor(Actor):
                 interval=timedelta(milliseconds=100),
                 callback=self._poll_pg_listen,
             )
-            self.log.info("[NUIBridge] PG LISTEN connected (kill_switch, force_exit)")
+            self.log.info("[NUIBridge] PG LISTEN connected (kill_switch, nui_cmd_pending)")
         except Exception as exc:
             self.log.warning(f"[NUIBridge] PG LISTEN setup failed: {exc}")
             self._pg_listen_available = False
@@ -1077,9 +1113,9 @@ class NUIBridgeActor(Actor):
             self._pg_listen_conn.autocommit = True
             with self._pg_listen_conn.cursor() as cur:
                 cur.execute("LISTEN kill_switch")
-                cur.execute("LISTEN force_exit")
+                cur.execute("LISTEN nui_cmd_pending")
             self._pg_listen_available = True
-            self.log.info("[NUIBridge] PG LISTEN reconnected (kill_switch, force_exit)")
+            self.log.info("[NUIBridge] PG LISTEN reconnected (kill_switch, nui_cmd_pending)")
         except Exception as exc:
             self.log.warning(f"[NUIBridge] PG LISTEN reconnect failed — will retry in 30s: {exc}")
             self._pg_listen_available = False
@@ -1102,7 +1138,17 @@ class NUIBridgeActor(Actor):
             self._pg_listen_conn.poll()
             while self._pg_listen_conn.notifies:
                 notify = self._pg_listen_conn.notifies.pop(0)
-                self._handle_pg_command(notify.channel, notify.payload)
+                if notify.channel == "nui_cmd_pending":
+                    # Fast wake: a new command row was enqueued (payload=sid).
+                    # Drain via the atomic-claim poll — which executes force_exit
+                    # and marks each row done/failed. Routed here (not through
+                    # _handle_pg_command) so a per-row dispatch error is caught
+                    # by the poll's own try/except and the row is marked FAILED,
+                    # without tearing down this LISTEN connection.
+                    if not notify.payload or notify.payload == self._strategy_id:
+                        self._poll_pending_nui_commands()
+                else:
+                    self._handle_pg_command(notify.channel, notify.payload)
         except Exception as exc:
             self.log.warning(f"[NUIBridge] PG LISTEN poll error: {exc}")
             self._pg_listen_available = False
@@ -1134,13 +1180,17 @@ class NUIBridgeActor(Actor):
                 "reason": data.get("reason", "pg_notify"),
             })
 
-        elif channel == "force_exit":
-            symbol = data.get("symbol", "")
-            self.log.warning(f"FORCE EXIT via PG NOTIFY: symbol={symbol} | strategy_id={self._strategy_id} error_code=FORCE_EXIT_PG_NOTIFY component=NUIBridgeActor severity=WARNING")
-            self._pg_notify("FORCE_EXIT_ACK", {
-                "strategy_id": self._strategy_id,
-                "symbol": symbol,
-            })
+        # NOTE (Phase 15 M-CL3): force_exit is NO LONGER executed in
+        # `_handle_pg_command`. The prior interim path resolved the Strategy via
+        # `self.cache.strategy(nt_id)` — a method that DOES NOT EXIST on NT `Cache`
+        # (Cache exposes no Strategy-object getter at all), so every force_exit
+        # raised AttributeError and was marked FAILED. REVERTED. force_exit is now
+        # claimed in `_poll_pending_nui_commands` and PUBLISHED to the strategy over
+        # the in-process msgbus (`commands.exec.{sid}`); the strategy submits the
+        # cmd-tagged close orders and the CommandProjection completes the command
+        # from REAL order/position events. `_handle_pg_command` now only services
+        # kill_switch (its direct-NOTIFY path); lifecycle for kill_switch lands in
+        # M-CL5.
 
     def _close_pg_listen(self) -> None:
         if self._pg_listen_conn is not None:
@@ -1227,6 +1277,41 @@ class NUIBridgeActor(Actor):
             row["reason"] = str(event.reason)
 
         self._insert_order_event(row)
+
+        # Phase 15 M-CL2: project this event onto the command lifecycle IFF the
+        # order carries a cmd:<command_id> tag (set by the M-CL3+ executor). Orders
+        # with no cmd tag (autonomous entries/exits, external trades) are not
+        # commands → not projected. Best-effort: never let it break persistence.
+        if (
+            self._command_projection is not None
+            and _extract_command_id is not None
+            and order is not None
+        ):
+            cmd_id = _extract_command_id(getattr(order, "tags", None))
+            if cmd_id is not None:
+                # Reliable completion (M-CL2 audit H1/F-R2-1): NT applies the fill to
+                # the cached Order and updates the cache BEFORE publishing the event
+                # (the cum_qty enrichment above relies on the same ordering), so
+                # order.is_closed / order.leaves_qty here reflect THIS event. The
+                # derivation is the pure, unit-tested leaves_from_order_state() so the
+                # bridge's completion logic is covered without nautilus_trader.
+                leaves = None
+                try:
+                    leaves = _leaves_from_order_state(
+                        getattr(order, "is_closed", False),
+                        getattr(order, "leaves_qty", None),
+                    )
+                except Exception:
+                    leaves = None
+                self._command_projection.project_order_event(
+                    command_id=cmd_id,
+                    client_order_id=row["client_order_id"],
+                    event_type=event_type,
+                    leaves_qty=leaves,
+                    reason=row["reason"],
+                    venue_order_id=row["venue_order_id"],
+                    ts=(event.ts_event / 1e9 if getattr(event, "ts_event", None) is not None else None),
+                )
 
         # AL-P1-RECON-001: separate NOTIFY for reconciliation events
         is_recon = getattr(event, "reconciliation", False)
@@ -1329,6 +1414,18 @@ class NUIBridgeActor(Actor):
         elif isinstance(event, PositionClosed):
             # AL-P2-POS-001: extract position detail fields at close time
             self._update_live_trade_close_fields(event)
+            # Phase 15 M-CL3 3e: the POSITION path is the completion authority for
+            # force_exit. A closed target position completes any force_exit command
+            # all of whose target_position_ids are now flat (the just-closed pid is
+            # treated as flat by virtue of THIS event). Projection-owned, restart-
+            # safe, never raises. A command whose targets never all flatten is swept
+            # by the 3f processing-age reaper backstop, not here.
+            if self._command_projection is not None:
+                self._command_projection.project_position_event(
+                    nt_position_id=str(event.position_id),
+                    event_type="PositionClosed",
+                    ts=(event.ts_event / 1e9 if getattr(event, "ts_event", None) is not None else None),
+                )
             self._pg_notify("TRADE_EXIT", {
                 "strategy_id": str(event.strategy_id),
                 "instrument_id": str(event.instrument_id),
@@ -4261,19 +4358,25 @@ class NUIBridgeActor(Actor):
         response = {"request_id": request_id, "status": "ACCEPTED", "command": cmd_type}
 
         if cmd_type == "force_exit":
-            symbol = params.get("symbol", "")
-            # Bridge actor cannot submit orders (no order_factory access).
-            # Emit ACK NOTIFY for SSE listeners but mark FORWARDED, not
-            # EXECUTED — actual exit submission lives in the strategy's
-            # _handle_force_exit_command callback (registered via
-            # NautilusUIClient.set_command_callback). Prior 'EXECUTED' status
-            # was a lie that masked the missing handler.
-            self._pg_notify("FORCE_EXIT_ACK", {
-                "strategy_id": strategy_id,
-                "symbol": symbol,
-                "request_id": request_id,
-            })
-            response["status"] = "FORWARDED"
+            # H1 fix 2026-06-16 (forensics
+            # `_forensics/2026-06-16/FINDING_force_exit_bridge_silent_noop_drift.md`).
+            # This MessageBus path (topic commands.nui_bridge.{sid}) has no
+            # producer in either repo — it is dead. It previously emitted a
+            # FORCE_EXIT_ACK + FORWARDED, the same silent-no-op shape the
+            # canonical fix eliminates. The live, capable force_exit path is
+            # the PG nui_commands claim → _handle_pg_command → strategy handler
+            # (see _poll_pending_nui_commands). Reject loudly here so that if
+            # this topic is ever revived it does NOT masquerade as handled.
+            response["status"] = "REJECTED"
+            response["error"] = (
+                "force_exit not handled on the msgbus path; use the PG "
+                "nui_commands queue (bridge-executed)"
+            )
+            self.log.warning(
+                f"[NUIBridge] force_exit on dead msgbus path rejected "
+                f"(use nui_commands queue) request_id={request_id} "
+                f"strategy_id={strategy_id}"
+            )
         elif cmd_type == "set_risk_state":
             new_state = params.get("state", "")
             if _circuit_breaker is not None:
@@ -4680,16 +4783,32 @@ class NUIBridgeActor(Actor):
             self._execute_recon_adopt(command_id, payload)
 
     def _poll_pending_nui_commands(self, event=None) -> None:
-        """30s fallback: claim and dispatch kill_switch/force_exit from PG nui_commands.
+        """Claim + dispatch kill_switch / force_exit from PG nui_commands.
 
-        Defense-in-depth (N-22): activates when PG LISTEN drops. Atomically
-        claims rows with UPDATE...RETURNING to prevent double-execution even
-        if LISTEN is also active.
+        The bridge is the in-process, NT-event-loop, lifecycle-coupled consumer
+        of these two operator commands. It is triggered both by the fast
+        `nui_cmd_pending` LISTEN wake (typically <100ms) and by a 30s safety
+        timer (backstop when LISTEN drops, N-22). Atomically claims rows with
+        UPDATE...RETURNING so a concurrent consumer (LISTEN-drain vs poll,
+        reaper re-queue, restart overlap) cannot double-dispatch.
+
+        DISPATCH (Phase 15 M-CL3):
+        - **force_exit** → `_publish_command_exec`: the bridge is the SOLE claimer
+          but does NOT execute or complete it. It clears the lease (so no
+          double-execute via reaper re-queue), publishes `commands.exec.{sid}` to
+          the in-process strategy, and lets the CommandProjection complete the
+          command from REAL order/position events. (Replaced the broken interim
+          `cache.strategy()` in-process execute — that Cache method does not exist;
+          forensics `_forensics/2026-06-16/FINDING_force_exit_bridge_silent_noop_drift.md`.)
+        - **kill_switch** → `_handle_pg_command` + `_mark_command_done` (legacy
+          in-process path; unified lifecycle in M-CL5). force_exit remains
+          BRIDGE-EXCLUSIVE (the SDK excludes it from its own claim — no SDK race).
 
         A3.T5-β: claim mints a per-row lease_id + 120s lease_expires_ts so the
-        manager's command reaper can recover stuck PROCESSING rows after a
-        bridge crash, and so the completion UPDATE in _mark_command_done can
-        guard against clobbering a row the reaper has already re-claimed.
+        manager's command reaper can recover stuck PROCESSING rows after a bridge
+        crash, and so _mark_command_done can guard against clobbering a row the
+        reaper re-claimed. For force_exit the lease is cleared on publish (the
+        projection + M-CL3 reaper backstop own completion, not the lease-reaper).
         """
         if not self._pg_available:
             return
@@ -4700,7 +4819,15 @@ class NUIBridgeActor(Actor):
                     UPDATE nui_commands
                        SET status = 'processing',
                            lease_id = substring(replace(gen_random_uuid()::text, '-', '') FROM 1 FOR 16),
-                           lease_expires_ts = EXTRACT(EPOCH FROM NOW()) + 120,
+                           -- M-CL3 (audit M1/M2): force_exit is projection-completed,
+                           -- NOT bridge-completed, so it must NOT carry a live lease
+                           -- (a lease-reaper re-queue would cause a DOUBLE force_exit).
+                           -- Claim it lease-free ATOMICALLY here — no two-commit window
+                           -- between claim and a separate lease-clear. kill_switch keeps
+                           -- the 120s crash-recovery lease (bridge completes it in-process).
+                           lease_expires_ts = CASE WHEN command = 'force_exit'
+                                                   THEN NULL
+                                                   ELSE EXTRACT(EPOCH FROM NOW()) + 120 END,
                            acked_at = EXTRACT(EPOCH FROM NOW())
                      WHERE strategy_id = %s
                        AND command IN ('kill_switch', 'force_exit')
@@ -4724,14 +4851,28 @@ class NUIBridgeActor(Actor):
                     payload_raw if isinstance(payload_raw, str)
                     else json.dumps(payload_raw or {})
                 )
-                self.log.info(
-                    f"[NUIBridge] Fallback poll dispatching: command={command} id={command_id}"
-                )
-                self._handle_pg_command(command, payload_str)
-                self._mark_command_done(
-                    command_id, success=True, result="executed_via_fallback_poll",
-                    lease_id=lease_id,
-                )
+                if command == "force_exit":
+                    # M-CL3: the bridge is the SOLE claimer of force_exit, but it does
+                    # NOT execute or complete it. It PUBLISHES the command to the
+                    # in-process strategy (commands.exec.{sid}); the strategy submits
+                    # cmd-tagged close orders and the CommandProjection completes the
+                    # command from REAL order/position events (no optimistic success).
+                    self.log.info(
+                        f"[NUIBridge] force_exit claimed id={command_id} → publishing "
+                        f"commands.exec.{self._strategy_id}"
+                    )
+                    self._publish_command_exec(command_id, command, payload_str)
+                else:
+                    # kill_switch (legacy in-process execute + mark-done; unified
+                    # lifecycle in M-CL5).
+                    self.log.info(
+                        f"[NUIBridge] Fallback poll dispatching: command={command} id={command_id}"
+                    )
+                    self._handle_pg_command(command, payload_str)
+                    self._mark_command_done(
+                        command_id, success=True, result="executed_via_fallback_poll",
+                        lease_id=lease_id,
+                    )
             except Exception as exc:
                 self.log.warning(
                     f"[NUIBridge] Fallback poll dispatch failed command_id={command_id}: {exc}"
@@ -4742,6 +4883,53 @@ class NUIBridgeActor(Actor):
                     )
                 except Exception:
                     pass
+
+    def _publish_command_exec(self, command_id: int, command: str, payload_str: str) -> None:
+        """M-CL3: claim→publish a projection-completed order command to the strategy.
+
+        The bridge claims force_exit (status='processing', lease already NULL from
+        the atomic claim — see _poll_pending_nui_commands) but completion is owned
+        by the CommandProjection (driven by real order/position events), NOT by the
+        bridge. So we:
+          1. Best-effort set lifecycle_state='claimed' (tolerates a pre-Re-Arm DB
+             without init 48 — the projection sets the fine-grained states from order
+             events regardless).
+          2. Publish commands.exec.{sid} on the in-process msgbus. The strategy
+             subscribes in on_start (M-CL3 3d) and submits cmd-tagged closes.
+        Never marks the row done — that is the projection's job. A never-completing
+        row is swept by the M-CL3 processing-age reaper backstop (3f), NOT by the
+        lease-reaper (the lease is intentionally NULL → no double-execute).
+
+        ⚠ 3c is NOT independently deployable: until 3d (strategy subscriber) and 3f
+        (processing-age backstop) land, this publish has no consumer and the row
+        would sit 'processing'. Do not Re-Arm/deploy M-CL3 before 3d+3f.
+        """
+        # (1) best-effort fine-grained 'claimed' (init 48 column; tolerate absence)
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE nui_commands SET lifecycle_state = 'claimed' "
+                    "WHERE id = %s AND lifecycle_state IS DISTINCT FROM 'claimed'",
+                    (command_id,),
+                )
+        except Exception as exc:
+            self.log.debug(
+                f"[NUIBridge] lifecycle_state 'claimed' write skipped for "
+                f"command_id={command_id}: {exc} (init 48 applied?)"
+            )
+        # (2) publish to the strategy (in-process, on the NT loop)
+        try:
+            payload = json.loads(payload_str) if payload_str else {}
+        except json.JSONDecodeError:
+            payload = {"raw": payload_str}
+        self._msgbus.publish(
+            topic=f"commands.exec.{self._strategy_id}",
+            msg={"command_id": command_id, "command": command, "payload": payload},
+        )
+        self.log.info(
+            f"[NUIBridge] published commands.exec.{self._strategy_id} "
+            f"command_id={command_id} command={command}"
+        )
 
     def _execute_recon_adopt(self, command_id: int, payload: dict) -> None:
         """Inject a Position into NT cache from recon_adopt payload."""
@@ -4847,14 +5035,12 @@ class NUIBridgeActor(Actor):
             )
             return False
 
+        # OMS type for the adopted position. NT `Cache` exposes no Strategy-object
+        # getter (`cache.strategy()` does not exist), so the prior resolve-from-
+        # strategy attempt ALWAYS fell through its except to this NETTING default —
+        # i.e. NETTING is the established effective behavior. Keep that explicitly
+        # rather than leave a dead broken call. (Phase 15 M-CL3 cleanup.)
         oms_type = OmsType.NETTING
-        try:
-            strat_obj = self.cache.strategy(nt_strategy_id)
-            resolved_oms = getattr(strat_obj, "oms_type", None) or getattr(strat_obj, "_oms_type", None)
-            if resolved_oms is not None:
-                oms_type = resolved_oms
-        except Exception:
-            pass
 
         ts_now_ns = self.clock.timestamp_ns()
         short_uid = UUID4().value.replace("-", "")[:8]

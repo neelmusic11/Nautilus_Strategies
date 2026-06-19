@@ -707,22 +707,21 @@ class ElliotV5HO_30m_NTStrategy(Strategy):
           1. ``assert_bnb_burn_disabled(...)`` — preflight. Fails fast on
              BNB-burn enrollment unless ``cfg.allow_bnb_discount`` opts in.
           2. ``init_nui_and_pg(self)`` — creates ``self._pg``,
-             ``self._nui_client``; registers the DEFAULT force_exit
-             callback BEFORE register() (wins the SDK setdefault race
-             at ``client.py:1328 set_actor_ref``); validates
-             ``_nui_heartbeat`` exists; schedules the timer. The default
-             callback ALREADY cancels the hard-floor stop before
-             delegating to ``close_position`` — see
-             ``_build_force_exit_callback`` at nui_pg_wiring.py:74-131.
-          3. ``register_force_exit_callback(self)`` (no kwargs) — calls
-             ``set_command_callback`` again, which uses direct assignment
-             (client.py:1314) rather than setdefault, so this REPLACES
-             the step-2 default with an IDENTICAL one. Per
-             STRATEGY_DEVELOPMENT_GUIDE.md §9.3: "harmless but redundant
-             without on_cancel_floor / on_pre_close override kwargs".
-             Retained for symmetry + to advertise the explicit wiring
-             point for future overrides (e.g., a custom
-             ``on_pre_close`` snapshot hook).
+             ``self._nui_client``; calls ``register(actor=self)``;
+             validates ``_nui_heartbeat`` exists; schedules the timer. It
+             registers NO force_exit callback (Phase 15 M-CL3: force_exit
+             no longer runs on the SDK-daemon callback path — the daemon
+             excludes it from its claim query at client.py:1327).
+          3. ``register_force_exit_callback(self)`` (no kwargs) — installs
+             the shared command-lifecycle subscriber
+             (``install_command_lifecycle``) on the in-process msgbus topic
+             ``commands.exec.{sid}`` the bridge publishes operator force_exit
+             onto. Its handler cancels the hard-floor stop for the symbol
+             then submits the ``cmd:<id>``-tagged close; the
+             CommandProjection completes the command from REAL position-flat
+             events. REQUIRED (not redundant) — without it this strategy
+             never receives a Force-Exit click. ``on_cancel_floor`` /
+             ``on_pre_close`` kwargs remain available for future overrides.
 
         Extracted into a method (mirrors ``_run_cold_start_preload``) so
         the new boot+SDK wiring can be tested in isolation from on_start's

@@ -2,8 +2,14 @@
 Remediation — see docs/SLBT_GATE3_REMEDIATION_2026-05-15.md §4.5 + Q1).
 
 L3 helpers that collapse the per-strategy SDK bootstrap boilerplate
-(PgTradeWriter + NautilusUIClient + force_exit callback + heartbeat timer)
-into one call from on_start().
+(PgTradeWriter + NautilusUIClient + heartbeat timer) into init_nui_and_pg, plus
+the Phase-15 M-CL3 command-lifecycle subscriber install in
+register_force_exit_callback. force_exit no longer runs on the SDK-daemon
+callback path (the daemon excludes it at its claim query) — it flows over the
+in-process msgbus ``commands.exec.{sid}`` to a ``(payload, command_id) -> int``
+handler that cancels the hard-floor stop then delegates the tagged close to the
+SDK ``submit_force_exit``. The handler's malformed-payload guard is covered in
+tests/test_force_exit_callback_guard.py.
 
 Tests monkeypatch the SDK class names (PgTradeWriter, NautilusUIClient)
 on the wiring module so no real PG / NUI client is instantiated during
@@ -36,29 +42,38 @@ class _PgWriterStub:
 
 
 class _NuiClientStub:
-    """Records ALL method calls + the ORDER they happened so tests can
-    assert set_command_callback ran BEFORE register (the §4.5 "custom
-    callbacks win via setdefault" contract)."""
+    """Records register() + Phase-15 force_exit submit delegation.
+
+    ``strategy_id`` mirrors the real SDK client (the topic key the
+    command-lifecycle subscriber uses, NOT the NT StrategyId).
+    ``submit_force_exit`` is what the force_exit handler delegates the tagged
+    close to; it records the (payload, command_id) and returns an order count."""
 
     def __init__(self, **init_kwargs):
         self.init_kwargs = init_kwargs
+        self.strategy_id = init_kwargs.get("strategy_id", "")
         self.call_order: list[str] = []
-        self.command_callbacks: dict = {}
         self.register_actor = None
-
-    def set_command_callback(self, command: str, callback):
-        self.call_order.append(f"set_command_callback:{command}")
-        self.command_callbacks[command] = callback
+        self.submit_calls: list[tuple[dict, int]] = []
+        self.submit_return = 1
 
     def register(self, actor=None):
         self.call_order.append("register")
         self.register_actor = actor
 
-    def close_position(self, *, trade_id, order_type):
-        self.call_order.append(f"close_position:{trade_id}:{order_type}")
+    def submit_force_exit(self, payload: dict, command_id: int) -> int:
+        self.submit_calls.append((payload, command_id))
+        return self.submit_return
 
-    def close_all_positions(self, *, order_type):
-        self.call_order.append(f"close_all_positions:{order_type}")
+
+class _MsgbusStub:
+    """Records the command-lifecycle subscription (topic, handler)."""
+
+    def __init__(self):
+        self.subscriptions: list[tuple[str, object]] = []
+
+    def subscribe(self, *, topic, handler):
+        self.subscriptions.append((topic, handler))
 
 
 class _ClockStub:
@@ -94,6 +109,7 @@ def _make_strategy_for_wiring(
         heartbeat_interval_secs=heartbeat_interval_secs,
     )
     s.clock = _ClockStub()
+    s.msgbus = _MsgbusStub()
     s.log = logging.getLogger("strategy_stub")
     s._nui_heartbeat_calls = 0
 
@@ -272,22 +288,21 @@ def test_n21_empty_env_value_treated_as_unset(patched_sdk, monkeypatch):
     assert s._nui_client.init_kwargs["mode"] == "demo"
 
 
-def test_init_nui_and_pg_registers_force_exit_callback_BEFORE_register(patched_sdk):
-    """§4.5 contract: custom set_command_callback must be invoked BEFORE
-    register(actor=self) because client.py:1328 set_actor_ref uses
-    setdefault — first-registered wins. Wiring helper must respect this
-    order or the operator's force_exit will hit the SDK default that
-    doesn't cancel the hard-floor first."""
+def test_init_nui_and_pg_does_not_register_force_exit_on_daemon_path(patched_sdk):
+    """Phase 15 M-CL3: init_nui_and_pg must NOT wire force_exit on the SDK-daemon
+    command-callback path (the daemon excludes force_exit from its claim query,
+    client.py:1327, so it would be dead). force_exit is installed on the msgbus
+    by register_force_exit_callback instead. init_nui_and_pg therefore makes no
+    set_command_callback call at all."""
     s = _make_strategy_for_wiring()
 
     nui_pg_wiring.init_nui_and_pg(s)
 
-    order = s._nui_client.call_order
-    set_idx = order.index("set_command_callback:force_exit")
-    reg_idx = order.index("register")
-    assert set_idx < reg_idx, (
-        f"set_command_callback must precede register; got order={order}"
-    )
+    # No daemon callback registration, and no msgbus subscription yet (that is
+    # register_force_exit_callback's job, called next by the strategy).
+    assert not hasattr(s._nui_client, "command_callbacks") or \
+        not getattr(s._nui_client, "command_callbacks", {})
+    assert s.msgbus.subscriptions == []
 
 
 def test_init_nui_and_pg_register_called_with_actor_self(patched_sdk):
@@ -338,11 +353,40 @@ def test_init_nui_and_pg_raises_runtime_error_when_sdk_unavailable(monkeypatch):
 # register_force_exit_callback
 # -----------------------------------------------------------------------------
 
-def test_register_force_exit_callback_cancels_hard_floor_then_closes_position(
-    patched_sdk, monkeypatch
-):
-    """The registered callback: (1) cancels hard-floor for the symbol,
-    (2) calls client.close_position(trade_id) for single-trade exit."""
+def test_register_force_exit_callback_installs_lifecycle_subscriber(patched_sdk):
+    """Phase 15 M-CL3: register_force_exit_callback installs the shared
+    command-lifecycle subscriber on the in-process msgbus, subscribing to
+    ``commands.exec.{nui_strategy_id}`` (the NUI id, NOT the NT StrategyId)
+    exactly once. It must NOT touch the dead SDK-daemon callback path."""
+    s = _make_strategy_for_wiring(nui_strategy_id="s_demo_nt")
+    nui_pg_wiring.init_nui_and_pg(s)
+    nui_pg_wiring.register_force_exit_callback(s)
+
+    assert s.msgbus.subscriptions, "expected a commands.exec subscription"
+    topics = [t for t, _ in s.msgbus.subscriptions]
+    assert topics == ["commands.exec.s_demo_nt"], (
+        f"must subscribe to commands.exec.{{nui_strategy_id}} once; got {topics}"
+    )
+    assert getattr(s, "_command_lifecycle_installed", False) is True
+
+
+def test_register_force_exit_callback_idempotent_across_restart(patched_sdk):
+    """A repeated register (the duplicate on_start/bootstrap call sites in
+    S2/S3/S8) must NOT double-subscribe or re-install."""
+    s = _make_strategy_for_wiring(nui_strategy_id="s_demo_nt")
+    nui_pg_wiring.init_nui_and_pg(s)
+    nui_pg_wiring.register_force_exit_callback(s)
+    nui_pg_wiring.register_force_exit_callback(s)  # second call (idempotent)
+
+    assert len(s.msgbus.subscriptions) == 1, (
+        f"install must be idempotent; got {s.msgbus.subscriptions}"
+    )
+
+
+def test_force_exit_handler_cancels_hard_floor_then_delegates(patched_sdk, monkeypatch):
+    """The built handler: (1) cancels hard-floor for the symbol, (2) delegates
+    the tagged close to submit_force_exit(payload, command_id), returning the
+    SDK order count."""
     cancel_calls: list = []
 
     def fake_cancel(*, strategy, position_key):
@@ -352,34 +396,32 @@ def test_register_force_exit_callback_cancels_hard_floor_then_closes_position(
 
     s = _make_strategy_for_wiring()
     nui_pg_wiring.init_nui_and_pg(s)
-    nui_pg_wiring.register_force_exit_callback(s)
+    handler = nui_pg_wiring._build_force_exit_handler(s)
 
-    # Invoke the registered callback as the SDK would
-    cb = s._nui_client.command_callbacks["force_exit"]
-    cb({"tradeid": "42", "symbol": "BTCUSDT"})
+    payload = {"tradeid": "42", "symbol": "BTCUSDT"}
+    assert handler(payload, 7) == 1
 
     assert len(cancel_calls) == 1
     assert cancel_calls[0]["position_key"] == "BTCUSDT"
-    # The close_position SDK call recorded after hard_floor cancel
-    assert "close_position:42:market" in s._nui_client.call_order
+    assert s._nui_client.submit_calls == [(payload, 7)]
 
 
-def test_register_force_exit_callback_handles_all_keyword(patched_sdk, monkeypatch):
-    """tradeid='all' → close_all_positions (not close_position(int('all')))."""
+def test_force_exit_handler_handles_all_keyword(patched_sdk, monkeypatch):
+    """tradeid='all' passes the guard and delegates; the close_all routing
+    itself is the SDK's job (submit_force_exit)."""
     monkeypatch.setattr(nui_pg_wiring, "cancel_hard_floor_stop", lambda **kw: None)
 
     s = _make_strategy_for_wiring()
     nui_pg_wiring.init_nui_and_pg(s)
-    nui_pg_wiring.register_force_exit_callback(s)
+    handler = nui_pg_wiring._build_force_exit_handler(s)
 
-    cb = s._nui_client.command_callbacks["force_exit"]
-    cb({"tradeid": "all", "symbol": "BTCUSDT"})
+    payload = {"tradeid": "all", "symbol": "BTCUSDT"}
+    assert handler(payload, 9) == 1
+    assert s._nui_client.submit_calls == [(payload, 9)]
 
-    assert "close_all_positions:market" in s._nui_client.call_order
 
-
-def test_register_force_exit_callback_handles_missing_symbol(patched_sdk, monkeypatch):
-    """Payload without symbol → skip hard-floor cancel but still close."""
+def test_force_exit_handler_missing_symbol_skips_cancel(patched_sdk, monkeypatch):
+    """Payload without symbol → skip hard-floor cancel but still delegate."""
     cancel_calls: list = []
     monkeypatch.setattr(
         nui_pg_wiring,
@@ -389,18 +431,17 @@ def test_register_force_exit_callback_handles_missing_symbol(patched_sdk, monkey
 
     s = _make_strategy_for_wiring()
     nui_pg_wiring.init_nui_and_pg(s)
-    nui_pg_wiring.register_force_exit_callback(s)
+    handler = nui_pg_wiring._build_force_exit_handler(s)
 
-    cb = s._nui_client.command_callbacks["force_exit"]
-    cb({"tradeid": "99"})  # no symbol
-
+    payload = {"tradeid": "99"}  # no symbol
+    assert handler(payload, 1) == 1
     assert cancel_calls == []  # no cancel without symbol
-    assert "close_position:99:market" in s._nui_client.call_order
+    assert s._nui_client.submit_calls == [(payload, 1)]
 
 
-def test_register_force_exit_callback_with_custom_on_pre_close(patched_sdk, monkeypatch):
-    """Optional on_pre_close hook fires AFTER hard_floor cancel + BEFORE
-    the SDK close. Tests can use this to log, snapshot state, etc."""
+def test_force_exit_handler_with_custom_on_pre_close(patched_sdk, monkeypatch):
+    """Optional on_pre_close hook fires AFTER hard_floor cancel + BEFORE the
+    tagged submit."""
     monkeypatch.setattr(nui_pg_wiring, "cancel_hard_floor_stop", lambda **kw: None)
 
     pre_close_calls: list = []
@@ -410,21 +451,17 @@ def test_register_force_exit_callback_with_custom_on_pre_close(patched_sdk, monk
 
     s = _make_strategy_for_wiring()
     nui_pg_wiring.init_nui_and_pg(s)
-    nui_pg_wiring.register_force_exit_callback(s, on_pre_close=on_pre_close)
+    handler = nui_pg_wiring._build_force_exit_handler(s, on_pre_close=on_pre_close)
 
-    cb = s._nui_client.command_callbacks["force_exit"]
-    cb({"tradeid": "55", "symbol": "BTCUSDT"})
+    handler({"tradeid": "55", "symbol": "BTCUSDT"}, 2)
 
     assert len(pre_close_calls) == 1
     assert pre_close_calls[0]["payload"]["tradeid"] == "55"
 
 
-def test_register_force_exit_callback_custom_on_cancel_floor_override(
-    patched_sdk, monkeypatch
-):
+def test_force_exit_handler_custom_on_cancel_floor_override(patched_sdk, monkeypatch):
     """Optional on_cancel_floor lets strategies override the default
-    cancel_hard_floor_stop behavior (e.g. cancel by position_id instead
-    of symbol)."""
+    cancel_hard_floor_stop behavior (e.g. cancel by position_id)."""
     default_called: list = []
     monkeypatch.setattr(
         nui_pg_wiring,
@@ -439,15 +476,49 @@ def test_register_force_exit_callback_custom_on_cancel_floor_override(
 
     s = _make_strategy_for_wiring()
     nui_pg_wiring.init_nui_and_pg(s)
-    nui_pg_wiring.register_force_exit_callback(s, on_cancel_floor=custom_cancel)
+    handler = nui_pg_wiring._build_force_exit_handler(s, on_cancel_floor=custom_cancel)
 
-    cb = s._nui_client.command_callbacks["force_exit"]
-    cb({"tradeid": "77", "symbol": "BTCUSDT"})
+    handler({"tradeid": "77", "symbol": "BTCUSDT"}, 3)
 
     # Default NOT called; custom IS called
     assert default_called == []
     assert len(custom_calls) == 1
     assert custom_calls[0][1] == "BTCUSDT"
+
+
+def test_force_exit_handler_submit_failure_leaves_floor_intact(patched_sdk, monkeypatch):
+    """A5/DF-2: submit-then-cancel — if submit returns 0 (failed) the hard-floor
+    stop is NOT cancelled, so a force_exit that errors mid-flight leaves the
+    catastrophic protection intact."""
+    cancel_calls: list = []
+    monkeypatch.setattr(
+        nui_pg_wiring, "cancel_hard_floor_stop", lambda **kw: cancel_calls.append(kw)
+    )
+    s = _make_strategy_for_wiring()
+    nui_pg_wiring.init_nui_and_pg(s)
+    s._nui_client.submit_return = 0  # submit "fails"
+    handler = nui_pg_wiring._build_force_exit_handler(s)
+
+    assert handler({"tradeid": "5", "symbol": "BTCUSDT"}, 7) == 0
+    assert cancel_calls == [], "floor must stay armed when no close was submitted"
+
+
+def test_force_exit_handler_close_all_cancels_every_tracked_floor(patched_sdk, monkeypatch):
+    """A6/DF-1: close-all cancels EVERY tracked hard-floor stop (not just a payload
+    symbol) so no orphan floor fires a phantom order after positions close."""
+    cancelled: list = []
+    monkeypatch.setattr(
+        nui_pg_wiring,
+        "cancel_hard_floor_stop",
+        lambda **kw: cancelled.append(kw["position_key"]),
+    )
+    s = _make_strategy_for_wiring()
+    s._hard_floor_stops = {"BTCUSDT": object(), "ETHUSDT": object()}
+    nui_pg_wiring.init_nui_and_pg(s)
+    handler = nui_pg_wiring._build_force_exit_handler(s)
+
+    assert handler({"tradeid": "all"}, 9) == 1  # stub submit_return default 1
+    assert sorted(cancelled) == ["BTCUSDT", "ETHUSDT"]
 
 
 # -----------------------------------------------------------------------------
@@ -493,330 +564,3 @@ def test_init_nui_and_pg_raises_when_nui_heartbeat_is_not_callable(
 
     with pytest.raises(RuntimeError, match="_nui_heartbeat"):
         nui_pg_wiring.init_nui_and_pg(s)
-
-
-def test_force_exit_callback_falls_back_to_trade_row_id_when_tradeid_missing(
-    patched_sdk, monkeypatch
-):
-    """Lens C CRITICAL: the dashboard's NUI Manager sends `trade_row_id`
-    (legacy key) in some code paths — see
-    /home/neelesh/NT-V3/nui/manager/manager.py:1564
-    `cmd_payload["trade_row_id"] = trade_row_id`. The fallback
-    `payload.get("tradeid", payload.get("trade_row_id"))` must correctly
-    pick up trade_row_id when tradeid is absent."""
-    monkeypatch.setattr(nui_pg_wiring, "cancel_hard_floor_stop", lambda **kw: None)
-
-    s = _make_strategy_for_wiring()
-    nui_pg_wiring.init_nui_and_pg(s)
-    nui_pg_wiring.register_force_exit_callback(s)
-
-    cb = s._nui_client.command_callbacks["force_exit"]
-    # Send payload WITHOUT tradeid; trade_row_id should be picked up.
-    cb({"trade_row_id": 88, "symbol": "BTCUSDT"})
-
-    assert "close_position:88:market" in s._nui_client.call_order, (
-        "fallback chain payload.get('tradeid', payload.get('trade_row_id')) "
-        "must resolve to trade_row_id when tradeid is absent"
-    )
-
-
-def test_force_exit_callback_handles_missing_tradeid_logs_and_returns(
-    patched_sdk, monkeypatch, caplog
-):
-    """Phase-1-closeout CRITICAL: a malformed force_exit payload with
-    neither `tradeid` nor `trade_row_id` (e.g. {"symbol": "BTCUSDT"})
-    previously crashed the callback with `TypeError: int() argument
-    must be a string or number, not 'NoneType'` at the `int(trade_id_or_all)`
-    call site.
-
-    Manager-side rejects such payloads at the HTTP boundary
-    (manager.py:1500-1502 raises HTTP 400), but durable-command replay,
-    PG injection, or third-party tooling could still produce them.
-    The callback must:
-      (a) log a clear error (operator-debuggable),
-      (b) return without touching anything destructive — specifically
-          cancel_hard_floor_stop MUST NOT run, since it would pop the
-          tracking dict and cancel the exchange-level protective stop
-          for the symbol (shared/hard_floor_stop.py:156,164), leaving
-          the live position un-protected.
-    """
-    import logging
-
-    cancel_calls: list = []
-    monkeypatch.setattr(
-        nui_pg_wiring,
-        "cancel_hard_floor_stop",
-        lambda **kw: cancel_calls.append(kw),
-    )
-
-    pre_close_calls: list = []
-
-    def on_pre_close(strategy, payload):
-        pre_close_calls.append(payload)
-
-    s = _make_strategy_for_wiring()
-    nui_pg_wiring.init_nui_and_pg(s)
-    nui_pg_wiring.register_force_exit_callback(s, on_pre_close=on_pre_close)
-
-    cb = s._nui_client.command_callbacks["force_exit"]
-
-    # Capture only the strategy_stub logger we wired in _make_strategy_for_wiring
-    with caplog.at_level(logging.ERROR, logger="strategy_stub"):
-        cb({"symbol": "BTCUSDT"})  # NEITHER tradeid NOR trade_row_id
-
-    # (a) error logged with the offending payload
-    assert any(
-        "force_exit refused" in rec.message and "BTCUSDT" in str(rec.args)
-        for rec in caplog.records
-    ), f"expected error log mentioning the payload; got {[r.message for r in caplog.records]}"
-
-    # (b) destructive side effects DID NOT run — hard-floor stop preserved
-    assert cancel_calls == [], (
-        "cancel_hard_floor_stop MUST NOT run for a malformed payload — "
-        "it pops _hard_floor_stops and cancels the exchange protective "
-        "stop. Got calls: %s" % cancel_calls
-    )
-    assert pre_close_calls == [], (
-        "on_pre_close MUST NOT fire for a malformed payload (avoid "
-        "polluting telemetry with corrupt-payload snapshots)."
-    )
-
-    # (c) no SDK close call was made
-    close_calls = [
-        x for x in s._nui_client.call_order
-        if x.startswith("close_position") or x.startswith("close_all_positions")
-    ]
-    assert close_calls == [], (
-        f"no SDK close call expected on malformed payload; got {close_calls}"
-    )
-
-
-def test_force_exit_callback_handles_empty_payload(patched_sdk, monkeypatch):
-    """Companion to the malformed-payload test: `payload={}` (no keys at
-    all) should be handled the same way — log + return, no side effects."""
-    cancel_calls: list = []
-    monkeypatch.setattr(
-        nui_pg_wiring,
-        "cancel_hard_floor_stop",
-        lambda **kw: cancel_calls.append(kw),
-    )
-
-    s = _make_strategy_for_wiring()
-    nui_pg_wiring.init_nui_and_pg(s)
-    nui_pg_wiring.register_force_exit_callback(s)
-
-    cb = s._nui_client.command_callbacks["force_exit"]
-    cb({})  # completely empty payload
-
-    assert cancel_calls == []
-    close_calls = [
-        x for x in s._nui_client.call_order
-        if x.startswith("close_position") or x.startswith("close_all_positions")
-    ]
-    assert close_calls == []
-
-
-def test_force_exit_callback_handles_non_numeric_tradeid_after_hard_floor_cancel(
-    patched_sdk, monkeypatch, caplog
-):
-    """Lens C audit 2026-05-17 CRITICAL: a malformed force_exit payload
-    with a non-numeric tradeid (e.g. {"tradeid": "abc", "symbol": "BTCUSDT"})
-    crashed at `int(trade_id_or_all)` AFTER cancel_hard_floor_stop already
-    fired — leaving the live position un-protected mid-fail.
-
-    Same class of bug as the Phase 1.6 closeout `int(None)` finding
-    (`c6b750b`); the existing guard only handled the None case, NOT
-    arbitrary non-numeric strings, lists, dicts, etc.
-
-    The callback must validate the tradeid type BEFORE step 1's
-    destructive cancel_hard_floor_stop runs. Order matters:
-
-      (a) refuse before any side effects (cancel + close)
-      (b) log a clear operator error
-      (c) hard-floor stop on the exchange MUST remain in place
-    """
-    import logging
-
-    cancel_calls: list = []
-    monkeypatch.setattr(
-        nui_pg_wiring,
-        "cancel_hard_floor_stop",
-        lambda **kw: cancel_calls.append(kw),
-    )
-
-    s = _make_strategy_for_wiring()
-    nui_pg_wiring.init_nui_and_pg(s)
-    nui_pg_wiring.register_force_exit_callback(s)
-
-    cb = s._nui_client.command_callbacks["force_exit"]
-
-    with caplog.at_level(logging.ERROR, logger="strategy_stub"):
-        # Must not raise — guard refuses cleanly.
-        cb({"tradeid": "abc", "symbol": "BTCUSDT"})
-
-    # (a) destructive side effects DID NOT run
-    assert cancel_calls == [], (
-        "cancel_hard_floor_stop MUST NOT run for a non-numeric tradeid "
-        "— it pops _hard_floor_stops and cancels the exchange-level "
-        "protective stop, leaving the live position un-protected. "
-        "Got calls: %s" % cancel_calls
-    )
-
-    # (b) error logged with the offending payload
-    assert any(
-        "force_exit refused" in rec.message for rec in caplog.records
-    ), (
-        "expected an operator-debuggable error log; got %s"
-        % [r.message for r in caplog.records]
-    )
-
-    # (c) no SDK close call was made
-    close_calls = [
-        x for x in s._nui_client.call_order
-        if x.startswith("close_position") or x.startswith("close_all_positions")
-    ]
-    assert close_calls == [], (
-        "no SDK close call expected on malformed tradeid; got %s" % close_calls
-    )
-
-
-def test_force_exit_callback_handles_list_tradeid(patched_sdk, monkeypatch):
-    """Companion: a list value (e.g. operator dashboard sends an array
-    of trade IDs as a single payload) must also be refused — int([1]) raises
-    TypeError mid-callback after the hard-floor was already cancelled."""
-    cancel_calls: list = []
-    monkeypatch.setattr(
-        nui_pg_wiring,
-        "cancel_hard_floor_stop",
-        lambda **kw: cancel_calls.append(kw),
-    )
-
-    s = _make_strategy_for_wiring()
-    nui_pg_wiring.init_nui_and_pg(s)
-    nui_pg_wiring.register_force_exit_callback(s)
-
-    cb = s._nui_client.command_callbacks["force_exit"]
-    # Must not raise.
-    cb({"tradeid": [1, 2, 3], "symbol": "BTCUSDT"})
-
-    assert cancel_calls == []
-    close_calls = [
-        x for x in s._nui_client.call_order
-        if x.startswith("close_position") or x.startswith("close_all_positions")
-    ]
-    assert close_calls == []
-
-
-def test_force_exit_callback_still_accepts_numeric_string_tradeid(
-    patched_sdk, monkeypatch
-):
-    """Positive regression: '123' (numeric string from JSON payload) is
-    a legitimate format the dashboard may send. The guard must accept
-    it, not falsely reject. int('123') succeeds; the type guard's job
-    is to refuse INPUTS THAT WOULD RAISE int()."""
-    monkeypatch.setattr(
-        nui_pg_wiring,
-        "cancel_hard_floor_stop",
-        lambda **kw: None,
-    )
-
-    s = _make_strategy_for_wiring()
-    nui_pg_wiring.init_nui_and_pg(s)
-    nui_pg_wiring.register_force_exit_callback(s)
-
-    cb = s._nui_client.command_callbacks["force_exit"]
-    cb({"tradeid": "456", "symbol": "BTCUSDT"})
-
-    # close_position with trade_id=456 SHOULD have been called
-    assert any(
-        x == "close_position:456:market" for x in s._nui_client.call_order
-    ), (
-        "guard incorrectly rejected a valid numeric-string tradeid; "
-        "call order: %s" % s._nui_client.call_order
-    )
-
-
-def test_force_exit_callback_still_accepts_int_tradeid(
-    patched_sdk, monkeypatch
-):
-    """Positive regression: native int tradeid (the most common dashboard
-    format) must still pass the guard."""
-    monkeypatch.setattr(
-        nui_pg_wiring,
-        "cancel_hard_floor_stop",
-        lambda **kw: None,
-    )
-
-    s = _make_strategy_for_wiring()
-    nui_pg_wiring.init_nui_and_pg(s)
-    nui_pg_wiring.register_force_exit_callback(s)
-
-    cb = s._nui_client.command_callbacks["force_exit"]
-    cb({"tradeid": 789, "symbol": "BTCUSDT"})
-
-    assert any(
-        x == "close_position:789:market" for x in s._nui_client.call_order
-    ), (
-        "guard incorrectly rejected an int tradeid; call order: %s"
-        % s._nui_client.call_order
-    )
-
-
-def test_force_exit_callback_still_accepts_all_sentinel(
-    patched_sdk, monkeypatch
-):
-    """Positive regression: the 'all' sentinel must still route to
-    close_all_positions and NOT trip the type guard."""
-    monkeypatch.setattr(
-        nui_pg_wiring,
-        "cancel_hard_floor_stop",
-        lambda **kw: None,
-    )
-
-    s = _make_strategy_for_wiring()
-    nui_pg_wiring.init_nui_and_pg(s)
-    nui_pg_wiring.register_force_exit_callback(s)
-
-    cb = s._nui_client.command_callbacks["force_exit"]
-    cb({"tradeid": "all", "symbol": "BTCUSDT"})
-
-    assert any(
-        x == "close_all_positions:market" for x in s._nui_client.call_order
-    ), (
-        "'all' sentinel must route to close_all_positions; call order: %s"
-        % s._nui_client.call_order
-    )
-
-
-def test_register_force_exit_callback_replaces_default_set_in_init(
-    patched_sdk, monkeypatch
-):
-    """init_nui_and_pg registers a default force_exit callback BEFORE
-    register() (so it wins the SDK setdefault race). Calling
-    register_force_exit_callback AFTER init_nui_and_pg REPLACES the
-    default — set_command_callback at client.py:1314 uses direct
-    assignment, not setdefault.
-
-    Pins: (a) default registered before register, (b) override
-    registered after register, (c) the override is the active callback
-    in the registry."""
-    monkeypatch.setattr(nui_pg_wiring, "cancel_hard_floor_stop", lambda **kw: None)
-
-    s = _make_strategy_for_wiring()
-    nui_pg_wiring.init_nui_and_pg(s)
-    default_cb = s._nui_client.command_callbacks["force_exit"]
-
-    nui_pg_wiring.register_force_exit_callback(s)
-    override_cb = s._nui_client.command_callbacks["force_exit"]
-
-    # Order: set_command_callback (default) → register → set_command_callback (override)
-    order = s._nui_client.call_order
-    set_indices = [i for i, x in enumerate(order) if x == "set_command_callback:force_exit"]
-    reg_idx = order.index("register")
-    assert len(set_indices) == 2, f"expected 2 set_command_callback calls; got {order}"
-    assert set_indices[0] < reg_idx < set_indices[1], (
-        f"default must be set BEFORE register; override AFTER. got order={order}"
-    )
-
-    # The active callback is the override, not the default
-    assert override_cb is not default_cb

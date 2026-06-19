@@ -47,12 +47,34 @@ from nautilus_trader.model.enums import BarAggregation, OrderSide, PriceType, Ti
 from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.trading.strategy import Strategy
 from strategies.shared.boot_checks import assert_bnb_burn_disabled
-from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
 from strategies.shared.futures_risk import get_strategy_equity
 from strategies.shared.nui_pg_wiring import init_nui_and_pg, register_force_exit_callback
-from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
-from strategies.shared.position_metadata_mixin import PositionMetadataMixin
-from strategies.shared.sl_gate_mixin import SLGateMixin
+
+# B-007 (S3, 5th fleet deletion): S3 no longer inherits the 4 shared mixins.
+# All four CARRIED BEHAVIOR in S3 (like S5, unlike S6/S1V1C/S11 where SLGate +
+# DailyKill were dormant) — S3 actively calls the SLGate entry-block / BTC-bar
+# observe / size_mult / observe_close and the daily-PnL-kill baseline/check/block.
+# They are now held by COMPOSITION via the faithful 1:1 services below. The
+# strategy keeps thin shims under the exact mixin method/attr names
+# (``_init_order_lifecycle`` / ``_init_metadata_mixin`` / the metadata surface /
+# ``_sl_*`` / ``_daily_pnl_kill_*``) so S3's own call sites AND the fleet-wide
+# shared module fill_handlers.py keep working unchanged. Behavior is byte-identical
+# to the pre-migration 4-mixin class (proven by the LD-22 parity gate against
+# ``_machete_v8b_v1_frozen.py``). The four mixin modules remain in
+# strategies/shared/ as deprecated shims for the rest of the fleet migration.
+from strategies.shared.services import (
+    DailyPnLKillService,
+    OrderLogService,
+    PositionMetadataService,
+    SLGateService,
+)
+# BaseEntryMetadata: S3 never overrode PositionMetadataMixin._metadata_class(),
+# so its metadata class WAS the mixin default BaseEntryMetadata (S3 only ever
+# registers _EntryMeta into the pending-entry dict and never round-trips it
+# through attach_metadata / on_save / on_load). Pass it explicitly to the
+# PositionMetadataService so the composed surface is byte-identical to what the
+# mixin gave S3.
+from strategies.shared.position_metadata_mixin import BaseEntryMetadata
 
 log = logging.getLogger(__name__)
 
@@ -290,18 +312,253 @@ class _S1h:
 # Strategy
 # ═══════════════════════════════════════════════════════════════════════════════
 
-class MacheteV8b_NT(
-    OrderLifecycleMixin,
-    PositionMetadataMixin,
-    SLGateMixin,
-    DailyPnLKillMixin,
-    Strategy,
-):
-    """SL-05 MacheteV8b — 15m SSL+Ichimoku multi-signal (slot S3)."""
+class MacheteV8b_NT(Strategy):
+    """SL-05 MacheteV8b — 15m SSL+Ichimoku multi-signal (slot S3).
+
+    B-007 (S3, 5th fleet deletion): this class no longer inherits
+    OrderLifecycleMixin / PositionMetadataMixin / SLGateMixin / DailyPnLKillMixin.
+    Order-event logging is held by ``self._order_log`` (OrderLogService),
+    position metadata by ``self._pos_meta`` (PositionMetadataService), the SL
+    gate stack by ``self._sl_gate`` (SLGateService), and the daily-PnL kill by
+    ``self._daily_kill`` (DailyPnLKillService). The strategy keeps thin
+    delegating shims under the exact mixin method/attr names so (a) S3's own call
+    sites and (b) the fleet-wide shared module fill_handlers.py keep working
+    unchanged after the mixin inheritance is removed. Behavior is byte-identical
+    to the pre-migration 4-mixin class (proven by the LD-22 parity gate against
+    ``_machete_v8b_v1_frozen.py``).
+    """
+
+    # B-007 (S3) migration marker. Recognized by nui/sdk/strategy_checks.py
+    # check #3 (check_canonical_mro), NT-V3 tests/test_mixin_mro_canonical.py,
+    # and NS strategies/shared/tests/test_mixin_mro.py: a composed-service
+    # strategy is asserted to hold these services and to NOT inherit the
+    # deprecated 4-mixin chain, in place of matching the canonical 4-mixin MRO
+    # tail. LIKE S5, S3 actively used SLGate + DailyKill, so all FOUR services
+    # are listed.
+    _NTV3_COMPOSED_SERVICES: tuple[str, ...] = (
+        "OrderLogService",
+        "PositionMetadataService",
+        "SLGateService",
+        "DailyPnLKillService",
+    )
+
+    # ── B-007: composed-service delegating shims ────────────────────────
+    # Thin shims preserving the exact method/property/attr surface that the
+    # 4-mixin chain used to provide. Each delegates to one of the four faithful
+    # 1:1 services constructed at the lifecycle points the mixin init used to run
+    # (PositionMetadataService + SLGateService + DailyPnLKillService in __init__;
+    # OrderLogService in on_start, after self.id is valid).
+
+    # PositionMetadataMixin surface — delegate to self._pos_meta. Called by S3's
+    # own register_pending_entry / register_pending_exit AND by the fleet-wide
+    # fill_handlers.py (pop_pending_exit_context / detach_metadata /
+    # clear_pending_order / _pending_entry_ctx) on ``self``.
+    def register_pending_entry(self, client_order_id_value: str, metadata) -> None:
+        self._pos_meta.register_pending_entry(client_order_id_value, metadata)
+
+    def register_pending_exit(self, client_order_id_value: str, symbol: str) -> None:
+        self._pos_meta.register_pending_exit(client_order_id_value, symbol)
+
+    def pop_pending_entry_context(self, client_order_id_value: str):
+        return self._pos_meta.pop_pending_entry_context(client_order_id_value)
+
+    def pop_pending_exit_context(self, client_order_id_value: str):
+        return self._pos_meta.pop_pending_exit_context(client_order_id_value)
+
+    def clear_pending_order(self, client_order_id_value: str) -> None:
+        self._pos_meta.clear_pending_order(client_order_id_value)
+
+    def attach_metadata(self, position_id_value: str, metadata) -> None:
+        self._pos_meta.attach_metadata(position_id_value, metadata)
+
+    def detach_metadata(self, position_id_value: str):
+        return self._pos_meta.detach_metadata(position_id_value)
+
+    def get_metadata(self, position_id_value: str):
+        # H2: returns the LIVE mutable reference.
+        return self._pos_meta.get_metadata(position_id_value)
+
+    def has_metadata(self, position_id_value: str) -> bool:
+        return self._pos_meta.has_metadata(position_id_value)
+
+    @property
+    def open_metadata_count(self) -> int:
+        return self._pos_meta.open_metadata_count
+
+    def all_metadata(self) -> dict:
+        return self._pos_meta.all_metadata()
+
+    def open_position_count(self) -> int:
+        return self._pos_meta.open_position_count()
+
+    def is_flat_for(self, instrument_id) -> bool:
+        return self._pos_meta.is_flat_for(instrument_id)
+
+    def get_open_position_for(self, instrument_id):
+        return self._pos_meta.get_open_position_for(instrument_id)
+
+    def iter_open_positions(self):
+        return self._pos_meta.iter_open_positions()
+
+    def reconcile_metadata_with_cache(self) -> tuple[int, int]:
+        return self._pos_meta.reconcile_metadata_with_cache()
+
+    def _save_metadata_state(self) -> dict:
+        # H3: same on_save key "position_metadata" as the mixin.
+        return self._pos_meta.save_state()
+
+    def _load_metadata_state(self, state: dict) -> int:
+        return self._pos_meta.load_state(state)
+
+    # Read-through views of the service's internal dicts under the exact attr
+    # names the mixin exposed. S3 reads self._pending_entry_ctx /
+    # self._pending_exit_ctx directly in on_order_filled, and shared fleet code
+    # (fill_handlers.py) introspects them via getattr — exposing the LIVE dict
+    # objects keeps that byte-identical (H10). NOTE: pre-migration S3's __init__
+    # ALSO seeded these two dicts directly (`self._pending_entry_ctx = {}`),
+    # then on_start's _init_metadata_mixin() re-seeded them; both are now owned
+    # by the service, so the __init__ direct-seed is removed (it would collide
+    # with these read-only properties) and the service constructor provides the
+    # empty dicts immediately.
+    @property
+    def _position_metadata(self) -> dict:
+        return self._pos_meta._position_metadata
+
+    @property
+    def _pending_entry_ctx(self) -> dict:
+        return self._pos_meta._pending_entry_ctx
+
+    @property
+    def _pending_exit_ctx(self) -> dict:
+        return self._pos_meta._pending_exit_ctx
+
+    # SLGateMixin surface — delegate to self._sl_gate. S3 calls _sl_gates_init
+    # (on_start), _sl_on_btc_bar (in on_bar BTC branch), _sl_observe_close (in
+    # _process_15m + _preload_from_db), _sl_entry_blocked (in _process_15m), and
+    # _sl_size_mult (in _open_position).
+    def _sl_gates_init(self) -> None:
+        self._sl_gate.init_gates()
+
+    def _sl_on_btc_bar(self, high: float, low: float) -> None:
+        self._sl_gate.on_btc_bar(high, low)
+
+    def _sl_entry_blocked(self, canon: str) -> tuple[bool, str]:
+        return self._sl_gate.entry_blocked(canon)
+
+    def _sl_size_mult(self, canon: str) -> float:
+        return self._sl_gate.size_mult(canon)
+
+    def _sl_observe_close(self, canon: str, close: float) -> None:
+        self._sl_gate._sl_observe_close(canon, close)
+
+    # DailyPnLKillMixin surface — delegate to self._daily_kill. S3 calls
+    # _daily_pnl_kill_reset_baseline (on_start), _daily_pnl_kill_check_reset
+    # (on_bar), and _daily_pnl_kill_blocks_entry (in _process_15m). The mixin's
+    # daily_kill_threshold attribute is exposed read/write via property so any
+    # assignment routes into the service where blocks_entry reads it.
+    @property
+    def daily_kill_threshold(self) -> float:
+        return self._daily_kill.daily_kill_threshold
+
+    @daily_kill_threshold.setter
+    def daily_kill_threshold(self, value: float) -> None:
+        self._daily_kill.daily_kill_threshold = float(value)
+
+    def _daily_pnl_kill_reset_baseline(self, starting_equity: float, now_utc=None) -> None:
+        self._daily_kill.reset_baseline(starting_equity, now_utc)
+
+    def _daily_pnl_kill_check_reset(self, now_utc=None, current_equity=None) -> bool:
+        return self._daily_kill.check_reset(now_utc=now_utc, current_equity=current_equity)
+
+    def _daily_pnl_kill_blocks_entry(self, current_equity: float) -> bool:
+        return self._daily_kill.blocks_entry(current_equity)
+
+    # ── B-007 / H1: thin overrides for the order events S3 does NOT otherwise
+    # handle. Pre-migration these reached OrderLifecycleMixin via NT dispatch,
+    # which emitted a structured DEBUG line (or WARNING for the *_rejected /
+    # *_denied denial-class events) and chained super() to the NT base. With the
+    # mixin removed from the MRO, NT would dispatch straight to Strategy's no-op
+    # and the per-event log line would vanish. These thin overrides re-emit the
+    # exact same line via OrderLogService, then super()→Strategy — byte-identical
+    # observability. (filled/rejected/canceled/expired are handled further below
+    # where S3 already overrides them for fill-handler dispatch.)
+    def on_order_initialized(self, event) -> None:
+        self._order_log.log_event(event, "INITIALIZED")
+        super().on_order_initialized(event)
+
+    def on_order_emulated(self, event) -> None:
+        self._order_log.log_event(event, "EMULATED")
+        super().on_order_emulated(event)
+
+    def on_order_released(self, event) -> None:
+        self._order_log.log_event(event, "RELEASED")
+        super().on_order_released(event)
+
+    def on_order_submitted(self, event) -> None:
+        self._order_log.log_event(event, "SUBMITTED")
+        super().on_order_submitted(event)
+
+    def on_order_accepted(self, event) -> None:
+        self._order_log.log_event(event, "ACCEPTED")
+        super().on_order_accepted(event)
+
+    def on_order_triggered(self, event) -> None:
+        self._order_log.log_event(event, "TRIGGERED")
+        super().on_order_triggered(event)
+
+    def on_order_updated(self, event) -> None:
+        self._order_log.log_event(event, "UPDATED")
+        super().on_order_updated(event)
+
+    def on_order_pending_cancel(self, event) -> None:
+        self._order_log.log_event(event, "PENDING_CANCEL")
+        super().on_order_pending_cancel(event)
+
+    def on_order_pending_update(self, event) -> None:
+        self._order_log.log_event(event, "PENDING_UPDATE")
+        super().on_order_pending_update(event)
+
+    def on_order_denied(self, event) -> None:
+        # Pre-migration S3 did NOT override on_order_denied, so the mixin's
+        # WARNING denial line fired then chained super()→Strategy. Preserve that
+        # exact behavior.
+        self._order_log.log_denial(event, "DENIED", str(event.reason))
+        super().on_order_denied(event)
+
+    def on_order_cancel_rejected(self, event) -> None:
+        self._order_log.log_denial(event, "CANCEL_REJECTED", str(event.reason))
+        super().on_order_cancel_rejected(event)
+
+    def on_order_modify_rejected(self, event) -> None:
+        self._order_log.log_denial(event, "MODIFY_REJECTED", str(event.reason))
+        super().on_order_modify_rejected(event)
 
     def __init__(self, config: MacheteV8bConfig):
         super().__init__(config)
         self.cfg = config
+
+        # B-007: the four composed services. PositionMetadataService +
+        # SLGateService + DailyPnLKillService are constructed here (__init__),
+        # where _init_metadata_mixin / _sl_gates_init's owner used to be
+        # initialised. OrderLogService is constructed in on_start (after self.id
+        # is valid), but seeded here too (fleet LOW-1 fix) so an order event
+        # before on_start degrades gracefully instead of AttributeError.
+        # S3 never overrode _metadata_class(), so it got the mixin's default
+        # BaseEntryMetadata — pass it explicitly. The service constructor seeds
+        # the _pending_entry_ctx / _pending_exit_ctx dicts that S3 used to seed
+        # directly here (now exposed read-through via the shim properties above),
+        # so fill_handlers sees them immediately.
+        self._pos_meta = PositionMetadataService(self, BaseEntryMetadata)
+        self._sl_gate = SLGateService(strategy=self, cfg=config)
+        # LD-RD-2 INTENTIONAL FIX (operator 2026-06-19, "fix + record"): v1 (the
+        # 4-mixin frozen) never assigned self.daily_kill_threshold from config, so
+        # it hard-used the DailyPnLKillMixin class default 0.08 and config was DEAD.
+        # v2 RESPECTS config.daily_kill_threshold (corrects the latent bug). No live
+        # behavior change at the deployed YAML value 0.08; the divergence at any
+        # other threshold is asserted intentionally in NT-V3
+        # tests/migration/test_s3_machete_parity.py::test_s3_daily_kill_threshold_ld_rd2_intentional_divergence.
+        self._daily_kill = DailyPnLKillService(threshold=config.daily_kill_threshold)
+        self._order_log = OrderLogService(strategy_id="")
 
         self._s15: dict[str, _S15] = {}   # per-symbol 15m state
         self._s1h: dict[str, _S1h] = {}   # per-symbol 1h state
@@ -314,10 +571,6 @@ class MacheteV8b_NT(
 
         # Open position tracking: canon → entry_price
         self._positions: dict[str, float] = {}
-
-        # Required by fill_handlers (populated on order submit in production).
-        self._pending_entry_ctx: dict = {}
-        self._pending_exit_ctx: dict = {}
 
         # Preload mode: suppress signals during warm-up
         self._preloading: bool = False
@@ -338,8 +591,15 @@ class MacheteV8b_NT(
 
     def on_start(self) -> None:
         super().on_start()
-        self._init_order_lifecycle()
-        self._init_metadata_mixin()
+        # B-007: OrderLogService — re-assign with the real strategy id now that
+        # self.id is valid (was OrderLifecycleMixin._init_order_lifecycle, which
+        # set self._olm_strategy_id = str(self.id)). The __init__ seed with id=""
+        # degrades gracefully for any order event arriving before on_start.
+        self._order_log = OrderLogService(strategy_id=str(self.id))
+        # B-007: the PositionMetadataService is already constructed (with its
+        # _position_metadata / _pending_*_ctx dicts) in __init__ — what
+        # PositionMetadataMixin._init_metadata_mixin used to do — so the pending
+        # context store is available. No re-init needed here.
         self._daily_pnl_kill_reset_baseline(self.cfg.initial_equity)
 
         # Production L3 bootstrap: PgTradeWriter + NautilusUIClient + heartbeat.
@@ -991,6 +1251,11 @@ class MacheteV8b_NT(
     # ── L1 event hooks ────────────────────────────────────────────────────────
 
     def on_order_filled(self, event) -> None:
+        # B-007: was OrderLifecycleMixin.on_order_filled via super() (logged the
+        # structured DEBUG line then chained to the NT base). Now the log is
+        # emitted by the composed OrderLogService and super() reaches Strategy
+        # directly (mixin no longer in the MRO).
+        self._order_log.log_event(event, "FILLED")
         super().on_order_filled(event)
         from strategies.shared import fill_handlers
         coid = event.client_order_id.value
@@ -1000,16 +1265,23 @@ class MacheteV8b_NT(
             fill_handlers.handle_exit_fill(self, event)
 
     def on_order_rejected(self, event) -> None:
+        # B-007: mixin logged the WARNING denial line then chained super();
+        # OrderLogService now emits the (byte-identical) line, super()→Strategy.
+        self._order_log.log_denial(event, "REJECTED", str(event.reason))
         super().on_order_rejected(event)
         from strategies.shared import fill_handlers
         fill_handlers.handle_rejection(self, event)
 
     def on_order_canceled(self, event) -> None:
+        # B-007: mixin logged CANCELED (DEBUG) then chained super(); preserved.
+        self._order_log.log_event(event, "CANCELED")
         super().on_order_canceled(event)
         from strategies.shared import fill_handlers
         fill_handlers.handle_cancel_or_expire(self, event)
 
     def on_order_expired(self, event) -> None:
+        # B-007: mixin logged EXPIRED (DEBUG) then chained super(); preserved.
+        self._order_log.log_event(event, "EXPIRED")
         super().on_order_expired(event)
         from strategies.shared import fill_handlers
         fill_handlers.handle_cancel_or_expire(self, event)

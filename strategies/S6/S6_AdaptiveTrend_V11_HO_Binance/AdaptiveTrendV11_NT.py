@@ -4217,7 +4217,6 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
             # reduce_position, resubmit_order via NT primitives. Custom
             # callback below overwrites the force_exit default.
             self._nui_client.register(actor=self)
-            self._nui_client.set_command_callback("force_exit", self._handle_force_exit_command)
             self._nui_client.set_config({
                 "initial_equity":  self._cfg.initial_equity,
                 "venue":           self._cfg.venue.upper(),
@@ -4234,6 +4233,21 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
             # cap_reset_halt was unset. Bridge actor routes the state change
             # into circuit_breaker; only the capability flag was missing.
             self._nui_client.set_metadata("cap_reset_halt", "true")
+            # Phase 15 M-CL3: force_exit is delivered over the in-process msgbus
+            # (commands.exec.{sid}), NOT the SDK-daemon callback path (the daemon
+            # excludes force_exit from its claim query). Install the shared
+            # command-lifecycle subscriber with our custom handler so each close
+            # is cmd:<id>-tagged and the CommandProjection owns completion. Install
+            # LAST in this try so a set_config/set_metadata failure (which routes to
+            # the except below and nulls _nui_client) can never leave a live
+            # subscription bound to a now-null client (every force_exit would then
+            # resolve to manual_action_required with no visible install error).
+            from strategies.shared.command_lifecycle import install_command_lifecycle
+            install_command_lifecycle(
+                self,
+                nui_client=self._nui_client,
+                force_exit_handler=self._handle_force_exit_command,
+            )
             log.info(f"[NT] NautilusUI registered: {self._cfg.nui_strategy_id}")
         except Exception as exc:
             log.warning(f"[NT] NautilusUI init failed: {exc}")
@@ -4384,7 +4398,7 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                     pass
         return None
 
-    def _handle_force_exit_command(self, payload: dict) -> None:
+    def _handle_force_exit_command(self, payload: dict, command_id: int | None = None) -> int:
         """NautilusUI callback for force-exit — delegates to the central
         ``NautilusUIClient.close_position`` / ``close_all_positions`` API.
 
@@ -4393,8 +4407,33 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
         strategy-driven exits (regime stops, trailing exits) and is not
         consulted here, so operator force-exits land via the same
         PG-routed path used by every other strategy.
+
+        Phase 15 M-CL3: installed on the in-process ``commands.exec.{sid}`` msgbus
+        subscription (NOT the dead SDK-daemon callback path). ``command_id`` is
+        threaded into every close so each order is tagged ``cmd:<id>`` and the
+        CommandProjection completes the command from REAL position-flat events.
+        Returns the number of close orders submitted (the lifecycle treats 0 →
+        ``manual_action_required``; an exception → ``manual_action_required`` with
+        the error). NEVER writes a terminal lifecycle for a tagged submit.
         """
-        raw_tid = str(payload.get("tradeid", "all")).strip()
+        # Null-client guard (Phase 15 M-CL3, mirrors S11's C1 guard): if the NUI
+        # client failed to initialize we cannot resolve pos_dir from PG
+        # live_trades — refuse LOUDLY so the lifecycle marks the command
+        # manual_action_required and the operator sees an actionable error,
+        # rather than crashing on a None attribute access. Restart restores it.
+        if self._nui_client is None:
+            raise RuntimeError(
+                "force_exit unavailable: NUI client not initialized "
+                "(restart the strategy to restore force-exit)"
+            )
+        # tradeid resolution MUST match the lifecycle's resolve_force_exit_targets
+        # (which persists target_position_ids): tradeid, then the legacy
+        # trade_row_id, then the 'all' sentinel. Without the trade_row_id
+        # fallback a {'trade_row_id': N} payload (the documented legacy form)
+        # would resolve a SINGLE target in the projection but default to "all"
+        # here → close_all_positions flattens the ENTIRE book (over-flatten;
+        # §6c "specific trade id missing → no broad all-position close").
+        raw_tid = str(payload.get("tradeid", payload.get("trade_row_id", "all"))).strip()
         order_type = str(payload.get("ordertype") or payload.get("order_type") or "market")
         try:
             limit_price: float | None = (
@@ -4410,19 +4449,36 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 n = self._nui_client.close_all_positions(
                     order_type=order_type,
                     symbol=payload.get("symbol"),
+                    command_id=command_id,
                 )
             except Exception as exc:
                 log.error(f"[CMD] force_exit ALL failed: {exc}")
                 raise
             log.info(f"[CMD] force_exit ALL submitted={n}")
-            return
+            # A6 (audit 3h): after a close-all, cancel EVERY tracked hard-floor stop
+            # so no orphan floor lingers (futures floors are reduce_only, so this is
+            # belt-and-suspenders + clears rejected-order noise). Submit-then-cancel
+            # (A5): only after closes are in-flight.
+            if n > 0:
+                for _fk in list(getattr(self, "_hard_floor_stops", {}) or {}):
+                    try:
+                        cancel_hard_floor_stop(strategy=self, position_key=_fk)
+                    except Exception:
+                        pass
+            return int(n)
 
         try:
             ok = self._nui_client.close_position(
                 raw_tid,
                 order_type=order_type,
                 limit_price=limit_price,
-                reduce_only=False,
+                # A2 (audit 3h): reduce_only so a force_exit close can NEVER flip the
+                # position. If the target flattened autonomously (SL/exit/liq) while
+                # this close was in-flight and the position path already completed
+                # the command, a reduce_only fill on a flat futures position is
+                # venue-rejected rather than opening a phantom opposite-side position.
+                reduce_only=True,
+                command_id=command_id,
             )
         except Exception as exc:
             log.error(f"[CMD] force_exit {raw_tid} failed: {exc}")
@@ -4434,6 +4490,7 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 "(no matching open live_trades row)"
             )
         log.info(f"[CMD] force_exit submitted=1 tradeid={raw_tid}")
+        return 1
 
     def _nui_report_open(self, sym: str, pos) -> None:
         if self._nui_client is None:

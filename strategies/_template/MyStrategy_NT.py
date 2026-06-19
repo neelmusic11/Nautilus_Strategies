@@ -292,6 +292,27 @@ class MyNTStrategy(Strategy):
         #     exch_sym = {"PEPE": "1000PEPE"}.get(sym, sym) + "USDT"
         #     set_symbol_leverage(exch_sym, leverage=1, margin_type="ISOLATED")
 
+        # ── NUI register + command lifecycle (Phase 15 M-CL3 — REQUIRED) ────
+        # Every runnable strategy MUST install the shared command-lifecycle
+        # subscriber so operator commands (force_exit today; reduce/cancel/
+        # modify_stop in M-CL4) reach this strategy over the in-process msgbus
+        # topic `commands.exec.{sid}` the bridge publishes onto. force_exit is
+        # NOT delivered on the SDK-daemon callback path (the daemon excludes it
+        # from its claim query) — a strategy that skips this install will never
+        # receive a Force-Exit click and the fleet admission gate
+        # (tests/test_command_lifecycle_fleet_gate.py) will fail CI.
+        #
+        # `register(actor=self)` must run first (it sets the actor ref the SDK
+        # close API needs). The default handler delegates to the SDK
+        # `submit_force_exit` (tagged `cmd:<id>` close, projection-completed).
+        # Strategies that track a catastrophic hard-floor stop should instead
+        # use `strategies.shared.nui_pg_wiring.register_force_exit_callback`,
+        # whose handler cancels that stop before submitting.
+        if self._nui_client is not None:
+            from strategies.shared.command_lifecycle import install_command_lifecycle
+            self._nui_client.register(actor=self)
+            install_command_lifecycle(self, nui_client=self._nui_client)
+
         # Write initial health stamp
         _write_health()
 

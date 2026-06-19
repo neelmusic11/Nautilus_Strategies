@@ -2122,7 +2122,6 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
             # Custom callbacks below overwrite defaults where richer logic
             # is required (limit-priced exits, PG correlation hints).
             self._nui_client.register(actor=self)
-            self._nui_client.set_command_callback("force_exit", self._handle_force_exit_command)
             # AUD-009 / W1.T3: seed canonical config_* metadata.
             from strategies.shared.nui_pg_wiring import seed_strategy_config_metadata
             seed_strategy_config_metadata(self._nui_client, self._cfg)
@@ -2136,6 +2135,21 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
             # routes ACTIVE/REDUCING/HALTED into circuit_breaker.{halt,reduce,resume}_trading
             # — capability flag was the only missing piece.
             self._nui_client.set_metadata("cap_reset_halt", "true")
+            # Phase 15 M-CL3: force_exit is delivered over the in-process msgbus
+            # (commands.exec.{sid}), NOT the SDK-daemon callback path (the daemon
+            # excludes force_exit from its claim query). Install the shared
+            # command-lifecycle subscriber with our custom handler so each close
+            # is cmd:<id>-tagged and the CommandProjection owns completion. Install
+            # LAST in this try so a metadata-seeding failure (which routes to the
+            # except below and nulls _nui_client) can never leave a live
+            # subscription bound to a now-null client (every force_exit would then
+            # resolve to manual_action_required with no visible install error).
+            from strategies.shared.command_lifecycle import install_command_lifecycle
+            install_command_lifecycle(
+                self,
+                nui_client=self._nui_client,
+                force_exit_handler=self._handle_force_exit_command,
+            )
             log.info(f"[NUI] Registered: {self._cfg.nui_strategy_id}")
         except Exception as e:
             log.warning(f"[NUI] Not available: {e}")
@@ -2485,9 +2499,18 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
             pass
         return None
 
-    def _handle_force_exit_command(self, payload: dict) -> None:
+    def _handle_force_exit_command(self, payload: dict, command_id: int | None = None) -> int:
         """Operator force-exit handler — delegates to the central
         ``NautilusUIClient.close_position`` / ``close_all_positions`` API.
+
+        Phase 15 M-CL3: installed on the in-process ``commands.exec.{sid}`` msgbus
+        subscription (NOT the dead SDK-daemon callback path). ``command_id`` is
+        threaded into every close so each order is tagged ``cmd:<id>`` and the
+        CommandProjection completes the command from REAL position-flat events.
+        Returns the number of close orders submitted (the lifecycle treats 0 →
+        ``manual_action_required``; an exception → ``manual_action_required`` with
+        the error). This handler NEVER writes a terminal lifecycle for a tagged
+        submit.
 
         Direction is resolved from PG ``live_trades.pos_dir`` inside the
         SDK helper; the strategy's own ``_close_position`` is reserved for
@@ -2503,7 +2526,27 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
           * ``price``      — limit price (required when ordertype=limit)
           * ``symbol``     — optional symbol filter when tradeid="all"
         """
-        raw_tid = str(payload.get("tradeid", "all")).strip()
+        # C1 guard (2026-06-16, forensics force_exit_bridge_silent_noop_drift;
+        # updated Phase 15 M-CL3 2026-06-18): the shared command-lifecycle
+        # subscriber invokes this handler on the NT loop. If the NUI client failed
+        # to initialize (null client), we cannot resolve pos_dir from PG
+        # live_trades — refuse LOUDLY so the lifecycle records
+        # manual_action_required and the operator sees an actionable error, rather
+        # than guessing direction (unsafe on spot) or silently no-op'ing. Restart
+        # restores force-exit.
+        if self._nui_client is None or isinstance(self._nui_client, _NullNUIClient):
+            raise RuntimeError(
+                "force_exit unavailable: NUI client not initialized "
+                "(restart the strategy to restore force-exit)"
+            )
+        # tradeid resolution MUST match the lifecycle's resolve_force_exit_targets
+        # (which persists target_position_ids): tradeid, then the legacy
+        # trade_row_id, then the 'all' sentinel. Without the trade_row_id
+        # fallback a {'trade_row_id': N} payload (the documented legacy form)
+        # would resolve a SINGLE target in the projection but default to "all"
+        # here → close_all_positions flattens the ENTIRE book (over-flatten;
+        # §6c "specific trade id missing → no broad all-position close").
+        raw_tid = str(payload.get("tradeid", payload.get("trade_row_id", "all"))).strip()
         order_type = str(payload.get("ordertype") or payload.get("order_type") or "market")
         try:
             limit_price: float | None = (
@@ -2519,19 +2562,37 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
                 n = self._nui_client.close_all_positions(
                     order_type=order_type,
                     symbol=payload.get("symbol"),
+                    command_id=command_id,
                 )
             except Exception as exc:
                 self._nui_log("ERROR", f"[CMD] force_exit ALL failed: {exc}")
                 raise
             self._nui_log("INFO", f"[CMD] force_exit ALL submitted={n}")
-            return
+            # A6 (audit 3h): after a close-all, cancel EVERY tracked hard-floor stop
+            # so no orphan floor lingers (futures floors are reduce_only + spot is
+            # balance-protected, so this is belt-and-suspenders + clears rejected-
+            # order noise). Submit-then-cancel (A5): only after closes are in-flight.
+            if n > 0:
+                for _fk in list(getattr(self, "_hard_floor_stops", {}) or {}):
+                    try:
+                        cancel_hard_floor_stop(strategy=self, position_key=_fk)
+                    except Exception:
+                        pass
+            return int(n)
 
         try:
             ok = self._nui_client.close_position(
                 raw_tid,
                 order_type=order_type,
                 limit_price=limit_price,
-                reduce_only=False,
+                # A2 (audit 3h): reduce_only so a force_exit close can NEVER flip the
+                # position. If the target flattened autonomously (SL/exit/liq) while
+                # this close was in-flight and the position path already completed
+                # the command, a reduce_only fill on a flat futures position is
+                # venue-rejected rather than opening a phantom opposite-side position.
+                # On spot reduce_only is silently dropped (balance-protected anyway).
+                reduce_only=True,
+                command_id=command_id,
             )
         except Exception as exc:
             self._nui_log("ERROR", f"[CMD] force_exit {raw_tid} failed: {exc}")
@@ -2543,6 +2604,7 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
                 "(no matching open live_trades row)"
             )
         self._nui_log("INFO", f"[CMD] force_exit submitted=1 tradeid={raw_tid}")
+        return 1
 
     def _nui_heartbeat(self) -> None:
         """Send heartbeat + equity + poll log to NautilusUI via SDK poll()."""

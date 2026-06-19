@@ -1,6 +1,44 @@
 # MIXIN_ORDER — Canonical Strategy MRO
 
-_Last updated: 2026-05-22 (A1.T6 / AUD-006 + AUD-047 PR1). Addresses SLBT remediation findings HI-10 + HI-11 and the canonical-MRO + signature-snapshot CI gates._
+_Last updated: 2026-06-20 (BP-003 service-binding forwarders). Prior: 2026-05-22 (A1.T6 / AUD-006 + AUD-047 PR1)._
+
+## BP-003 (Phase B+) — service-binding forwarder mixins (2026-06-20 →)
+
+The B-006/B-007 composed-service migrations left every migrated strategy carrying
+an identical, copy-pasted block of *delegating shims* — the ~24-member
+position-metadata surface + the 12 uniformly-thin order-event log handlers (+ the
+SL-gate / daily-kill surface for the strategies that use those services).
+BP-003 (net-deletion, Phase B+) relocates those shim bodies once into shared
+**forwarder mixins** in `strategies/shared/services/forwarders.py`:
+
+- `PositionMetadataForwarder` — the 24-member metadata surface (universal).
+- `OrderEventLogForwarder` — the 12 uniformly-thin order-event handlers
+  (9 informational + 3 denial-class; each `log + super()`). It deliberately omits
+  filled/rejected/canceled/expired, which strategies hand-handle or keep as their
+  own thin shims, so the `super()` chain logs each exactly once.
+- `RiskGateForwarder` — the SL-gate + daily-PnL-kill surface (only the SL-gate
+  subset: S3/S4/S5/S8).
+
+These are **bindings, not behaviour mixins**: they forward to the composed
+services the strategy still constructs itself (the per-strategy `EntryMetadata`
+class is a constructor arg). They are the OPPOSITE of the deprecated v1 mixins
+(`*_mixin.py`, which the migration deleted and BP-004 deprecates): the v1 mixins
+held the logic in the MRO; the forwarders only forward to a service that owns it.
+
+So a migrated strategy's filtered MRO is no longer `[Strategy]` — it is now e.g.
+`[PositionMetadataForwarder, OrderEventLogForwarder, RiskGateForwarder, Strategy]`
+(S5) or `[PositionMetadataForwarder, OrderEventLogForwarder, Strategy]` (S11, no
+risk services). The forwarders sit before `Strategy` exactly where the v1 mixins
+did, a shape NT has always supported. The runtime check #3
+(`check_canonical_mro`) is unaffected — it only forbids the 4 *deprecated* mixin
+names, which the forwarders are not.
+
+**PoC scope (2026-06-20):** S5 + S11 are converted onto the forwarders first,
+LD-22-parity-proven (`test_s5_elliot_parity.py` / `test_s11_ns4dca_parity.py`
+still green). S3/S4/S6/S8 roll onto the forwarders in the BP-003 follow-up (S4's
+custom `on_order_denied` and S3/S8's `_sl_observe_close` need per-strategy care at
+that time — see the forwarder module docstring). `EXPECTED_MROS` in
+`tests/test_mixin_mro.py` is updated per strategy as it converts.
 
 ## B-006 (M5) / B-007 (M6) — composed-service migration (2026-06-12 →)
 

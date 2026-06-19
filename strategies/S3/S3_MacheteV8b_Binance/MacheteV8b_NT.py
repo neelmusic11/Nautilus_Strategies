@@ -550,6 +550,13 @@ class MacheteV8b_NT(Strategy):
         # so fill_handlers sees them immediately.
         self._pos_meta = PositionMetadataService(self, BaseEntryMetadata)
         self._sl_gate = SLGateService(strategy=self, cfg=config)
+        # LD-RD-2 INTENTIONAL FIX (operator 2026-06-19, "fix + record"): v1 (the
+        # 4-mixin frozen) never assigned self.daily_kill_threshold from config, so
+        # it hard-used the DailyPnLKillMixin class default 0.08 and config was DEAD.
+        # v2 RESPECTS config.daily_kill_threshold (corrects the latent bug). No live
+        # behavior change at the deployed YAML value 0.08; the divergence at any
+        # other threshold is asserted intentionally in NT-V3
+        # tests/migration/test_s3_machete_parity.py::test_s3_daily_kill_threshold_ld_rd2_intentional_divergence.
         self._daily_kill = DailyPnLKillService(threshold=config.daily_kill_threshold)
         self._order_log = OrderLogService(strategy_id="")
 

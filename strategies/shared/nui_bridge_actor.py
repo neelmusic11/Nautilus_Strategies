@@ -494,6 +494,12 @@ class NUIBridgeActor(Actor):
         self._notify_channel = config.notify_channel
         self._pg_conn = None
         self._pg_available = False
+        # SCH-010 startup guard: optimistic default (normal post-deploy state =
+        # index present). _verify_funding_unique_index flips this to False only
+        # if it POSITIVELY finds the unique index missing (writer-before-index
+        # misdeploy), so the funding writer skips loudly instead of erroring +
+        # reconnect-looping on every ON CONFLICT.
+        self._funding_unique_index_ok = True
         # Phase 15 M-CL2: command-lifecycle projection. conn_getter is lazy so it
         # always uses the CURRENT autocommit connection (the bridge reconnects).
         self._command_projection = (
@@ -1351,6 +1357,9 @@ class NUIBridgeActor(Actor):
                 "pnl_change": pnl_change,
                 "ts_event": event.ts_event,
                 "ts_init": event.ts_init,
+                # SCH-010: NT PositionAdjusted UUID — the replay-stable, per-fill
+                # disambiguator in the funding_adjustments unique key.
+                "event_id": str(event.id),
             })
             self._pg_notify("POSITION_ADJUSTED", {
                 "strategy_id": str(event.strategy_id),
@@ -5416,9 +5425,42 @@ class NUIBridgeActor(Actor):
             self._pg_conn.autocommit = True  # NOTIFY requires autocommit
             self._pg_available = True
             self.log.info("[NUIBridge] PG connected (autocommit=True for NOTIFY)")
+            self._verify_funding_unique_index()
         except Exception as exc:
             self.log.warning(f"[NUIBridge] PG connect failed: {exc}")
             self._pg_available = False
+
+    def _verify_funding_unique_index(self) -> None:
+        """SCH-010 deploy-coupling guard. The funding writer uses
+        ON CONFLICT (... , event_id) on uniq_funding_adj_position_ts_type_event.
+        If that index is absent — a writer-before-index misdeploy (NT-V3 init/44
+        not yet applied) — every funding INSERT would raise and trip the
+        reconnect loop. Detect it once on connect: on a POSITIVE miss, log a loud
+        ERROR and disable funding writes (the flag) so the rest of the bridge
+        keeps working. A transient probe failure leaves the flag unchanged."""
+        if not self._pg_available or self._pg_conn is None:
+            return
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT to_regclass('uniq_funding_adj_position_ts_type_event') IS NOT NULL"
+                )
+                present = bool(cur.fetchone()[0])
+        except Exception as exc:
+            # Do NOT flip the flag on a transient probe error (avoid false skips
+            # in normal operation); the ON CONFLICT path surfaces a real problem.
+            self.log.warning(f"[NUIBridge] funding-index guard probe failed: {exc}")
+            return
+        self._funding_unique_index_ok = present
+        if not present:
+            self.log.error(
+                "[NUIBridge] funding_adjustments unique index "
+                "uniq_funding_adj_position_ts_type_event is MISSING — the funding "
+                "writer uses ON CONFLICT and would fail on every insert. Funding "
+                "writes DISABLED until NT-V3 init/44 is applied (SCH-010 writer-"
+                "before-index misdeploy). | error_code=SCH010_INDEX_MISSING "
+                "component=NUIBridgeActor severity=ERROR",
+            )
 
     @property
     def _pg_conn_dsn(self) -> str:
@@ -5464,8 +5506,33 @@ class NUIBridgeActor(Actor):
             self._reconnect_pg()
 
     def _insert_funding_adjustment(self, row: dict[str, Any]) -> None:
-        """INSERT a funding/commission adjustment (AL-P1-POSADJ-001)."""
+        """INSERT a funding/commission adjustment (AL-P1-POSADJ-001).
+
+        SCH-010 (NT-V3 init/44_funding_adjustments_unique.sql): idempotency
+        guard. One PositionAdjusted event = one row; on a bridge reconnect or
+        replay the SAME event can be re-emitted, which previously appended a
+        duplicate that double-counted funding PnL. The DB now carries a UNIQUE
+        index on the FULL event identity (position_id, ts_event,
+        adjustment_type, event_id), so we INSERT ... ON CONFLICT DO NOTHING — a
+        true replay (same event_id) is silently discarded, while two DISTINCT
+        same-nanosecond commission fills (different event_id) are both kept (no
+        silent funding-PnL loss). event_id = str(event.id), the NT
+        PositionAdjusted UUID, generated once per adjustment in Position.apply()
+        and stable across replay. Mirrors the live_trades unique-open coupling
+        (migration 38).
+
+        ⚠ DEPLOY-COUPLED: ON CONFLICT requires the matching unique index to
+        exist, so this writer change MUST go live together with NT-V3 init/44
+        (cross-repo atomic, rule 10) — shipping it before the index raises
+        "no unique or exclusion constraint matching the ON CONFLICT". The
+        startup guard (_verify_funding_unique_index) makes that fail loud.
+        """
         if not self._pg_available:
+            return
+        if not self._funding_unique_index_ok:
+            # SCH-010 guard tripped on connect (index missing — misdeploy). Skip
+            # to avoid the ON CONFLICT error + reconnect loop; the loud ERROR was
+            # already logged once in _verify_funding_unique_index.
             return
         try:
             with self._pg_conn.cursor() as cur:
@@ -5473,10 +5540,12 @@ class NUIBridgeActor(Actor):
                     """
                     INSERT INTO funding_adjustments
                         (position_id, strategy_id, instrument_id,
-                         adjustment_type, pnl_change, ts_event, ts_init)
+                         adjustment_type, pnl_change, ts_event, ts_init, event_id)
                     VALUES
                         (%(position_id)s, %(strategy_id)s, %(instrument_id)s,
-                         %(adjustment_type)s, %(pnl_change)s, %(ts_event)s, %(ts_init)s)
+                         %(adjustment_type)s, %(pnl_change)s, %(ts_event)s, %(ts_init)s,
+                         %(event_id)s)
+                    ON CONFLICT (position_id, ts_event, adjustment_type, event_id) DO NOTHING
                     """,
                     row,
                 )

@@ -19,11 +19,39 @@ gate which reads the NS sibling.
 """
 from __future__ import annotations
 
+import ast
 import os
 import re
 from pathlib import Path
 
 import pytest
+
+
+def _called_names(src: str) -> set:
+    """Set of function names CALLED anywhere in the module (AST, so a commented-out
+    or docstring/string mention does NOT count — F1: the gate must catch a dropped
+    installer, not a leftover token)."""
+    names: set = set()
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, ast.Call):
+            f = node.func
+            if isinstance(f, ast.Name):
+                names.add(f.id)
+            elif isinstance(f, ast.Attribute):
+                names.add(f.attr)
+    return names
+
+
+def _calls_set_command_callback_force_exit(src: str) -> bool:
+    """True iff there is a real `*.set_command_callback("force_exit", …)` CALL
+    (AST — ignores comments/docstrings/frozen-variant string mentions)."""
+    for node in ast.walk(ast.parse(src)):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "set_command_callback" and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and node.args[0].value == "force_exit"):
+            return True
+    return False
 
 NS_ROOT = Path(__file__).resolve().parents[1]  # …/Nautilus_Strategies
 
@@ -88,6 +116,23 @@ def _runnable() -> list[tuple[str, Path, Path, str]]:
 
 # ── the set is provable + non-empty ─────────────────────────────────────────
 
+def test_fleet_gate_ast_helpers_ignore_comments_docstrings_strings():
+    """F1 meta-test: the gate's AST helpers must NOT be fooled by a commented-out /
+    docstring / string-literal token (the whole point of switching off substrings)."""
+    fooled = (
+        'def on_start(self):\n'
+        '    """install_command_lifecycle(self) — in a docstring."""\n'
+        '    # install_command_lifecycle(self)  commented out\n'
+        '    x = "install_command_lifecycle("  # string literal\n'
+    )
+    assert "install_command_lifecycle" not in _called_names(fooled)
+    real = "def on_start(self):\n    install_command_lifecycle(self)\n"
+    assert "install_command_lifecycle" in _called_names(real)
+    assert _calls_set_command_callback_force_exit('x.set_command_callback("force_exit", h)')
+    assert not _calls_set_command_callback_force_exit('# x.set_command_callback("force_exit", h)')
+    assert not _calls_set_command_callback_force_exit('y = "set_command_callback force_exit"')
+
+
 def test_runnable_set_resolves_from_live_config():
     runnable = _runnable()
     assert len(runnable) >= 1
@@ -101,11 +146,11 @@ def test_runnable_set_resolves_from_live_config():
 def test_every_runnable_strategy_installs_command_lifecycle():
     missing = []
     for overlay, _cfg, module_file, cls in _runnable():
-        src = module_file.read_text(encoding="utf-8")
+        called = _called_names(module_file.read_text(encoding="utf-8"))
         # Either installs directly (inline group S6/S11) or via the shared
         # register_force_exit_callback (wiring group S2/S3/S4/S5/S8 — that helper
-        # calls install_command_lifecycle).
-        if "install_command_lifecycle(" not in src and "register_force_exit_callback(" not in src:
+        # calls install_command_lifecycle). AST CALL, not a substring (F1).
+        if not ({"install_command_lifecycle", "register_force_exit_callback"} & called):
             missing.append(f"{overlay} ({module_file.name}:{cls})")
     assert not missing, (
         "these runnable strategies do NOT install the command lifecycle (operator "
@@ -118,9 +163,7 @@ def test_every_runnable_strategy_installs_command_lifecycle():
 def test_no_runnable_strategy_registers_daemon_force_exit():
     offenders = []
     for overlay, _cfg, module_file, _cls in _runnable():
-        src = module_file.read_text(encoding="utf-8")
-        if ('set_command_callback("force_exit"' in src
-                or "set_command_callback('force_exit'" in src):
+        if _calls_set_command_callback_force_exit(module_file.read_text(encoding="utf-8")):
             offenders.append(f"{overlay} ({module_file.name})")
     assert not offenders, (
         "these runnable strategies still register force_exit on the dead SDK-daemon "
@@ -134,7 +177,7 @@ def test_no_runnable_strategy_registers_daemon_force_exit():
 def test_template_includes_lifecycle_installer():
     tmpl = NS_ROOT / "strategies" / "_template" / "MyStrategy_NT.py"
     assert tmpl.is_file(), f"strategy template not found at {tmpl}"
-    assert "install_command_lifecycle(" in tmpl.read_text(encoding="utf-8"), (
+    assert "install_command_lifecycle" in _called_names(tmpl.read_text(encoding="utf-8")), (
         "the strategy template must install the command lifecycle so a new strategy "
         "cannot start without lifecycle wiring (§6b fleet gate)"
     )

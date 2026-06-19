@@ -261,21 +261,38 @@ def _build_force_exit_handler(
             )
             return 0
 
-        # 1) Cancel hard-floor stop for the symbol (if any tracked).
-        if symbol:
-            if on_cancel_floor is not None:
-                on_cancel_floor(strategy, symbol)
-            else:
-                cancel_hard_floor_stop(strategy=strategy, position_key=symbol)
+        # A6 (audit 3h / DF-1): determine WHICH hard-floor stop(s) to cancel. For a
+        # single trade it's the payload symbol; for close-all it's EVERY tracked
+        # floor (a close-all with no `symbol` previously orphaned all floors → a
+        # post-close stop could fire a phantom order).
+        if trade_id_or_all == "all":
+            floor_keys = list(getattr(strategy, "_hard_floor_stops", {}) or {})
+        else:
+            floor_keys = [symbol] if symbol else []
 
-        # 2) Optional pre-close hook (state snapshot, observability).
+        # 1) Optional pre-close hook (state snapshot, observability) BEFORE submit.
         if on_pre_close is not None:
             on_pre_close(strategy, payload)
 
-        # 3) Submit tagged close(s) via the SDK — close_all (tradeid='all') or a
-        #    single trade. submit_force_exit threads command_id → cmd:<id> tags
-        #    on every order and returns the number of orders submitted.
-        return int(strategy._nui_client.submit_force_exit(payload, command_id))
+        # 2) Submit tagged close(s) via the SDK FIRST — close_all (tradeid='all') or
+        #    a single trade. submit_force_exit threads command_id → cmd:<id> tags on
+        #    every order and returns the number of orders submitted.
+        submitted = int(strategy._nui_client.submit_force_exit(payload, command_id))
+
+        # 3) A5 (audit 3h / DF-2): cancel the catastrophic hard-floor stop(s) only
+        #    AFTER a close is actually in-flight. If submit failed (returns 0 / would
+        #    have raised), the protective floor is LEFT INTACT — the prior
+        #    cancel-before-submit order stripped protection whenever a force_exit
+        #    errored mid-flight (the exact scenario that needs the floor most).
+        if submitted > 0:
+            for _key in floor_keys:
+                if not _key:
+                    continue
+                if on_cancel_floor is not None:
+                    on_cancel_floor(strategy, _key)
+                else:
+                    cancel_hard_floor_stop(strategy=strategy, position_key=_key)
+        return submitted
 
     return _force_exit_handler
 

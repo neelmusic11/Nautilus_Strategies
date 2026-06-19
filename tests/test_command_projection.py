@@ -191,12 +191,21 @@ class _FakeCursor:
         self._conn._last_sql = sql
 
     def fetchone(self):
-        return self._conn.row
+        r = self._conn.row
+        if r is None:
+            return None
+        # _current now selects (strategy_id, lifecycle_state, status, command,
+        # target_position_ids). Pad the legacy 3-tuple test rows with the command
+        # + targets the fake was configured with (default: single-target force_exit,
+        # so the A1 multi-target demotion does not trigger).
+        return (r[0], r[1], r[2], self._conn.command, self._conn.targets)
 
 
 class _FakeConn:
-    def __init__(self, row):
+    def __init__(self, row, command="force_exit", targets=None):
         self.row = row            # (strategy_id, lifecycle_state, status) or None
+        self.command = command
+        self.targets = targets    # None / [] = single-or-no target (no A1 demotion)
         self.calls = []
         self._last_sql = ""
 
@@ -332,6 +341,52 @@ def test_projection_null_conn_is_noop():
     assert proj.project_order_event(
         command_id=99, client_order_id="O-1", event_type="FILLED", leaves_qty=0,
     ) is None
+
+
+def test_order_path_multi_target_force_exit_fill_does_not_complete():
+    """A1 (3h CRITICAL): a close-ALL force_exit (>1 target) must NOT complete on the
+    order path when one of its N tagged closes fills — completion is the position
+    path's job (all targets flat). The fill is demoted to partially_filled."""
+    conn = _FakeConn(
+        row=("S11_ns4dca", "exchange_accepted", "processing"),
+        command="force_exit", targets=["PID-A", "PID-B", "PID-C"],
+    )
+    proj = CommandProjection(conn_getter=lambda: conn)
+    new = proj.project_order_event(
+        command_id=99, client_order_id="O-A", event_type="FILLED", leaves_qty=0,
+    )
+    assert new == "partially_filled", (
+        "a multi-target force_exit close fill must NOT order-complete the command"
+    )
+
+
+def test_order_path_single_target_force_exit_fill_still_completes():
+    """A single-target force_exit keeps order-path completion (reliable + spot-safe
+    where a Position close may not emit PositionClosed)."""
+    conn = _FakeConn(
+        row=("S11_ns4dca", "exchange_accepted", "processing"),
+        command="force_exit", targets=["PID-ONLY"],
+    )
+    proj = CommandProjection(conn_getter=lambda: conn)
+    new = proj.project_order_event(
+        command_id=99, client_order_id="O-1", event_type="FILLED", leaves_qty=0,
+    )
+    assert new == "completed"
+
+
+def test_order_path_multi_target_force_exit_reject_still_fails():
+    """A rejected close on a multi-target force_exit still surfaces FAST as a
+    failure terminal (the demotion only suppresses SUCCESS, not failure)."""
+    conn = _FakeConn(
+        row=("S11_ns4dca", "exchange_accepted", "processing"),
+        command="force_exit", targets=["PID-A", "PID-B"],
+    )
+    proj = CommandProjection(conn_getter=lambda: conn)
+    new = proj.project_order_event(
+        command_id=99, client_order_id="O-A", event_type="REJECTED", leaves_qty=None,
+        reason="-2019 margin",
+    )
+    assert new == "exchange_rejected"
 
 
 # ── M-CL3 3e: position-flat completion path ─────────────────────────────────

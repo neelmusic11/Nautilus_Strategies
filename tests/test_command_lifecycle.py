@@ -43,14 +43,21 @@ class _FakeLog:
 
 class _FakeNui:
     def __init__(self, *, strategy_id="ns4dca", targets=None, targets_exc=None,
-                 set_targets_exc=None, submit_result=1, submit_exc=None):
+                 set_targets_exc=None, submit_result=1, submit_exc=None,
+                 inflight=False):
         self.strategy_id = strategy_id
         self._targets = targets if targets is not None else ["P-1"]
         self._targets_exc = targets_exc
         self._set_targets_exc = set_targets_exc
         self._submit_result = submit_result
         self._submit_exc = submit_exc
+        self._inflight = inflight
         self.calls = []  # ordered method log
+
+    def has_earlier_inflight_force_exit(self, command_id, targets):
+        # not logged to .calls so existing call-order assertions are unperturbed;
+        # the dedup test asserts the finalize outcome instead.
+        return self._inflight
 
     def resolve_force_exit_targets(self, payload):
         self.calls.append(("resolve", payload))
@@ -124,6 +131,23 @@ def test_force_exit_submits_tagged_and_does_not_finalize():
     assert _kinds(nui) == ["resolve", "set_targets", "submit"]   # NO finalize
     # targets persisted before submit
     assert nui.calls[1] == ("set_targets", 9, ["P-1", "P-2"])
+
+
+# ── A3 idempotency: an earlier in-flight force_exit → no-op (deduplicated) ───────
+def test_force_exit_dedup_when_earlier_inflight():
+    nui = _FakeNui(targets=["P-1", "P-2"], inflight=True)
+    _dispatch(nui, {"command_id": 9, "command": "force_exit", "payload": {"tradeid": "all"}})
+    # targets resolved + persisted, then deduped → finalize, NO submit.
+    assert _kinds(nui) == ["resolve", "set_targets", "finalize"]
+    fk = _finalize_kwargs(nui)
+    assert fk["lifecycle_state"] == "completed"
+    assert fk["evidence"]["deduplicated"] is True
+
+
+def test_force_exit_no_dedup_when_not_inflight_submits():
+    nui = _FakeNui(targets=["P-1"], inflight=False, submit_result=1)
+    _dispatch(nui, {"command_id": 9, "command": "force_exit", "payload": {"tradeid": 5}})
+    assert _kinds(nui) == ["resolve", "set_targets", "submit"]   # not deduped → submits
 
 
 # ── already flat → completed, no submit ─────────────────────────────────────────

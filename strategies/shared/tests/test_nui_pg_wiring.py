@@ -486,6 +486,41 @@ def test_force_exit_handler_custom_on_cancel_floor_override(patched_sdk, monkeyp
     assert custom_calls[0][1] == "BTCUSDT"
 
 
+def test_force_exit_handler_submit_failure_leaves_floor_intact(patched_sdk, monkeypatch):
+    """A5/DF-2: submit-then-cancel — if submit returns 0 (failed) the hard-floor
+    stop is NOT cancelled, so a force_exit that errors mid-flight leaves the
+    catastrophic protection intact."""
+    cancel_calls: list = []
+    monkeypatch.setattr(
+        nui_pg_wiring, "cancel_hard_floor_stop", lambda **kw: cancel_calls.append(kw)
+    )
+    s = _make_strategy_for_wiring()
+    nui_pg_wiring.init_nui_and_pg(s)
+    s._nui_client.submit_return = 0  # submit "fails"
+    handler = nui_pg_wiring._build_force_exit_handler(s)
+
+    assert handler({"tradeid": "5", "symbol": "BTCUSDT"}, 7) == 0
+    assert cancel_calls == [], "floor must stay armed when no close was submitted"
+
+
+def test_force_exit_handler_close_all_cancels_every_tracked_floor(patched_sdk, monkeypatch):
+    """A6/DF-1: close-all cancels EVERY tracked hard-floor stop (not just a payload
+    symbol) so no orphan floor fires a phantom order after positions close."""
+    cancelled: list = []
+    monkeypatch.setattr(
+        nui_pg_wiring,
+        "cancel_hard_floor_stop",
+        lambda **kw: cancelled.append(kw["position_key"]),
+    )
+    s = _make_strategy_for_wiring()
+    s._hard_floor_stops = {"BTCUSDT": object(), "ETHUSDT": object()}
+    nui_pg_wiring.init_nui_and_pg(s)
+    handler = nui_pg_wiring._build_force_exit_handler(s)
+
+    assert handler({"tradeid": "all"}, 9) == 1  # stub submit_return default 1
+    assert sorted(cancelled) == ["BTCUSDT", "ETHUSDT"]
+
+
 # -----------------------------------------------------------------------------
 # Audit-driven additions (Lens A MEDIUM heartbeat=0 + Lens C CRITICALs)
 # -----------------------------------------------------------------------------

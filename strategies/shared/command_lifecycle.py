@@ -155,6 +155,29 @@ def _execute_force_exit(
         )
         return
 
+    # 3b) A3 idempotency (§6a.6, audit 3h): if an EARLIER active force_exit already
+    #     targets these positions (a duplicate from two clicks straddling the 5s
+    #     enqueue-idempotency window), this command is a NO-OP — the sibling's
+    #     in-flight close handles them; submitting again would double-/over-close
+    #     (reduce_only=False spot/S6/S11 path). No tagged order is submitted, so the
+    #     projection can never complete it → we finalize it here (deduplicated).
+    try:
+        if getattr(nui_client, "has_earlier_inflight_force_exit", None) and \
+                nui_client.has_earlier_inflight_force_exit(command_id, targets):
+            log.info(
+                f"[cmd-lifecycle] force_exit command_id={command_id}: deduplicated — "
+                f"an earlier in-flight force_exit already targets these positions"
+            )
+            _safe_finalize(
+                nui_client, log, command_id, lifecycle_state="completed",
+                evidence={"deduplicated": True, "targets": list(targets)},
+                next_action="A duplicate of an already in-flight Force-Exit — the "
+                            "earlier command is closing these positions.",
+            )
+            return
+    except Exception as exc:  # best-effort guard; never block a real close
+        log.warning(f"[cmd-lifecycle] force_exit command_id={command_id} dedup check failed: {exc}")
+
     # 4) submit the tagged closes. submit_force_exit MUST tag every order cmd:<id>.
     handler = force_exit_handler or nui_client.submit_force_exit
     try:

@@ -266,7 +266,24 @@ class CommandProjection:
                 # cmd:<id> tag present but no matching command row — a foreign or
                 # already-purged command. NULL-correlation tolerance: skip.
                 return None
-            strategy_id, current_state, current_status = row
+            strategy_id, current_state, current_status, command, target_pids = row
+
+            # A1 (audit 3h, CRITICAL): a close-ALL force_exit spawns N close orders
+            # sharing ONE cmd:<id>. The ORDER path must NOT complete the command on
+            # the FIRST order that fully fills, or it reports `completed` while the
+            # other N-1 positions are still open. When the command targets >1
+            # position, demote a SUCCESS terminal (completed/filled) to the
+            # intermediate `partially_filled` so the fill is recorded and state
+            # advances, but completion is deferred to project_position_event (which
+            # completes only when EVERY target_position_id is proven flat). A
+            # single-target force_exit keeps order-path completion (reliable + works
+            # for spot, where a Position close may not emit PositionClosed). FAILURE
+            # terminals (rejected/denied) always apply — a rejected close must
+            # surface fast with its still-open evidence (§6c "one of N rejected").
+            _n_targets = len(target_pids) if target_pids else 0
+            if (str(command) == "force_exit" and _n_targets > 1
+                    and new_state in ("completed", "filled")):
+                new_state = "partially_filled"
 
             # No-resurrection guard (M-CL2 audit C1/H4): during the rollout window
             # the LEGACY completers (bridge mark_command_done, manager reaper) still
@@ -506,7 +523,8 @@ class CommandProjection:
     def _current(self, conn, command_id: int):
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT strategy_id, lifecycle_state, status FROM nui_commands WHERE id = %s",
+                "SELECT strategy_id, lifecycle_state, status, command, target_position_ids "
+                "FROM nui_commands WHERE id = %s",
                 (command_id,),
             )
             return cur.fetchone()

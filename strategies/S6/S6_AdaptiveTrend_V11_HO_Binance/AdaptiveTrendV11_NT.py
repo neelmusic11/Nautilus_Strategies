@@ -4455,6 +4455,16 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 log.error(f"[CMD] force_exit ALL failed: {exc}")
                 raise
             log.info(f"[CMD] force_exit ALL submitted={n}")
+            # A6 (audit 3h): after a close-all, cancel EVERY tracked hard-floor stop
+            # so no orphan floor lingers (futures floors are reduce_only, so this is
+            # belt-and-suspenders + clears rejected-order noise). Submit-then-cancel
+            # (A5): only after closes are in-flight.
+            if n > 0:
+                for _fk in list(getattr(self, "_hard_floor_stops", {}) or {}):
+                    try:
+                        cancel_hard_floor_stop(strategy=self, position_key=_fk)
+                    except Exception:
+                        pass
             return int(n)
 
         try:
@@ -4462,7 +4472,12 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 raw_tid,
                 order_type=order_type,
                 limit_price=limit_price,
-                reduce_only=False,
+                # A2 (audit 3h): reduce_only so a force_exit close can NEVER flip the
+                # position. If the target flattened autonomously (SL/exit/liq) while
+                # this close was in-flight and the position path already completed
+                # the command, a reduce_only fill on a flat futures position is
+                # venue-rejected rather than opening a phantom opposite-side position.
+                reduce_only=True,
                 command_id=command_id,
             )
         except Exception as exc:

@@ -33,12 +33,31 @@ did, a shape NT has always supported. The runtime check #3
 (`check_canonical_mro`) is unaffected — it only forbids the 4 *deprecated* mixin
 names, which the forwarders are not.
 
-**PoC scope (2026-06-20):** S5 + S11 are converted onto the forwarders first,
-LD-22-parity-proven (`test_s5_elliot_parity.py` / `test_s11_ns4dca_parity.py`
-still green). S3/S4/S6/S8 roll onto the forwarders in the BP-003 follow-up (S4's
-custom `on_order_denied` and S3/S8's `_sl_observe_close` need per-strategy care at
-that time — see the forwarder module docstring). `EXPECTED_MROS` in
-`tests/test_mixin_mro.py` is updated per strategy as it converts.
+**Order-event coverage.** `OrderEventLogForwarder` provides the **11** uniformly-thin
+events (9 informational + `cancel_rejected` + `modify_rejected`). It does NOT
+provide `on_order_denied` — that is the one event strategies customize (S4 adds
+`_dispatch_order_failure` after `super()`; S6 fully shadows it) — nor the 4 terminal
+events (filled/rejected/canceled/expired). Keeping `denied` strategy-local is a
+STRUCTURAL no-double-log guarantee, because the LD-22 parity harness compares
+trades, not log lines, and would not catch a double-log.
+
+**Rollout status (2026-06-20):** all 6 composed-service strategies now inherit the
+forwarders, each LD-22-parity-proven byte-identical:
+
+| strategy | forwarders inherited | strategy-local extras kept |
+|---|---|---|
+| S5 ElliotV5HO_30m | PositionMetadata + OrderEventLog + RiskGate | thin denied; 4 terminal |
+| S11 ns4dca | PositionMetadata + OrderEventLog | thin denied; 4 thin terminal |
+| S3 MacheteV8b | PositionMetadata + OrderEventLog + RiskGate | `_sl_observe_close`; thin denied; 4 terminal |
+| S8 ElliotV5HO_5m | PositionMetadata + OrderEventLog + RiskGate | `_sl_observe_close`; thin denied; 4 terminal |
+| S4 RalliV1 | PositionMetadata + OrderEventLog + RiskGate | `_today_baseline_equity`; CUSTOM denied; 4 terminal |
+| S6 AdaptiveTrendV11 | PositionMetadata + OrderEventLog | CUSTOM denied (shadows); 4 custom terminal |
+
+`EXPECTED_MROS` in `tests/test_mixin_mro.py` is updated per strategy. **Still
+pending (a tracked BP-003 follow-up, before BP-004):** the `demo_strategy` scaffold
+template is still on the 4-mixin chain — it needs a full mixin→composed-service +
+forwarder migration (with a v1-frozen + parity gate), so `ntv3 strategy new` emits
+forwarder-based code before BP-004 deprecates the mixins.
 
 ## B-006 (M5) / B-007 (M6) — composed-service migration (2026-06-12 →)
 

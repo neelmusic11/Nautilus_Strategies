@@ -37,6 +37,11 @@ EXPECTED_MROS: dict[str, tuple[str, list[str]]] = {
     "RalliV1_NTStrategy": (
         "strategies.S4.S4_RalliV1_Binance.RalliV1_NT.RalliV1_NTStrategy",
         [
+            # BP-003: full SL-gate set (keeps _today_baseline_equity + CUSTOM
+            # on_order_denied local — forwarder omits denied so no double-log).
+            "PositionMetadataForwarder",
+            "OrderEventLogForwarder",
+            "RiskGateForwarder",
             "Strategy",
         ],
     ),
@@ -82,6 +87,10 @@ EXPECTED_MROS: dict[str, tuple[str, list[str]]] = {
     "MacheteV8b_NT": (
         "strategies.S3.S3_MacheteV8b_Binance.MacheteV8b_NT.MacheteV8b_NT",
         [
+            # BP-003: full SL-gate set (keeps _sl_observe_close + thin denied local).
+            "PositionMetadataForwarder",
+            "OrderEventLogForwarder",
+            "RiskGateForwarder",
             "Strategy",
         ],
     ),
@@ -106,6 +115,10 @@ EXPECTED_MROS: dict[str, tuple[str, list[str]]] = {
     "ElliotV5HO_NT": (
         "strategies.S8.S8_ElliotV5HO_5m_Binance.ElliotV5HO_5m_NT.ElliotV5HO_NT",
         [
+            # BP-003: full SL-gate set (keeps _sl_observe_close + thin denied local).
+            "PositionMetadataForwarder",
+            "OrderEventLogForwarder",
+            "RiskGateForwarder",
             "Strategy",
         ],
     ),
@@ -138,6 +151,11 @@ EXPECTED_MROS: dict[str, tuple[str, list[str]]] = {
     "AdaptiveTrendV11_NTStrategy": (
         "strategies.S6.S6_AdaptiveTrend_V11_HO_Binance.AdaptiveTrendV11_NT.AdaptiveTrendV11_NTStrategy",
         [
+            # BP-003: 2-service (NO RiskGateForwarder — S6 never built the
+            # SL-gate/daily-kill services). Keeps its CUSTOM on_order_denied
+            # (fully shadows: no log, no super) + filled/rejected/canceled/expired.
+            "PositionMetadataForwarder",
+            "OrderEventLogForwarder",
             "Strategy",
         ],
     ),

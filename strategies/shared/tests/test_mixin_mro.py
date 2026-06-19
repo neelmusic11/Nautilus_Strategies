@@ -83,13 +83,17 @@ EXPECTED_MROS: dict[str, tuple[str, list[str]]] = {
             "Strategy",
         ],
     ),
+    # B-007 (S8, 8th deletion): S8 / ElliotV5HO_NT (the 5m ElliotV5HO) migrated
+    # off the 4-mixin chain to composed services. LIKE S5/S3 (and UNLIKE
+    # S6/S1V1C/S11/S1V12), S8 ACTIVELY used SLGateMixin + DailyPnLKillMixin
+    # (_sl_gates_init / _sl_on_btc_bar / _sl_observe_close / _sl_entry_blocked /
+    # _sl_size_mult + the daily-PnL baseline/check/block), so it holds all four
+    # composed services + thin shims. Its base order is now just `Strategy`.
+    # Behavior preservation is proven by the LD-22 parity gate NT-V3
+    # tests/migration/test_s8_elliot_5m_parity.py.
     "ElliotV5HO_NT": (
         "strategies.S8.S8_ElliotV5HO_5m_Binance.ElliotV5HO_5m_NT.ElliotV5HO_NT",
         [
-            "OrderLifecycleMixin",
-            "PositionMetadataMixin",
-            "SLGateMixin",
-            "DailyPnLKillMixin",
             "Strategy",
         ],
     ),

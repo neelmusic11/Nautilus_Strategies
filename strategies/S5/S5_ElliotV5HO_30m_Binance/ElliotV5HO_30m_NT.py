@@ -570,12 +570,13 @@ class ElliotV5HO_30m_NTStrategy(
              the shared command-lifecycle subscriber
              (``install_command_lifecycle``) on the in-process msgbus topic
              ``commands.exec.{sid}`` the bridge publishes operator force_exit
-             onto. Its handler cancels the hard-floor stop for the symbol
-             then submits the ``cmd:<id>``-tagged close; the
-             CommandProjection completes the command from REAL position-flat
-             events. REQUIRED (not redundant) — without it this strategy
-             never receives a Force-Exit click. ``on_cancel_floor`` /
-             ``on_pre_close`` kwargs remain available for future overrides.
+             onto. Its handler submits the ``cmd:<id>``-tagged close then
+             cancels the target position's protective working orders
+             (hard-floor stop + any reduce-only TP/SL) via the NT cache
+             (Phase 15 3G-D); the CommandProjection completes the command
+             from REAL position-flat events. REQUIRED (not redundant) —
+             without it this strategy never receives a Force-Exit click. The
+             ``on_pre_close`` kwarg remains available for future overrides.
 
         Extracted into a method (mirrors ``_run_cold_start_preload``) so
         the new boot+SDK wiring can be tested in isolation from on_start's

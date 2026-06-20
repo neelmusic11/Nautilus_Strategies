@@ -56,6 +56,8 @@ class _NuiClientStub:
         self.register_actor = None
         self.submit_calls: list[tuple[dict, int]] = []
         self.submit_return = 1
+        self.resolve_calls: list[dict] = []
+        self.force_exit_targets: list = []
 
     def register(self, actor=None):
         self.call_order.append("register")
@@ -64,6 +66,13 @@ class _NuiClientStub:
     def submit_force_exit(self, payload: dict, command_id: int) -> int:
         self.submit_calls.append((payload, command_id))
         return self.submit_return
+
+    def resolve_force_exit_targets(self, payload: dict) -> list:
+        """Phase 15 3G-D: the wiring re-resolves the target nt_position_id(s)
+        (read-only, pre-submit) to scope the protective-order cancel. The stub
+        returns whatever the test seeded on ``force_exit_targets``."""
+        self.resolve_calls.append(dict(payload))
+        return list(self.force_exit_targets)
 
 
 class _MsgbusStub:
@@ -84,6 +93,46 @@ class _ClockStub:
 
     def set_timer(self, *, name, interval, callback):
         self.timers.append({"name": name, "interval": interval, "callback": callback})
+
+
+# -----------------------------------------------------------------------------
+# Test doubles for the NT cache / orders (Phase 15 3G-D protective-order cancel)
+# -----------------------------------------------------------------------------
+
+class _FakeOrder:
+    """Minimal NT Order stand-in for the protective-order cancel path."""
+
+    def __init__(
+        self, coid, instrument_id, *, tags=(), reduce_only=False,
+        is_open=True, order_type="STOP_MARKET",
+    ):
+        self.client_order_id = coid
+        self.instrument_id = instrument_id
+        self.tags = list(tags)
+        self.is_reduce_only = reduce_only
+        self.is_open = is_open
+        self.order_type = order_type
+
+
+class _FakeCache:
+    """Stand-in for NT Cache: orders_open(strategy_id=) + the order→position
+    index position_id(client_order_id). ``order_positions`` maps a
+    client_order_id -> nt_position_id string (set at submit, as NT-core's
+    add_order does when a position_id is supplied — present for spot too, even
+    though spot has no Position object)."""
+
+    def __init__(self, *, orders=(), order_positions=None):
+        self._orders = list(orders)
+        self._order_positions = dict(order_positions or {})
+
+    def orders_open(self, *, instrument_id=None, strategy_id=None, **_kw):
+        out = [o for o in self._orders if o.is_open]
+        if instrument_id is not None:
+            out = [o for o in out if o.instrument_id == instrument_id]
+        return out
+
+    def position_id(self, client_order_id):
+        return self._order_positions.get(client_order_id)
 
 
 def _make_strategy_for_wiring(
@@ -112,6 +161,11 @@ def _make_strategy_for_wiring(
     s.msgbus = _MsgbusStub()
     s.log = logging.getLogger("strategy_stub")
     s._nui_heartbeat_calls = 0
+    # Phase 15 3G-D protective-order cancel needs strategy.id + cache + cancel_order.
+    s.id = "TEST-STRATEGY"
+    s.cache = _FakeCache()
+    s.cancelled_orders = []
+    s.cancel_order = lambda order: s.cancelled_orders.append(order)
 
     def heartbeat(_):
         s._nui_heartbeat_calls += 1
@@ -383,67 +437,172 @@ def test_register_force_exit_callback_idempotent_across_restart(patched_sdk):
     )
 
 
-def test_force_exit_handler_cancels_hard_floor_then_delegates(patched_sdk, monkeypatch):
-    """The built handler: (1) cancels hard-floor for the symbol, (2) delegates
-    the tagged close to submit_force_exit(payload, command_id), returning the
-    SDK order count."""
-    cancel_calls: list = []
-
-    def fake_cancel(*, strategy, position_key):
-        cancel_calls.append({"strategy": strategy, "position_key": position_key})
-
-    monkeypatch.setattr(nui_pg_wiring, "cancel_hard_floor_stop", fake_cancel)
-
+def test_force_exit_handler_single_cancels_target_protective_orders(patched_sdk):
+    """3G-D: the built handler (1) delegates the tagged close to
+    submit_force_exit, then (2) cancels the TARGET position's protective working
+    orders — matched by the cache order→position index to the exact target
+    nt_position_id, NOT by the fragile payload symbol."""
     s = _make_strategy_for_wiring()
+    iid = "BTCUSDT-PERP.BINANCE"
+    floor = _FakeOrder("O-FLOOR-1", iid, tags=["hard_floor"], reduce_only=True)
+    other = _FakeOrder("O-OTHER-1", "ETHUSDT-PERP.BINANCE",
+                       tags=["hard_floor"], reduce_only=True)
+    s.cache = _FakeCache(
+        orders=[floor, other],
+        order_positions={"O-FLOOR-1": "S8-BTC-1-LONG", "O-OTHER-1": "S8-ETH-1-LONG"},
+    )
     nui_pg_wiring.init_nui_and_pg(s)
+    s._nui_client.force_exit_targets = ["S8-BTC-1-LONG"]
     handler = nui_pg_wiring._build_force_exit_handler(s)
 
-    payload = {"tradeid": "42", "symbol": "BTCUSDT"}
+    payload = {"tradeid": "42", "symbol": "BTC"}
     assert handler(payload, 7) == 1
 
-    assert len(cancel_calls) == 1
-    assert cancel_calls[0]["position_key"] == "BTCUSDT"
+    # Only the TARGET position's floor is cancelled; the other position's
+    # floor is untouched.
+    assert s.cancelled_orders == [floor]
     assert s._nui_client.submit_calls == [(payload, 7)]
 
 
-def test_force_exit_handler_handles_all_keyword(patched_sdk, monkeypatch):
-    """tradeid='all' passes the guard and delegates; the close_all routing
-    itself is the SDK's job (submit_force_exit)."""
-    monkeypatch.setattr(nui_pg_wiring, "cancel_hard_floor_stop", lambda **kw: None)
-
+def test_force_exit_handler_3gd_regression_key_namespace_mismatch(patched_sdk):
+    """3G-D regression: the floor is keyed by the instrument symbol
+    ('LAUSDT-PERP') while the payload carries the bare live_trades symbol
+    ('LA'). The OLD per-symbol cancel popped 'LA' and missed → orphan. The new
+    position-scoped cancel matches the cache order→position index regardless."""
     s = _make_strategy_for_wiring()
+    iid = "LAUSDT-PERP.BINANCE"
+    floor = _FakeOrder("O-LA-FLOOR", iid, tags=["hard_floor"], reduce_only=True)
+    # The in-memory dict is keyed by the INSTRUMENT symbol, not the payload one.
+    s._hard_floor_stops = {"LAUSDT-PERP": "O-LA-FLOOR"}
+    s.cache = _FakeCache(orders=[floor], order_positions={"O-LA-FLOOR": "S8-LA-1-LONG"})
     nui_pg_wiring.init_nui_and_pg(s)
+    s._nui_client.force_exit_targets = ["S8-LA-1-LONG"]
     handler = nui_pg_wiring._build_force_exit_handler(s)
 
-    payload = {"tradeid": "all", "symbol": "BTCUSDT"}
-    assert handler(payload, 9) == 1
-    assert s._nui_client.submit_calls == [(payload, 9)]
+    assert handler({"tradeid": "2", "symbol": "LA"}, 2) == 1
+    assert s.cancelled_orders == [floor], "the orphaned-stop bug must be fixed"
+    # bookkeeping for the cancelled coid is dropped
+    assert s._hard_floor_stops == {}
 
 
-def test_force_exit_handler_missing_symbol_skips_cancel(patched_sdk, monkeypatch):
-    """Payload without symbol → skip hard-floor cancel but still delegate."""
-    cancel_calls: list = []
-    monkeypatch.setattr(
-        nui_pg_wiring,
-        "cancel_hard_floor_stop",
-        lambda **kw: cancel_calls.append(kw),
+def test_force_exit_handler_hedging_does_not_strip_sibling_stop(patched_sdk):
+    """3G-D R1 C1: under HEDGING two positions share one instrument. Force-exiting
+    ONE must NOT cancel the sibling position's stop on the same instrument."""
+    s = _make_strategy_for_wiring()
+    iid = "BTCUSDT-PERP.BINANCE"
+    floor_a = _FakeOrder("O-A-FLOOR", iid, tags=["hard_floor"], reduce_only=True)
+    floor_b = _FakeOrder("O-B-FLOOR", iid, tags=["hard_floor"], reduce_only=True)
+    s.cache = _FakeCache(
+        orders=[floor_a, floor_b],
+        order_positions={"O-A-FLOOR": "AT-V11-BTC-LONG-1",
+                         "O-B-FLOOR": "AT-V11-BTC-LONG-2"},
     )
-
-    s = _make_strategy_for_wiring()
     nui_pg_wiring.init_nui_and_pg(s)
+    s._nui_client.force_exit_targets = ["AT-V11-BTC-LONG-1"]  # close A only
     handler = nui_pg_wiring._build_force_exit_handler(s)
 
-    payload = {"tradeid": "99"}  # no symbol
-    assert handler(payload, 1) == 1
-    assert cancel_calls == []  # no cancel without symbol
-    assert s._nui_client.submit_calls == [(payload, 1)]
+    assert handler({"tradeid": "1", "symbol": "BTC"}, 5) == 1
+    assert s.cancelled_orders == [floor_a]  # B's stop survives — still protected
 
 
-def test_force_exit_handler_with_custom_on_pre_close(patched_sdk, monkeypatch):
-    """Optional on_pre_close hook fires AFTER hard_floor cancel + BEFORE the
-    tagged submit."""
-    monkeypatch.setattr(nui_pg_wiring, "cancel_hard_floor_stop", lambda **kw: None)
+def test_force_exit_handler_spot_cancels_via_order_position_index(patched_sdk):
+    """3G-D R1 C2: spot positions are NOT in NT's position cache, but the
+    order→position index IS set at submit. The position-scoped cancel matches
+    via that index (the PG-resolved target pid), so the spot stop is cancelled
+    — not re-orphaned. Spot floor is a stop_limit: tagged 'hard_floor' but NOT
+    reduce_only."""
+    s = _make_strategy_for_wiring()
+    iid = "DOGEUSDT.BINANCE"
+    spot_floor = _FakeOrder("O-DOGE-FLOOR", iid, tags=["hard_floor"],
+                            reduce_only=False, order_type="STOP_LIMIT")
+    s.cache = _FakeCache(orders=[spot_floor],
+                         order_positions={"O-DOGE-FLOOR": "S11-DOGE-1-LONG"})
+    nui_pg_wiring.init_nui_and_pg(s)
+    s._nui_client.force_exit_targets = ["S11-DOGE-1-LONG"]
+    handler = nui_pg_wiring._build_force_exit_handler(s)
 
+    assert handler({"tradeid": "3", "symbol": "DOGE"}, 4) == 1
+    assert s.cancelled_orders == [spot_floor]
+
+
+def test_force_exit_handler_never_cancels_the_cmd_tagged_close(patched_sdk):
+    """The just-submitted reduce_only cmd:<id> close must never be cancelled by
+    the protective-order sweep (it is reduce_only, so the tag exclusion is what
+    protects it)."""
+    s = _make_strategy_for_wiring()
+    iid = "BTCUSDT-PERP.BINANCE"
+    floor = _FakeOrder("O-FLOOR", iid, tags=["hard_floor"], reduce_only=True)
+    close = _FakeOrder("O-CLOSE", iid, tags=["cmd:7"], reduce_only=True,
+                       order_type="MARKET")
+    s.cache = _FakeCache(
+        orders=[floor, close],
+        order_positions={"O-FLOOR": "S8-BTC-1-LONG", "O-CLOSE": "S8-BTC-1-LONG"},
+    )
+    nui_pg_wiring.init_nui_and_pg(s)
+    s._nui_client.force_exit_targets = ["S8-BTC-1-LONG"]
+    handler = nui_pg_wiring._build_force_exit_handler(s)
+
+    assert handler({"tradeid": "42", "symbol": "BTC"}, 7) == 1
+    assert s.cancelled_orders == [floor]  # close NOT cancelled
+
+
+def test_force_exit_handler_all_cancels_every_closed_positions_protective_order(patched_sdk):
+    """A6/DF-1 + 3G-D: close-all cancels the protective order of every position
+    it closes (resolved from PG, symbol-filtered), matched via the order→position
+    index, excluding the cmd-tagged closes."""
+    s = _make_strategy_for_wiring()
+    f1 = _FakeOrder("O-1", "BTCUSDT-PERP.BINANCE", tags=["hard_floor"], reduce_only=True)
+    f2 = _FakeOrder("O-2", "ETHUSDT-PERP.BINANCE", tags=["hard_floor"], reduce_only=True)
+    close = _FakeOrder("O-CLOSE", "BTCUSDT-PERP.BINANCE", tags=["cmd:9"], reduce_only=True)
+    s.cache = _FakeCache(
+        orders=[f1, f2, close],
+        order_positions={"O-1": "P-BTC-1", "O-2": "P-ETH-1", "O-CLOSE": "P-BTC-1"},
+    )
+    nui_pg_wiring.init_nui_and_pg(s)
+    s._nui_client.force_exit_targets = ["P-BTC-1", "P-ETH-1"]  # 'all' resolves both
+    handler = nui_pg_wiring._build_force_exit_handler(s)
+
+    assert handler({"tradeid": "all"}, 9) == 1  # stub submit_return default 1
+    assert sorted(o.client_order_id for o in s.cancelled_orders) == ["O-1", "O-2"]
+
+
+def test_force_exit_handler_symbol_filtered_all_does_not_over_cancel(patched_sdk):
+    """3G-D R1 M1: a symbol-filtered close-all closes only that symbol and so
+    must cancel ONLY that symbol's positions' stops — the PG resolver returns
+    just the filtered pids, so another instrument's floor is untouched."""
+    s = _make_strategy_for_wiring()
+    f_btc = _FakeOrder("O-BTC", "BTCUSDT-PERP.BINANCE", tags=["hard_floor"], reduce_only=True)
+    f_eth = _FakeOrder("O-ETH", "ETHUSDT-PERP.BINANCE", tags=["hard_floor"], reduce_only=True)
+    s.cache = _FakeCache(
+        orders=[f_btc, f_eth],
+        order_positions={"O-BTC": "P-BTC-1", "O-ETH": "P-ETH-1"},
+    )
+    nui_pg_wiring.init_nui_and_pg(s)
+    s._nui_client.force_exit_targets = ["P-BTC-1"]  # symbol-filtered 'all' → BTC only
+    handler = nui_pg_wiring._build_force_exit_handler(s)
+
+    assert handler({"tradeid": "all", "symbol": "BTC"}, 9) == 1
+    assert s.cancelled_orders == [f_btc]  # ETH floor untouched
+
+
+def test_force_exit_handler_unstamped_protective_order_not_cancelled(patched_sdk):
+    """A protective order with no cache position_id (submitted without a
+    position_id) is NOT cancelled by a targeted force_exit — we will not strip a
+    stop we cannot prove belongs to the target (would re-open the HEDGING hole)."""
+    s = _make_strategy_for_wiring()
+    iid = "BTCUSDT-PERP.BINANCE"
+    floor = _FakeOrder("O-UNSTAMPED", iid, tags=["hard_floor"], reduce_only=True)
+    s.cache = _FakeCache(orders=[floor], order_positions={})  # no index entry
+    nui_pg_wiring.init_nui_and_pg(s)
+    s._nui_client.force_exit_targets = ["S8-BTC-1-LONG"]
+    handler = nui_pg_wiring._build_force_exit_handler(s)
+
+    assert handler({"tradeid": "1", "symbol": "BTC"}, 6) == 1
+    assert s.cancelled_orders == []
+
+
+def test_force_exit_handler_with_custom_on_pre_close(patched_sdk):
+    """Optional on_pre_close hook fires BEFORE the tagged submit."""
     pre_close_calls: list = []
 
     def on_pre_close(strategy, payload):
@@ -459,66 +618,21 @@ def test_force_exit_handler_with_custom_on_pre_close(patched_sdk, monkeypatch):
     assert pre_close_calls[0]["payload"]["tradeid"] == "55"
 
 
-def test_force_exit_handler_custom_on_cancel_floor_override(patched_sdk, monkeypatch):
-    """Optional on_cancel_floor lets strategies override the default
-    cancel_hard_floor_stop behavior (e.g. cancel by position_id)."""
-    default_called: list = []
-    monkeypatch.setattr(
-        nui_pg_wiring,
-        "cancel_hard_floor_stop",
-        lambda **kw: default_called.append(kw),
-    )
-
-    custom_calls: list = []
-
-    def custom_cancel(strategy, symbol):
-        custom_calls.append((strategy, symbol))
-
-    s = _make_strategy_for_wiring()
-    nui_pg_wiring.init_nui_and_pg(s)
-    handler = nui_pg_wiring._build_force_exit_handler(s, on_cancel_floor=custom_cancel)
-
-    handler({"tradeid": "77", "symbol": "BTCUSDT"}, 3)
-
-    # Default NOT called; custom IS called
-    assert default_called == []
-    assert len(custom_calls) == 1
-    assert custom_calls[0][1] == "BTCUSDT"
-
-
-def test_force_exit_handler_submit_failure_leaves_floor_intact(patched_sdk, monkeypatch):
-    """A5/DF-2: submit-then-cancel — if submit returns 0 (failed) the hard-floor
-    stop is NOT cancelled, so a force_exit that errors mid-flight leaves the
+def test_force_exit_handler_submit_failure_leaves_floor_intact(patched_sdk):
+    """A5/DF-2: submit-then-cancel — if submit returns 0 (failed) the protective
+    orders are NOT cancelled, so a force_exit that errors mid-flight leaves the
     catastrophic protection intact."""
-    cancel_calls: list = []
-    monkeypatch.setattr(
-        nui_pg_wiring, "cancel_hard_floor_stop", lambda **kw: cancel_calls.append(kw)
-    )
     s = _make_strategy_for_wiring()
+    iid = "BTCUSDT-PERP.BINANCE"
+    floor = _FakeOrder("O-FLOOR", iid, tags=["hard_floor"], reduce_only=True)
+    s.cache = _FakeCache(orders=[floor], order_positions={"O-FLOOR": "S8-BTC-1-LONG"})
     nui_pg_wiring.init_nui_and_pg(s)
     s._nui_client.submit_return = 0  # submit "fails"
+    s._nui_client.force_exit_targets = ["S8-BTC-1-LONG"]
     handler = nui_pg_wiring._build_force_exit_handler(s)
 
-    assert handler({"tradeid": "5", "symbol": "BTCUSDT"}, 7) == 0
-    assert cancel_calls == [], "floor must stay armed when no close was submitted"
-
-
-def test_force_exit_handler_close_all_cancels_every_tracked_floor(patched_sdk, monkeypatch):
-    """A6/DF-1: close-all cancels EVERY tracked hard-floor stop (not just a payload
-    symbol) so no orphan floor fires a phantom order after positions close."""
-    cancelled: list = []
-    monkeypatch.setattr(
-        nui_pg_wiring,
-        "cancel_hard_floor_stop",
-        lambda **kw: cancelled.append(kw["position_key"]),
-    )
-    s = _make_strategy_for_wiring()
-    s._hard_floor_stops = {"BTCUSDT": object(), "ETHUSDT": object()}
-    nui_pg_wiring.init_nui_and_pg(s)
-    handler = nui_pg_wiring._build_force_exit_handler(s)
-
-    assert handler({"tradeid": "all"}, 9) == 1  # stub submit_return default 1
-    assert sorted(cancelled) == ["BTCUSDT", "ETHUSDT"]
+    assert handler({"tradeid": "5", "symbol": "BTC"}, 7) == 0
+    assert s.cancelled_orders == [], "protection must stay armed when no close was submitted"
 
 
 # -----------------------------------------------------------------------------

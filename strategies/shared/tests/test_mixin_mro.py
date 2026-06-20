@@ -65,17 +65,9 @@ EXPECTED_MROS: dict[str, tuple[str, list[str]]] = {
             "Strategy",
         ],
     ),
-    # ── SLBT ports (2026-05-17) ───────────────────────────────────────────
-    "ZvwapStrategy_NT": (
-        "strategies.S2.S2_ZvwapStrategy_Binance.ZvwapStrategy_NT.ZvwapStrategy_NT",
-        [
-            "OrderLifecycleMixin",
-            "PositionMetadataMixin",
-            "SLGateMixin",
-            "DailyPnLKillMixin",
-            "Strategy",
-        ],
-    ),
+    # (BP-004) S2/ZvwapStrategy_NT + S7/VisionDonchianV1_2_Chand_NTStrategy — the
+    # last two v1-mixin holdouts — were retired to Nautilus_Strategies/retired/
+    # and are no longer in the live fleet, so their MRO rows were removed.
     # B-007 (S3, 5th deletion): S3 migrated off the 4-mixin chain to composed
     # services. LIKE S5/S4 (and UNLIKE S6/S1V1C/S11/S1V12), S3 ACTIVELY used
     # SLGateMixin (_sl_gates_init / _sl_on_btc_bar / _sl_observe_close /
@@ -91,16 +83,6 @@ EXPECTED_MROS: dict[str, tuple[str, list[str]]] = {
             "PositionMetadataForwarder",
             "OrderEventLogForwarder",
             "RiskGateForwarder",
-            "Strategy",
-        ],
-    ),
-    "VisionDonchianV1_2_Chand_NTStrategy": (
-        "strategies.S7.S7_VisionDonchianChand_Binance.VisionDonchianChand_NT.VisionDonchianV1_2_Chand_NTStrategy",
-        [
-            "OrderLifecycleMixin",
-            "PositionMetadataMixin",
-            "SLGateMixin",
-            "DailyPnLKillMixin",
             "Strategy",
         ],
     ),

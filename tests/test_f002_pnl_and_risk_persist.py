@@ -72,38 +72,38 @@ def _assert_every_close_passes_pnl_abs(fname: str) -> int:
     return n
 
 
-def test_ns4dca_futures_close_sites_pass_pnl_abs():
-    assert _assert_every_close_passes_pnl_abs("Newstrategy4dcaCTL_NT_Futures.py") >= 2
-
-
+# (BP-004) The futures-variant close-site check was dropped: the dead
+# Newstrategy4dcaCTL_NT_Futures.py duplicate was retired to /retired. The live
+# S11 is the spot Newstrategy4dcaCTL_NT.py, checked below.
 def test_ns4dca_spot_close_sites_pass_pnl_abs():
     assert _assert_every_close_passes_pnl_abs("Newstrategy4dcaCTL_NT.py") >= 2
 
 
 # --- 2. daily-kill baseline rollover / persistence semantics ---------------
 
-def _mixin():
-    from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
+def _kill_service():
+    # BP-004: the v1 DailyPnLKillMixin was retired to /retired; the live fleet
+    # uses DailyPnLKillService (a method-for-method mirror of the mixin) via the
+    # RiskGateForwarder. The baseline / rollover / entry-block semantics under
+    # test here are identical.
+    from strategies.shared.services.daily_pnl_kill_service import DailyPnLKillService
 
-    class _M(DailyPnLKillMixin):
-        daily_kill_threshold = 0.10  # -10% blocks entries
-
-    return _M()
+    return DailyPnLKillService(threshold=0.10)  # -10% blocks entries
 
 
 def test_baseline_holds_within_day_and_reanchors_only_on_rollover():
-    m = _mixin()
+    m = _kill_service()
     d1 = datetime(2026, 6, 11, 12, 0, tzinfo=timezone.utc)
-    m._daily_pnl_kill_reset_baseline(1000.0, d1)
+    m.reset_baseline(1000.0, d1)
     assert m._today_baseline_equity == 1000.0
 
     # Same UTC day → NO rollover; baseline unchanged even as equity drops.
-    assert m._daily_pnl_kill_check_reset(d1, current_equity=900.0) is False
+    assert m.check_reset(d1, current_equity=900.0) is False
     assert m._today_baseline_equity == 1000.0
 
     # Next UTC day → rollover True, baseline re-anchors to current equity.
     d2 = datetime(2026, 6, 12, 0, 5, tzinfo=timezone.utc)
-    assert m._daily_pnl_kill_check_reset(d2, current_equity=900.0) is True
+    assert m.check_reset(d2, current_equity=900.0) is True
     assert m._today_baseline_equity == 900.0
 
 
@@ -111,12 +111,12 @@ def test_entry_block_reads_the_baseline_so_persistence_matters():
     # This is WHY F-002 persists the baseline: the block is measured from the
     # day anchor. If a mid-day restart re-anchored to current (post-loss)
     # equity, the same drawdown would no longer block — the kill is defeated.
-    m = _mixin()
+    m = _kill_service()
     d1 = datetime(2026, 6, 11, 9, 0, tzinfo=timezone.utc)
-    m._daily_pnl_kill_reset_baseline(1000.0, d1)
-    assert m._daily_pnl_kill_blocks_entry(800.0) is True    # -20% ≤ -10% → blocked
-    assert m._daily_pnl_kill_blocks_entry(950.0) is False   # -5% → allowed
+    m.reset_baseline(1000.0, d1)
+    assert m.blocks_entry(800.0) is True    # -20% ≤ -10% → blocked
+    assert m.blocks_entry(950.0) is False   # -5% → allowed
 
     # Simulate the BUG (re-anchor to current equity on restart) → block lost.
-    m._daily_pnl_kill_reset_baseline(800.0, d1)
-    assert m._daily_pnl_kill_blocks_entry(800.0) is False   # the defeat F-002 prevents
+    m.reset_baseline(800.0, d1)
+    assert m.blocks_entry(800.0) is False   # the defeat F-002 prevents

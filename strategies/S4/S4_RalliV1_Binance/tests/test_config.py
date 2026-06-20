@@ -78,15 +78,26 @@ def test_entry_metadata_round_trips_through_to_dict_from_dict():
     assert m2.entry_bar_count == m1.entry_bar_count
 
 
-def test_strategy_class_imports_and_inherits_required_mixins():
+def test_strategy_class_inherits_forwarders_not_mixins():
+    """BP-004: S4 migrated off the v1 mixins (retired to /retired) to the
+    service-binding forwarder mixins. It must inherit the forwarders + Strategy
+    and declare the composed-service marker — and must NOT inherit any v1 mixin."""
     from nautilus_trader.trading.strategy import Strategy
 
-    from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
-    from strategies.shared.position_metadata_mixin import PositionMetadataMixin
-    from strategies.shared.sl_gate_mixin import SLGateMixin
+    from strategies.shared.services.forwarders import (
+        OrderEventLogForwarder,
+        PositionMetadataForwarder,
+        RiskGateForwarder,
+    )
     from strategies.S4.S4_RalliV1_Binance.RalliV1_NT import RalliV1_NTStrategy
 
-    assert issubclass(RalliV1_NTStrategy, PositionMetadataMixin)
-    assert issubclass(RalliV1_NTStrategy, SLGateMixin)
-    assert issubclass(RalliV1_NTStrategy, DailyPnLKillMixin)
+    assert issubclass(RalliV1_NTStrategy, PositionMetadataForwarder)
+    assert issubclass(RalliV1_NTStrategy, OrderEventLogForwarder)
+    assert issubclass(RalliV1_NTStrategy, RiskGateForwarder)
     assert issubclass(RalliV1_NTStrategy, Strategy)
+    assert getattr(RalliV1_NTStrategy, "_NTV3_COMPOSED_SERVICES", None)
+    mro_names = {c.__name__ for c in RalliV1_NTStrategy.__mro__}
+    assert not (mro_names & {
+        "PositionMetadataMixin", "SLGateMixin", "DailyPnLKillMixin",
+        "OrderLifecycleMixin",
+    })

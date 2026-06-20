@@ -76,8 +76,10 @@ from strategies.shared.services import (
 # registers _EntryMeta into the pending-entry dict and never round-trips it
 # through attach_metadata / on_save / on_load). Pass it explicitly to the
 # PositionMetadataService so the composed surface is byte-identical to what the
-# mixin gave S3.
-from strategies.shared.position_metadata_mixin import BaseEntryMetadata
+# mixin gave S3. BP-004: BaseEntryMetadata now lives in the live non-deprecated
+# strategies.shared.entry_metadata module (the v1 mixin was retired to
+# /retired). Same fields/behaviour; metadata round-trips by value, not identity.
+from strategies.shared.entry_metadata import BaseEntryMetadata
 
 log = logging.getLogger(__name__)
 

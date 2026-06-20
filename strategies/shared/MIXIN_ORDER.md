@@ -53,11 +53,13 @@ forwarders, each LD-22-parity-proven byte-identical:
 | S4 RalliV1 | PositionMetadata + OrderEventLog + RiskGate | `_today_baseline_equity`; CUSTOM denied; 4 terminal |
 | S6 AdaptiveTrendV11 | PositionMetadata + OrderEventLog | CUSTOM denied (shadows); 4 custom terminal |
 
-`EXPECTED_MROS` in `tests/test_mixin_mro.py` is updated per strategy. **Still
-pending (a tracked BP-003 follow-up, before BP-004):** the `demo_strategy` scaffold
-template is still on the 4-mixin chain — it needs a full mixin→composed-service +
-forwarder migration (with a v1-frozen + parity gate), so `ntv3 strategy new` emits
-forwarder-based code before BP-004 deprecates the mixins.
+`EXPECTED_MROS` in `tests/test_mixin_mro.py` is updated per strategy. The
+`demo_strategy` scaffold template (`DemoStrategy_NT.py`) + its parity-fixture
+mirror (NT-V3 `tests/migration/_demo_parity_strategy.py`) are ALSO migrated onto
+the forwarders (2026-06-20), so `ntv3 strategy new` emits forwarder-based code —
+v1-vs-v2 LD-22 gate `test_demo_forwarder_parity.py` (byte-identical) + frozen
+`_demo_parity_strategy_v1_frozen.py`. The deprecated v1 `*_mixin.py` modules now
+have no fleet consumers except the frozen reference → **BP-004 unblocked.**
 
 ## B-006 (M5) / B-007 (M6) — composed-service migration (2026-06-12 →)
 

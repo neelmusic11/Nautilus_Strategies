@@ -178,6 +178,21 @@ def _execute_force_exit(
     except Exception as exc:  # best-effort guard; never block a real close
         log.warning(f"[cmd-lifecycle] force_exit command_id={command_id} dedup check failed: {exc}")
 
+    # 3c) Ensure a close-permitting trading state BEFORE submitting (M-CL5). A HALTED
+    #     RiskEngine denies every submit incl. the reduce-only close; move HALTED →
+    #     REDUCING here, on the SAME consumer thread that submits below, so the state
+    #     change is ordered before the submit. This (a) eliminates the kill-switch
+    #     halt_flat cross-consumer race — the manager enqueues set_risk_state REDUCING
+    #     and CLOSE_ALL to two different consumers with no ordering — and (b) lets an
+    #     operator force_exit flatten an already-halted strategy at all. getattr-guarded
+    #     for nui_clients that predate the helper. Best-effort; never blocks the close.
+    ensure_state = getattr(nui_client, "ensure_reducible_for_force_exit", None)
+    if callable(ensure_state):
+        try:
+            ensure_state()
+        except Exception as exc:  # never block a real close on the state nudge
+            log.warning(f"[cmd-lifecycle] force_exit command_id={command_id} ensure-reducible failed: {exc}")
+
     # 4) submit the tagged closes. submit_force_exit MUST tag every order cmd:<id>.
     handler = force_exit_handler or nui_client.submit_force_exit
     try:

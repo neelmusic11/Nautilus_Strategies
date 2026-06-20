@@ -31,7 +31,7 @@ Usage in a strategy's on_order_filled handler:
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Iterable
 
 from nautilus_trader.model.enums import OrderSide, TriggerType, TimeInForce
 
@@ -212,3 +212,145 @@ def cancel_hard_floor_stop(
     strategy.log.info(
         f"[HARD_FLOOR] stop for {position_key} already gone (filled/canceled)"
     )
+
+
+# ── Phase 15 3G-D: orphan-proof protective-order cancel for force_exit ────────
+#
+# The per-symbol ``cancel_hard_floor_stop`` above is correct for a NORMAL exit
+# (the on_order_filled handler knows the exact ``position_key`` it submitted the
+# stop under). It is the WRONG tool for an operator force_exit, and trusting it
+# there is the 3G-D live fault:
+#
+#   * Key-namespace mismatch — the hard-floor stop is keyed by
+#     ``event.instrument_id.symbol.value`` (e.g. ``"LAUSDT-PERP"``), but the
+#     operator force_exit payload carries the bare ``live_trades`` symbol (e.g.
+#     ``"LA"``). ``_hard_floor_stops.pop("LA")`` misses the ``"LAUSDT-PERP"``
+#     entry → the stop is left live on the book (the LA orphan found in 3g).
+#   * Not restart-safe — ``_hard_floor_stops`` is in-memory, so after a process
+#     restart the dict is EMPTY while the stops still live on the exchange; a
+#     dict-keyed cancel then orphans EVERY floor.
+#   * Floor-only — it never touches a reduce-only TP/SL the strategy may hold.
+#
+# The helpers below cancel by enumerating the authoritative NT cache instead of
+# the in-memory dict, so they are key-proof, restart-safe, and complete.
+
+
+def cancel_protective_orders_for_positions(
+    strategy: Strategy, target_position_ids: Iterable[str] | None
+) -> int:
+    """Cancel the WORKING protective orders belonging to ``target_position_ids``
+    (a list of ``nt_position_id`` strings — the exact positions a force_exit is
+    closing).
+
+    A working order is *protective* when it carries the ``hard_floor`` tag OR is
+    ``reduce_only`` (the catastrophic floor plus any reduce-only TP/SL/trailing
+    exit). Operator close orders are NEVER cancelled: any order tagged
+    ``cmd:<id>`` (this force_exit's own tagged close, or another operator close
+    in flight) is skipped.
+
+    Scope is **per position**, resolved through the NT cache's authoritative
+    order→position index (``cache.position_id(client_order_id)``, populated at
+    submit time when the order was submitted with a ``position_id``). This is
+    deliberate, not instrument-scoped:
+
+      * HEDGING (S6) holds multiple positions on the SAME instrument; an
+        instrument-scoped cancel would strip a sibling position's stop. Matching
+        by position_id cancels only the target's stop (3G-D R1 C1).
+      * SPOT (S11): resolving the cancel scope through a Position *object* is
+        fragile (the vendor adapter may not model a spot Position the same way,
+        and the SDK's own close path treats spot positions as cache-absent —
+        ``nui/sdk/client.py``). The order→position INDEX, by contrast, is set at
+        submit for spot too, so matching against it is robust regardless of
+        whether a Position object is present (3G-D R1 C2).
+
+    A protective order whose cache position_id is unknown (submitted without a
+    position_id) is NOT cancelled by a targeted force_exit — we will not strip a
+    stop we cannot prove belongs to the target (re-opening the HEDGING hole).
+    It is logged so an unstamped-stop strategy surfaces instead of silently
+    misbehaving.
+
+    Used by the force_exit handlers AFTER a close is submitted, so a flatten can
+    never leave a stop orphaned on the book. Best-effort: a single failing order
+    is logged and skipped; the loop never raises. Returns the number of cancel
+    requests submitted, and drops any matching ``_hard_floor_stops`` bookkeeping.
+    """
+    targets = {str(p) for p in (target_position_ids or [])}
+    if not targets:
+        return 0
+    try:
+        open_orders = list(strategy.cache.orders_open(strategy_id=strategy.id))
+    except Exception as exc:  # noqa: BLE001 — must not break the NT loop
+        strategy.log.error(f"[FORCE_EXIT] orders_open lookup failed: {exc}")
+        return 0
+
+    cancelled_coids: set = set()
+    for order in open_orders:
+        try:
+            if not order.is_open:
+                continue
+            tags = list(getattr(order, "tags", None) or [])
+            # Never cancel an operator close (this force_exit's own tagged close,
+            # or another in-flight operator close).
+            if any(str(t).startswith("cmd:") for t in tags):
+                continue
+            is_protective = ("hard_floor" in tags) or bool(
+                getattr(order, "is_reduce_only", False)
+            )
+            if not is_protective:
+                continue
+            opid = strategy.cache.position_id(order.client_order_id)
+            if opid is None:
+                strategy.log.warning(
+                    f"[FORCE_EXIT] protective order {order.client_order_id} on "
+                    f"{order.instrument_id} has no cache position_id — NOT "
+                    "cancelling (cannot prove it belongs to the target position)"
+                )
+                continue
+            if str(opid) not in targets:
+                continue
+            strategy.cancel_order(order)
+            cancelled_coids.add(order.client_order_id)
+            strategy.log.info(
+                f"[FORCE_EXIT] canceled protective order {order.client_order_id} "
+                f"for position {opid} on {order.instrument_id} "
+                f"type={getattr(order, 'order_type', '?')} "
+                f"reduce_only={getattr(order, 'is_reduce_only', '?')} tags={tags}"
+            )
+        except Exception as exc:  # noqa: BLE001
+            strategy.log.error(
+                "[FORCE_EXIT] cancel failed for "
+                f"{getattr(order, 'client_order_id', '?')}: {exc}"
+            )
+
+    # Drop stale _hard_floor_stops bookkeeping for any coid we just cancelled.
+    floors = getattr(strategy, "_hard_floor_stops", None)
+    if isinstance(floors, dict) and floors and cancelled_coids:
+        for key in [k for k, v in list(floors.items()) if v in cancelled_coids]:
+            floors.pop(key, None)
+    return len(cancelled_coids)
+
+
+def resolve_force_exit_target_position_ids(
+    strategy: Strategy, payload: dict, nui_client: Any
+) -> list:
+    """Return the exact ``nt_position_id`` string(s) a force_exit will close, for
+    the protective-order cancel scope. Handles a single close AND ``'all'``
+    (symbol-filtered) uniformly via ``resolve_force_exit_targets`` — which reads
+    PG ``live_trades`` (cache-independent, so it works for spot AND futures).
+
+    MUST be called BEFORE the close is submitted: the close flattens the
+    position(s), after which the PG rows / cache state no longer reflect the
+    targets. Read-only.
+
+    Returns ``[]`` when nothing resolves (already flat / unknown ref / DB error);
+    the caller then cancels nothing, and the no-consumer reaper backstop covers
+    any genuinely stuck command.
+    """
+    try:
+        return [str(p) for p in nui_client.resolve_force_exit_targets(payload)]
+    except Exception as exc:  # noqa: BLE001
+        strategy.log.warning(
+            f"[FORCE_EXIT] cancel-scope target resolve failed ({exc}) — "
+            "protective-order cancel skipped; the reaper backstop still applies"
+        )
+        return []

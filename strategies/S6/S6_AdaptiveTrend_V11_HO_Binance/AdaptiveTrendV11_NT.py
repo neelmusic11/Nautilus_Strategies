@@ -212,7 +212,11 @@ from strategies.shared.futures_risk import (
     get_strategy_equity,
     set_symbol_leverage,
 )
-from strategies.shared.hard_floor_stop import cancel_hard_floor_stop
+from strategies.shared.hard_floor_stop import (
+    cancel_hard_floor_stop,
+    cancel_protective_orders_for_positions,
+    resolve_force_exit_target_position_ids,
+)
 from strategies.shared import fill_handlers as _fill_handlers
 from strategies.shared.entry_drift_warn import warn_on_currently_open_drift
 from strategies.shared.log_truth import (
@@ -4322,6 +4326,16 @@ class AdaptiveTrendV11_NTStrategy(
         except (TypeError, ValueError):
             limit_price = None
 
+        # 3G-D: resolve the exact target position id(s) BEFORE submit (read-only,
+        # PG-based; handles single AND 'all', spot AND futures) so the
+        # protective-order cancel below survives a submit failure, is not racy
+        # with the close fill flattening the position, and — critically on this
+        # HEDGING strategy — cancels ONLY the closed position's stop, never a
+        # sibling position's stop on the same instrument (R1 C1).
+        _fe_target_position_ids = resolve_force_exit_target_position_ids(
+            self, payload, self._nui_client
+        )
+
         if raw_tid.lower() == "all":
             try:
                 n = self._nui_client.close_all_positions(
@@ -4333,16 +4347,14 @@ class AdaptiveTrendV11_NTStrategy(
                 log.error(f"[CMD] force_exit ALL failed: {exc}")
                 raise
             log.info(f"[CMD] force_exit ALL submitted={n}")
-            # A6 (audit 3h): after a close-all, cancel EVERY tracked hard-floor stop
-            # so no orphan floor lingers (futures floors are reduce_only, so this is
-            # belt-and-suspenders + clears rejected-order noise). Submit-then-cancel
+            # A6 (audit 3h) + 3G-D: after a close-all, cancel the protective
+            # working orders (hard-floor stop + any reduce-only TP/SL) for every
+            # closed position by matching the NT cache order→position index —
+            # restart-safe + scoped to exactly the positions being closed
+            # (symbol-filtered close-all does not over-cancel). Submit-then-cancel
             # (A5): only after closes are in-flight.
             if n > 0:
-                for _fk in list(getattr(self, "_hard_floor_stops", {}) or {}):
-                    try:
-                        cancel_hard_floor_stop(strategy=self, position_key=_fk)
-                    except Exception:
-                        pass
+                cancel_protective_orders_for_positions(self, _fe_target_position_ids)
             return int(n)
 
         try:
@@ -4367,6 +4379,10 @@ class AdaptiveTrendV11_NTStrategy(
                 f"force_exit could not submit close for tradeid={raw_tid} "
                 "(no matching open live_trades row)"
             )
+        # 3G-D: cancel the closed position's protective working orders (hard-floor
+        # stop + any reduce-only TP/SL) only AFTER the close is in-flight (A5),
+        # scoped to the exact target position id(s).
+        cancel_protective_orders_for_positions(self, _fe_target_position_ids)
         log.info(f"[CMD] force_exit submitted=1 tradeid={raw_tid}")
         return 1
 

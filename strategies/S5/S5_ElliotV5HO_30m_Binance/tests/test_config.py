@@ -155,46 +155,73 @@ def test_entry_metadata_round_trips_through_to_dict_from_dict():
     assert m2.entry_bar_count == m1.entry_bar_count
 
 
-def test_strategy_class_imports_and_inherits_required_mixins():
-    """Class must inherit (PositionMetadataMixin, SLGateMixin,
-    DailyPnLKillMixin, Strategy) in that MRO order so that:
-      - PositionMetadataMixin's on_save/on_load run first
-      - SLGateMixin entry-block layer above the strategy's signal logic
-      - DailyPnLKillMixin daily-DD layer
-      - Strategy is the NT base
-    """
+def test_strategy_class_inherits_forwarders_not_mixins():
+    """BP-004: S5 migrated off the v1 mixins (retired to /retired) to the
+    service-binding forwarder mixins (it actively used the SL-gate + daily-kill
+    surface, so it carries all three forwarders). It must inherit the forwarders
+    + Strategy + declare the composed-service marker, and inherit NO v1 mixin."""
     from nautilus_trader.trading.strategy import Strategy
 
-    from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
-    from strategies.shared.position_metadata_mixin import PositionMetadataMixin
-    from strategies.shared.sl_gate_mixin import SLGateMixin
+    from strategies.shared.services.forwarders import (
+        OrderEventLogForwarder,
+        PositionMetadataForwarder,
+        RiskGateForwarder,
+    )
     from strategies.S5.S5_ElliotV5HO_30m_Binance.ElliotV5HO_30m_NT import (
         ElliotV5HO_30m_NTStrategy,
     )
 
-    assert issubclass(ElliotV5HO_30m_NTStrategy, PositionMetadataMixin)
-    assert issubclass(ElliotV5HO_30m_NTStrategy, SLGateMixin)
-    assert issubclass(ElliotV5HO_30m_NTStrategy, DailyPnLKillMixin)
+    assert issubclass(ElliotV5HO_30m_NTStrategy, PositionMetadataForwarder)
+    assert issubclass(ElliotV5HO_30m_NTStrategy, OrderEventLogForwarder)
+    assert issubclass(ElliotV5HO_30m_NTStrategy, RiskGateForwarder)
     assert issubclass(ElliotV5HO_30m_NTStrategy, Strategy)
+    assert getattr(ElliotV5HO_30m_NTStrategy, "_NTV3_COMPOSED_SERVICES", None)
+    mro_names = {c.__name__ for c in ElliotV5HO_30m_NTStrategy.__mro__}
+    assert not (mro_names & {
+        "PositionMetadataMixin", "SLGateMixin", "DailyPnLKillMixin",
+        "OrderLifecycleMixin",
+    })
 
 
-def test_strategy_metadata_class_returns_s5_entry_metadata():
-    """PositionMetadataMixin uses _metadata_class() to know the dataclass
-    type when reconstructing state."""
+def test_s5_wires_s5_entry_metadata_into_position_metadata_service():
+    """BP-004 fix-forward (replaces the old mixin `_metadata_class()` check):
+    the migrated S5 has no `_metadata_class()` hook — instead it must construct
+    its PositionMetadataService bound to S5EntryMetadata
+    (``PositionMetadataService(self, S5EntryMetadata)``). The strategy needs a
+    live engine to instantiate, so we assert the wiring STRUCTURALLY by parsing
+    the strategy module's AST and finding that exact call. This catches S5
+    binding the WRONG metadata class (the coverage the vacuous is_dataclass
+    check would have lost)."""
+    import ast
+    from dataclasses import is_dataclass
+    from pathlib import Path
+
     from strategies.S5.S5_ElliotV5HO_30m_Binance.core.config import (
         S5EntryMetadata,
     )
-    from strategies.S5.S5_ElliotV5HO_30m_Binance.ElliotV5HO_30m_NT import (
-        ElliotV5HO_30m_NTStrategy,
-    )
 
-    assert ElliotV5HO_30m_NTStrategy._metadata_class is not None
-    # _metadata_class is a method but we can inspect its return via class-level
-    # introspection: call it on a sentinel-built instance.
-    # NT Strategy __init__ requires a real engine, so we sidestep by reading the
-    # method's source/return via __get__ binding.
-    bound = ElliotV5HO_30m_NTStrategy._metadata_class
-    # Build a tiny throwaway instance: bypass __init__ since we just want the
-    # method return value.
-    inst = ElliotV5HO_30m_NTStrategy.__new__(ElliotV5HO_30m_NTStrategy)
-    assert inst._metadata_class() is S5EntryMetadata
+    assert is_dataclass(S5EntryMetadata), "S5EntryMetadata must be a dataclass"
+
+    mod_path = (
+        Path(__file__).resolve().parent.parent / "ElliotV5HO_30m_NT.py"
+    )
+    tree = ast.parse(mod_path.read_text(encoding="utf-8"), filename=str(mod_path))
+
+    def _is_pms_call(node: ast.AST) -> bool:
+        if not isinstance(node, ast.Call):
+            return False
+        fn = node.func
+        name = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", None)
+        if name != "PositionMetadataService":
+            return False
+        # 2nd positional arg must be the bare name S5EntryMetadata.
+        return (
+            len(node.args) >= 2
+            and isinstance(node.args[1], ast.Name)
+            and node.args[1].id == "S5EntryMetadata"
+        )
+
+    assert any(_is_pms_call(n) for n in ast.walk(tree)), (
+        "S5 must construct PositionMetadataService(self, S5EntryMetadata) — "
+        "the metadata-class wiring was not found in ElliotV5HO_30m_NT.py."
+    )

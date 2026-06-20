@@ -17,35 +17,37 @@ It wires every shared module correctly, follows the canonical MRO, initialises a
 in the right order, and documents every non-obvious decision.
 
 Replace the signal logic inside _process_bar() with your own alpha.
-Do NOT change the gate wiring, mixin order, or on_start() sequence without
-reading STRATEGY_AUDIT_2026_05_18.md and MIXIN_ORDER.md first.
+Do NOT change the gate wiring, forwarder order, or on_start() sequence without
+reading MIXIN_ORDER.md first.
 
 ARCHITECTURE (3-layer)
 ----------------------
 L1  This file — signal logic, bar routing, config
-L2  shared/ modules — gate mixin, mixins, preload, universe, fill handlers
+L2  shared/ modules — composed services, forwarders, preload, universe, fill handlers
 L3  SDK wiring — NUI, PG, force-exit callback
 
-STANDARD MRO (DO NOT reorder):
-    OrderLifecycleMixin      # 1st: 16-event super()-chain logger
-    PositionMetadataMixin    # 2nd: NT-native metadata keyed by PositionId
-    SLGateMixin              # 3rd: G2/S13/S14/REG-V11/G9-LIQ/VSCORE/GAMMA/G-VWAP
-    DailyPnLKillMixin        # 4th: daily -X% drawdown kill arithmetic
-    Strategy                 # 5th: NT base class (always last)
+STANDARD MRO (BP-003 — DO NOT reorder; forwarders before the NT Strategy base):
+    PositionMetadataForwarder  # metadata surface → self._pos_meta
+    OrderEventLogForwarder     # 11 thin order-event handlers → self._order_log
+    RiskGateForwarder          # SL-gate + daily-PnL-kill surface → self._sl_gate / self._daily_kill
+    Strategy                   # NT base class (always last)
+  The cross-cutting behaviour lives in the four composed services constructed in
+  __init__/on_start; the forwarders only forward to them. (v1 used a 4-mixin
+  chain — OrderLifecycle/PositionMetadata/SLGate/DailyPnLKill — now deprecated.)
 
 ON_START CANONICAL SEQUENCE:
     1.   super().on_start()
-    2.   _init_order_lifecycle()    ← OrderLifecycleMixin
-    3.   _init_metadata_mixin()     ← PositionMetadataMixin
-    4.   _daily_pnl_kill_reset_baseline(initial_equity)   ← DailyPnLKillMixin
+    2.   self._order_log = OrderLogService(strategy_id=str(self.id))  ← rebuild w/ real id
+         (PositionMetadataService + SLGateService + DailyPnLKillService were built in __init__)
+    4.   _daily_pnl_kill_reset_baseline(initial_equity)   ← RiskGateForwarder → DailyPnLKillService
     5.   assert_bnb_burn_disabled() + init_nui_and_pg() + register_force_exit_callback()
     5.5. b0_enter_phase1()          ← B.0 immediate-safety entry
     6.   _init_btc_buffers()        ← allocate BTC close/high/low deques
     7.   Universe discovery (PG-dynamic or explicit list)
     8.   Per-symbol state init + bar subscriptions + mark-price subscriptions
-    9.   BTC 1h bar subscription (MUST happen; required by SLGateMixin + G1)
+    9.   BTC 1h bar subscription (MUST happen; required by SLGateService + G1)
     10.  _load_first_bar_ts() + _preload_from_db()
-    11.  _sl_gates_init()           ← SLGateMixin — MUST be last gate init
+    11.  _sl_gates_init()           ← RiskGateForwarder → SLGateService — MUST be last gate init
     12.  b0_mark_indicators_rebuilt() + b0_mark_reconciliation_clean()
     13.  b0_install_phase_promote_timer()  ← B.0 phase-promote driver
 
@@ -63,7 +65,7 @@ ON_BAR CANONICAL SEQUENCE:
     2.  self._sl_current_bar_ts_ns = bar.ts_event   ← F-A14 funding-rate anchor
     3.  if g7_volume_sort: _flush_signal_queue()
     4.  Route by instrument / aggregation:
-          BTC 1h  → _on_btc_bar(bar)   ← feeds G1 + REG-V11 + SLGateMixin
+          BTC 1h  → _on_btc_bar(bar)   ← feeds G1 + REG-V11 + SLGateService
           Symbol  → _process_bar(canon, bar)
     5.  Inside _process_bar:
           a. _update_indicators()
@@ -72,7 +74,7 @@ ON_BAR CANONICAL SEQUENCE:
           d. Trailing / hard stop check
           e. Exit signal check
           f. G1 + G9 + DailyKill checks    ← fail-closed gates
-          g. _sl_entry_blocked(canon)       ← SLGateMixin extended gates
+          g. _sl_entry_blocked(canon)       ← SLGateService extended gates
           h. RC1 check
           i. Capacity check
           j. Entry signal check
@@ -102,7 +104,6 @@ from nautilus_trader.trading.strategy import Strategy
 
 # ── Shared modules (L2) ──────────────────────────────────────────────────────
 from strategies.shared.boot_checks import assert_bnb_burn_disabled
-from strategies.shared.daily_pnl_kill_mixin import DailyPnLKillMixin
 from strategies.shared.futures_risk import get_strategy_equity
 from strategies.shared.nui_pg_wiring import init_nui_and_pg, register_force_exit_callback
 from strategies.shared.b0_boot_phase import (
@@ -112,9 +113,20 @@ from strategies.shared.b0_boot_phase import (
     b0_mark_reconciliation_clean,
     b0_phase_allows,
 )
-from strategies.shared.order_lifecycle_mixin import OrderLifecycleMixin
-from strategies.shared.position_metadata_mixin import PositionMetadataMixin
-from strategies.shared.sl_gate_mixin import SLGateMixin
+# BP-003: composed services + service-binding forwarder mixins (the v2 model).
+# This demo is the canonical wiring reference, so it shows the FULL 4-service
+# shape: position metadata + order-event logging + SL-gate + daily-PnL-kill, held
+# by composition and bound to the strategy surface via the forwarder mixins. The
+# deprecated v1 *_mixin chain is gone (BP-004 deprecates those modules).
+from strategies.shared.services import (
+    DailyPnLKillService,
+    OrderEventLogForwarder,
+    OrderLogService,
+    PositionMetadataForwarder,
+    PositionMetadataService,
+    RiskGateForwarder,
+    SLGateService,
+)
 
 log = logging.getLogger(__name__)
 
@@ -274,7 +286,7 @@ class _SymState:
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# Entry metadata — stored in PositionMetadataMixin for each open position
+# Entry metadata — stored in PositionMetadataService (self._pos_meta) for each open position
 # ═══════════════════════════════════════════════════════════════════════════════
 
 @dataclass
@@ -285,28 +297,74 @@ class _EntryMeta:
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# Strategy class — DO NOT change the MRO order
+# Strategy class — inherits the BP-003 service-binding forwarder mixins (before
+# the NT Strategy base, the position the v1 mixins held). Keep this order.
 # ═══════════════════════════════════════════════════════════════════════════════
 
 class DemoStrategy_NT(
-    OrderLifecycleMixin,
-    PositionMetadataMixin,
-    SLGateMixin,
-    DailyPnLKillMixin,
+    PositionMetadataForwarder,
+    OrderEventLogForwarder,
+    RiskGateForwarder,
     Strategy,
 ):
-    """Demo strategy — canonical wiring reference for the NT-V3 fleet."""
+    """Demo strategy — canonical wiring reference for the NT-V3 fleet.
+
+    BP-003 (composed services + forwarders): cross-cutting behaviour is held by
+    four composed services constructed in ``__init__`` / ``on_start`` —
+    ``self._pos_meta`` (PositionMetadataService), ``self._order_log``
+    (OrderLogService), ``self._sl_gate`` (SLGateService), ``self._daily_kill``
+    (DailyPnLKillService) — and the method surface those used to expose via the
+    4-mixin chain is now inherited from the forwarder mixins above. The forwarders
+    forward to the services; the services own the logic. New strategies scaffolded
+    from this template inherit the forwarders out of the box.
+    """
+
+    # BP-003 migration marker — recognized by nui/sdk/strategy_checks.py check #3
+    # (check_canonical_mro) + the MRO gates: a composed-service strategy holds
+    # these services and inherits NONE of the deprecated 4-mixin chain.
+    _NTV3_COMPOSED_SERVICES: tuple[str, ...] = (
+        "OrderLogService",
+        "PositionMetadataService",
+        "SLGateService",
+        "DailyPnLKillService",
+    )
+
+    # BP-003: SL-gate methods the strategy CALLS that RiskGateForwarder does not
+    # provide are kept as thin local shims. _sl_observe_close (VSCORE close-seed)
+    # is called in _process_bar + _preload_from_db; it forwards to the service
+    # (same as S3/S8). The forwarder intentionally carries only the 4 core SL-gate
+    # methods, so any strategy that uses _sl_observe_close must declare this shim.
+    def _sl_observe_close(self, canon: str, close: float) -> None:
+        self._sl_gate._sl_observe_close(canon, close)
 
     def __init__(self, config: DemoStrategyConfig) -> None:
         super().__init__(config)
         self.cfg = config
+
+        # ── BP-003: the four composed services ───────────────────────────────
+        # PositionMetadataService + SLGateService + DailyPnLKillService are built
+        # here (where the v1 _init_metadata_mixin / _sl_gates_init owner used to
+        # initialise); OrderLogService is rebuilt in on_start once self.id is
+        # valid, but seeded here so an order event before on_start degrades
+        # gracefully instead of raising AttributeError. The forwarder mixins
+        # (inherited above) expose the method surface that delegates to these.
+        # _EntryMeta is the per-position metadata class — the SAME class the
+        # strategy attaches to live positions, so on_save/on_load round-trips
+        # cleanly. (v1's PositionMetadataMixin used the default BaseEntryMetadata
+        # here, which mismatched the live _EntryMeta fields — a latent reload bug;
+        # the template ships the consistent class. NT-core is agnostic: on_save
+        # persists opaque bytes and never instantiates this dataclass.)
+        self._pos_meta = PositionMetadataService(self, _EntryMeta)
+        self._sl_gate = SLGateService(strategy=self, cfg=config)
+        self._daily_kill = DailyPnLKillService(threshold=config.daily_kill_threshold)
+        self._order_log = OrderLogService(strategy_id="")
 
         # ── Per-symbol state ─────────────────────────────────────────────────
         self._st: dict[str, _SymState] = {}
         self._positions: dict[str, float] = {}           # canon → entry_price
 
         # ── BTC G1 buffers ───────────────────────────────────────────────────
-        # Named _btc_sma_buf so SLGateMixin auto-detects it in _sl_gates_init()
+        # Named _btc_sma_buf so SLGateService auto-detects it in _sl_gates_init()
         self._btc_sma_buf: deque = deque(maxlen=config.btc_sma_bars)
         self._btc_sma: Optional[float] = None
 
@@ -320,9 +378,10 @@ class DemoStrategy_NT(
         # ── F-A14 funding-rate anchor (set at top of on_bar) ─────────────────
         self._sl_current_bar_ts_ns: int = 0
 
-        # NOTE: _pending_entry_ctx / _pending_exit_ctx are created by
-        # PositionMetadataMixin._init_metadata_mixin() in on_start().
-        # Do NOT pre-create them here — the mixin overwrites them anyway.
+        # NOTE: _pending_entry_ctx / _pending_exit_ctx now live on
+        # self._pos_meta (PositionMetadataService, constructed above) and are
+        # exposed read-through via PositionMetadataForwarder. Do NOT assign them
+        # on self — they are read-only forwarder properties.
         self._preloading: bool = False
 
         # ── Latest mark prices (for NUI UPNL reporting) ──────────────────────
@@ -353,9 +412,13 @@ class DemoStrategy_NT(
         # ── Step 1: NT base class ─────────────────────────────────────────────
         super().on_start()
 
-        # ── Step 2-4: Mixin init ──────────────────────────────────────────────
-        self._init_order_lifecycle()                                       # L2
-        self._init_metadata_mixin()                                        # L2
+        # ── Step 2-4: composed-service init (BP-003) ─────────────────────────
+        # OrderLogService is rebuilt now that self.id is valid (replaces the v1
+        # _init_order_lifecycle, which only stamped the strategy id). The position
+        # metadata service was already built in __init__ (replaces
+        # _init_metadata_mixin). The daily-PnL-kill baseline reset is a runtime
+        # call, still made here via the RiskGateForwarder surface.
+        self._order_log = OrderLogService(strategy_id=str(self.id))        # L2
         self._daily_pnl_kill_reset_baseline(self.cfg.initial_equity)      # L2
 
         # ── Step 5: L3 SDK bootstrap ─────────────────────────────────────────
@@ -377,7 +440,7 @@ class DemoStrategy_NT(
         # instruments do so here, ahead of the full-universe subscribe.
         b0_enter_phase1(self)
 
-        # ── Step 6: BTC buffers (SLGateMixin auto-detects _btc_sma_buf) ──────
+        # ── Step 6: BTC buffers (SLGateService auto-detects _btc_sma_buf) ──────
         # Already allocated in __init__; nothing extra needed here.
 
         # ── Step 7: Universe discovery ────────────────────────────────────────
@@ -416,7 +479,7 @@ class DemoStrategy_NT(
                 log.warning("[DEMO] mark_price subscribe failed for %s: %s", canon, exc)
 
         # ── Step 9: BTC 1h bar subscription ─────────────────────────────────
-        # REQUIRED even if g1_enabled=False — SLGateMixin REG-V11 needs BTC bars.
+        # REQUIRED even if g1_enabled=False — SLGateService REG-V11 needs BTC bars.
         self.subscribe_bars(
             BarType.from_str(f"BTCUSDT-PERP.{self.cfg.venue}-1-HOUR-LAST-EXTERNAL")
         )
@@ -490,7 +553,7 @@ class DemoStrategy_NT(
         base = sym[:-4]
         canon = _FR.get(base, base)
 
-        # ── BTC 1h bar → G1 + REG-V11 + SLGateMixin ──────────────────────────
+        # ── BTC 1h bar → G1 + REG-V11 + SLGateService ──────────────────────────
         if canon == "BTC" and spec.aggregation == BarAggregation.HOUR:
             self._btc_sma_buf.append(float(bar.close))
             # _sl_on_btc_bar(high, low) — exactly 2 positional args, NO volume/ts
@@ -564,7 +627,7 @@ class DemoStrategy_NT(
         if self._daily_pnl_kill_blocks_entry(get_strategy_equity(self)):
             return
 
-        # ── Step 5g: SLGateMixin extended gates (G2/S13/S14/REG-V11/VSCORE/…) ─
+        # ── Step 5g: SLGateService extended gates (G2/S13/S14/REG-V11/VSCORE/…) ─
         _blocked, _reason = self._sl_entry_blocked(canon)
         if _blocked:
             log.debug("[DEMO] %s blocked by %s", canon, _reason)
@@ -762,6 +825,16 @@ class DemoStrategy_NT(
     # ═══════════════════════════════════════════════════════════════════════════
     # NT event hooks — delegate to shared fill_handlers (DO NOT inline)
     # ═══════════════════════════════════════════════════════════════════════════
+
+    # BP-003: the 11 uniformly-thin order events (9 informational +
+    # cancel_rejected + modify_rejected) are inherited from OrderEventLogForwarder.
+    # on_order_denied is kept local (the forwarder omits it because strategies
+    # customize it across the fleet — see forwarders.py); here it is the thin
+    # log+super form the v1 OrderLifecycleMixin provided. filled/rejected/
+    # canceled/expired are hand-handled below (fill-handler dispatch).
+    def on_order_denied(self, event) -> None:
+        self._order_log.log_denial(event, "DENIED", str(event.reason))
+        super().on_order_denied(event)
 
     def on_order_filled(self, event) -> None:
         super().on_order_filled(event)

@@ -1,6 +1,63 @@
 # MIXIN_ORDER — Canonical Strategy MRO
 
-_Last updated: 2026-05-22 (A1.T6 / AUD-006 + AUD-047 PR1). Addresses SLBT remediation findings HI-10 + HI-11 and the canonical-MRO + signature-snapshot CI gates._
+_Last updated: 2026-06-20 (BP-003 service-binding forwarders). Prior: 2026-05-22 (A1.T6 / AUD-006 + AUD-047 PR1)._
+
+## BP-003 (Phase B+) — service-binding forwarder mixins (2026-06-20 →)
+
+The B-006/B-007 composed-service migrations left every migrated strategy carrying
+an identical, copy-pasted block of *delegating shims* — the ~24-member
+position-metadata surface + the 12 uniformly-thin order-event log handlers (+ the
+SL-gate / daily-kill surface for the strategies that use those services).
+BP-003 (net-deletion, Phase B+) relocates those shim bodies once into shared
+**forwarder mixins** in `strategies/shared/services/forwarders.py`:
+
+- `PositionMetadataForwarder` — the 24-member metadata surface (universal).
+- `OrderEventLogForwarder` — the 12 uniformly-thin order-event handlers
+  (9 informational + 3 denial-class; each `log + super()`). It deliberately omits
+  filled/rejected/canceled/expired, which strategies hand-handle or keep as their
+  own thin shims, so the `super()` chain logs each exactly once.
+- `RiskGateForwarder` — the SL-gate + daily-PnL-kill surface (only the SL-gate
+  subset: S3/S4/S5/S8).
+
+These are **bindings, not behaviour mixins**: they forward to the composed
+services the strategy still constructs itself (the per-strategy `EntryMetadata`
+class is a constructor arg). They are the OPPOSITE of the deprecated v1 mixins
+(`*_mixin.py`, which the migration deleted and BP-004 deprecates): the v1 mixins
+held the logic in the MRO; the forwarders only forward to a service that owns it.
+
+So a migrated strategy's filtered MRO is no longer `[Strategy]` — it is now e.g.
+`[PositionMetadataForwarder, OrderEventLogForwarder, RiskGateForwarder, Strategy]`
+(S5) or `[PositionMetadataForwarder, OrderEventLogForwarder, Strategy]` (S11, no
+risk services). The forwarders sit before `Strategy` exactly where the v1 mixins
+did, a shape NT has always supported. The runtime check #3
+(`check_canonical_mro`) is unaffected — it only forbids the 4 *deprecated* mixin
+names, which the forwarders are not.
+
+**Order-event coverage.** `OrderEventLogForwarder` provides the **11** uniformly-thin
+events (9 informational + `cancel_rejected` + `modify_rejected`). It does NOT
+provide `on_order_denied` — that is the one event strategies customize (S4 adds
+`_dispatch_order_failure` after `super()`; S6 fully shadows it) — nor the 4 terminal
+events (filled/rejected/canceled/expired). Keeping `denied` strategy-local is a
+STRUCTURAL no-double-log guarantee, because the LD-22 parity harness compares
+trades, not log lines, and would not catch a double-log.
+
+**Rollout status (2026-06-20):** all 6 composed-service strategies now inherit the
+forwarders, each LD-22-parity-proven byte-identical:
+
+| strategy | forwarders inherited | strategy-local extras kept |
+|---|---|---|
+| S5 ElliotV5HO_30m | PositionMetadata + OrderEventLog + RiskGate | thin denied; 4 terminal |
+| S11 ns4dca | PositionMetadata + OrderEventLog | thin denied; 4 thin terminal |
+| S3 MacheteV8b | PositionMetadata + OrderEventLog + RiskGate | `_sl_observe_close`; thin denied; 4 terminal |
+| S8 ElliotV5HO_5m | PositionMetadata + OrderEventLog + RiskGate | `_sl_observe_close`; thin denied; 4 terminal |
+| S4 RalliV1 | PositionMetadata + OrderEventLog + RiskGate | `_today_baseline_equity`; CUSTOM denied; 4 terminal |
+| S6 AdaptiveTrendV11 | PositionMetadata + OrderEventLog | CUSTOM denied (shadows); 4 custom terminal |
+
+`EXPECTED_MROS` in `tests/test_mixin_mro.py` is updated per strategy. **Still
+pending (a tracked BP-003 follow-up, before BP-004):** the `demo_strategy` scaffold
+template is still on the 4-mixin chain — it needs a full mixin→composed-service +
+forwarder migration (with a v1-frozen + parity gate), so `ntv3 strategy new` emits
+forwarder-based code before BP-004 deprecates the mixins.
 
 ## B-006 (M5) / B-007 (M6) — composed-service migration (2026-06-12 →)
 

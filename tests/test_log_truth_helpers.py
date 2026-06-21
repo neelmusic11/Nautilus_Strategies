@@ -61,6 +61,26 @@ def test_is_owned_adaptive_substring_match():
     assert is_strategy_owned_position(pos) is True
 
 
+def test_is_owned_s8_elliot_prefix_match():
+    """2026-06-21 S8 incident regression. S8's position_id_prefix is
+    'S8-ELLIOT-' (config + ElliotV5HO_5m_NT). It was missing from
+    STRATEGY_PREFIX_TOKENS, so S8's OWN positions were classified
+    not-owned -> mislabelled cross_strategy_orphan by the bridge orphan-close
+    pass -> phantom-closed in PG and dropped from the kill-switch. This MUST
+    return True. (The NT-internal-id token 'ELLIOTV5HO' does not match the
+    truncated 'S8-ELLIOT-' venue PositionId, so a dedicated token is required.)"""
+    pos = _pos("S8-ELLIOT-LAUSDT-PERP-1-LONG", sym_value="LAUSDT-PERP")
+    assert is_strategy_owned_position(pos) is True
+
+
+def test_is_owned_s3_machete_prefix_match():
+    """S3's position_id_prefix is 'S3-MACHETE-' (config + MacheteV8b_NT). Same
+    latent omission as S8; added in the same fix so S3 is correct when it
+    returns to live trading."""
+    pos = _pos("S3-MACHETE-BTCUSDT-PERP-1-LONG", sym_value="BTCUSDT-PERP")
+    assert is_strategy_owned_position(pos) is True
+
+
 def test_is_owned_netting_default_long_rejected():
     """The exact attack surface: NETTING-default `<INSTRUMENT>-LONG`.
     Must NOT be classified as owned."""
@@ -323,6 +343,13 @@ def test_strategy_prefix_tokens_includes_all_live_fleet_markers():
     assert "VISION" in STRATEGY_PREFIX_TOKENS
     assert "ADAPTIVE" in STRATEGY_PREFIX_TOKENS
     assert "-EXTERNAL" in STRATEGY_PREFIX_TOKENS
+    # Every live strategy's position_id_prefix MUST be a token, else its OWN
+    # positions are mislabelled cross_strategy_orphan (2026-06-21 S8 incident).
+    # These four are the slot ports' venue PositionId prefixes.
+    assert "S4-RALLI-" in STRATEGY_PREFIX_TOKENS
+    assert "S5-E5HO30-" in STRATEGY_PREFIX_TOKENS
+    assert "S8-ELLIOT-" in STRATEGY_PREFIX_TOKENS    # was missing -> the bug
+    assert "S3-MACHETE-" in STRATEGY_PREFIX_TOKENS   # was missing (S3 held)
 
 
 def test_pg_fail_closed_semantics_no_keys_admits_only_rule_a():

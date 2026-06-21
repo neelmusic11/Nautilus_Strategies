@@ -44,8 +44,15 @@ STRATEGY_PREFIX_TOKENS: frozenset[str] = frozenset({
     "S1-",
     "S1V12-",
     "NS4DCA-",
+    "S3-MACHETE-",   # MacheteV8b port (slot S3) — position_id_prefix
     "S4-RALLI-",     # SL-08 RalliV1 port (slot S4)
     "S5-E5HO30-",    # SL-11 ElliotV5HO_30m port (slot S5)
+    "S8-ELLIOT-",    # ElliotV5HO_5m port (slot S8) — position_id_prefix.
+                     # Distinct from S5's "S5-E5HO30-"; the NT-internal-id token
+                     # "ELLIOTV5HO" below does NOT match the truncated
+                     # "S8-ELLIOT-" venue PositionId namespace. Omitting it
+                     # mislabelled S8's own positions as cross_strategy_orphan
+                     # (2026-06-21 S8 kill-switch incident).
     "NEWSTRATEGY",   # ns4dca NT-internal id (Newstrategy4dcaCTL_NTStrategy-...)
     "VISION",        # S1 V1 / V1.2 NT-internal id (VisionDonchianV1...)
     "ADAPTIVE",      # AT-V11 NT-internal id (AdaptiveTrendV11...)

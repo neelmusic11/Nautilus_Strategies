@@ -212,3 +212,22 @@ def test_resolve_failure_returns_empty():
     s = _Strategy(_Cache())
     c = _Client(raise_resolve=True)
     assert resolve_force_exit_target_position_ids(s, {"tradeid": "2"}, c) == []
+
+
+# ── universal force_exit fix (2026-06-21): cross-repo delegation contract ─────
+# The cache-authoritative resolution lives in the SDK (`resolve_force_exit_targets`
+# now returns the LIVE cache id, not the stale open-time `live_trades.nt_position_id`,
+# after a restart re-adopted the position under the venue PositionId). NS hard_floor
+# is a PURE DELEGATE — it must pass the SDK's resolved ids through VERBATIM so the
+# 3G-D protective-cancel scope (`cache.position_id(coid)`) and the projection target
+# set stay aligned on the same cache id. This test locks that contract: if NS ever
+# starts re-deriving target ids from PG itself (the old, now-stale path), it breaks.
+def test_resolve_passes_through_sdk_cache_ids_verbatim():
+    s = _Strategy(_Cache())
+    # SDK returns the VENUE-namespace cache id (what a re-adopted position carries),
+    # NOT the strategy-namespace open-time id — NS must forward it unchanged.
+    venue_cache_id = "BCHUSDT-PERP.BINANCE-LONG"
+    c = _Client(targets=[venue_cache_id])
+    assert resolve_force_exit_target_position_ids(s, {"tradeid": "3"}, c) == [venue_cache_id]
+    # and the payload was delegated to the SDK resolver (not resolved locally)
+    assert c.calls == [{"tradeid": "3"}]

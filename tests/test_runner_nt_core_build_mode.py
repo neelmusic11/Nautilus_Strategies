@@ -104,6 +104,7 @@ class _MockCursor:
 
     def __init__(self, rows=None):
         self.calls = []
+        self.executemany_calls = []
         self._rows = list(rows or [])
 
     def __enter__(self):
@@ -115,6 +116,9 @@ class _MockCursor:
     def execute(self, sql, params):
         self.calls.append((sql, params))
 
+    def executemany(self, sql, params):
+        self.executemany_calls.append((sql, list(params)))
+
     def fetchall(self):
         return self._rows
 
@@ -123,9 +127,17 @@ class _MockConn:
     def __init__(self, cursor):
         self.cursor_obj = cursor
         self.closed = False
+        self.commits = 0
+        self.rollbacks = 0
 
     def cursor(self):
         return self.cursor_obj
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
 
     def close(self):
         self.closed = True
@@ -137,6 +149,65 @@ def _wire_pg(monkeypatch, runner, rows):
     monkeypatch.setattr(runner, "_read_dsn_from_file_env", lambda *_args: ("postgresql://example", "env"))
     monkeypatch.setattr(runner, "_pg_connect", lambda _dsn: conn)
     return cursor, conn
+
+
+def test_runtime_metadata_publish_prefers_pg_over_legacy_sqlite(monkeypatch):
+    """Finding 6 regression lock: live PG-backed deployments must publish
+    runtime config metadata into the PG metadata table and must not try to
+    open the legacy container-local SQLite NUI path.
+    """
+    runner = _load_runner()
+    cursor, conn = _wire_pg(monkeypatch, runner, [])
+
+    def fail_sqlite(*_args, **_kwargs):
+        raise AssertionError("legacy SQLite metadata writer should not be used when PG DSN exists")
+
+    monkeypatch.setattr(runner, "write_nui_runtime_metadata", fail_sqlite)
+
+    published = runner.publish_nui_runtime_metadata(
+        _base_cfg(),
+        dry_run=False,
+        demo=True,
+        testnet=False,
+    )
+
+    assert published is True
+    assert len(cursor.executemany_calls) == 1
+    sql, rows = cursor.executemany_calls[0]
+    assert "insert into metadata" in sql.lower()
+    assert "on conflict(strategy_id, key)" in sql.lower()
+    assert ("at_v11_ho_binance_nt", "config_account", "futures") in {
+        row[:3] for row in rows
+    }
+    assert conn.commits == 1
+    assert conn.rollbacks == 0
+    assert conn.closed is True
+
+
+def test_runtime_metadata_publish_uses_sqlite_only_without_pg_dsn(monkeypatch):
+    runner = _load_runner()
+    cfg = _base_cfg()
+    cfg["nui"]["db_path"] = "/tmp/legacy-nui.sqlite"
+    calls = []
+
+    monkeypatch.setattr(runner, "_read_dsn_from_file_env", lambda *_args: ("", "missing"))
+    monkeypatch.setattr(
+        runner,
+        "write_nui_runtime_metadata",
+        lambda db_path, strategy_id, metadata: calls.append((db_path, strategy_id, metadata)),
+    )
+
+    published = runner.publish_nui_runtime_metadata(
+        cfg,
+        dry_run=False,
+        demo=True,
+        testnet=False,
+    )
+
+    assert published is True
+    assert calls
+    assert calls[0][0] == "/tmp/legacy-nui.sqlite"
+    assert calls[0][1] == "at_v11_ho_binance_nt"
 
 
 def test_pg_claim_symbols_query_structure(monkeypatch):
@@ -236,6 +307,72 @@ def test_build_external_order_claims_merges_pg_reclaim_symbols(monkeypatch):
         "AAVEUSDT.BINANCE",
         "STRKUSDT.BINANCE",
     ]
+
+
+def test_build_external_order_claims_merges_explicit_pg_claims(monkeypatch):
+    runner = _load_runner()
+    cfg = {
+        "account": "futures",
+        "symbol_map": {},
+        "strategy": {
+            "venue": "BINANCE",
+            "universe": [],
+        },
+        "nui": {
+            "strategy_id": "s8_elliotv5ho_5m_binance_nt",
+        },
+    }
+    monkeypatch.setattr(runner, "_pg_claim_symbols_for_strategy", lambda _sid: [])
+    monkeypatch.setattr(
+        runner,
+        "_pg_explicit_claim_instrument_ids_for_strategy",
+        lambda _sid: ["BTCUSDT-PERP.BINANCE", "ETHUSDT-PERP.BINANCE"],
+    )
+
+    claims = runner._build_external_order_claims(cfg)
+
+    assert claims == ["BTCUSDT-PERP.BINANCE", "ETHUSDT-PERP.BINANCE"]
+
+
+def test_explicit_pg_claim_conflict_fails_closed(monkeypatch):
+    runner = _load_runner()
+
+    class _ConflictCursor:
+        def __init__(self):
+            self.calls = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, *_args):
+            self.calls += 1
+
+        def fetchall(self):
+            if self.calls == 1:
+                return [("BTCUSDT-PERP.BINANCE",)]
+            return [("BTCUSDT-PERP.BINANCE", "other_strategy")]
+
+    class _ConflictConn:
+        closed = False
+
+        def cursor(self):
+            return _ConflictCursor()
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(
+        runner,
+        "_read_dsn_from_file_env",
+        lambda *_args, **_kwargs: ("postgresql://example", "test"),
+    )
+    monkeypatch.setattr(runner, "_pg_connect", lambda _dsn: _ConflictConn())
+
+    with pytest.raises(RuntimeError, match="conflicting active external_order_claims"):
+        runner._pg_explicit_claim_instrument_ids_for_strategy("s8_elliotv5ho_5m_binance_nt")
 
 
 # ── NT-V3 #44 regression coverage ────────────────────────────────────────────

@@ -1780,7 +1780,19 @@ class RalliV1_NTStrategy(Strategy):
                 )
                 rows = cur.fetchall() or []
         except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
             return []
+        try:
+            # psycopg2 opens a transaction even for SELECT. This helper is a
+            # read-only reconciliation overlay on the shared NUI PG connection,
+            # so rollback ends the transaction without committing unrelated
+            # writer state that may ever be present on that connection.
+            conn.rollback()
+        except Exception:
+            pass
         out: list[tuple[str, str, float, float]] = []
         for row in rows:
             try:

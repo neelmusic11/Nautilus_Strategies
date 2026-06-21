@@ -1,0 +1,157 @@
+# Doomed — NautilusTrader config (Binance USDT-M Futures)
+# ════════════════════════════════════════════════════════════════════════════
+# This is the canonical config template for the NT-V3 fleet.
+# Sections are labelled: REQUIRED / GATE_STACK / RUNTIME / NUI
+# Only REQUIRED fields need to change per strategy.
+# Copy the entire GATE_STACK section verbatim — do not add/remove fields.
+# ════════════════════════════════════════════════════════════════════════════
+
+# ── Runner fields (REQUIRED) ──────────────────────────────────────────────
+strategy_path: "Doomed_NT:Doomed_NT"
+config_path:   "Doomed_NT:DoomedConfig"
+account:       futures
+
+# ── Symbol map (optional) ─────────────────────────────────────────────────
+# Maps canonical symbol → exchange ticker for 1000x denominated tokens.
+# Runtime normalisation uses _FM dict in strategy code; this section is
+# used by the runner for display purposes only.
+symbol_map:
+  PEPE:  1000PEPE
+  BONK:  1000BONK
+  SHIB:  1000SHIB
+  FLOKI: 1000FLOKI
+  SATS:  1000SATS
+  XEC:   1000XEC
+
+# ── NT Engine config ──────────────────────────────────────────────────────
+nt:
+  oms_type: HEDGING
+  capabilities:
+    - native_stop
+    - external_order_claims
+  adapter:
+    treat_expired_as_canceled: true
+  exec_engine:
+    reconciliation: true
+    open_check_interval_secs: 5.0
+    position_check_interval_secs: 30.0
+    filter_position_reports: true
+    own_books_audit_interval_secs: 30
+    reconciliation_lookback_mins: 0
+    position_check_lookback_mins: 14400
+  risk_engine:
+    bypass: false
+    max_order_submit_rate: "5/00:00:01"
+  portfolio:
+    use_mark_prices: true
+  data_engine:
+    time_bars_skip_first_non_full_bar: true
+    time_bars_interval_type: left-open
+    time_bars_build_with_no_updates: true
+    validate_data_sequence: true
+  message_bus:
+    heartbeat_interval_secs: 30
+    database:
+      type: redis
+      host: nt-v3-redis
+      port: 6379
+    encoding: msgpack
+    autotrim_mins: 60
+    use_trader_prefix: true
+    use_instance_id: false
+    streams_prefix: nautilus_msgbus
+    stream_per_topic: false
+
+# ════════════════════════════════════════════════════════════════════════════
+# Strategy config
+# ════════════════════════════════════════════════════════════════════════════
+strategy:
+
+  # ── REQUIRED: change for every new strategy ──────────────────────────────
+  universe: []           # empty → PG-discovered dynamically (G9 filter applied)
+  venue: BINANCE
+  timeframe: "5m"        # must match your bar subscription
+  initial_equity: 400.0
+  max_open_trades: 10
+  fee: 0.0005
+
+  # ── REQUIRED: your signal parameters ─────────────────────────────────────
+  startup_bars: 100      # bars before indicators are warm (strategy-specific)
+  stoploss: 0.10         # hard stop fraction (strategy-specific)
+
+  # ── SLBT GATE STACK (canonical schema — see strategies/GATE_REGISTRY.md) ──
+  # This is the canonical fleet template. New strategies copy this block
+  # VERBATIM. Existing strategies use the same field set (toggle values may
+  # differ); see GATE_REGISTRY.md for the per-strategy wired-status matrix.
+  # Only change default values after walk-forward review.
+  # G1: BTC SMA-200d regime gate
+  g1_enabled: true
+  btc_sma_bars: 4800     # 200 days × 24 bars/day (leave fixed)
+
+  # G2: Funding crowding gate (requires funding tables in db_path)
+  g2_enabled: false
+
+  # G9: Volume universe filter
+  g9_enabled: true
+  min_daily_notional_usdt: 2000000.0   # calibrate per timeframe
+  volume_lookback_days: 30
+
+  # G9-LIQ: Per-entry intraday liquidity gate
+  g9_liq_enabled: false
+
+  # G7: Volume-sorted deferred signal buffer
+  g7_volume_sort: true
+
+  # RC1: Minimum listing history filter
+  rc1_enabled: false
+  min_history_months: 0   # set to 6 or 12 once instrument_listing_dates ready
+
+  # REG-V11: 4-state BTC regime size scaler
+  reg_v11_enabled: true
+
+  # S13/S14: BTC EMA-200 soft suppress gates
+  s13_enabled: false
+  s14_enabled: false
+
+  # VSCORE: Per-symbol realised-vol size scaler
+  vscore_enabled: false
+
+  # GAMMA: IS-Sharpe per-symbol gate (stub — not yet active)
+  gamma_enabled: false
+
+  # G2-HO: Carry-based size scaler
+  g2_ho_enabled: false
+
+  # G-VWAP gates (3 layers)
+  gvwap_macro_enabled: false
+  gvwap_dev_enabled: false
+  gvwap_width_enabled: false
+
+  # ── RUNTIME: environment-specific ────────────────────────────────────────
+  db_path: "/mnt/data/master_data.sqlite"
+  preload_end_ts_ns: 0   # 0 = preload up to now (set for backtest replay)
+  dry_run: false         # set to true during testing
+  pg_dsn: ""             # empty = auto-resolved via read_pg_dsn()
+  pg_marketdata_dsn: ""  # empty = auto-resolved via read_pg_dsn()
+
+  daily_kill_threshold: 0.08   # -8% daily drawdown → kill all entries
+  hard_floor_pct: 0.12         # -12% catastrophic floor stop
+  position_id_prefix: "DOOMED-"  # REQUIRED: unique per strategy slot
+
+  allow_bnb_discount: false
+  settlement_currency: "USDT"
+
+  # ── NUI: display-only fields ─────────────────────────────────────────────
+  nui_strategy_id:   "doomed_binance_nt"
+  nui_display_name:  "Demo Strategy"
+  nui_version:       "1.0.0"
+  heartbeat_interval_secs: 180
+
+# ── NUI integration (loaded by runner, passed to NautilusUIClient) ───────
+nui:
+  db_path:              /app/nui_db/nautilus_ui.sqlite
+  strategy_id:          doomed_binance_nt
+  display_name:         "Demo Strategy"
+  version:              "1.0.0"
+  heartbeat_interval_m: 3
+  upnl_stream_enabled:  true

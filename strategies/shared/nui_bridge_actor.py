@@ -443,7 +443,11 @@ class NUIBridgeConfig(ActorConfig, frozen=True, forbid_unknown_fields=True):
     trade_throttle_ms: int = 1000        # AL-P2-DATA-002: max 1 LTP NOTIFY per instrument per interval
     stats_calc_interval_min: int = 15    # AL-P2-STAT-001: recalculate portfolio stats every N minutes
     book_snapshot_interval_ms: int = 1000  # AL-P2-DATA-003: order book snapshot push interval
-    heartbeat_timeout_secs: int = 90       # AL-P2-DENG-004: alert if no heartbeat for this many seconds
+    # Disabled by default: current live command readiness is proven by the
+    # commands.exec.{strategy_id} subscriber. No strategy publishes the legacy
+    # health.heartbeat topic, so enabling this without a publisher creates a
+    # false Tier-1 warning.
+    heartbeat_timeout_secs: int = 0
     heartbeat_startup_grace_secs: int = 300  # P3-7: suppress stale alert for first N secs after actor start so publisher can boot
     recon_enabled: bool = True             # AL-P1-RECON-002: Binance/NT/PG reconciliation
     recon_interval_secs: int = 300         # was 60 — fleet hit Binance 6000/min IP limit (-1003) with 8 futures strategies all firing every 60s. 300s reduces base rate 5x; staggered per-strategy via hash(strategy_id) offset below.
@@ -797,19 +801,26 @@ class NUIBridgeActor(Actor):
                 self._run_reconciliation_history_replay(reason="startup")
             self._run_reconciliation_cycle()
 
-        # AL-P2-DENG-004: monitor MessageBus heartbeat — check every 30s
+        # AL-P2-DENG-004: optional legacy MessageBus heartbeat monitor.
+        # Disabled by default because the live fleet has no health.heartbeat
+        # publisher; command readiness is checked through commands.exec.{sid}.
         self._last_heartbeat_ns = self.clock.timestamp_ns()
         self._actor_start_ns = self._last_heartbeat_ns  # P3-7: anchor grace window
-        self.clock.set_timer(
-            name="nui_bridge_heartbeat_check",
-            interval=timedelta(seconds=30),
-            callback=self._check_heartbeat,
-        )
-        # Subscribe to heartbeat topic if configured
-        self._msgbus.subscribe(
-            topic="health.heartbeat",
-            handler=self._on_heartbeat,
-        )
+        if self._heartbeat_timeout_ns > 0:
+            self.clock.set_timer(
+                name="nui_bridge_heartbeat_check",
+                interval=timedelta(seconds=30),
+                callback=self._check_heartbeat,
+            )
+            self._msgbus.subscribe(
+                topic="health.heartbeat",
+                handler=self._on_heartbeat,
+            )
+        else:
+            self.log.info(
+                "[NUIBridge] MessageBus heartbeat monitor disabled; "
+                "command readiness uses commands.exec subscriber"
+            )
 
         # AL-P2-ARCH-004: register command endpoint on MessageBus
         self._msgbus.subscribe(

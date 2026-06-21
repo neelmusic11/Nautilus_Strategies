@@ -37,7 +37,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from strategies.shared.nui_bridge_actor import NUIBridgeActor
+from strategies.shared.nui_bridge_actor import NUIBridgeActor, NUIBridgeConfig
 
 BRIDGE = Path(__file__).resolve().parents[1] / "nui_bridge_actor.py"
 
@@ -123,6 +123,17 @@ def test_dead_msgbus_force_exit_path_rejects():
     assert 'cmd_type == "force_exit":' in body
     assert "REJECTED" in body, "dead msgbus force_exit path must reject, not ACK/forward"
     assert '_pg_notify("FORCE_EXIT_ACK"' not in body
+
+
+def test_legacy_messagebus_heartbeat_monitor_is_disabled_by_default():
+    assert NUIBridgeConfig().heartbeat_timeout_secs == 0
+
+
+def test_on_start_skips_heartbeat_subscription_when_disabled():
+    body = _method_body("def on_start(")
+    assert "if self._heartbeat_timeout_ns > 0:" in body
+    assert 'topic="health.heartbeat"' in body
+    assert "MessageBus heartbeat monitor disabled" in body
 
 
 # ── Behavioural: _publish_command_exec emits the right msgbus message ───────

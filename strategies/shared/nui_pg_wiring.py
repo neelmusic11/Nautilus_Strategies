@@ -13,13 +13,12 @@ helpers callable from `on_start`:
     PnL, and schedules the periodic heartbeat timer via
     ``strategy.clock.set_timer``.
 
-  • ``register_force_exit_callback(strategy, *, on_cancel_floor,
-    on_pre_close)`` — installs the Phase-15 M-CL3 command-lifecycle
-    subscriber (``commands.exec.{sid}``) with a force_exit handler that
-    cancels the hard-floor stop for the symbol BEFORE submitting the
-    ``cmd:<id>``-tagged close(s). Optional ``on_cancel_floor`` and
-    ``on_pre_close`` kwargs let strategies override the default
-    cancel-by-symbol behavior or hook a pre-close observation point.
+  • ``register_force_exit_callback(strategy, *, on_pre_close)`` — installs
+    the Phase-15 M-CL3 command-lifecycle subscriber (``commands.exec.{sid}``)
+    with a force_exit handler that submits the ``cmd:<id>``-tagged close(s)
+    then cancels the target position's protective working orders (hard-floor
+    stop + any reduce-only TP/SL) by enumerating the NT cache (Phase 15 3G-D).
+    The optional ``on_pre_close`` kwarg hooks a pre-close observation point.
 
 Both helpers read from ``strategy.cfg.*`` (per the §4.5 contract — see
 [STRATEGY_ARCHITECTURE.md §4](../STRATEGY_ARCHITECTURE.md)):
@@ -68,7 +67,10 @@ try:
 except ImportError:
     PgTradeWriter = None  # type: ignore[assignment,misc]
 
-from strategies.shared.hard_floor_stop import cancel_hard_floor_stop
+from strategies.shared.hard_floor_stop import (
+    cancel_protective_orders_for_positions,
+    resolve_force_exit_target_position_ids,
+)
 from strategies.shared.command_lifecycle import install_command_lifecycle
 
 
@@ -123,7 +125,8 @@ def _is_numeric_tradeid(value: Any) -> bool:
 
     Phase 3a Lens C audit 2026-05-17: extends the Phase 1.6 closeout
     None guard (c6b750b) to cover all non-numeric types that would
-    crash at ``int(...)`` AFTER cancel_hard_floor_stop already fired.
+    crash at ``int(...)`` or trigger a protective-order cancel from a
+    corrupt payload.
     """
     if isinstance(value, bool):
         return False
@@ -190,7 +193,6 @@ def _safe_truncated_repr(value: Any) -> str:
 def _build_force_exit_handler(
     strategy,
     *,
-    on_cancel_floor: Optional[Callable[[Any, str], None]] = None,
     on_pre_close: Optional[Callable[[Any, dict], None]] = None,
 ) -> Callable[[dict, int], int]:
     """Build the Phase-15 M-CL3 force_exit *handler* installed on the in-process
@@ -205,17 +207,24 @@ def _build_force_exit_handler(
          ``resolve_force_exit_targets`` already pre-validates and refuses a
          malformed payload before this handler is ever reached, so this guard is
          defense-in-depth for any future caller that skips resolution — but it is
-         the live-safety invariant: a malformed payload returns 0 with NO
-         hard-floor cancel, so the position stays protected (the 2026-06-03 S4
-         ralli-v1 incident where a guard crashing mid-refusal left a position
-         un-closed).
-      2) Cancel the catastrophic hard-floor stop for ``symbol`` (custom override
-         or default) so a post-close orphan stop can't fire phantom SELLs.
+         the live-safety invariant: a malformed payload returns 0 with NO order
+         cancel, so the position stays protected (the 2026-06-03 S4 ralli-v1
+         incident where a guard crashing mid-refusal left a position un-closed).
+      2) Resolve the target position id(s) for the protective-order cancel
+         BEFORE submit (read-only) — the close flattens the position, after
+         which the PG lookup no longer reflects the target (post-fill race).
       3) Optional pre-close hook for state snapshot / observability.
       4) Submit the close(s) via the SDK with ``command_id`` so every order is
          tagged ``cmd:<command_id>`` and the CommandProjection completes the
-         command from REAL position-flat events. Returns the order count (the
-         lifecycle treats 0 → ``manual_action_required``).
+         command from REAL position-flat events.
+      5) A5/DF-2 + 3G-D: only AFTER a close is in-flight, cancel the target
+         position(s)' protective working orders (catastrophic hard-floor stop +
+         any reduce-only TP/SL) by matching the NT cache's order→position index
+         to the exact ``nt_position_id``s being closed — NOT by instrument
+         (HEDGING holds several positions per instrument) and NOT via the
+         in-memory ``_hard_floor_stops`` dict (keyed by the instrument symbol,
+         empty after a restart). If submit failed (returns 0), protection is
+         LEFT INTACT.
 
     Completion is owned by the projection — this handler NEVER writes a terminal
     lifecycle for a tagged submit (M-CL3 precedence rule).
@@ -224,21 +233,19 @@ def _build_force_exit_handler(
         # Trade-id resolution: dashboard may send 'tradeid' (UI) or
         # 'trade_row_id' (legacy). 'all' is a sentinel for close-all.
         trade_id_or_all = payload.get("tradeid", payload.get("trade_row_id"))
-        symbol = payload.get("symbol")
 
         # Type guard (Lens C audit 2026-05-17 CRITICAL): refuse a malformed
-        # tradeid BEFORE cancel_hard_floor_stop fires. cancel_hard_floor_stop is
-        # destructive (pops _hard_floor_stops and submits cancel_order on the
-        # exchange per strategies/shared/hard_floor_stop.py:156,164), so running
-        # it from a corrupt payload would leave the live position un-protected.
-        # Accept only: the literal "all" sentinel, int values, or numeric
-        # strings. NT-core's `strategy.log.error(msg, color=LogColor.RED)` is
-        # Cython-backed and rejects extra positional args — MUST pass a single
-        # fully-formatted string (the 2026-06-03 S4 ralli-v1 FORCE_EXIT incident
-        # where the guard itself crashed on a malformed payload). `payload` and
-        # `trade_id_or_all` go through `_safe_truncated_repr` because either may
-        # carry a __repr__ that raises (adversarial inputs); the repr is lazy —
-        # only computed inside the refusal branches.
+        # tradeid BEFORE any side effect. The protective-order cancel submits
+        # cancel_order on the exchange, so running it from a corrupt payload
+        # could leave the live position un-protected. Accept only: the literal
+        # "all" sentinel, int values, or numeric strings. NT-core's
+        # `strategy.log.error(msg, color=LogColor.RED)` is Cython-backed and
+        # rejects extra positional args — MUST pass a single fully-formatted
+        # string (the 2026-06-03 S4 ralli-v1 FORCE_EXIT incident where the guard
+        # itself crashed on a malformed payload). `payload` and `trade_id_or_all`
+        # go through `_safe_truncated_repr` because either may carry a __repr__
+        # that raises (adversarial inputs); the repr is lazy — only computed
+        # inside the refusal branches.
         if trade_id_or_all is None:
             _payload_repr = _safe_truncated_repr(payload)
             strategy.log.error(
@@ -261,37 +268,30 @@ def _build_force_exit_handler(
             )
             return 0
 
-        # A6 (audit 3h / DF-1): determine WHICH hard-floor stop(s) to cancel. For a
-        # single trade it's the payload symbol; for close-all it's EVERY tracked
-        # floor (a close-all with no `symbol` previously orphaned all floors → a
-        # post-close stop could fire a phantom order).
-        if trade_id_or_all == "all":
-            floor_keys = list(getattr(strategy, "_hard_floor_stops", {}) or {})
-        else:
-            floor_keys = [symbol] if symbol else []
+        # 1) Resolve the exact target position id(s) for the cancel scope BEFORE
+        #    submit (read-only, PG-based — works for single AND close-all, spot
+        #    AND futures). The close flattens the position(s), so this must run
+        #    before the submit below.
+        target_position_ids = resolve_force_exit_target_position_ids(
+            strategy, payload, strategy._nui_client
+        )
 
-        # 1) Optional pre-close hook (state snapshot, observability) BEFORE submit.
+        # 2) Optional pre-close hook (state snapshot, observability) BEFORE submit.
         if on_pre_close is not None:
             on_pre_close(strategy, payload)
 
-        # 2) Submit tagged close(s) via the SDK FIRST — close_all (tradeid='all') or
+        # 3) Submit tagged close(s) via the SDK FIRST — close_all (tradeid='all') or
         #    a single trade. submit_force_exit threads command_id → cmd:<id> tags on
         #    every order and returns the number of orders submitted.
         submitted = int(strategy._nui_client.submit_force_exit(payload, command_id))
 
-        # 3) A5 (audit 3h / DF-2): cancel the catastrophic hard-floor stop(s) only
-        #    AFTER a close is actually in-flight. If submit failed (returns 0 / would
-        #    have raised), the protective floor is LEFT INTACT — the prior
-        #    cancel-before-submit order stripped protection whenever a force_exit
-        #    errored mid-flight (the exact scenario that needs the floor most).
+        # 4) A5/DF-2 + 3G-D: cancel the target position(s)' protective working
+        #    orders only AFTER a close is actually in-flight. If submit failed
+        #    (returns 0 / would have raised), protection is LEFT INTACT —
+        #    stripping protection on a failed close is the exact scenario that
+        #    needs the floor most.
         if submitted > 0:
-            for _key in floor_keys:
-                if not _key:
-                    continue
-                if on_cancel_floor is not None:
-                    on_cancel_floor(strategy, _key)
-                else:
-                    cancel_hard_floor_stop(strategy=strategy, position_key=_key)
+            cancel_protective_orders_for_positions(strategy, target_position_ids)
         return submitted
 
     return _force_exit_handler
@@ -445,19 +445,19 @@ def init_nui_and_pg(strategy) -> None:
 def register_force_exit_callback(
     strategy,
     *,
-    on_cancel_floor: Optional[Callable[[Any, str], None]] = None,
     on_pre_close: Optional[Callable[[Any, dict], None]] = None,
 ) -> None:
     """Install the Phase-15 M-CL3 command-lifecycle subscriber for this strategy,
-    with a force_exit handler that cancels the hard-floor stop BEFORE submitting
-    the tagged close(s).
+    with a force_exit handler that cancels the target position's protective
+    orders AFTER submitting the tagged close(s).
 
     Without this wiring the strategy never subscribes to the in-process
     ``commands.exec.{sid}`` topic the bridge publishes operator force_exit onto,
     so a "Force Exit" click would publish into the void and the command row would
     sit ``processing`` until the reaper backstop. The handler also cancels the
-    catastrophic hard-floor stop tracked at ``strategy._hard_floor_stops[symbol]``
-    so a post-close orphan stop can't fire phantom SELLs.
+    catastrophic hard-floor stop (plus any reduce-only TP/SL) for the closed
+    position by enumerating the NT cache, so a post-close orphan stop can't fire
+    a phantom order (Phase 15 3G-D).
 
     Wire AFTER ``init_nui_and_pg`` (which sets ``strategy._nui_client``).
     ``install_command_lifecycle`` is idempotent — a repeated call / restart does
@@ -470,23 +470,16 @@ def register_force_exit_callback(
     strategy
         Must have ``strategy._nui_client`` set (call after ``init_nui_and_pg``)
         and an in-process ``strategy.msgbus`` (true within ``on_start``).
-    on_cancel_floor : Optional[Callable[(strategy, symbol), None]]
-        Override the default ``cancel_hard_floor_stop(strategy=...,
-        position_key=symbol)`` behavior. Use when the strategy tracks
-        hard-floor stops by something other than symbol (e.g. position_id).
-        Default: ``cancel_hard_floor_stop`` from
-        ``strategies.shared.hard_floor_stop``.
     on_pre_close : Optional[Callable[(strategy, payload), None]]
-        Hook fired AFTER hard-floor cancel + BEFORE the tagged close submit.
-        Use for state snapshots, structured logging, or cross-cutting
-        observability without touching the close path itself.
+        Hook fired BEFORE the tagged close submit. Use for state snapshots,
+        structured logging, or cross-cutting observability without touching the
+        close path itself.
     """
     install_command_lifecycle(
         strategy,
         nui_client=strategy._nui_client,
         force_exit_handler=_build_force_exit_handler(
             strategy,
-            on_cancel_floor=on_cancel_floor,
             on_pre_close=on_pre_close,
         ),
     )

@@ -857,6 +857,18 @@ class ElliotV5HO_NT(
             return True
         return ts_event_ns >= first + self.cfg.min_history_months * 30 * 86400 * 1_000_000_000
 
+    def _marketdata_dsn(self) -> str:
+        # PG marketdata DSN for first-bar history + cold-start preload: explicit
+        # config wins, else fall back to the shared universe-discovery PG DSN.
+        dsn = str(self.cfg.pg_marketdata_dsn or "").strip()
+        if dsn:
+            return dsn
+        try:
+            from strategies.shared.universe_discovery import read_pg_dsn
+        except Exception:
+            return ""
+        return read_pg_dsn()
+
     def _load_first_bar_ts(self) -> None:
         # PG-primary: first-bar history comes from PG marketdata. SQLite is used
         # ONLY for explicit point-in-time backtest replay (preload_end_ts_ns + db_path).

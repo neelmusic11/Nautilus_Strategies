@@ -42,7 +42,6 @@ Required ``nui_client`` interface (duck-typed so tests use a fake):
 """
 from __future__ import annotations
 
-import json
 from typing import Any, Callable, Optional
 
 # Canonical operator commands this module dispatches. force_exit is the M-CL3
@@ -177,6 +176,29 @@ def _execute_force_exit(
             return
     except Exception as exc:  # best-effort guard; never block a real close
         log.warning(f"[cmd-lifecycle] force_exit command_id={command_id} dedup check failed: {exc}")
+
+    # 3c) Ensure a close-permitting trading state BEFORE submitting (M-CL5) — ONLY when
+    #     the command opts in via `ensure_reducible` (set exclusively by the kill-switch
+    #     halt_flat path). A HALTED RiskEngine denies every submit incl. the reduce-only
+    #     close; move HALTED → REDUCING here, on the SAME consumer thread that submits
+    #     below, so the state change is ordered before the submit and the kill-switch's
+    #     separately-enqueued set_risk_state REDUCING can't lose the cross-consumer race.
+    #     The flag is REQUIRED so a regular operator force_exit (CLOSE_POSITION / an
+    #     un-flagged CLOSE_ALL) NEVER un-halts a strategy — e.g. one halted by the
+    #     autonomous drawdown breaker — which would silently re-open its order flow
+    #     (R2-F1). getattr-guarded for older nui_clients. Best-effort; never blocks the
+    #     close.
+    #     R2-F2 (deferred, MEDIUM): on the kill-switch path this is a second cross-thread
+    #     set_trading_state writer (the endpoint's daemon-side REDUCING is the first); the
+    #     two are idempotent (set_trading_state no-ops when already in the target state)
+    #     and cross-thread msgbus access is pre-existing — serializing trading-state
+    #     writes onto one loop is a tracked follow-up.
+    ensure_state = getattr(nui_client, "ensure_reducible_for_force_exit", None)
+    if payload.get("ensure_reducible") is True and callable(ensure_state):
+        try:
+            ensure_state()
+        except Exception as exc:  # never block a real close on the state nudge
+            log.warning(f"[cmd-lifecycle] force_exit command_id={command_id} ensure-reducible failed: {exc}")
 
     # 4) submit the tagged closes. submit_force_exit MUST tag every order cmd:<id>.
     handler = force_exit_handler or nui_client.submit_force_exit

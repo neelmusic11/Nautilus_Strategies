@@ -56,7 +56,11 @@ strategy:
   venue: BINANCE
   dry_run: false
 
-  db_path: "/mnt/data/master_data.sqlite"
+  # Live/paper preload is PG-primary via POSTGRES_DSN_FILE or pg_marketdata_dsn.
+  # db_path is reserved only for explicit point-in-time backtest replay with
+  # preload_end_ts_ns > 0.
+  db_path: ""
+  pg_marketdata_dsn: ""
   preload_end_ts_ns: 0
   initial_equity: 400.0
   max_open_trades: 10

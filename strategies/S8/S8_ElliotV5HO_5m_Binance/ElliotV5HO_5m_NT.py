@@ -60,10 +60,11 @@ from typing import Optional
 
 from nautilus_trader.config import StrategyConfig
 from nautilus_trader.model.data import Bar, BarType, MarkPriceUpdate
-from nautilus_trader.model.enums import BarAggregation, OrderSide, TimeInForce
+from nautilus_trader.model.enums import BarAggregation, OrderSide, PositionSide, TimeInForce
 from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.trading.strategy import Strategy
 from strategies.shared.boot_checks import assert_bnb_burn_disabled
+from strategies.shared.position_id import build_hedging_position_id
 from strategies.shared.futures_risk import get_strategy_equity
 from strategies.shared.nui_pg_wiring import init_nui_and_pg, register_force_exit_callback
 
@@ -345,6 +346,10 @@ class ElliotV5HO_NT(
         self._btc_sma: Optional[float] = None
         self._preloading: bool = False
         self._first_bar_ts: dict[str, int] = {}
+        # Per-symbol monotonic entry counter → unique hedging PositionId per entry
+        # so opens land under the strategy namespace (S8-ELLIOT-…), matching
+        # live_trades.nt_position_id and what force_exit targets.
+        self._entry_sequence: dict[str, int] = {}
         self._latest_mark: dict = {}
 
         self._a_buy  = 2.0 / (config.base_nb_candles_buy + 1)
@@ -415,7 +420,7 @@ class ElliotV5HO_NT(
             ))
 
         self._load_first_bar_ts()
-        if self.cfg.db_path:
+        if self.cfg.preload_end_ts_ns or self.cfg.pg_marketdata_dsn or self._marketdata_dsn():
             self._preload_from_db()
         self._sl_gates_init()
         log.info("[SL-04] on_start: %d symbols subscribed", len(syms))
@@ -784,8 +789,15 @@ class ElliotV5HO_NT(
             instrument_id=inst_id, order_side=OrderSide.BUY,
             quantity=qty, time_in_force=TimeInForce.IOC,
         )
+        self._entry_sequence[canon] = self._entry_sequence.get(canon, 0) + 1
+        pid = build_hedging_position_id(
+            self.cfg.position_id_prefix.rstrip("-"),
+            inst_id.symbol.value,
+            self._entry_sequence[canon],
+            PositionSide.LONG,
+        )
         self.register_pending_entry(order.client_order_id.value, _EntryMeta(canon=canon, entry_price=float(bar.close)))
-        self.submit_order(order)
+        self.submit_order(order, position_id=pid)
         self._positions[canon] = float(bar.close)
         self._entry_ts[canon] = bar.ts_event
 
@@ -845,11 +857,50 @@ class ElliotV5HO_NT(
             return True
         return ts_event_ns >= first + self.cfg.min_history_months * 30 * 86400 * 1_000_000_000
 
+    def _marketdata_dsn(self) -> str:
+        # PG marketdata DSN for first-bar history + cold-start preload: explicit
+        # config wins, else fall back to the shared universe-discovery PG DSN.
+        dsn = str(self.cfg.pg_marketdata_dsn or "").strip()
+        if dsn:
+            return dsn
+        try:
+            from strategies.shared.universe_discovery import read_pg_dsn
+        except Exception:
+            return ""
+        return read_pg_dsn()
+
     def _load_first_bar_ts(self) -> None:
-        if not self.cfg.db_path:
+        # PG-primary: first-bar history comes from PG marketdata. SQLite is used
+        # ONLY for explicit point-in-time backtest replay (preload_end_ts_ns + db_path).
+        if self.cfg.preload_end_ts_ns and self.cfg.db_path:
+            self._load_first_bar_ts_from_sqlite()
+            return
+        dsn = self._marketdata_dsn()
+        if not dsn:
+            if self.cfg.rc1_enabled and self.cfg.min_history_months > 0:
+                raise RuntimeError("[SL-04] RC1 history gate requires PG marketdata DSN")
+            log.info("[SL-04] first-bar history skipped: PG marketdata DSN not configured")
             return
         try:
-            con = sqlite3.connect(self.cfg.db_path)
+            from sdk.pg_marketdata import load_first_bar_per_symbol_s1
+            first_by_symbol = load_first_bar_per_symbol_s1(dsn, self.cfg.venue, "5m")
+        except Exception as exc:
+            if self.cfg.rc1_enabled and self.cfg.min_history_months > 0:
+                raise RuntimeError("[SL-04] _load_first_bar_ts PG failed") from exc
+            log.warning("[SL-04] _load_first_bar_ts PG skipped: %s", exc)
+            return
+        for sym, ts in first_by_symbol.items():
+            base = str(sym).replace("USDT", "")
+            canon = _FR.get(base, base)
+            self._first_bar_ts[base] = ts
+            self._first_bar_ts[canon] = ts
+        log.info("[SL-04] first-bar history loaded from PG: %d symbols", len(first_by_symbol))
+
+    def _load_first_bar_ts_from_sqlite(self) -> None:
+        if not self.cfg.db_path:
+            return
+        con = sqlite3.connect(self.cfg.db_path)
+        try:
             for sym, ts in con.execute(
                 "SELECT symbol, MIN(ts_ns) FROM candles "
                 "WHERE venue='BINANCE' AND timeframe='5m' GROUP BY symbol"
@@ -858,38 +909,74 @@ class ElliotV5HO_NT(
                 canon = _FR.get(base, base)
                 self._first_bar_ts[base] = ts
                 self._first_bar_ts[canon] = ts
+        finally:
             con.close()
-        except Exception as exc:
-            log.warning("[SL-04] _load_first_bar_ts failed: %s", exc)
 
     def _preload_from_db(self) -> None:
         self._preloading = True
         n_bars = self.cfg.startup_bars + 100
         cutoff = self.cfg.preload_end_ts_ns
-        log.info("[SL-04] preloading %d 5m bars per symbol", n_bars)
         try:
-            con = sqlite3.connect(self.cfg.db_path)
-            total = 0
-            for canon in list(self._st.keys()):
-                raw = _FM.get(canon, canon)
-                db_sym = raw  # DB stores bare symbol (ETH, not ETHUSDT)
-                query = (
-                    "SELECT ts_ns, open, high, low, close, volume FROM candles "
-                    "WHERE symbol=? AND venue='BINANCE' AND timeframe='5m' "
-                    + ("AND ts_ns <= ? " if cutoff else "")
-                    + "ORDER BY ts_ns DESC LIMIT ?"
+            if cutoff:
+                log.info("[SL-04] SQLite point-in-time preload: %d 5m bars per symbol", n_bars)
+                con = sqlite3.connect(self.cfg.db_path)
+                try:
+                    total = 0
+                    for canon in list(self._st.keys()):
+                        raw = _FM.get(canon, canon)
+                        db_sym = raw  # DB stores bare symbol (ETH, not ETHUSDT)
+                        query = (
+                            "SELECT ts_ns, open, high, low, close, volume FROM candles "
+                            "WHERE symbol=? AND venue='BINANCE' AND timeframe='5m' "
+                            "AND ts_ns <= ? "
+                            "ORDER BY ts_ns DESC LIMIT ?"
+                        )
+                        rows = con.execute(query, (db_sym, cutoff, n_bars)).fetchall()
+                        for _, op, hi, lo, cl, vl in reversed(rows):
+                            self._update_indicators(self._st[canon], cl, hi, lo, vl)
+                            self._st[canon].bar_count += 1
+                            self._sl_observe_close(canon, float(cl))
+                        total += len(rows)
+                finally:
+                    con.close()
+                log.info("[SL-04] preload complete from SQLite: %d rows", total)
+                return
+
+            dsn = self._marketdata_dsn()
+            if not dsn:
+                raise RuntimeError("[SL-04] PG marketdata DSN required for live preload")
+
+            from strategies.shared.pg_cold_start_preload import preload_indicators_from_pg
+
+            specs = {(_FM.get(canon, canon), "5m"): n_bars for canon in self._st}
+
+            def _bar_callback(sym: str, tf: str, bar: dict) -> None:
+                if tf != "5m":
+                    return
+                base = str(sym).replace("USDT", "")
+                canon = _FR.get(base, base)
+                st = self._st.get(canon)
+                if st is None:
+                    return
+                self._update_indicators(
+                    st,
+                    float(bar["close"]),
+                    float(bar["high"]),
+                    float(bar["low"]),
+                    float(bar["volume"]),
                 )
-                params = (db_sym, cutoff, n_bars) if cutoff else (db_sym, n_bars)
-                rows = con.execute(query, params).fetchall()
-                for _, op, hi, lo, cl, vl in reversed(rows):
-                    self._update_indicators(self._st[canon], cl, hi, lo, vl)
-                    self._st[canon].bar_count += 1
-                    # Item 13 (F-A17): seed G-VWAP + VSCORE buffers from preload
-                    self._sl_observe_close(canon, float(cl))
-                total += len(rows)
-            con.close()
-            log.info("[SL-04] preload complete: %d rows", total)
-        except Exception as exc:
-            log.error("[SL-04] preload failed: %s", exc)
+                st.bar_count += 1
+                self._sl_observe_close(canon, float(bar["close"]))
+
+            log.info("[SL-04] PG preloading %d 5m bars per symbol", n_bars)
+            counts = preload_indicators_from_pg(
+                dsn=dsn,
+                bar_specs=specs,
+                bar_callback=_bar_callback,
+                venue=self.cfg.venue,
+                timeout_sec=600,
+            )
+            total = sum(int(v or 0) for v in counts.values())
+            log.info("[SL-04] preload complete from PG: %d rows", total)
         finally:
             self._preloading = False

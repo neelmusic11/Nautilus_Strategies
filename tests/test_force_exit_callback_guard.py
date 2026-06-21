@@ -7,9 +7,10 @@ force_exit no longer runs on the SDK-daemon command-callback path (the daemon
 excludes force_exit from its claim query, nui/sdk/client.py:1327). The shared
 wiring now builds a ``(payload, command_id) -> int`` *handler* installed on the
 in-process ``commands.exec.{sid}`` msgbus subscription via
-``install_command_lifecycle``. The handler cancels the hard-floor stop, then
-delegates the close to the SDK ``submit_force_exit`` (which threads ``command_id``
-→ ``cmd:<id>`` tags and returns the order count). The close_all-vs-single
+``install_command_lifecycle``. The handler delegates the close to the SDK
+``submit_force_exit`` (which threads ``command_id`` → ``cmd:<id>`` tags and
+returns the order count), then cancels the target position's protective orders
+(Phase 15 3G-D). The close_all-vs-single
 mechanics now live in the SDK and are covered by the NT-V3
 ``test_sdk_command_lifecycle_helpers`` suite — these tests cover the *handler's*
 malformed-payload guard and its delegation contract.
@@ -168,21 +169,19 @@ def test_guard_refuses_without_raising_for_malformed_payload(payload, expected_s
 
 
 def test_guard_does_not_invoke_close_when_payload_malformed(monkeypatch):
-    """After refusing, the guard MUST NOT call cancel_hard_floor_stop or the SDK
-    close API — refusal must be a no-op so the position stays protected.
+    """After refusing, the guard MUST NOT call the protective-order cancel or the
+    SDK close API — refusal must be a no-op so the position stays protected.
 
-    The cancel_hard_floor_stop spy is the load-bearing assertion (the 2026-06-03
-    S4 incident): the destructive protective-stop cancel must NOT run for a
-    malformed payload. The incident payload ``{"symbol": "all"}`` carries a symbol
-    (so the `if symbol:` cancel branch WOULD run) but no tradeid — the guard must
-    refuse BEFORE reaching that branch. A spy (not the real no-op on an empty
-    dict) ensures a future refactor that moves the cancel before the guard fails
-    here."""
+    The cancel spy is the load-bearing assertion (the 2026-06-03 S4 incident):
+    the destructive protective-stop cancel must NOT run for a malformed payload.
+    The incident payload ``{"symbol": "all"}`` carries a symbol but no tradeid —
+    the guard must refuse BEFORE reaching the cancel. A spy ensures a future
+    refactor that moves the cancel before the guard fails here."""
     cancel_calls: list = []
     monkeypatch.setattr(
         wiring_module := _load_wiring(),
-        "cancel_hard_floor_stop",
-        lambda **kw: cancel_calls.append(kw),
+        "cancel_protective_orders_for_positions",
+        lambda *a, **kw: cancel_calls.append((a, kw)),
     )
     strategy = _make_strategy()
     handler = wiring_module._build_force_exit_handler(strategy)
@@ -190,9 +189,9 @@ def test_guard_does_not_invoke_close_when_payload_malformed(monkeypatch):
     handler({"symbol": "all"}, _CMD_ID)  # incident payload (symbol present, no tradeid)
 
     assert cancel_calls == [], (
-        "cancel_hard_floor_stop MUST NOT run for a malformed payload — it pops "
-        "_hard_floor_stops and cancels the exchange protective stop, leaving the "
-        f"live position un-protected. Got: {cancel_calls}"
+        "the protective-order cancel MUST NOT run for a malformed payload — it "
+        "cancels the exchange protective stop, leaving the live position "
+        f"un-protected. Got: {cancel_calls}"
     )
     assert strategy._nui_client.submit_calls == [], (
         "submit_force_exit must NOT be called after a refusal — the guard's "

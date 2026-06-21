@@ -99,7 +99,11 @@ from nautilus_trader.model.identifiers import InstrumentId, PositionId
 from nautilus_trader.model.objects import Price
 from nautilus_trader.trading.strategy import Strategy
 
-from strategies.shared.hard_floor_stop import cancel_hard_floor_stop
+from strategies.shared.hard_floor_stop import (
+    cancel_hard_floor_stop,
+    cancel_protective_orders_for_positions,
+    resolve_force_exit_target_position_ids,
+)
 from strategies.shared import fill_handlers as _fill_handlers
 from strategies.shared.entry_drift_warn import warn_on_currently_open_drift
 from strategies.shared.log_truth import (
@@ -121,6 +125,10 @@ _STRATEGY_PREFIX_TOKENS = frozenset({"NS4DCA-", "NEWSTRATEGY", "-EXTERNAL"})
 # Config for NUI schema parity. Behavior is byte-identical to the pre-migration
 # 4-mixin class, proven by the LD-22 parity gate against
 # _newstrategy4dca_ctl_v1_frozen.py.
+from strategies.shared.services.forwarders import (
+    OrderEventLogForwarder,
+    PositionMetadataForwarder,
+)
 from strategies.shared.services.order_log_service import OrderLogService
 from strategies.shared.services.position_metadata_service import (
     PositionMetadataService,
@@ -350,7 +358,11 @@ class _S11EntryMetadata:
 # SECTION D — NautilusTrader Strategy
 # ═══════════════════════════════════════════════════════════════════════════
 
-class Newstrategy4dcaCTL_NTStrategy(Strategy):
+class Newstrategy4dcaCTL_NTStrategy(
+    PositionMetadataForwarder,
+    OrderEventLogForwarder,
+    Strategy,
+):
     """
     NautilusTrader execution for ns4dca CTL on Binance Spot.
 
@@ -397,126 +409,21 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
     def _metadata_class(self) -> type:
         return _S11EntryMetadata
 
-    # ── B-007: composed-service delegating shims ────────────────────────
-    # These thin shims preserve the exact method/property surface that the
-    # 4-mixin chain used to provide, so that (a) S11's own call sites and
-    # (b) the fleet-wide shared modules strategies/shared/fill_handlers.py +
-    # entry_finalize.py — which call attach_metadata / pop_pending_entry_context
-    # / detach_metadata / register_pending_entry / pop_pending_exit_context /
-    # clear_pending_order on ``self`` — keep working unchanged after the mixin
-    # inheritance is removed (parity hazard H10). Each delegates to
-    # self._pos_meta (PositionMetadataService), the faithful 1:1 extraction of
-    # PositionMetadataMixin. self._pos_meta is constructed in __init__ (where
-    # _init_metadata_mixin used to run, H8).
+    # ── BP-003: the 24-member position-metadata delegating surface is now
+    # provided by PositionMetadataForwarder (inherited above), forwarding to
+    # self._pos_meta. See strategies/shared/services/forwarders.py.
 
-    def register_pending_entry(self, client_order_id_value: str, metadata) -> None:
-        self._pos_meta.register_pending_entry(client_order_id_value, metadata)
-
-    def register_pending_exit(self, client_order_id_value: str, symbol: str) -> None:
-        self._pos_meta.register_pending_exit(client_order_id_value, symbol)
-
-    def pop_pending_entry_context(self, client_order_id_value: str):
-        return self._pos_meta.pop_pending_entry_context(client_order_id_value)
-
-    def pop_pending_exit_context(self, client_order_id_value: str):
-        return self._pos_meta.pop_pending_exit_context(client_order_id_value)
-
-    def clear_pending_order(self, client_order_id_value: str) -> None:
-        self._pos_meta.clear_pending_order(client_order_id_value)
-
-    def attach_metadata(self, position_id_value: str, metadata) -> None:
-        self._pos_meta.attach_metadata(position_id_value, metadata)
-
-    def detach_metadata(self, position_id_value: str):
-        return self._pos_meta.detach_metadata(position_id_value)
-
-    def get_metadata(self, position_id_value: str):
-        # H2: returns the LIVE mutable reference — the on_event OrderFilled
-        # branch and _check_exit mutate meta.peak_price / meta.size_usdt in
-        # place, so the service must NOT copy.
-        return self._pos_meta.get_metadata(position_id_value)
-
-    def has_metadata(self, position_id_value: str) -> bool:
-        return self._pos_meta.has_metadata(position_id_value)
-
-    @property
-    def open_metadata_count(self) -> int:
-        return self._pos_meta.open_metadata_count
-
-    def all_metadata(self) -> dict:
-        return self._pos_meta.all_metadata()
-
-    def open_position_count(self) -> int:
-        return self._pos_meta.open_position_count()
-
-    def is_flat_for(self, instrument_id) -> bool:
-        return self._pos_meta.is_flat_for(instrument_id)
-
-    def get_open_position_for(self, instrument_id):
-        return self._pos_meta.get_open_position_for(instrument_id)
-
-    def iter_open_positions(self):
-        return self._pos_meta.iter_open_positions()
-
-    def reconcile_metadata_with_cache(self) -> tuple[int, int]:
-        return self._pos_meta.reconcile_metadata_with_cache()
-
-    def _save_metadata_state(self) -> dict:
-        # H3: same on_save key "position_metadata" as the mixin.
-        return self._pos_meta.save_state()
-
-    def _load_metadata_state(self, state: dict) -> int:
-        return self._pos_meta.load_state(state)
-
-    # Read-through views of the service's internal dicts under the exact
-    # attribute names the mixin exposed. Shared fleet code introspects these
-    # defensively via getattr (e.g. fill_handlers._cleanup_rejected_entry_position
-    # reads strategy._pending_entry_ctx); exposing the LIVE dict objects keeps
-    # that path byte-identical to the pre-migration class (H10).
-    @property
-    def _position_metadata(self) -> dict:
-        return self._pos_meta._position_metadata
-
-    @property
-    def _pending_entry_ctx(self) -> dict:
-        return self._pos_meta._pending_entry_ctx
-
-    @property
-    def _pending_exit_ctx(self) -> dict:
-        return self._pos_meta._pending_exit_ctx
-
-    # ── B-007: composed-service order-event handlers ────────────────────
-    # In v1 these 16 handlers were provided by OrderLifecycleMixin (log +
-    # super()-chain to the NT base). S11 does NOT override any on_order_*
-    # itself — its real order-event work runs in on_event(event), which NT
-    # dispatches in addition to the specific on_order_*(event) handler (see
-    # nautilus_trader/trading/strategy.pyx handle_event). So in v1 each of these
-    # fired purely to emit the structured DEBUG/WARNING log line then reach the
-    # NT base via super(). Re-added here verbatim so that log line is preserved
-    # (parity hazard H1); the log is now emitted by the composed OrderLogService
-    # and super() reaches Strategy directly (the mixin is no longer in the MRO).
-    # S11 has NO on_order_denied asymmetry (H5): the v1 mixin logged + super'd
-    # on denial just like every other handler, so v2 does the same.
-
-    def on_order_initialized(self, event) -> None:
-        self._order_log.log_event(event, "INITIALIZED")
-        super().on_order_initialized(event)
-
-    def on_order_emulated(self, event) -> None:
-        self._order_log.log_event(event, "EMULATED")
-        super().on_order_emulated(event)
-
-    def on_order_released(self, event) -> None:
-        self._order_log.log_event(event, "RELEASED")
-        super().on_order_released(event)
-
-    def on_order_submitted(self, event) -> None:
-        self._order_log.log_event(event, "SUBMITTED")
-        super().on_order_submitted(event)
-
-    def on_order_accepted(self, event) -> None:
-        self._order_log.log_event(event, "ACCEPTED")
-        super().on_order_accepted(event)
+    # ── BP-003: the 11 uniformly-thin order-event handlers (9 informational
+    # + cancel_rejected + modify_rejected) are now provided by
+    # OrderEventLogForwarder (inherited above), each forwarding to self._order_log
+    # then chaining super() to the NT base. S11 had all 16 as thin log+super
+    # shims; the 5 the forwarder deliberately omits — filled/canceled/expired/
+    # rejected (terminal) + denied (customized across the fleet) — stay here as
+    # the same thin shims so their per-event log line is preserved (parity hazard
+    # H1). self._order_log is constructed in on_start.
+    def on_order_denied(self, event) -> None:
+        self._order_log.log_denial(event, "DENIED", str(event.reason))
+        super().on_order_denied(event)
 
     def on_order_canceled(self, event) -> None:
         self._order_log.log_event(event, "CANCELED")
@@ -526,41 +433,13 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
         self._order_log.log_event(event, "EXPIRED")
         super().on_order_expired(event)
 
-    def on_order_triggered(self, event) -> None:
-        self._order_log.log_event(event, "TRIGGERED")
-        super().on_order_triggered(event)
-
-    def on_order_updated(self, event) -> None:
-        self._order_log.log_event(event, "UPDATED")
-        super().on_order_updated(event)
-
-    def on_order_pending_cancel(self, event) -> None:
-        self._order_log.log_event(event, "PENDING_CANCEL")
-        super().on_order_pending_cancel(event)
-
-    def on_order_pending_update(self, event) -> None:
-        self._order_log.log_event(event, "PENDING_UPDATE")
-        super().on_order_pending_update(event)
-
     def on_order_filled(self, event) -> None:
         self._order_log.log_event(event, "FILLED")
         super().on_order_filled(event)
 
-    def on_order_denied(self, event) -> None:
-        self._order_log.log_denial(event, "DENIED", str(event.reason))
-        super().on_order_denied(event)
-
     def on_order_rejected(self, event) -> None:
         self._order_log.log_denial(event, "REJECTED", str(event.reason))
         super().on_order_rejected(event)
-
-    def on_order_cancel_rejected(self, event) -> None:
-        self._order_log.log_denial(event, "CANCEL_REJECTED", str(event.reason))
-        super().on_order_cancel_rejected(event)
-
-    def on_order_modify_rejected(self, event) -> None:
-        self._order_log.log_denial(event, "MODIFY_REJECTED", str(event.reason))
-        super().on_order_modify_rejected(event)
 
     # ── RR-W1-001: Symbol-based position helpers ────────────────────────
     # S11 logic is symbol-keyed (string). These translate to NT cache queries.
@@ -2557,6 +2436,16 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
         except (TypeError, ValueError):
             limit_price = None
 
+        # 3G-D: resolve the exact target position id(s) BEFORE submit (read-only,
+        # PG-based; handles single AND 'all'). On SPOT the position is NOT in NT's
+        # position cache, so the cancel scope MUST come from PG (this resolver),
+        # not cache.position — else the spot hard-floor stop is re-orphaned
+        # (R1 C2). The order→position index used by the cancel is still set at
+        # submit for spot, so the stop is matched + cancelled.
+        _fe_target_position_ids = resolve_force_exit_target_position_ids(
+            self, payload, self._nui_client
+        )
+
         if raw_tid.lower() == "all":
             try:
                 n = self._nui_client.close_all_positions(
@@ -2568,16 +2457,14 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
                 self._nui_log("ERROR", f"[CMD] force_exit ALL failed: {exc}")
                 raise
             self._nui_log("INFO", f"[CMD] force_exit ALL submitted={n}")
-            # A6 (audit 3h): after a close-all, cancel EVERY tracked hard-floor stop
-            # so no orphan floor lingers (futures floors are reduce_only + spot is
-            # balance-protected, so this is belt-and-suspenders + clears rejected-
-            # order noise). Submit-then-cancel (A5): only after closes are in-flight.
+            # A6 (audit 3h) + 3G-D: after a close-all, cancel the protective
+            # working orders (hard-floor stop + any reduce-only TP/SL) for every
+            # closed position by matching the NT cache order→position index —
+            # restart-safe + scoped to exactly the positions being closed
+            # (symbol-filtered close-all does not over-cancel). Submit-then-cancel
+            # (A5): only after closes are in-flight.
             if n > 0:
-                for _fk in list(getattr(self, "_hard_floor_stops", {}) or {}):
-                    try:
-                        cancel_hard_floor_stop(strategy=self, position_key=_fk)
-                    except Exception:
-                        pass
+                cancel_protective_orders_for_positions(self, _fe_target_position_ids)
             return int(n)
 
         try:
@@ -2603,6 +2490,10 @@ class Newstrategy4dcaCTL_NTStrategy(Strategy):
                 f"force_exit could not submit close for tradeid={raw_tid} "
                 "(no matching open live_trades row)"
             )
+        # 3G-D: cancel the closed position's protective working orders (hard-floor
+        # stop + any reduce-only TP/SL) only AFTER the close is in-flight (A5),
+        # scoped to the exact target position id(s).
+        cancel_protective_orders_for_positions(self, _fe_target_position_ids)
         self._nui_log("INFO", f"[CMD] force_exit submitted=1 tradeid={raw_tid}")
         return 1
 

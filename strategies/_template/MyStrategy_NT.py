@@ -307,7 +307,8 @@ class MyNTStrategy(Strategy):
         # `submit_force_exit` (tagged `cmd:<id>` close, projection-completed).
         # Strategies that track a catastrophic hard-floor stop should instead
         # use `strategies.shared.nui_pg_wiring.register_force_exit_callback`,
-        # whose handler cancels that stop before submitting.
+        # whose handler submits the tagged close then cancels the target
+        # position's protective orders (3G-D).
         if self._nui_client is not None:
             from strategies.shared.command_lifecycle import install_command_lifecycle
             self._nui_client.register(actor=self)

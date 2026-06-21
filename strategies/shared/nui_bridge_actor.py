@@ -5536,6 +5536,21 @@ class NUIBridgeActor(Actor):
         PositionClosed event. Commissions come from the Position object in cache.
         pnl_usdt is written from event.realized_pnl (NT core fee-netted value).
         fee_usdt is extracted from the commissions JSONB (USDT sum).
+
+        Phase 15 3G-C: this is also the AUTHORITATIVE, event-driven close
+        writeback for the row's lifecycle status. It deterministically sets
+        ``status='closed'`` + ``exit_price`` + ``exit_ts``/``exit_ts_ns`` here, in
+        the same path that fires on PositionClosed — NOT via the lagging
+        reconciliation loop. Without this the row stayed ``status='open'`` after a
+        successful close (a force_exit could complete + the venue go flat while
+        the dashboard still showed the position open, until recon eventually
+        caught up). The ``WHERE ... AND status='open'`` guard makes it idempotent
+        and restart-safe: a duplicate/replayed PositionClosed, or a recon that
+        already closed the row, is a no-op. The recon loop remains the BACKSTOP
+        for closes whose event was missed (e.g. across a restart). ``qty`` is left
+        as the entry size (mirrors the recon close representation — preserves the
+        historical trade size; closed rows are excluded from open queries by
+        ``status``, not ``qty``).
         """
         if not self._pg_available:
             return
@@ -5570,6 +5585,18 @@ class NUIBridgeActor(Actor):
             else None
         )
 
+        # 3G-C: derive the authoritative close price + timestamp from the event.
+        try:
+            exit_price_val = (
+                float(event.avg_px_close) if event.avg_px_close is not None else None
+            )
+        except (TypeError, ValueError):
+            exit_price_val = None
+        exit_ts_ns_val = (
+            int(event.ts_event) if getattr(event, "ts_event", None) is not None else None
+        )
+        exit_ts_epoch_val = exit_ts_ns_val / 1e9 if exit_ts_ns_val is not None else None
+
         try:
             with self._pg_conn.cursor() as cur:
                 closing_oid = str(event.closing_order_id) if event.closing_order_id else None
@@ -5584,7 +5611,17 @@ class NUIBridgeActor(Actor):
                         pnl_currency     = %(pnl_currency)s,
                         closing_order_id = %(closing_order_id)s,
                         pnl_usdt         = %(pnl_usdt)s,
-                        fee_usdt         = %(fee_usdt)s
+                        fee_usdt         = %(fee_usdt)s,
+                        -- 3G-C: authoritative event-driven close writeback. COALESCE
+                        -- so a value an earlier recon already set is never clobbered
+                        -- (idempotent / restart-safe alongside the status guard).
+                        status           = 'closed',
+                        exit_price       = COALESCE(exit_price, %(exit_price)s),
+                        exit_ts          = COALESCE(exit_ts, to_timestamp(%(exit_ts_epoch)s)),
+                        exit_ts_ns       = COALESCE(exit_ts_ns, %(exit_ts_ns)s),
+                        recon_status     = COALESCE(recon_status, 'event_closed'),
+                        recon_ts         = COALESCE(recon_ts, now()),
+                        reason           = COALESCE(reason, 'Position closed')
                     WHERE nt_position_id = %(nt_position_id)s
                       AND status = 'open'
                     """,
@@ -5599,6 +5636,9 @@ class NUIBridgeActor(Actor):
                         "closing_order_id": closing_oid,
                         "pnl_usdt": pnl_usdt_val,
                         "fee_usdt": fee_usdt_val,
+                        "exit_price": exit_price_val,
+                        "exit_ts_epoch": exit_ts_epoch_val,
+                        "exit_ts_ns": exit_ts_ns_val,
                     },
                 )
         except Exception as exc:

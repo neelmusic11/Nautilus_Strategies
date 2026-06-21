@@ -37,6 +37,11 @@ EXPECTED_MROS: dict[str, tuple[str, list[str]]] = {
     "RalliV1_NTStrategy": (
         "strategies.S4.S4_RalliV1_Binance.RalliV1_NT.RalliV1_NTStrategy",
         [
+            # BP-003: full SL-gate set (keeps _today_baseline_equity + CUSTOM
+            # on_order_denied local — forwarder omits denied so no double-log).
+            "PositionMetadataForwarder",
+            "OrderEventLogForwarder",
+            "RiskGateForwarder",
             "Strategy",
         ],
     ),
@@ -44,52 +49,58 @@ EXPECTED_MROS: dict[str, tuple[str, list[str]]] = {
     # services. UNLIKE S6/S1V1C/S11, S5 ACTIVELY used SLGateMixin +
     # DailyPnLKillMixin, so the migration BUILT SLGateService +
     # DailyPnLKillService (in strategies/shared/services/); S5 holds all four.
-    # Its base order is now just `Strategy`. Behavior preservation is proven by
-    # the LD-22 parity gate NT-V3 tests/migration/test_s5_elliot_parity.py.
+    # BP-003 (service-binding forwarders): the per-strategy delegating shims are
+    # now inherited from the shared forwarder mixins. S5 uses all three —
+    # PositionMetadataForwarder + OrderEventLogForwarder + RiskGateForwarder (it
+    # actively uses the SL-gate + daily-kill surface). These are bindings that
+    # forward to the composed services, NOT the deprecated behaviour mixins.
+    # Behavior preservation is proven by the LD-22 parity gate NT-V3
+    # tests/migration/test_s5_elliot_parity.py (still green post-forwarders).
     "ElliotV5HO_30m_NTStrategy": (
         "strategies.S5.S5_ElliotV5HO_30m_Binance.ElliotV5HO_30m_NT.ElliotV5HO_30m_NTStrategy",
         [
+            "PositionMetadataForwarder",
+            "OrderEventLogForwarder",
+            "RiskGateForwarder",
             "Strategy",
         ],
     ),
-    # ── SLBT ports (2026-05-17) ───────────────────────────────────────────
-    "ZvwapStrategy_NT": (
-        "strategies.S2.S2_ZvwapStrategy_Binance.ZvwapStrategy_NT.ZvwapStrategy_NT",
-        [
-            "OrderLifecycleMixin",
-            "PositionMetadataMixin",
-            "SLGateMixin",
-            "DailyPnLKillMixin",
-            "Strategy",
-        ],
-    ),
+    # (BP-004) S2/ZvwapStrategy_NT + S7/VisionDonchianV1_2_Chand_NTStrategy — the
+    # last two v1-mixin holdouts — were retired to Nautilus_Strategies/retired/
+    # and are no longer in the live fleet, so their MRO rows were removed.
+    # B-007 (S3, 5th deletion): S3 migrated off the 4-mixin chain to composed
+    # services. LIKE S5/S4 (and UNLIKE S6/S1V1C/S11/S1V12), S3 ACTIVELY used
+    # SLGateMixin (_sl_gates_init / _sl_on_btc_bar / _sl_observe_close /
+    # _sl_entry_blocked / _sl_size_mult) + DailyPnLKillMixin, so the migration
+    # holds all four composed services (OrderLogService + PositionMetadataService
+    # + SLGateService + DailyPnLKillService in strategies/shared/services/). Its
+    # base order is now just `Strategy`. Behavior preservation is proven by the
+    # LD-22 parity gate NT-V3 tests/migration/test_s3_machete_parity.py.
     "MacheteV8b_NT": (
         "strategies.S3.S3_MacheteV8b_Binance.MacheteV8b_NT.MacheteV8b_NT",
         [
-            "OrderLifecycleMixin",
-            "PositionMetadataMixin",
-            "SLGateMixin",
-            "DailyPnLKillMixin",
+            # BP-003: full SL-gate set (keeps _sl_observe_close + thin denied local).
+            "PositionMetadataForwarder",
+            "OrderEventLogForwarder",
+            "RiskGateForwarder",
             "Strategy",
         ],
     ),
-    "VisionDonchianV1_2_Chand_NTStrategy": (
-        "strategies.S7.S7_VisionDonchianChand_Binance.VisionDonchianChand_NT.VisionDonchianV1_2_Chand_NTStrategy",
-        [
-            "OrderLifecycleMixin",
-            "PositionMetadataMixin",
-            "SLGateMixin",
-            "DailyPnLKillMixin",
-            "Strategy",
-        ],
-    ),
+    # B-007 (S8, 8th deletion): S8 / ElliotV5HO_NT (the 5m ElliotV5HO) migrated
+    # off the 4-mixin chain to composed services. LIKE S5/S3 (and UNLIKE
+    # S6/S1V1C/S11/S1V12), S8 ACTIVELY used SLGateMixin + DailyPnLKillMixin
+    # (_sl_gates_init / _sl_on_btc_bar / _sl_observe_close / _sl_entry_blocked /
+    # _sl_size_mult + the daily-PnL baseline/check/block), so it holds all four
+    # composed services + thin shims. Its base order is now just `Strategy`.
+    # Behavior preservation is proven by the LD-22 parity gate NT-V3
+    # tests/migration/test_s8_elliot_5m_parity.py.
     "ElliotV5HO_NT": (
         "strategies.S8.S8_ElliotV5HO_5m_Binance.ElliotV5HO_5m_NT.ElliotV5HO_NT",
         [
-            "OrderLifecycleMixin",
-            "PositionMetadataMixin",
-            "SLGateMixin",
-            "DailyPnLKillMixin",
+            # BP-003: full SL-gate set (keeps _sl_observe_close + thin denied local).
+            "PositionMetadataForwarder",
+            "OrderEventLogForwarder",
+            "RiskGateForwarder",
             "Strategy",
         ],
     ),
@@ -122,18 +133,30 @@ EXPECTED_MROS: dict[str, tuple[str, list[str]]] = {
     "AdaptiveTrendV11_NTStrategy": (
         "strategies.S6.S6_AdaptiveTrend_V11_HO_Binance.AdaptiveTrendV11_NT.AdaptiveTrendV11_NTStrategy",
         [
+            # BP-003: 2-service (NO RiskGateForwarder — S6 never built the
+            # SL-gate/daily-kill services). Keeps its CUSTOM on_order_denied
+            # (fully shadows: no log, no super) + filled/rejected/canceled/expired.
+            "PositionMetadataForwarder",
+            "OrderEventLogForwarder",
             "Strategy",
         ],
     ),
     # B-007 (M6, 3rd deletion): S11 migrated off the 4-mixin chain to composed
     # services (OrderLogService + PositionMetadataService). SLGateMixin +
     # DailyPnLKillMixin were DORMANT in S11 (zero call sites; all gates false)
-    # and are dropped entirely. Its base order is now just `Strategy` (no
-    # deprecated mixins). Behavior preservation is proven by the LD-22 parity
-    # gate NT-V3 tests/migration/test_s11_ns4dca_parity.py.
+    # and are dropped entirely. BP-003 (service-binding forwarders): the
+    # delegating shims are now inherited from the shared forwarder mixins. S11
+    # uses only PositionMetadataForwarder + OrderEventLogForwarder (NO
+    # RiskGateForwarder — it never constructs the SL-gate / daily-kill services).
+    # It keeps its own 4 thin terminal handlers (filled/canceled/expired/rejected)
+    # locally, which the forwarder intentionally omits. Behavior preservation is
+    # proven by the LD-22 parity gate NT-V3 tests/migration/test_s11_ns4dca_parity.py
+    # (still green post-forwarders).
     "Newstrategy4dcaCTL_NTStrategy": (
         "strategies.S11.S11_ns4dca_Binance.Newstrategy4dcaCTL_NT.Newstrategy4dcaCTL_NTStrategy",
         [
+            "PositionMetadataForwarder",
+            "OrderEventLogForwarder",
             "Strategy",
         ],
     ),

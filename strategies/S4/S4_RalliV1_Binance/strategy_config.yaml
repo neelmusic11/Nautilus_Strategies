@@ -91,9 +91,9 @@ strategy:
   # SLGate / shared-gate configs — leave OFF; flip via NUI at Gate 3.
   g1_enabled: false
   btc_sma_bars: 4800
-  g9_enabled: true            # ON (2026-06-16): liquidity filter — design intent; seed-backtest confirmed edge holds on 43 liquid syms (universe 270->43), removes illiquid-alt inflation
+  g9_enabled: true            # ON (2026-06-16): liquidity filter design-intent; backtest edge holds on 43 liquid syms
   min_daily_notional_usdt: 1000000.0
-  rc1_enabled: true           # ON (2026-06-16): 6-mo history filter — design intent
+  rc1_enabled: true           # ON (2026-06-16): 6-mo history filter design-intent
   min_history_months: 6
   g2_enabled: false
   g9_liq_enabled: false

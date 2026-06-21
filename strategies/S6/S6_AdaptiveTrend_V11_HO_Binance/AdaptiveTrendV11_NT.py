@@ -212,7 +212,11 @@ from strategies.shared.futures_risk import (
     get_strategy_equity,
     set_symbol_leverage,
 )
-from strategies.shared.hard_floor_stop import cancel_hard_floor_stop
+from strategies.shared.hard_floor_stop import (
+    cancel_hard_floor_stop,
+    cancel_protective_orders_for_positions,
+    resolve_force_exit_target_position_ids,
+)
 from strategies.shared import fill_handlers as _fill_handlers
 from strategies.shared.entry_drift_warn import warn_on_currently_open_drift
 from strategies.shared.log_truth import (
@@ -236,7 +240,9 @@ _STRATEGY_PREFIX_TOKENS = frozenset({"ATV11-", "ADAPTIVE", "-EXTERNAL"})
 # strategies/shared/ as deprecated shims for the rest of the fleet migration
 # (canonical plan 04_PHASE_B.md:256).
 from strategies.shared.services import (
+    OrderEventLogForwarder,
     OrderLogService,
+    PositionMetadataForwarder,
     PositionMetadataService,
 )
 from strategies.shared.order_sizing import quantize_qty_to_step
@@ -1805,7 +1811,11 @@ def _try_import_sdk():
 # SECTION D — NautilusTrader Strategy
 # ═══════════════════════════════════════════════════════════════════════════
 
-class AdaptiveTrendV11_NTStrategy(Strategy):
+class AdaptiveTrendV11_NTStrategy(
+    PositionMetadataForwarder,
+    OrderEventLogForwarder,
+    Strategy,
+):
     """
     NautilusTrader execution layer wrapping the full AdaptiveTrendV11HO signal pipeline.
 
@@ -1853,91 +1863,9 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
         "PositionMetadataService",
     )
 
-    # ── B-006: composed-service delegating shims ────────────────────────
-    # These thin shims preserve the exact method/property surface that the
-    # 4-mixin chain used to provide, so that (a) S6's own call sites and
-    # (b) the fleet-wide shared modules strategies/shared/fill_handlers.py +
-    # entry_finalize.py — which call attach_metadata / pop_pending_entry_context
-    # / detach_metadata / register_pending_entry on ``self`` — keep working
-    # unchanged after the mixin inheritance is removed (parity hazard H10).
-    # Each one delegates to self._pos_meta (PositionMetadataService), the
-    # faithful 1:1 extraction of PositionMetadataMixin. self._pos_meta is
-    # constructed in __init__ (where _init_metadata_mixin used to run, H8).
-
-    def register_pending_entry(self, client_order_id_value: str, metadata) -> None:
-        self._pos_meta.register_pending_entry(client_order_id_value, metadata)
-
-    def register_pending_exit(self, client_order_id_value: str, symbol: str) -> None:
-        self._pos_meta.register_pending_exit(client_order_id_value, symbol)
-
-    def pop_pending_entry_context(self, client_order_id_value: str):
-        return self._pos_meta.pop_pending_entry_context(client_order_id_value)
-
-    def pop_pending_exit_context(self, client_order_id_value: str):
-        return self._pos_meta.pop_pending_exit_context(client_order_id_value)
-
-    def clear_pending_order(self, client_order_id_value: str) -> None:
-        self._pos_meta.clear_pending_order(client_order_id_value)
-
-    def attach_metadata(self, position_id_value: str, metadata) -> None:
-        self._pos_meta.attach_metadata(position_id_value, metadata)
-
-    def detach_metadata(self, position_id_value: str):
-        return self._pos_meta.detach_metadata(position_id_value)
-
-    def get_metadata(self, position_id_value: str):
-        # H2: returns the LIVE mutable reference — on_order_filled mutates
-        # meta.entry_price / entry_qty / entry_time in place.
-        return self._pos_meta.get_metadata(position_id_value)
-
-    def has_metadata(self, position_id_value: str) -> bool:
-        return self._pos_meta.has_metadata(position_id_value)
-
-    @property
-    def open_metadata_count(self) -> int:
-        return self._pos_meta.open_metadata_count
-
-    def all_metadata(self) -> dict:
-        return self._pos_meta.all_metadata()
-
-    def open_position_count(self) -> int:
-        return self._pos_meta.open_position_count()
-
-    def is_flat_for(self, instrument_id) -> bool:
-        return self._pos_meta.is_flat_for(instrument_id)
-
-    def get_open_position_for(self, instrument_id):
-        return self._pos_meta.get_open_position_for(instrument_id)
-
-    def iter_open_positions(self):
-        return self._pos_meta.iter_open_positions()
-
-    def reconcile_metadata_with_cache(self) -> tuple[int, int]:
-        return self._pos_meta.reconcile_metadata_with_cache()
-
-    def _save_metadata_state(self) -> dict:
-        # H3: same on_save key "position_metadata" as the mixin.
-        return self._pos_meta.save_state()
-
-    def _load_metadata_state(self, state: dict) -> int:
-        return self._pos_meta.load_state(state)
-
-    # Read-through views of the service's internal dicts under the exact
-    # attribute names the mixin exposed. Shared fleet code introspects these
-    # defensively via getattr (e.g. fill_handlers._cleanup_rejected_entry_position
-    # reads strategy._pending_entry_ctx); exposing the LIVE dict objects keeps
-    # that path byte-identical to the pre-migration class (H10).
-    @property
-    def _position_metadata(self) -> dict:
-        return self._pos_meta._position_metadata
-
-    @property
-    def _pending_entry_ctx(self) -> dict:
-        return self._pos_meta._pending_entry_ctx
-
-    @property
-    def _pending_exit_ctx(self) -> dict:
-        return self._pos_meta._pending_exit_ctx
+    # ── BP-003: the 24-member position-metadata delegating surface is now
+    # provided by PositionMetadataForwarder (inherited above), forwarding to
+    # self._pos_meta. See strategies/shared/services/forwarders.py.
 
     # ── RR-W1-001: Symbol-based position helpers ────────────────────────
     def _has_open_position(self, sym: str) -> bool:
@@ -2536,58 +2464,12 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
         self._pending_exits.pop(coid, None)
         _fill_handlers.handle_cancel_or_expire(self, event)
 
-    # ── B-006 / H1: thin overrides for the order events S6 does NOT otherwise
-    # handle. Pre-migration these reached OrderLifecycleMixin via NT dispatch,
-    # which emitted a structured DEBUG line (or WARNING for the *_rejected
-    # denial-class events) and chained super() to the NT base. With the mixin
-    # removed from the MRO, NT would dispatch straight to Strategy's no-op and
-    # the per-event log line would vanish. These thin overrides re-emit the
-    # exact same line via OrderLogService, then super()→Strategy — byte-identical
-    # observability. (filled/rejected/denied/canceled/expired are handled above.)
-
-    def on_order_initialized(self, event) -> None:
-        self._order_log.log_event(event, "INITIALIZED")
-        super().on_order_initialized(event)
-
-    def on_order_emulated(self, event) -> None:
-        self._order_log.log_event(event, "EMULATED")
-        super().on_order_emulated(event)
-
-    def on_order_released(self, event) -> None:
-        self._order_log.log_event(event, "RELEASED")
-        super().on_order_released(event)
-
-    def on_order_submitted(self, event) -> None:
-        self._order_log.log_event(event, "SUBMITTED")
-        super().on_order_submitted(event)
-
-    def on_order_accepted(self, event) -> None:
-        self._order_log.log_event(event, "ACCEPTED")
-        super().on_order_accepted(event)
-
-    def on_order_triggered(self, event) -> None:
-        self._order_log.log_event(event, "TRIGGERED")
-        super().on_order_triggered(event)
-
-    def on_order_updated(self, event) -> None:
-        self._order_log.log_event(event, "UPDATED")
-        super().on_order_updated(event)
-
-    def on_order_pending_cancel(self, event) -> None:
-        self._order_log.log_event(event, "PENDING_CANCEL")
-        super().on_order_pending_cancel(event)
-
-    def on_order_pending_update(self, event) -> None:
-        self._order_log.log_event(event, "PENDING_UPDATE")
-        super().on_order_pending_update(event)
-
-    def on_order_cancel_rejected(self, event) -> None:
-        self._order_log.log_denial(event, "CANCEL_REJECTED", str(event.reason))
-        super().on_order_cancel_rejected(event)
-
-    def on_order_modify_rejected(self, event) -> None:
-        self._order_log.log_denial(event, "MODIFY_REJECTED", str(event.reason))
-        super().on_order_modify_rejected(event)
+    # ── BP-003: the 11 uniformly-thin order-event handlers (9 informational
+    # + cancel_rejected + modify_rejected) are now provided by
+    # OrderEventLogForwarder (inherited above). S6's own filled/rejected/
+    # canceled/expired (fill-dispatch) and on_order_denied (which fully
+    # SHADOWS — no log, no super — preserved exactly) stay above; the
+    # forwarder omits all five so S6's behaviour is byte-identical.
 
     # ── UPL-1: mark-price push handler ─────────────────────────────────────
 
@@ -4444,6 +4326,16 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
         except (TypeError, ValueError):
             limit_price = None
 
+        # 3G-D: resolve the exact target position id(s) BEFORE submit (read-only,
+        # PG-based; handles single AND 'all', spot AND futures) so the
+        # protective-order cancel below survives a submit failure, is not racy
+        # with the close fill flattening the position, and — critically on this
+        # HEDGING strategy — cancels ONLY the closed position's stop, never a
+        # sibling position's stop on the same instrument (R1 C1).
+        _fe_target_position_ids = resolve_force_exit_target_position_ids(
+            self, payload, self._nui_client
+        )
+
         if raw_tid.lower() == "all":
             try:
                 n = self._nui_client.close_all_positions(
@@ -4455,16 +4347,14 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 log.error(f"[CMD] force_exit ALL failed: {exc}")
                 raise
             log.info(f"[CMD] force_exit ALL submitted={n}")
-            # A6 (audit 3h): after a close-all, cancel EVERY tracked hard-floor stop
-            # so no orphan floor lingers (futures floors are reduce_only, so this is
-            # belt-and-suspenders + clears rejected-order noise). Submit-then-cancel
+            # A6 (audit 3h) + 3G-D: after a close-all, cancel the protective
+            # working orders (hard-floor stop + any reduce-only TP/SL) for every
+            # closed position by matching the NT cache order→position index —
+            # restart-safe + scoped to exactly the positions being closed
+            # (symbol-filtered close-all does not over-cancel). Submit-then-cancel
             # (A5): only after closes are in-flight.
             if n > 0:
-                for _fk in list(getattr(self, "_hard_floor_stops", {}) or {}):
-                    try:
-                        cancel_hard_floor_stop(strategy=self, position_key=_fk)
-                    except Exception:
-                        pass
+                cancel_protective_orders_for_positions(self, _fe_target_position_ids)
             return int(n)
 
         try:
@@ -4489,6 +4379,10 @@ class AdaptiveTrendV11_NTStrategy(Strategy):
                 f"force_exit could not submit close for tradeid={raw_tid} "
                 "(no matching open live_trades row)"
             )
+        # 3G-D: cancel the closed position's protective working orders (hard-floor
+        # stop + any reduce-only TP/SL) only AFTER the close is in-flight (A5),
+        # scoped to the exact target position id(s).
+        cancel_protective_orders_for_positions(self, _fe_target_position_ids)
         log.info(f"[CMD] force_exit submitted=1 tradeid={raw_tid}")
         return 1
 

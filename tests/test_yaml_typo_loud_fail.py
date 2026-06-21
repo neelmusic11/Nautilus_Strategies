@@ -34,15 +34,13 @@ if str(REPO) not in sys.path:
 from strategies.shared.validate_yamls import resolve_config_class  # noqa: E402
 
 # (yaml_relative_path, "Module:ClassName")  — one row per live YAML.
-# The S11 Futures variant is included defensively per user-approved
-# W1.T1 plan even though it's not currently deployed.
+# (BP-004) S2/ZvwapStrategy, S7/VisionDonchianChand, and the dormant S11 Futures
+# variant were retired to Nautilus_Strategies/retired/ and removed from this list.
 LIVE_CONFIGS: list[tuple[str, str]] = [
     ("strategies/S1/S1_VisionDonchian_Binance/s1_vd_nt_config.yaml",
      "VisionDonchianV1C_NT:VisionDonchianV1C_NTConfig"),
     ("strategies/S1/S1_VisionDonchian_Binance/s1_vd_v12_config.yaml",
      "VisionDonchianV1_2_NT:VisionDonchianV1_2_NTConfig"),
-    ("strategies/S2/S2_ZvwapStrategy_Binance/strategy_config.yaml",
-     "ZvwapStrategy_NT:ZvwapStrategyConfig"),
     ("strategies/S3/S3_MacheteV8b_Binance/strategy_config.yaml",
      "MacheteV8b_NT:MacheteV8bConfig"),
     ("strategies/S4/S4_RalliV1_Binance/strategy_config.yaml",
@@ -51,14 +49,10 @@ LIVE_CONFIGS: list[tuple[str, str]] = [
      "ElliotV5HO_30m_NT:ElliotV5HO_30m_NTConfig"),
     ("strategies/S6/S6_AdaptiveTrend_V11_HO_Binance/at_v11_ho_nt_config.yaml",
      "AdaptiveTrendV11_NT:AdaptiveTrendV11_NTConfig"),
-    ("strategies/S7/S7_VisionDonchianChand_Binance/strategy_config.yaml",
-     "VisionDonchianChand_NT:VisionDonchianV1_2_Chand_NTConfig"),
     ("strategies/S8/S8_ElliotV5HO_5m_Binance/strategy_config.yaml",
      "ElliotV5HO_5m_NT:ElliotV5HOConfig"),
     ("strategies/S11/S11_ns4dca_Binance/ns4dca_ctl_nt_config.yaml",
      "Newstrategy4dcaCTL_NT:Newstrategy4dcaCTL_NTConfig"),
-    ("strategies/S11/S11_ns4dca_Binance/ns4dca_ctl_nt_futures_config.yaml",
-     "Newstrategy4dcaCTL_NT_Futures:Newstrategy4dcaCTL_NTFuturesConfig"),
 ]
 
 # Canary key name: random-looking, prefixed with AUD-035 so a future

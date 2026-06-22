@@ -868,6 +868,15 @@ def _build_strategy_config_dict(
     nt_contract = build_nt_platform_contract(cfg, dry_run=dry_run, demo=demo, testnet=testnet)
 
     strategy_config_dict = dict(strat_cfg)
+    # Phase E.5 (2026-06-22): NT StrategyId distinctness is enforced by the CI fleet
+    # gate (tests/test_command_lifecycle_fleet_gate.py), NOT by pinning strategy_id
+    # here. Pinning is infeasible against NT-core: StrategyConfig.strategy_id is typed
+    # StrategyId (must contain a hyphen) and Strategy.__init__ builds
+    # StrategyId(f"{component_id}-{order_id_tag}") where component_id = config.strategy_id
+    # when set — so a bare class name fails the hyphen rule (fleet won't boot) and a
+    # full id double-appends the tag (changes the live id). The id is therefore left
+    # as NT derives it from the class name (component_id), and the gate fails loud if
+    # two runnable strategies ever resolve to the same class-name component.
     if nt_contract["strategy_oms_type"] is not None:
         strategy_config_dict["oms_type"] = nt_contract["strategy_oms_type"]
     if "contingent_orders" in nt_contract["capabilities"]:

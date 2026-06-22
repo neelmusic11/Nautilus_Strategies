@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import sys
+import threading
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -1109,6 +1110,9 @@ def _make_projection_stub(bridge, cache_positions, pg_open_rows, has_observed_po
     stub = SimpleNamespace(
         _pg_available=True,
         _pg_conn=SimpleNamespace(cursor=lambda: cursor),
+        # 2026-06-21 connection-isolation fix: recon holds _pg_lock across its
+        # autocommit=False transaction. Stub a real RLock so the unbound method runs.
+        _pg_lock=threading.RLock(),
         _reconnect_pg=lambda: None,
         cache=SimpleNamespace(
             positions_open=lambda strategy_id=None: list(cache_positions),

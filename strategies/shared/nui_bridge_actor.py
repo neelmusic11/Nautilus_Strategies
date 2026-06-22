@@ -23,8 +23,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping, Optional
@@ -476,6 +478,73 @@ class NUIBridgeConfig(ActorConfig, frozen=True, forbid_unknown_fields=True):
     force_cache_integrity_check: bool = False
 
 
+class _LockedPgConn:
+    """Thread-safe wrapper over a raw psycopg2 connection + an RLock.
+
+    Installed as ``self._pg_conn`` by ``_connect_pg`` so that EVERY existing
+    ``self._pg_conn.cursor()`` / ``.commit()`` / ``.autocommit = …`` call is
+    transparently serialised on the bridge's ``_pg_lock`` — no call-site changes.
+
+    Why this is needed: NautilusTrader runs the bridge's data/event handlers on the
+    asyncio event-loop thread and its ``clock.set_timer`` callbacks (recon,
+    command-poll) on the multi-threaded Tokio runtime (NT-core
+    crates/common/src/live/timer.rs:192,220-293). These are serialised only by the
+    GIL, which psycopg2 releases during blocking socket I/O — so two callbacks could
+    use the raw, non-thread-safe connection concurrently. The recon path toggles
+    ``autocommit``; a concurrent tick write would then land inside recon's open
+    transaction → stuck ``idle in transaction`` holding ``quote_snapshots`` locks →
+    fleet-wide lock-timeout cascade (2026-06-21 incident).
+
+    ``.cursor()`` holds the lock for the whole cursor block. ``commit``/``rollback``/
+    ``close`` and the ``autocommit`` get/set are lock-guarded. Everything else
+    delegates to the raw connection. The lock is the bridge's RE-ENTRANT ``_pg_lock``,
+    so the recon path (which acquires the lock across its entire multi-statement
+    transaction) can still nest cursor/commit calls on the same thread."""
+
+    __slots__ = ("_lock", "_raw")
+
+    def __init__(self, lock: "threading.RLock", raw) -> None:
+        object.__setattr__(self, "_lock", lock)
+        object.__setattr__(self, "_raw", raw)
+
+    @contextmanager
+    def cursor(self, *args, **kwargs):
+        with self._lock:
+            cur = self._raw.cursor(*args, **kwargs)
+            try:
+                yield cur
+            finally:
+                try:
+                    cur.close()
+                except Exception:
+                    pass
+
+    def commit(self) -> None:
+        with self._lock:
+            self._raw.commit()
+
+    def rollback(self) -> None:
+        with self._lock:
+            self._raw.rollback()
+
+    def close(self) -> None:
+        with self._lock:
+            self._raw.close()
+
+    @property
+    def autocommit(self):
+        return self._raw.autocommit
+
+    @autocommit.setter
+    def autocommit(self, value) -> None:
+        with self._lock:
+            self._raw.autocommit = value
+
+    def __getattr__(self, name):
+        # Delegate read-only attrs (e.g. ``closed``, ``notices``) to the raw conn.
+        return getattr(object.__getattribute__(self, "_raw"), name)
+
+
 class NUIBridgeActor(Actor):
     """Event-driven bridge from NT MessageBus to PG + PG NOTIFY.
 
@@ -494,8 +563,27 @@ class NUIBridgeActor(Actor):
         self._notify_channel = config.notify_channel
         self._pg_conn = None
         self._pg_available = False
-        # Phase 15 M-CL2: command-lifecycle projection. conn_getter is lazy so it
-        # always uses the CURRENT autocommit connection (the bridge reconnects).
+        # CONCURRENCY (2026-06-21): the bridge's PG work runs on TWO OS threads —
+        # data/event handlers (on_quote_tick / order+position events) execute inline
+        # on the asyncio event-loop thread, while clock.set_timer callbacks (recon,
+        # command-poll) fire on NT-core's multi-threaded Tokio runtime. They are
+        # serialised only by the GIL, which psycopg2 RELEASES during blocking socket
+        # I/O — so two of these methods could use ``self._pg_conn`` (a non-thread-safe
+        # psycopg2 connection) at the same wall-clock moment. The recon path also
+        # toggles the connection's ``autocommit`` flag, so a concurrent tick write
+        # could land inside recon's open transaction → stuck ``idle in transaction``
+        # holding ``quote_snapshots`` locks → fleet-wide lock-timeout cascade →
+        # ``cursor already closed`` → reconciliation failure. This RLock serialises
+        # ALL access to ``self._pg_conn``: every cursor goes through ``_pg_cursor``,
+        # and each recon transaction + the reconnect lifecycle holds the lock for its
+        # whole duration, so no other thread can touch the connection mid-transaction.
+        # Re-entrant so the recon path (which holds the lock) can nest ``_pg_cursor``.
+        self._pg_lock = threading.RLock()
+        # Phase 15 M-CL2: command-lifecycle projection. conn_getter returns the live
+        # _pg_conn, which is the thread-safe _LockedPgConn proxy in production — so
+        # the projection's cursors (run on the event-loop thread via
+        # _on_order_event / _on_position_event) serialise against timer-thread recon
+        # on the same RLock with no special handling.
         self._command_projection = (
             _CommandProjection(conn_getter=lambda: self._pg_conn, logger=self.log)
             if _CommandProjection is not None
@@ -3150,6 +3238,13 @@ class NUIBridgeActor(Actor):
         # via _prepare_reconciliation_open_rows() at the top of this
         # method and committed on its own — leaving partial rewrites if
         # the projection later blew up.
+        #
+        # CONCURRENCY (2026-06-21): hold _pg_lock for the WHOLE autocommit=False
+        # transaction so a tick write on the event-loop thread cannot land inside it
+        # (the stuck idle-in-transaction / fleet quote_snapshots lock-contention root
+        # cause). getattr() below cannot raise, so there is no lock-leak window before
+        # the try/finally that releases it.
+        self._pg_lock.acquire()
         old_autocommit = getattr(self._pg_conn, "autocommit", True)
         try:
             if old_autocommit:
@@ -3489,6 +3584,7 @@ class NUIBridgeActor(Actor):
                     "[NUIBridge] restoring PG autocommit failed (project): %s",
                     autocommit_exc,
                 )
+            self._pg_lock.release()
 
         if (
             summary["inserted"]
@@ -3752,6 +3848,9 @@ class NUIBridgeActor(Actor):
             pid = str((pg_state or {}).get("nt_position_id") or "").strip()
             return pid or None
 
+        # CONCURRENCY (2026-06-21): hold _pg_lock for the whole autocommit=False
+        # transaction (see _project_cache_to_pg). Released in the finally below.
+        self._pg_lock.acquire()
         old_autocommit = getattr(self._pg_conn, "autocommit", True)
         try:
             if old_autocommit:
@@ -3943,6 +4042,7 @@ class NUIBridgeActor(Actor):
                 self._pg_conn.autocommit = old_autocommit
             except Exception as autocommit_exc:
                 self.log.exception("[NUIBridge] restoring PG autocommit failed: %s", autocommit_exc)
+            self._pg_lock.release()
 
         # Content-based dedupe: only emit a Telegram RECONCILIATION_ALERT
         # when the alert payload has changed vs. the last alert for the
@@ -4035,6 +4135,9 @@ class NUIBridgeActor(Actor):
             return 0
         inserted = 0
         trader_id = str(getattr(self, "trader_id", "TRADER-UNKNOWN"))
+        # CONCURRENCY (2026-06-21): hold _pg_lock for the whole autocommit=False
+        # transaction (see _project_cache_to_pg). Released in the finally below.
+        self._pg_lock.acquire()
         old_autocommit = getattr(self._pg_conn, "autocommit", True)
         try:
             if old_autocommit:
@@ -4129,6 +4232,7 @@ class NUIBridgeActor(Actor):
                 self._pg_conn.autocommit = old_autocommit
             except Exception:
                 pass
+            self._pg_lock.release()
         return inserted
 
     def _detect_duplicate_order_ids(self, open_orders: list[dict[str, Any]]) -> int:
@@ -5408,12 +5512,16 @@ class NUIBridgeActor(Actor):
             return
 
         try:
-            self._pg_conn = psycopg2.connect(
+            raw_conn = psycopg2.connect(
                 dsn,
                 connect_timeout=3,
                 options="-c statement_timeout=10000",
             )
-            self._pg_conn.autocommit = True  # NOTIFY requires autocommit
+            raw_conn.autocommit = True  # NOTIFY requires autocommit
+            # Wrap in the thread-safe proxy so every _pg_conn cursor/commit/autocommit
+            # access serialises on _pg_lock (event-loop tick writes vs Tokio-thread
+            # recon — see _LockedPgConn). No call-site changes needed.
+            self._pg_conn = _LockedPgConn(self._pg_lock, raw_conn)
             self._pg_available = True
             self.log.info("[NUIBridge] PG connected (autocommit=True for NOTIFY)")
         except Exception as exc:
@@ -6137,9 +6245,14 @@ class NUIBridgeActor(Actor):
             self._reconnect_pg()
 
     def _reconnect_pg(self) -> None:
-        """Attempt to reconnect after a PG error."""
-        self._close_pg()
-        try:
-            self._connect_pg()
-        except Exception:
-            pass
+        """Attempt to reconnect after a PG error.
+
+        Holds ``_pg_lock`` so the connection swap (close → reopen) cannot race a
+        cursor on another thread, and so a reconnect triggered inside a recon
+        transaction's error path serialises against concurrent tick writes."""
+        with self._pg_lock:
+            self._close_pg()
+            try:
+                self._connect_pg()
+            except Exception:
+                pass

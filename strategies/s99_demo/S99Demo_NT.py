@@ -85,10 +85,15 @@ class S99DemoConfig(StrategyConfig, frozen=True, forbid_unknown_fields=True):
     stop_loss_pct: float = 0.05
     cooldown_bars: int = 2
 
-    # ── Identity (display only; unused offline, kept for template parity) ─────
-    position_id_prefix: str = "S99-DEMO-"
-    nui_strategy_id: str = "s99-demo"
-    nui_display_name: str = "S99 Dev Demo"
+    # ── Identity (display only; unused offline) ───────────────────────────────
+    # Deliberately NON-deployable sentinels: if this dev example is ever copied
+    # into strategies.d/ by mistake, these values do NOT collide with any real
+    # strategy's namespace (nui_strategy_id / position_id_prefix route real
+    # positions + feed the kill-switch — see the 2026-06-21 prefix-token
+    # incident). The production template keeps real identity fields.
+    position_id_prefix: str = "DO-NOT-DEPLOY-S99-"
+    nui_strategy_id: str = "DO-NOT-DEPLOY-s99-demo"
+    nui_display_name: str = "S99 Dev Demo (DO NOT DEPLOY)"
 
 
 @dataclass
@@ -204,11 +209,17 @@ class S99Demo_NT(OrderEventLogForwarder, Strategy):
 
     def _entry_signal(self, st: _SymState) -> bool:
         """True on a fresh fast-over-slow bullish crossover (not while it stays
-        above). Returns False until both SMAs are warm."""
+        above). Returns False until both SMAs are warm.
+
+        The FIRST warm bar (``fast_above is None``) counts as a cross if fast is
+        already above slow — otherwise a series that is already trending up at
+        warmup (fast above slow the whole time) would never signal at all. So a
+        cross = "fast is above slow AND it was not already-above last bar".
+        """
         if st.fast_sma is None or st.slow_sma is None:
             return False
         above = st.fast_sma > st.slow_sma
-        crossed_up = (st.fast_above is False) and above
+        crossed_up = above and (st.fast_above is not True)
         st.fast_above = above
         return crossed_up
 
@@ -241,6 +252,12 @@ class S99Demo_NT(OrderEventLogForwarder, Strategy):
     # ═══════════════════════════════════════════════════════════════════════
     # Order plumbing
     # ═══════════════════════════════════════════════════════════════════════
+    # NOTE for anyone copying this: the demo updates per-symbol state (entry_price,
+    # cooldown) at SUBMIT time because the offline IOC market orders always fill
+    # immediately. A LIVE strategy must key position state off the FILL
+    # (on_order_filled / on_position_opened|closed), never the submit — an
+    # unfilled or rejected order would otherwise leave state lying. The
+    # production template (DemoStrategy_NT.py) shows the fill-keyed pattern.
     def _open(self, canon: str, inst_id: InstrumentId, close: float) -> None:
         instrument = self.cache.instrument(inst_id)
         if instrument is None:

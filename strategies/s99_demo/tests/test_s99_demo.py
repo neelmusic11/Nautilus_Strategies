@@ -36,7 +36,7 @@ from strategies.s99_demo.S99Demo_NT import (
 _NS_5M = 5 * 60 * 1_000_000_000
 
 
-def _make_instrument(canon: str = "BTC") -> CryptoPerpetual:
+def _make_instrument(canon: str) -> CryptoPerpetual:
     raw = f"{canon}USDT-PERP"
     return CryptoPerpetual(
         instrument_id=InstrumentId(Symbol(raw), Venue("BINANCE")),
@@ -83,7 +83,11 @@ def _make_bars(bar_type: BarType, n: int = 120) -> list[Bar]:
     return bars
 
 
-def _run(config_overrides: dict | None = None, n_bars: int = 120) -> dict:
+def _run(
+    symbols: tuple[str, ...] = ("BTC",),
+    config_overrides: dict | None = None,
+    n_bars: int = 120,
+) -> dict:
     engine = BacktestEngine(
         config=BacktestEngineConfig(
             logging=LoggingConfig(log_level="ERROR", bypass_logging=False),
@@ -94,14 +98,16 @@ def _run(config_overrides: dict | None = None, n_bars: int = 120) -> dict:
         oms_type=OmsType.HEDGING,
         account_type=AccountType.MARGIN,
         base_currency=USDT,
-        starting_balances=[Money(10_000.0, USDT)],
+        starting_balances=[Money(100_000.0, USDT)],
         default_leverage=Decimal("1"),
     )
-    inst = _make_instrument("BTC")
-    engine.add_instrument(inst)
-    bt = BarType.from_str("BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL")
-    engine.add_data(_make_bars(bt, n_bars))
-    cfg = {"universe": ("BTC",), "timeframe": "5m"}
+    # Identical series per symbol (no phase offset) so all symbols cross on the
+    # same bars — this is what makes the max_open gate actually bind.
+    for canon in symbols:
+        engine.add_instrument(_make_instrument(canon))
+        bt = BarType.from_str(f"{canon}USDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL")
+        engine.add_data(_make_bars(bt, n_bars))
+    cfg = {"universe": tuple(symbols), "timeframe": "5m"}
     cfg.update(config_overrides or {})
     engine.add_strategy(
         StrategyFactory.create(
@@ -130,6 +136,7 @@ def test_config_defaults_and_forbid_unknown():
     assert cfg.universe == ("BTC",)
     assert cfg.timeframe == "5m"
     assert cfg.fast_n < cfg.slow_n
+    assert cfg.nui_strategy_id.startswith("DO-NOT-DEPLOY")  # M3: non-deployable sentinel
     with pytest.raises(TypeError):
         S99DemoConfig(bogus_field=1)
 
@@ -149,27 +156,30 @@ def test_timeframe_to_nt_maps_and_rejects():
 # --------------------------------------------------------------------------- #
 # pure signal/indicator logic (no engine)
 # --------------------------------------------------------------------------- #
-def test_entry_signal_only_fires_on_fresh_crossover():
+def test_entry_signal_fires_on_fresh_cross_and_first_warm_uptrend():
     strat = S99Demo_NT.__new__(S99Demo_NT)  # bypass NT init; pure-method test
     strat.cfg = S99DemoConfig()
     st = _SymState()
     # Not warm yet → no signal.
     assert strat._entry_signal(st) is False
-    # Force a below→above transition.
-    st.fast_sma, st.slow_sma, st.fast_above = 10.0, 11.0, False
-    # fast still below → no cross, records above=False.
-    assert strat._entry_signal(st) is False
-    st.fast_sma, st.slow_sma = 12.0, 11.0  # fast now above
+    # L3 / H2: FIRST warm bar already above (fast_above is None) MUST fire, else a
+    # series trending up at warmup never signals.
+    st.fast_sma, st.slow_sma = 12.0, 11.0
     assert strat._entry_signal(st) is True
     # Staying above must NOT re-fire.
     assert strat._entry_signal(st) is False
+    # Drop below, then cross back up → fires again.
+    st.fast_sma, st.slow_sma = 10.0, 11.0
+    assert strat._entry_signal(st) is False
+    st.fast_sma, st.slow_sma = 12.0, 11.0
+    assert strat._entry_signal(st) is True
 
 
 def test_exit_reason_hard_stop_and_signal():
     strat = S99Demo_NT.__new__(S99Demo_NT)
     strat.cfg = S99DemoConfig(stop_loss_pct=0.05)
     st = _SymState(entry_price=100.0, fast_sma=10.0, slow_sma=9.0)
-    assert strat._exit_reason(st, close=100.0) == ""        # holding
+    assert strat._exit_reason(st, close=100.0) == ""          # holding
     assert strat._exit_reason(st, close=94.9) == "hard_stop"  # -5.1%
     st2 = _SymState(entry_price=100.0, fast_sma=9.0, slow_sma=10.0)
     assert strat._exit_reason(st2, close=100.0) == "signal"   # fast<slow
@@ -184,11 +194,17 @@ def test_offline_run_opens_and_closes_positions():
     assert out["closed"] >= 1, "exit signal should close at least one position"
 
 
-def test_max_open_gate_caps_concurrency():
-    # 1 symbol → at most 1 open at a time regardless; assert never exceeded by
-    # checking the cap holds with max_open_trades=1.
-    out = _run(config_overrides={"max_open_trades": 1})
-    assert out["open"] <= 1
+def test_max_open_gate_throttles_across_symbols():
+    # 4 symbols with IDENTICAL series cross on the same bars. With max_open=2 the
+    # gate must block the 3rd/4th symbol's entry each cross-cycle, so STRICTLY
+    # fewer total positions open than an effectively-ungated run (max_open=99).
+    gated = _run(symbols=("BTC", "ETH", "SOL", "BNB"), config_overrides={"max_open_trades": 2})
+    ungated = _run(symbols=("BTC", "ETH", "SOL", "BNB"), config_overrides={"max_open_trades": 99})
+    assert gated["total"] < ungated["total"], (
+        f"max_open gate did not throttle: gated={gated['total']} ungated={ungated['total']}"
+    )
+    # And the final open count never exceeds the cap.
+    assert gated["open"] <= 2
 
 
 def test_warmup_gate_blocks_until_warm():

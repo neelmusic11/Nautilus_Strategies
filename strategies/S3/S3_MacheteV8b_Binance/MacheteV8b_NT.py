@@ -48,6 +48,7 @@ from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.trading.strategy import Strategy
 from strategies.shared.boot_checks import assert_bnb_burn_disabled
 from strategies.shared.futures_risk import get_strategy_equity
+from strategies.shared.hard_floor_stop import SAFETY_ORDER_TAG  # I-1 safety-order tag
 from strategies.shared.nui_pg_wiring import init_nui_and_pg, register_force_exit_callback
 
 # B-007 (S3, 5th fleet deletion): S3 no longer inherits the 4 shared mixins.
@@ -1231,6 +1232,7 @@ class MacheteV8b_NT(
             close_order = self.order_factory.market(
                 instrument_id=inst_id, order_side=OrderSide.SELL,
                 quantity=pos.quantity, time_in_force=TimeInForce.IOC, reduce_only=True,
+                tags=[SAFETY_ORDER_TAG],  # I-1: protective exit must never be throttle-dropped
             )
             self.register_pending_exit(close_order.client_order_id.value, inst_id.symbol.value)
             self.submit_order(close_order, position_id=pos.id)

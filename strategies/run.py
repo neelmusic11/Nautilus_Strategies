@@ -203,8 +203,10 @@ _ALLOWED_EXEC_ENGINE_KEYS = frozenset({
 _ALLOWED_RISK_ENGINE_KEYS = frozenset({
     "bypass",
     "max_order_submit_rate",
+    "max_order_submit_safety_rate",     # Phase I (I-1b): never-drop safety lane rate
     "max_order_modify_rate",
     "max_notional_per_order",
+    "throttle_exempt_reduce_only",      # Phase I (I-1b): reduce_only → safety lane (interim)
     "debug",
 })
 # G6 / K-05: keys that MUST be explicitly set in nt.risk_engine when running
@@ -1076,6 +1078,13 @@ def build_nui_runtime_metadata(
         metadata["risk_max_order_submit_rate"] = nt_contract["risk_engine"]["max_order_submit_rate"]
     if "max_order_modify_rate" in nt_contract["risk_engine"]:
         metadata["risk_max_order_modify_rate"] = nt_contract["risk_engine"]["max_order_modify_rate"]
+    # Phase I (I-1b): surface the never-drop safety lane envelope (default-aware).
+    metadata["risk_max_order_submit_safety_rate"] = nt_contract["risk_engine"].get(
+        "max_order_submit_safety_rate", "50/00:00:01"
+    )
+    metadata["risk_throttle_exempt_reduce_only"] = nt_contract["risk_engine"].get(
+        "throttle_exempt_reduce_only", False
+    )
     if "max_notional_per_order" in nt_contract["risk_engine"]:
         metadata["risk_max_notional_per_order"] = nt_contract["risk_engine"]["max_notional_per_order"]
     if nt_contract["venue_oms_types"]:

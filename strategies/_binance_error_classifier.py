@@ -114,6 +114,24 @@ def classify(reason: str) -> ClassifiedError:
         # position. Conservative substring match: only the explicit RiskEngine
         # phrase "reduce only order" (lowercased) to avoid false positives.
         reason_lower = reason.lower()
+        # Phase I (I-1, 2026-06-23): the LOCAL RiskEngine order-submit throttle
+        # drops over-rate submits with "Exceeded MAX_ORDER_SUBMIT_RATE" and NO
+        # Binance numeric code. Classify it DISTINCTLY (never REDUCE_ONLY_REJECTED,
+        # whose "already flat → silent success" semantics would abandon a real
+        # naked position) so the I-1a backstop can retry a dropped SAFETY order.
+        # The order never reached the venue — it is a local drop, not a venue
+        # rate-limit (-1003/-1015).
+        if "exceeded max_order_submit_rate" in reason_lower:
+            return ClassifiedError(
+                code=0,
+                tier=1,
+                event_type="ORDER_SUBMIT_RATE_DROPPED",
+                summary=(
+                    "Local RiskEngine dropped an order submit "
+                    "(exceeded max_order_submit_rate) — it never reached the venue."
+                ),
+                raw=reason,
+            )
         if "reduce only order" in reason_lower or "reduceonly order" in reason_lower:
             return ClassifiedError(
                 code=0,

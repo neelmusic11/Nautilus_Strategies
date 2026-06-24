@@ -53,14 +53,14 @@ def _method_body(sig: str) -> str:
 
 def test_fallback_poll_claims_force_exit_and_kill_switch_lease_free_force_exit():
     body = _method_body("def _poll_pending_nui_commands(")
-    assert "command IN ('kill_switch', 'force_exit')" in body, (
+    assert "lower(command) IN ('kill_switch', 'force_exit')" in body, (
         "bridge poll must claim BOTH kill_switch and force_exit (it is the sole "
-        "claimer of force_exit; the SDK daemon excludes it)"
+        "claimer of force_exit; the SDK daemon excludes it). I-2: case-insensitive."
     )
     assert "UPDATE nui_commands" in body and "RETURNING" in body
     assert "status = 'pending'" in body or "status='pending'" in body
     # force_exit is claimed lease-free so the lease-reaper can't double-execute it.
-    assert "WHEN command = 'force_exit'" in body and "THEN NULL" in body, (
+    assert "WHEN lower(command) = 'force_exit'" in body and "THEN NULL" in body, (
         "force_exit must be claimed with lease_expires_ts=NULL (projection owns "
         "completion; a live lease would let the reaper re-queue a DOUBLE force_exit)"
     )

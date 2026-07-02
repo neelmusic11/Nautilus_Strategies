@@ -103,6 +103,7 @@ from strategies.shared.hard_floor_stop import (
     cancel_hard_floor_stop,
     cancel_protective_orders_for_positions,
     resolve_force_exit_target_position_ids,
+    SAFETY_ORDER_TAG,
 )
 from strategies.shared import fill_handlers as _fill_handlers
 from strategies.shared.entry_drift_warn import warn_on_currently_open_drift
@@ -1400,6 +1401,7 @@ class Newstrategy4dcaCTL_NTStrategy(
                 order_side=exit_side,
                 quantity=qty,
                 time_in_force=TimeInForce.IOC,
+                tags=[SAFETY_ORDER_TAG],  # I-1: protective exit must never be throttle-dropped
             )
 
             coid = order.client_order_id.value

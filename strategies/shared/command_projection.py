@@ -281,7 +281,7 @@ class CommandProjection:
             # terminals (rejected/denied) always apply — a rejected close must
             # surface fast with its still-open evidence (§6c "one of N rejected").
             _n_targets = len(target_pids) if target_pids else 0
-            if (str(command) == "force_exit" and _n_targets > 1
+            if (str(command).lower() == "force_exit" and _n_targets > 1  # I-2: case-insensitive
                     and new_state in ("completed", "filled")):
                 new_state = "partially_filled"
 
@@ -489,7 +489,7 @@ class CommandProjection:
             cur.execute(
                 "SELECT id, strategy_id, lifecycle_state, status, target_position_ids "
                 "FROM nui_commands "
-                "WHERE command = 'force_exit' "
+                "WHERE lower(command) = 'force_exit' "  # I-2: case-insensitive completion
                 "  AND target_position_ids IS NOT NULL "
                 "  AND %s = ANY(target_position_ids)",
                 (nt_position_id,),

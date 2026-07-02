@@ -4865,7 +4865,10 @@ class NUIBridgeActor(Actor):
                            lease_expires_ts = EXTRACT(EPOCH FROM NOW()) + 120,
                            acked_at = EXTRACT(EPOCH FROM NOW())
                      WHERE strategy_id = %s
-                       AND command = 'recon_adopt'
+                       -- I-2: case-insensitive (symmetry with the SDK daemon's
+                       -- lower(command) NOT IN exclusion — else an un-normalized
+                       -- RECON_ADOPT is claimed by neither consumer → orphaned).
+                       AND lower(command) = 'recon_adopt'
                        AND status = 'pending'
                     RETURNING id, payload
                     """,
@@ -4929,12 +4932,18 @@ class NUIBridgeActor(Actor):
                            -- Claim it lease-free ATOMICALLY here — no two-commit window
                            -- between claim and a separate lease-clear. kill_switch keeps
                            -- the 120s crash-recovery lease (bridge completes it in-process).
-                           lease_expires_ts = CASE WHEN command = 'force_exit'
+                           -- I-2 (2026-06-24): lower(command) so an un-normalized
+                           -- 'FORCE_EXIT' row is leased-free (NOT 120s). A wrong
+                           -- lease here = lease-reaper re-queue = DOUBLE force_exit.
+                           lease_expires_ts = CASE WHEN lower(command) = 'force_exit'
                                                    THEN NULL
                                                    ELSE EXTRACT(EPOCH FROM NOW()) + 120 END,
                            acked_at = EXTRACT(EPOCH FROM NOW())
                      WHERE strategy_id = %s
-                       AND command IN ('kill_switch', 'force_exit')
+                       -- I-2: case-insensitive claim so a future un-normalized
+                       -- producer can't silently misroute force_exit to the SDK
+                       -- legacy lane ("no handler registered" = flatten fails).
+                       AND lower(command) IN ('kill_switch', 'force_exit')
                        AND status = 'pending'
                     RETURNING id, command, payload, lease_id
                     """,
@@ -4948,7 +4957,10 @@ class NUIBridgeActor(Actor):
 
         for row in rows:
             command_id, command, payload_raw, lease_id = (
-                int(row[0]), str(row[1]), row[2], str(row[3]) if row[3] is not None else None,
+                # I-2: normalize the verb to lowercase so the case-insensitive
+                # claim above dispatches correctly (the `command == "force_exit"`
+                # branch below) for any un-normalized producer.
+                int(row[0]), str(row[1]).lower(), row[2], str(row[3]) if row[3] is not None else None,
             )
             try:
                 payload_str = (

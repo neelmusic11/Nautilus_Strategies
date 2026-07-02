@@ -39,7 +39,7 @@ nt:
     position_check_lookback_mins: 14400
   risk_engine:
     bypass: false
-    max_order_submit_rate: "5/00:00:01"
+    max_order_submit_rate: "30/00:00:01"   # I-1c (2026-06-23): raised 5→30/s. 5/s dropped protective hard_floor stops + exits in bar-boundary bursts (SAHARA naked-position incident). Stopgap until I-1b never-drop safety lane. ~300/10s account ceiling: single-runaway watch-item, capped structurally by I-1b.
   # AL-P1-CFG-002: Use mark price for futures uPnL (matches exchange margin calc)
   portfolio:
     use_mark_prices: true

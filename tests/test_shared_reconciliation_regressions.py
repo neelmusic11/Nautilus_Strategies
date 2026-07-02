@@ -956,10 +956,10 @@ def _stablecoin_guard_stub(bridge, row_dict):
     """Build a stub for _capture_native_position_report that records what
     ends up in `_native_position_reports`."""
     captured = {}
-    captured_ts = []
     stub = SimpleNamespace(
         _native_position_reports=captured,
         _native_position_reports_ts_ns=0,
+        _venue_flat_confirmed_ns={},
         _position_status_report_to_row=lambda r: row_dict,
         clock=SimpleNamespace(timestamp_ns=lambda: 12345),
     )
@@ -1096,7 +1096,13 @@ class _ProjectionCursor:
         return rows
 
 
-def _make_projection_stub(bridge, cache_positions, pg_open_rows, has_observed_populated_cache=True):
+def _make_projection_stub(
+    bridge,
+    cache_positions,
+    pg_open_rows,
+    has_observed_populated_cache=True,
+    venue_confirmed_flat=True,
+):
     """Stub a NUIBridgeActor for `_project_cache_to_pg`-style tests.
 
     `cache_positions`: list of SimpleNamespace simulating NT Position objects.
@@ -1107,6 +1113,7 @@ def _make_projection_stub(bridge, cache_positions, pg_open_rows, has_observed_po
         never observed it populated.
     """
     cursor = _ProjectionCursor(fetch_pg_open=[])
+    _flat_report_requests: list = []
     stub = SimpleNamespace(
         _pg_available=True,
         _pg_conn=SimpleNamespace(cursor=lambda: cursor),
@@ -1127,6 +1134,13 @@ def _make_projection_stub(bridge, cache_positions, pg_open_rows, has_observed_po
         # Tests that specifically exercise the dedupe path can override.
         _prepare_reconciliation_open_rows=lambda strategy_id: None,
         _has_observed_populated_cache=bool(has_observed_populated_cache),
+        # Durable orphan-close gate (2026-07-02): isolate the close MECHANISM (SQL /
+        # classification) under test here from the venue-flat GATE (tested in
+        # test_orphan_close_venue_flat_gate.py). Default = venue confirmed flat so the
+        # close proceeds; pass venue_confirmed_flat=False to exercise deferral.
+        _resolve_instrument_id_for_symbol=lambda symbol: f"{symbol}-PERP.BINANCE",
+        _venue_confirmed_flat_recent=lambda iid: bool(venue_confirmed_flat),
+        _request_venue_position_report=_flat_report_requests.append,
         config=SimpleNamespace(account_type="spot"),
         clock=SimpleNamespace(timestamp_ns=lambda: 1234567890),
         log=SimpleNamespace(
@@ -1135,6 +1149,7 @@ def _make_projection_stub(bridge, cache_positions, pg_open_rows, has_observed_po
             exception=lambda *args, **kwargs: None,
         ),
     )
+    stub._test_flat_report_requests = _flat_report_requests
     return stub, cursor
 
 
@@ -1209,6 +1224,41 @@ def test_project_cache_to_pg_closes_pg_row_when_cache_says_flat():
     # First close should reference the orphan PG row id 100
     sql, params = closes[0]
     assert 100 in (params or ()), f"close UPDATE should target id=100: {params}"
+
+
+def test_project_cache_to_pg_defers_close_without_recent_venue_flat():
+    """Durable orphan-close gate (2026-07-02): when the venue is NOT confirmed
+    explicitly flat for the instrument, the orphan row must NOT be closed — even
+    though cache says flat — and a fresh per-instrument report must be requested.
+    Cache-absence alone is unsafe (a swallowed -1003 makes an account-with-positions
+    look empty)."""
+    bridge = _load_bridge()
+    pg_aave = {
+        "id": 100,
+        "strategy_id": "ns4dca_ctl_binance_nt",
+        "symbol": "AAVE",
+        "pos_dir": 1,
+        "qty": "2.956",
+        "entry_price": "93.4",
+        "status": "open",
+        "nt_position_id": "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+    }
+    stub, cursor = _make_projection_stub(
+        bridge,
+        [],
+        [pg_aave],
+        venue_confirmed_flat=False,  # venue NOT confirmed flat
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    closes = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower() and "status = 'closed'" in c[0].lower()
+    ]
+    assert closes == [], f"must NOT close without a recent explicit venue FLAT: {closes}"
+    # A fresh per-instrument venue report must have been requested to drive resolution.
+    assert stub._test_flat_report_requests, "expected a per-instrument report request"
 
 
 def test_project_cache_to_pg_drops_stablecoin_cache_positions():

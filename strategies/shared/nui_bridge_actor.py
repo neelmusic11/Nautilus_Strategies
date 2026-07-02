@@ -35,6 +35,7 @@ from nautilus_trader.common.actor import Actor
 from nautilus_trader.common.config import ActorConfig
 from nautilus_trader.common.enums import component_state_to_str
 from nautilus_trader.execution.messages import GenerateExecutionMassStatus
+from nautilus_trader.execution.messages import GeneratePositionStatusReports
 from nautilus_trader.execution.reports import ExecutionMassStatus, PositionStatusReport
 from nautilus_trader.model.events.order import (
     OrderAccepted,
@@ -75,6 +76,7 @@ from nautilus_trader.model.identifiers import (
     AccountId,
     ClientId,
     ClientOrderId,
+    InstrumentId,
     PositionId,
     StrategyId,
     TradeId,
@@ -649,6 +651,15 @@ class NUIBridgeActor(Actor):
         self._native_position_reports_ts_ns: int = 0
         self._native_mass_status_ts_ns: int = 0
         self._recon_empty_snapshot_count: int = 0
+        # Durable orphan-close (2026-07-02): per-instrument venue-truth confirmation.
+        # `_venue_flat_confirmed_ns[instrument_id]` = ts_ns of the last EXPLICIT
+        # per-instrument FLAT(qty=0) report from the venue. An orphan PG row is closed
+        # only when its instrument has a RECENT explicit FLAT here — never on cache-
+        # absence alone (a swallowed -1003 makes an account-with-positions look empty;
+        # see feedback-nt-core-recon-swallows-venue-errors). Requests are driven via the
+        # `ExecEngine.generate_position_report` endpoint (one instrument = one REST call).
+        self._venue_flat_confirmed_ns: dict[str, int] = {}
+        self._last_flat_report_request_ns: dict[str, int] = {}
         # WS-2.1 audit (2026-05-01): one-shot flag set the first time
         # _project_cache_to_pg observes a populated cache. Used by the
         # orphan-cleanup pass cache-empty guard to distinguish a cold-start
@@ -2693,6 +2704,158 @@ class NUIBridgeActor(Actor):
             self.log.warning(f"[NUIBridge] native execution reconciliation request failed: {exc}")
             return False
 
+    # -- Durable orphan-close: per-instrument venue-flat verification ------------------
+
+    def _orphan_flat_max_age_ns(self) -> int:
+        # Tight window (R1 F1): the close consumes a FLAT confirmation at most this old.
+        # A short age minimises the OPEN→close race (a position re-opening after the
+        # confirmation). Liveness is preserved by the event-driven trigger
+        # (_maybe_trigger_orphan_close_on_flat): the close runs within ~1s of a fresh
+        # FLAT, not a full recon interval later.
+        secs = max(1, int(getattr(self.config, "orphan_close_flat_max_age_secs", 30) or 30))
+        return secs * 1_000_000_000
+
+    def _venue_confirmed_flat_recent(self, instrument_id: str) -> bool:
+        """
+        Return True iff the venue was observed EXPLICITLY flat for this instrument within
+        the max-age window. This is the ONLY condition under which an orphan PG row may be
+        closed — a swallowed venue error yields no report, so absence is treated as UNKNOWN.
+        """
+        ts_ns = int(self._venue_flat_confirmed_ns.get(instrument_id, 0) or 0)
+        if ts_ns <= 0:
+            return False
+        return (self.clock.timestamp_ns() - ts_ns) <= self._orphan_flat_max_age_ns()
+
+    def _resolve_instrument_id_for_symbol(self, symbol: str) -> "InstrumentId | None":
+        """
+        Best-effort resolution of a PG logical symbol (e.g. ``ETHUSDT``/``ETH``) to a
+        cached ``InstrumentId`` (e.g. ``ETHUSDT-PERP.BINANCE``), preferring USDT-margined
+        perps. Returns None when no cached instrument matches (caller then skips — never
+        closes without a resolvable, confirmed instrument).
+        """
+        normalizer = _import_normalize_symbol()
+
+        def _norm(value: str) -> str:
+            if normalizer is not None:
+                try:
+                    return normalizer(value)
+                except Exception:
+                    pass
+            raw = str(value or "").upper().strip()
+            if "." in raw:
+                raw = raw.split(".", 1)[0]
+            if "-" in raw:
+                raw = raw.split("-", 1)[0]
+            if raw.endswith("USDT"):
+                raw = raw[:-4]
+            return raw
+
+        # R1 F2: score by the container's account type so a SPOT orphan never resolves
+        # to the futures (-PERP) leg (and vice versa) on a dual/commingled cache — a
+        # wrong-leg FLAT could otherwise release a still-open position's row. Each live
+        # container runs a single account type (self.config.account_type).
+        account_type = str(getattr(self.config, "account_type", "") or "").lower()
+        is_spot = "spot" in account_type
+
+        def _score(iid_text: str) -> int:
+            text = iid_text.upper()
+            is_perp = "USDT-PERP" in text
+            is_spot_usdt = text.endswith("USDT.BINANCE")
+            if is_spot:
+                # Spot container: prefer spot USDT pairs; strongly DISfavor a perp leg.
+                if is_spot_usdt:
+                    return 400
+                if is_perp:
+                    return 50
+                if "USDT" in text:
+                    return 200
+                return 10
+            # Futures (or unspecified → preserve prior futures-fleet behaviour): prefer -PERP.
+            if is_perp:
+                return 400
+            if is_spot_usdt:
+                return 300
+            if "USDT" in text:
+                return 200
+            return 10
+
+        try:
+            target = _norm(str(symbol))
+            candidates: list[tuple[Any, str]] = []
+            for instrument in self.cache.instruments():
+                iid_str = str(instrument.id)
+                if _norm(iid_str) == target:
+                    candidates.append((instrument.id, iid_str))
+            if not candidates:
+                return None
+            candidates.sort(key=lambda item: _score(item[1]), reverse=True)
+            return candidates[0][0]
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] instrument resolution failed for {symbol!r}: {exc}")
+            return None
+
+    def _maybe_trigger_orphan_close_on_flat(self, report) -> None:
+        """
+        Event-driven close (R1 F1): when a per-instrument FLAT we SOLICITED for
+        orphan-close lands, run a reconciliation cycle NOW so the close consumes a
+        FRESH confirmation (within the tight max-age) instead of waiting a full recon
+        interval — by which point the confirmation would be stale and the row would
+        never close. Re-entrancy is bounded: `_run_reconciliation_cycle` is a no-op
+        while a cycle is already running, and the solicitation marker is cleared so a
+        duplicate FLAT report cannot re-trigger.
+        """
+        try:
+            iid = str(getattr(report, "instrument_id", "") or "")
+            if not iid:
+                return
+            # Only a freshly-confirmed FLAT that we requested via the orphan path.
+            if iid not in self._venue_flat_confirmed_ns:
+                return
+            requested_ns = int(self._last_flat_report_request_ns.get(iid, 0) or 0)
+            if requested_ns <= 0:
+                return
+            if (self.clock.timestamp_ns() - requested_ns) > self._orphan_flat_max_age_ns():
+                return  # solicitation too old — a routine flat, not an active orphan wait
+            # Consume the solicitation so repeated FLAT reports don't re-trigger.
+            self._last_flat_report_request_ns.pop(iid, None)
+            self._run_reconciliation_cycle()
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] orphan-close FLAT trigger failed: {exc}")
+
+    def _request_venue_position_report(self, instrument_id: "InstrumentId") -> None:
+        """
+        Request a fresh per-instrument venue position report via the NT-core
+        ``ExecEngine.generate_position_report`` endpoint. The report is published to
+        ``reports.execution.{venue}.{symbol}`` and captured by ``_on_execution_report``.
+        Throttled per-instrument by the same cooldown as the native-recon request.
+        """
+        try:
+            now_ns = self.clock.timestamp_ns()
+            iid_key = str(instrument_id)
+            cooldown_ns = int(
+                max(0, int(getattr(self.config, "recon_native_trigger_cooldown_ms", 3000) or 0))
+                * 1_000_000,
+            )
+            last_ns = int(self._last_flat_report_request_ns.get(iid_key, 0) or 0)
+            if cooldown_ns and (now_ns - last_ns) < cooldown_ns:
+                return
+            trader_id_raw = getattr(self, "trader_id", None)
+            if trader_id_raw is None:
+                return
+            command = GeneratePositionStatusReports(
+                instrument_id=instrument_id,
+                start=None,
+                end=None,
+                command_id=UUID4(),
+                ts_init=now_ns,
+            )
+            self._msgbus.send(endpoint="ExecEngine.generate_position_report", msg=command)
+            self._last_flat_report_request_ns[iid_key] = now_ns
+        except Exception as exc:
+            self.log.warning(
+                f"[NUIBridge] venue position-report request failed for {instrument_id}: {exc}",
+            )
+
     def _native_snapshot_is_fresh(self, venue_positions: list[dict[str, Any]] | None) -> bool:
         ts_ns = int(self._native_mass_status_ts_ns or self._native_position_reports_ts_ns or 0)
         if ts_ns <= 0:
@@ -2798,8 +2961,16 @@ class NUIBridgeActor(Actor):
             ]
             for k in keys_to_remove:
                 self._native_position_reports.pop(k, None)
+            # Durable orphan-close: record an EXPLICIT, recent per-instrument FLAT.
+            # This is venue-truth (the adapter only synthesizes qty=0 on a successful
+            # query; an errored query yields no report at all), so it is the ONLY
+            # signal safe to close an orphan on.
+            self._venue_flat_confirmed_ns[instrument_id] = self.clock.timestamp_ns()
         else:
             self._native_position_reports[(instrument_id, direction)] = row
+            # Instrument is OPEN on the venue → it is NOT flat; drop any stale flat
+            # confirmation so it can never be orphan-closed while a position exists.
+            self._venue_flat_confirmed_ns.pop(instrument_id, None)
         self._native_position_reports_ts_ns = self.clock.timestamp_ns()
 
     def _capture_native_mass_status(self, report: ExecutionMassStatus) -> None:
@@ -3490,20 +3661,30 @@ class NUIBridgeActor(Actor):
                         self._actor_start_ns > 0
                         and since_start_ns >= self._heartbeat_grace_ns
                     )
-                    venue_synced = self._native_mass_status_ts_ns > 0
-                    if grace_elapsed and venue_synced:
+                    # Durable orphan-close (2026-07-02): the cold-start guard now
+                    # only enforces the heartbeat grace (protection against the
+                    # early-boot race vs NT-core `_check_positions_consistency`).
+                    # The former global `venue_synced = _native_mass_status_ts_ns > 0`
+                    # latch is REMOVED: it never flipped (the bridge subscribes to
+                    # `reports.execution.*` only AFTER the kernel has already run and
+                    # consumed startup reconciliation, and the bridge's on-demand
+                    # `GenerateExecutionMassStatus` reached no subscriber for an
+                    # internal client — see the root-cause memo). It is replaced by
+                    # an AUTHORITATIVE per-instrument gate at the close site below:
+                    # a row is closed ONLY when its instrument has a RECENT explicit
+                    # venue FLAT(qty=0). So entering the loop here is safe — the loop
+                    # closes nothing without fresh venue truth, and drives the
+                    # per-instrument report requests that produce it.
+                    if grace_elapsed:
                         self.log.info(
                             f"[NUIBridge] cold-start guard released after grace "
                             f"(elapsed={since_start_ns / 1e9:.0f}s "
-                            f">= {self._heartbeat_grace_ns / 1e9:.0f}s, "
-                            f"venue mass-status reconciled at "
-                            f"ts_ns={self._native_mass_status_ts_ns}); "
-                            f"admit-set empty and venue confirmed flat — "
-                            f"proceeding with orphan-close for {len(pg_open)} "
-                            f"PG row(s) on {self._strategy_id}"
+                            f">= {self._heartbeat_grace_ns / 1e9:.0f}s); admit-set empty "
+                            f"— proceeding to per-instrument venue-flat verification for "
+                            f"{len(pg_open)} PG row(s) on {self._strategy_id}"
                         )
                         self._has_observed_populated_cache = True
-                        # Fall through to orphan-close pass below.
+                        # Fall through to orphan-close pass below (per-instrument gated).
                     else:
                         self.log.warning(
                             f"[NUIBridge] orphan-close skipped (cold-start guard): "
@@ -3512,13 +3693,36 @@ class NUIBridgeActor(Actor):
                             f"{len(cache_positions)} entries, all filtered out by "
                             f"stablecoin/log-truth gates) -- elapsed="
                             f"{since_start_ns / 1e9:.0f}s vs grace="
-                            f"{self._heartbeat_grace_ns / 1e9:.0f}s, "
-                            f"venue_synced={venue_synced}; will retry next cycle"
+                            f"{self._heartbeat_grace_ns / 1e9:.0f}s; will retry next cycle"
                         )
                         self._pg_conn.commit() if hasattr(self._pg_conn, "commit") else None
                         return summary
                 for key, pg_rows in pg_index.items():
                     if key in cache_index:
+                        continue
+                    # Durable orphan-close venue-flat gate (2026-07-02): a PG row is
+                    # closed ONLY when the venue is observed EXPLICITLY flat for its
+                    # instrument within the max-age window. Cache-absence alone is NOT
+                    # sufficient — a swallowed venue error (-1003) makes an account with
+                    # positions look empty (see feedback-nt-core-recon-swallows-venue-
+                    # errors). When no recent explicit FLAT is on record we request a
+                    # fresh per-instrument report and skip this cycle (fails safe).
+                    orphan_symbol = key[0]
+                    orphan_iid = self._resolve_instrument_id_for_symbol(orphan_symbol)
+                    if orphan_iid is None:
+                        self.log.warning(
+                            f"[NUIBridge] orphan-close skipped for {orphan_symbol}: "
+                            f"no cached instrument to verify venue-flat against "
+                            f"(cannot confirm flat — leaving row open)"
+                        )
+                        continue
+                    if not self._venue_confirmed_flat_recent(str(orphan_iid)):
+                        self._request_venue_position_report(orphan_iid)
+                        self.log.info(
+                            f"[NUIBridge] orphan-close deferred for {orphan_iid}: "
+                            f"awaiting recent explicit venue FLAT (requested fresh "
+                            f"per-instrument position report; will retry next cycle)"
+                        )
                         continue
                     # Iterate every PG row matching this (symbol, direction)
                     # so duplicate orphans (CodeRabbit fix) all get closed,
@@ -3798,6 +4002,7 @@ class NUIBridgeActor(Actor):
         if isinstance(report, PositionStatusReport):
             self._capture_native_position_report(report)
             self._update_live_trade_from_position_report(report)
+            self._maybe_trigger_orphan_close_on_flat(report)
             return
 
         if isinstance(report, ExecutionMassStatus):

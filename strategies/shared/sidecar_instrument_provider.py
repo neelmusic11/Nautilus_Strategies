@@ -161,10 +161,11 @@ def _build_sidecar_provider_classes() -> tuple[type, type] | None:
             }
             try:
                 exchange_info = msgspec.convert(envelope, BinanceSpotExchangeInfo)
-            except Exception:
+            except Exception as e:
                 self._log.exception(
                     "[sidecar-provider] spot exchangeInfo convert failed; "
-                    "falling back to direct /exchangeInfo"
+                    "falling back to direct /exchangeInfo",
+                    e,
                 )
                 return await super().load_all_async(filters=filters)
 
@@ -302,10 +303,11 @@ def _build_sidecar_provider_classes() -> tuple[type, type] | None:
             }
             try:
                 exchange_info = msgspec.convert(envelope, BinanceFuturesExchangeInfo)
-            except Exception:
+            except Exception as e:
                 self._log.exception(
                     "[sidecar-provider] futures exchangeInfo convert failed; "
-                    "falling back to direct /exchangeInfo"
+                    "falling back to direct /exchangeInfo",
+                    e,
                 )
                 return await super().load_all_async(filters=filters)
 

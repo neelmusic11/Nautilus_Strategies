@@ -1375,6 +1375,19 @@ def _build_exec_clients(
         fut_kwargs["futures_leverages"] = futures_leverages
     if futures_margin_types:
         fut_kwargs["futures_margin_types"] = futures_margin_types
+    # G0 (2026-07-03): account-wide default margin type — env-gated for a per-node
+    # canary rollout. `FUTURES_DEFAULT_MARGIN_TYPE=ISOLATED` enforces ISOLATED on every
+    # futures symbol (new entries switched before their first entry; existing CROSS
+    # positions migrate when they next go flat — G0-C). Unset → no change (default).
+    # Enable per node only after the H3 per-strategy sizing sign-off (docs/dev_plan/10d).
+    _g0_dmt = os.environ.get("FUTURES_DEFAULT_MARGIN_TYPE", "").strip().upper()
+    if _g0_dmt in ("ISOLATED", "CROSS", "CROSSED"):
+        from nautilus_trader.adapters.binance.futures.enums import BinanceFuturesMarginType
+        fut_kwargs["futures_default_margin_type"] = (
+            BinanceFuturesMarginType.ISOLATED
+            if _g0_dmt == "ISOLATED"
+            else BinanceFuturesMarginType.CROSS
+        )
 
     if account == "futures":
         clients["BINANCE"] = BinanceExecClientConfig(

@@ -563,6 +563,11 @@ class NUIBridgeActor(Actor):
         self._notify_channel = config.notify_channel
         self._pg_conn = None
         self._pg_available = False
+        # I-4 H1: whether order_events has the tags TEXT[] column (migration 51).
+        # Probed at connect; gates the tags-carrying INSERT variant so a bridge
+        # started against the pre-migration schema keeps persisting order events
+        # (without tags) instead of failing every insert + reconnect-storming.
+        self._order_events_has_tags = False
         # CONCURRENCY (2026-06-21): the bridge's PG work runs on TWO OS threads —
         # data/event handlers (on_quote_tick / order+position events) execute inline
         # on the asyncio event-loop thread, while clock.set_timer callbacks (recon,
@@ -1342,6 +1347,11 @@ class NUIBridgeActor(Actor):
             "commission": None,
             "liquidity_side": None,
             "reconciliation": False,
+            # I-4 H1: NT order tags (e.g. ["safety", "hard_floor"]) — enriched
+            # from the cached Order below. Lets the Failed Entries panel badge a
+            # denied protective/exit order (incl. the MARKET reduce-only close
+            # the order_type='STOP*' proxy missed) as SAFETY, not a failed entry.
+            "tags": None,
             "ts_event": event.ts_event,
             "ts_init": event.ts_init,
         }
@@ -1359,6 +1369,14 @@ class NUIBridgeActor(Actor):
         if order is not None:
             row["cum_qty"] = float(order.filled_qty) if order.filled_qty else None
             row["avg_px"] = order.avg_px if order.avg_px > 0 else None
+            # I-4 H1: carry the order's tags so the panel can classify safety
+            # orders by the canonical "safety" tag. The denied order IS in the
+            # cache here even for OrderDenied — NT RiskEngine._deny_order adds it
+            # before emitting the event (risk/engine.pyx:1121-1122), including the
+            # MAX_ORDER_SUBMIT_RATE throttle-denial path (the SAHARA case).
+            # order.tags is list[str] | None; store a plain list (psycopg2 adapts
+            # it to a PG text[]) or None.
+            row["tags"] = list(order.tags) if order.tags else None
 
         # Rejection reason
         if hasattr(event, "reason") and event.reason:
@@ -5535,10 +5553,41 @@ class NUIBridgeActor(Actor):
             # recon — see _LockedPgConn). No call-site changes needed.
             self._pg_conn = _LockedPgConn(self._pg_lock, raw_conn)
             self._pg_available = True
+            # I-4 H1: (re)probe for the order_events.tags column on every connect,
+            # so the column becoming available (migration applied) is picked up on
+            # the next reconnect without a bridge restart.
+            self._probe_order_events_tags()
             self.log.info("[NUIBridge] PG connected (autocommit=True for NOTIFY)")
         except Exception as exc:
             self.log.warning(f"[NUIBridge] PG connect failed: {exc}")
             self._pg_available = False
+
+    def _probe_order_events_tags(self) -> None:
+        """Set ``self._order_events_has_tags`` from the live schema.
+
+        I-4 H1: the tags column (migration 51) is apply-gated, so the bridge may
+        boot before it exists. This probe lets ``_insert_order_event`` choose the
+        tags-carrying INSERT only when the column is present; on the pre-migration
+        schema it degrades to the historical INSERT (rows without tags) rather
+        than failing every order-event write. Any probe error → assume absent
+        (the safe degrade), never raise.
+        """
+        try:
+            with self._pg_conn.cursor() as cur:
+                # Schema-qualified to current_schema() (parity with the manager
+                # reader probe) so an order_events.tags in some other schema on
+                # the same DB cannot false-positive against public.order_events.
+                cur.execute(
+                    "SELECT 1 FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() "
+                    "AND table_name = 'order_events' AND column_name = 'tags' LIMIT 1"
+                )
+                self._order_events_has_tags = cur.fetchone() is not None
+        except Exception as exc:
+            self._order_events_has_tags = False
+            self.log.warning(
+                f"[NUIBridge] order_events.tags probe failed, assuming absent: {exc}"
+            )
 
     @property
     def _pg_conn_dsn(self) -> str:
@@ -5558,24 +5607,32 @@ class NUIBridgeActor(Actor):
         """INSERT a row into order_events table (AL-P1-OEVT-001)."""
         if not self._pg_available:
             return
+        # I-4 H1: include the tags column only when the live schema has it
+        # (migration 51, apply-gated). The fragments are fixed literals — not
+        # user input — chosen by the connect-time probe. On the pre-migration
+        # schema the historical INSERT (no tags) runs unchanged, so a bridge
+        # started before the migration keeps persisting order events instead of
+        # failing every insert. `row` always carries a "tags" key.
+        cols_tail = ", tags" if self._order_events_has_tags else ""
+        vals_tail = ", %(tags)s" if self._order_events_has_tags else ""
         try:
             with self._pg_conn.cursor() as cur:
                 cur.execute(
-                    """
+                    f"""
                     INSERT INTO order_events
                         (event_type, trader_id, strategy_id, instrument_id,
                          client_order_id, venue_order_id, account_id,
                          side, order_type, quantity, price, trigger_price,
                          reason, last_qty, last_px, cum_qty, avg_px,
                          commission, liquidity_side,
-                         reconciliation, ts_event, ts_init)
+                         reconciliation, ts_event, ts_init{cols_tail})
                     VALUES
                         (%(event_type)s, %(trader_id)s, %(strategy_id)s, %(instrument_id)s,
                          %(client_order_id)s, %(venue_order_id)s, %(account_id)s,
                          %(side)s, %(order_type)s, %(quantity)s, %(price)s, %(trigger_price)s,
                          %(reason)s, %(last_qty)s, %(last_px)s, %(cum_qty)s, %(avg_px)s,
                          %(commission)s, %(liquidity_side)s,
-                         %(reconciliation)s, %(ts_event)s, %(ts_init)s)
+                         %(reconciliation)s, %(ts_event)s, %(ts_init)s{vals_tail})
                     """,
                     row,
                 )

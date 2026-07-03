@@ -39,6 +39,14 @@ if TYPE_CHECKING:
     from nautilus_trader.model.identifiers import InstrumentId, PositionId
     from nautilus_trader.trading.strategy import Strategy
 
+# Phase I (I-1, LD-I-4, 2026-06-23): every protective/exit safety order carries
+# this tag so the RiskEngine never-drop safety lane (I-1b) and the retry backstop
+# (I-1a) can identify it WITHOUT relying on reduce_only (which Binance SPOT omits,
+# see the spot branch below). The STRING VALUE is a cross-process contract — it
+# MUST match the NT-V3 SDK close tagging (nui/sdk/client.py) and NT-core
+# risk/engine.pyx's safety-lane check. Do not change it in isolation.
+SAFETY_ORDER_TAG = "safety"
+
 log = logging.getLogger(__name__)
 
 
@@ -145,7 +153,7 @@ def submit_hard_floor_stop(
             trigger_type=trigger_type,
             time_in_force=TimeInForce.GTC,
             # reduce_only omitted — Binance SPOT does not support it
-            tags=["hard_floor"],
+            tags=["hard_floor", SAFETY_ORDER_TAG],
         )
     else:
         stop = strategy.order_factory.stop_market(
@@ -156,7 +164,7 @@ def submit_hard_floor_stop(
             trigger_type=trigger_type,
             time_in_force=TimeInForce.GTC,
             reduce_only=reduce_only,
-            tags=["hard_floor"],
+            tags=["hard_floor", SAFETY_ORDER_TAG],
         )
 
     # Track the stop

@@ -157,3 +157,156 @@ def test_run_py_has_both_probe_and_install():
     text = _read(RUN_PY)
     assert "_probe_instrument_provider_sidecar" in text, "Missing A-6 health probe"
     assert "install_sidecar_provider_classes" in text, "Missing A-6 subclass install"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# HIGH follow-up (2026-07-02 audit): the sidecar fast-path is now wrapped so ANY
+# raise falls back to the vendored path instead of propagating out of _connect
+# and freezing the node. Structural gates + behavioural proof of the guard.
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_load_all_async_is_guarded_wrapper_on_both():
+    """Both providers must have load_all_async delegate to
+    _load_all_via_sidecar inside a try/except that falls back to
+    super().load_all_async on ANY Exception (the 2026-07-02 freeze class)."""
+    text = _read(PROVIDER_PY)
+    assert text.count("async def _load_all_via_sidecar(") >= 2, (
+        "Both providers must move the fast-path body into "
+        "_load_all_via_sidecar so the wrapper can guard it."
+    )
+    assert text.count("await self._load_all_via_sidecar(") >= 2, (
+        "Each load_all_async wrapper must call self._load_all_via_sidecar."
+    )
+    # The wrapper's except-branch must fall back, not swallow.
+    assert re.search(
+        r"except Exception as e:\s*\n\s*self\._log\.exception\(",
+        text,
+    ), "The guard must log via the 2-arg _log.exception(msg, e) form."
+
+
+def test_spot_fee_fail_falls_back_not_bare_return():
+    """The spot fee-query BinanceClientError handler must fall back to
+    super().load_all_async(), NOT bare-return (which leaves the engine
+    with ZERO instruments)."""
+    text = _read(PROVIDER_PY)
+    # There must be no bare `return` immediately after the spot fee-fail
+    # error log. Assert the fallback form is present in that block.
+    assert re.search(
+        r"spot trade-fee query failed.*?falling back to direct\s*\n?\s*"
+        r'.*?/exchangeInfo\."\s*\n\s*\)\s*\n\s*return await super\(\)\.load_all_async',
+        text,
+        re.DOTALL,
+    ), "Spot fee-query failure must fall back, not bare-return."
+
+
+# --- Behavioural (requires nautilus_trader; runs in the runner image / any NT env) ---
+
+def _build_provider_instance(venue: str):
+    import pytest
+    pytest.importorskip("nautilus_trader")
+    sys.path.insert(0, str(REPO_ROOT))
+    mod_name = "strategies.shared.sidecar_instrument_provider"
+    if mod_name in sys.modules:
+        del sys.modules[mod_name]
+    mod = importlib.import_module(mod_name)
+    classes = mod._build_sidecar_provider_classes()
+    if classes is None:
+        pytest.skip("nautilus_trader provider classes not buildable")
+    SpotCls, FutCls = classes
+    cls = SpotCls if venue == "spot" else FutCls
+    inst = object.__new__(cls)  # bypass the heavy live-client __init__
+
+    class _FakeLog:
+        def exception(self, *a, **k): pass
+        def warning(self, *a, **k): pass
+        def error(self, *a, **k): pass
+        def info(self, *a, **k): pass
+        def debug(self, *a, **k): pass
+    inst._log = _FakeLog()
+    base = cls.__mro__[1]  # BinanceSpot/FuturesInstrumentProvider
+    return mod, inst, cls, base
+
+
+def _run(coro):
+    import asyncio
+    return asyncio.new_event_loop().run_until_complete(coro)
+
+
+def test_wrapper_falls_back_when_inner_raises():
+    """The exact 2026-07-02 freeze class: if the sidecar fast-path RAISES,
+    the wrapper must fall back to the vendored base load_all_async EXACTLY
+    ONCE (not propagate, not double-call)."""
+    for venue in ("spot", "futures"):
+        mod, inst, cls, base = _build_provider_instance(venue)
+        calls = {"base": 0}
+
+        async def _boom(filters=None):
+            raise RuntimeError("sidecar exploded")
+
+        async def _spy(self, filters=None):
+            calls["base"] += 1
+
+        inst._load_all_via_sidecar = _boom
+        orig = base.load_all_async
+        base.load_all_async = _spy
+        try:
+            _run(cls.load_all_async(inst, filters=None))
+        finally:
+            base.load_all_async = orig
+        assert calls["base"] == 1, (
+            f"{venue}: inner raised → wrapper must fall back to base exactly "
+            f"once (got {calls['base']}). This is the anti-freeze guarantee."
+        )
+
+
+def test_wrapper_does_not_swallow_cancellederror():
+    """CancelledError (BaseException) must propagate — a cancelled connect
+    must NOT be turned into a spurious /exchangeInfo fallback."""
+    import asyncio
+    import pytest
+    for venue in ("spot", "futures"):
+        mod, inst, cls, base = _build_provider_instance(venue)
+        calls = {"base": 0}
+
+        async def _cancel(filters=None):
+            raise asyncio.CancelledError()
+
+        async def _spy(self, filters=None):
+            calls["base"] += 1
+
+        inst._load_all_via_sidecar = _cancel
+        orig = base.load_all_async
+        base.load_all_async = _spy
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                _run(cls.load_all_async(inst, filters=None))
+        finally:
+            base.load_all_async = orig
+        assert calls["base"] == 0, (
+            f"{venue}: CancelledError must NOT trigger the base fallback."
+        )
+
+
+def test_wrapper_happy_path_no_double_load():
+    """On success the wrapper must NOT call the base (no double-load /
+    double /exchangeInfo fetch)."""
+    for venue in ("spot", "futures"):
+        mod, inst, cls, base = _build_provider_instance(venue)
+        calls = {"base": 0}
+
+        async def _ok(filters=None):
+            return None  # sidecar path succeeded
+
+        async def _spy(self, filters=None):
+            calls["base"] += 1
+
+        inst._load_all_via_sidecar = _ok
+        orig = base.load_all_async
+        base.load_all_async = _spy
+        try:
+            _run(cls.load_all_async(inst, filters=None))
+        finally:
+            base.load_all_async = orig
+        assert calls["base"] == 0, (
+            f"{venue}: happy path must not invoke the base fallback."
+        )

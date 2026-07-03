@@ -103,6 +103,25 @@ def _build_sidecar_provider_classes() -> tuple[type, type] | None:
         """
 
         async def load_all_async(self, filters: dict | None = None) -> None:
+            # HIGH follow-up (2026-07-02 sidecar-connect audit): guard the whole
+            # sidecar fast-path. ANY failure (fee-query non-BinanceClientError,
+            # get_instruments raise, parse-loop error, unknown-status convert)
+            # must fall back to the vendored direct /exchangeInfo path, NEVER
+            # propagate out of _connect and freeze the node in degraded RUNNING
+            # (the 2026-07-02 futures-fleet freeze class). The explicit
+            # decline-fallbacks inside _load_all_via_sidecar handle the graceful
+            # cases; this wrapper is the backstop for the UNEXPECTED raises.
+            try:
+                await self._load_all_via_sidecar(filters=filters)
+            except Exception as e:
+                self._log.exception(
+                    "[sidecar-provider] sidecar fast-path raised; falling back "
+                    "to direct /exchangeInfo",
+                    e,
+                )
+                await super().load_all_async(filters=filters)
+
+        async def _load_all_via_sidecar(self, filters: dict | None = None) -> None:
             sidecar = _get_sidecar_client()
             if sidecar is None:
                 self._log.warning(
@@ -131,11 +150,14 @@ def _build_sidecar_provider_classes() -> tuple[type, type] | None:
                     fees_response = await self._http_wallet.query_spot_trade_fees()
                     fees_dict = {fee.symbol: fee for fee in fees_response}
             except BinanceClientError as exc:
+                # Do NOT bare-return (leaves the engine with ZERO instruments);
+                # fall back to the vendored path which fetches its own fees.
                 self._log.error(
                     f"[sidecar-provider] spot trade-fee query failed "
-                    f"(auth issue): {exc.message}. Cannot load instruments."
+                    f"(auth issue): {exc.message}; falling back to direct "
+                    f"/exchangeInfo."
                 )
-                return
+                return await super().load_all_async(filters=filters)
 
             t0 = time.time()
             instruments = sidecar.get_instruments(ids=(), venue="spot")
@@ -161,10 +183,11 @@ def _build_sidecar_provider_classes() -> tuple[type, type] | None:
             }
             try:
                 exchange_info = msgspec.convert(envelope, BinanceSpotExchangeInfo)
-            except Exception:
+            except Exception as e:
                 self._log.exception(
                     "[sidecar-provider] spot exchangeInfo convert failed; "
-                    "falling back to direct /exchangeInfo"
+                    "falling back to direct /exchangeInfo",
+                    e,
                 )
                 return await super().load_all_async(filters=filters)
 
@@ -244,6 +267,25 @@ def _build_sidecar_provider_classes() -> tuple[type, type] | None:
             return None
 
         async def load_all_async(self, filters: dict | None = None) -> None:
+            # HIGH follow-up (2026-07-02 sidecar-connect audit): guard the whole
+            # sidecar fast-path. ANY failure (fee-query non-BinanceClientError,
+            # get_instruments raise, parse-loop error, unknown-status convert)
+            # must fall back to the vendored direct /exchangeInfo path, NEVER
+            # propagate out of _connect and freeze the node in degraded RUNNING
+            # (the 2026-07-02 futures-fleet freeze class). The explicit
+            # decline-fallbacks inside _load_all_via_sidecar handle the graceful
+            # cases; this wrapper is the backstop for the UNEXPECTED raises.
+            try:
+                await self._load_all_via_sidecar(filters=filters)
+            except Exception as e:
+                self._log.exception(
+                    "[sidecar-provider] sidecar fast-path raised; falling back "
+                    "to direct /exchangeInfo",
+                    e,
+                )
+                await super().load_all_async(filters=filters)
+
+        async def _load_all_via_sidecar(self, filters: dict | None = None) -> None:
             sidecar = _get_sidecar_client()
             if sidecar is None:
                 self._log.warning(
@@ -302,10 +344,11 @@ def _build_sidecar_provider_classes() -> tuple[type, type] | None:
             }
             try:
                 exchange_info = msgspec.convert(envelope, BinanceFuturesExchangeInfo)
-            except Exception:
+            except Exception as e:
                 self._log.exception(
                     "[sidecar-provider] futures exchangeInfo convert failed; "
-                    "falling back to direct /exchangeInfo"
+                    "falling back to direct /exchangeInfo",
+                    e,
                 )
                 return await super().load_all_async(filters=filters)
 

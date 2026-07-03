@@ -49,7 +49,7 @@ from strategies.shared.boot_checks import (
 )
 from strategies.shared.daily_kill import get_strategy_realized_pnl_today
 from strategies.shared.futures_risk import get_strategy_equity
-from strategies.shared.hard_floor_stop import cancel_hard_floor_stop
+from strategies.shared.hard_floor_stop import cancel_hard_floor_stop, SAFETY_ORDER_TAG
 from strategies.shared.indicator_health import IndicatorRegistry
 from strategies.shared.nui_pg_wiring import (
     init_nui_and_pg,
@@ -1265,6 +1265,7 @@ class ElliotV5HO_30m_NTStrategy(
                         quantity=close_qty,
                         time_in_force=TimeInForce.IOC,
                         reduce_only=True,            # perp: never accidentally open a short
+                        tags=[SAFETY_ORDER_TAG],    # I-1: protective exit must never be throttle-dropped
                     )
                     close_coid = close_order.client_order_id.value
                     symbol = st.instrument_id.symbol.value

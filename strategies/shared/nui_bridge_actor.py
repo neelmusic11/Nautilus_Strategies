@@ -569,6 +569,10 @@ class NUIBridgeActor(Actor):
         self._notify_channel = config.notify_channel
         self._pg_conn = None
         self._pg_available = False
+        # I-4 H1: latched once when order_events.tags is proven absent (SQLSTATE
+        # 42703 on a tagged insert) so the degraded-mode "persisting without tags"
+        # notice is logged a single time per process, not per order event.
+        self._order_events_tags_absent_logged = False
         # CONCURRENCY (2026-06-21): the bridge's PG work runs on TWO OS threads —
         # data/event handlers (on_quote_tick / order+position events) execute inline
         # on the asyncio event-loop thread, while clock.set_timer callbacks (recon,
@@ -1364,6 +1368,11 @@ class NUIBridgeActor(Actor):
             "commission": None,
             "liquidity_side": None,
             "reconciliation": False,
+            # I-4 H1: NT order tags (e.g. ["safety", "hard_floor"]) — enriched
+            # from the cached Order below. Lets the Failed Entries panel badge a
+            # denied protective/exit order (incl. the MARKET reduce-only close
+            # the order_type='STOP*' proxy missed) as SAFETY, not a failed entry.
+            "tags": None,
             "ts_event": event.ts_event,
             "ts_init": event.ts_init,
         }
@@ -1381,6 +1390,14 @@ class NUIBridgeActor(Actor):
         if order is not None:
             row["cum_qty"] = float(order.filled_qty) if order.filled_qty else None
             row["avg_px"] = order.avg_px if order.avg_px > 0 else None
+            # I-4 H1: carry the order's tags so the panel can classify safety
+            # orders by the canonical "safety" tag. The denied order IS in the
+            # cache here even for OrderDenied — NT RiskEngine._deny_order adds it
+            # before emitting the event (risk/engine.pyx:1121-1122), including the
+            # MAX_ORDER_SUBMIT_RATE throttle-denial path (the SAHARA case).
+            # order.tags is list[str] | None; store a plain list (psycopg2 adapts
+            # it to a PG text[]) or None.
+            row["tags"] = list(order.tags) if order.tags else None
 
         # Rejection reason
         if hasattr(event, "reason") and event.reason:
@@ -5771,36 +5788,120 @@ class NUIBridgeActor(Actor):
             self._pg_available = False
 
     def _insert_order_event(self, row: dict[str, Any]) -> None:
-        """INSERT a row into order_events table (AL-P1-OEVT-001)."""
+        """INSERT a row into order_events table (AL-P1-OEVT-001).
+
+        I-4 H1: ``row["tags"]`` (the cached Order's tags, e.g.
+        ``["safety", "cmd:53"]``) is written to the ``order_events.tags`` column
+        (NT-V3 migration 51) so the Failed Entries panel can badge protective /
+        exit orders. That column is apply-gated, so the write SELF-HEALS across
+        the migration boundary instead of relying on a connect-time probe:
+
+          * ``tags`` present   → attempt the tags-carrying INSERT; if the column
+            is not yet applied the statement raises, so retry once WITHOUT tags
+            — the order-event row is never dropped for a missing column.
+          * ``tags`` empty/None → the historical no-tags INSERT directly. This is
+            the common path (most orders are untagged), so it never makes a
+            doomed first attempt.
+
+        This mirrors ``pg_trade_writer.write_order_event`` (both writers store
+        identical values for the same input) and REPLACES the prior
+        ``_order_events_has_tags`` connect-probe, whose result latched stale
+        (``current_schema()`` returned 0 rows once at connect) and then, because
+        the probe only re-ran on reconnect, silently dropped EVERY tag for the
+        life of a healthy long-lived connection — fleet-wide (forensics
+        ``_forensics/2026-07-03/i4-tags-proof/RESULT.md``).
+
+        The no-tags downgrade fires ONLY on SQLSTATE 42703 (``UndefinedColumn``)
+        — the genuine pre-migration case. A transient failure (statement_timeout,
+        deadlock, socket blip) is NOT downgraded: downgrading it would either
+        strip tags off a protective order that mattered, or — because a statement
+        can commit server-side yet still raise on the client and order_events has
+        no natural-key unique constraint — duplicate the row. Such errors fall
+        through to log + reconnect so the row is retried intact. A guarded
+        rollback precedes the retry: the bridge conn is autocommit (NOTIFY), but
+        recon toggles it to autocommit=False for its transactions and only LOGS
+        if the restore fails — so the retry must clear any inherited aborted
+        transaction first (as ``pg_trade_writer`` does).
+        """
         if not self._pg_available:
             return
-        try:
+        # empty list / None → historical no-tags INSERT (never a doomed attempt)
+        want_tags = bool(row.get("tags"))
+
+        def _do_insert(with_tags: bool) -> None:
+            cols_tail = ", tags" if with_tags else ""
+            vals_tail = ", %(tags)s" if with_tags else ""
             with self._pg_conn.cursor() as cur:
                 cur.execute(
-                    """
+                    f"""
                     INSERT INTO order_events
                         (event_type, trader_id, strategy_id, instrument_id,
                          client_order_id, venue_order_id, account_id,
                          side, order_type, quantity, price, trigger_price,
                          reason, last_qty, last_px, cum_qty, avg_px,
                          commission, liquidity_side,
-                         reconciliation, ts_event, ts_init)
+                         reconciliation, ts_event, ts_init{cols_tail})
                     VALUES
                         (%(event_type)s, %(trader_id)s, %(strategy_id)s, %(instrument_id)s,
                          %(client_order_id)s, %(venue_order_id)s, %(account_id)s,
                          %(side)s, %(order_type)s, %(quantity)s, %(price)s, %(trigger_price)s,
                          %(reason)s, %(last_qty)s, %(last_px)s, %(cum_qty)s, %(avg_px)s,
                          %(commission)s, %(liquidity_side)s,
-                         %(reconciliation)s, %(ts_event)s, %(ts_init)s)
+                         %(reconciliation)s, %(ts_event)s, %(ts_init)s{vals_tail})
                     """,
                     row,
                 )
+
+        try:
+            _do_insert(want_tags)
         except Exception as exc:
+            # I-4 H1: downgrade to the no-tags INSERT ONLY when the tags column is
+            # genuinely absent (SQLSTATE 42703 UndefinedColumn) — never on a
+            # transient error, which would strip tags or duplicate the row.
+            if want_tags and getattr(exc, "pgcode", None) == "42703":
+                try:
+                    # recon can leave this shared conn in an aborted txn if its
+                    # autocommit restore failed — clear it before the retry.
+                    try:
+                        self._pg_conn.rollback()
+                    except Exception:
+                        pass
+                    _do_insert(False)
+                    # getattr-guarded so a hot module reimport onto an actor
+                    # constructed before this attr existed can't AttributeError.
+                    if not getattr(self, "_order_events_tags_absent_logged", False):
+                        self._order_events_tags_absent_logged = True
+                        self.log.info(
+                            "[NUIBridge] order_events.tags column absent — persisting "
+                            "order events WITHOUT tags until migration 51 applies"
+                        )
+                    return
+                except Exception as exc2:
+                    self.log.warning(f"[NUIBridge] insert order_event no-tags retry failed: {exc2} (with-tags cause: {exc}) | error_code=PG_INSERT_FAIL table=order_events component=NUIBridgeActor severity=WARNING")
+                    self._reconnect_pg()
+                    return
             self.log.warning(f"[NUIBridge] insert order_event failed: {exc} | error_code=PG_INSERT_FAIL table=order_events error_description={str(exc)} component=NUIBridgeActor severity=WARNING")
             self._reconnect_pg()
 
     def _insert_funding_adjustment(self, row: dict[str, Any]) -> None:
-        """INSERT a funding/commission adjustment (AL-P1-POSADJ-001)."""
+        """INSERT a funding/commission adjustment (AL-P1-POSADJ-001).
+
+        Idempotent on the natural event identity
+        (position_id, ts_event, adjustment_type): a bridge reconnect/replay
+        re-emitting the same PositionAdjusted event is silently skipped via
+        ON CONFLICT DO NOTHING instead of double-counting funding PnL. This is
+        the coupled writer half of migration 44_funding_adjustments_unique.sql,
+        whose UNIQUE index (uniq_funding_adj_position_ts_type) is the arbiter.
+
+        The bare (untargeted) ON CONFLICT is deliberate: with no matching
+        unique/exclusion constraint it is a plain INSERT (never raises 42P10),
+        so this writer is safe to deploy before OR after the index is applied —
+        it simply becomes deduplicating once the index exists. `id` is
+        BIGSERIAL and never supplied here, so the natural-key index is the only
+        arbiter that can ever fire. DO NOTHING (not DO UPDATE) keeps the first
+        value; funding/commission amounts are immutable once settled, so a
+        corrected re-emit at the same key is not expected (migration 44 header).
+        """
         if not self._pg_available:
             return
         try:
@@ -5813,6 +5914,7 @@ class NUIBridgeActor(Actor):
                     VALUES
                         (%(position_id)s, %(strategy_id)s, %(instrument_id)s,
                          %(adjustment_type)s, %(pnl_change)s, %(ts_event)s, %(ts_init)s)
+                    ON CONFLICT DO NOTHING
                     """,
                     row,
                 )

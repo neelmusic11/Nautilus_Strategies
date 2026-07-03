@@ -563,11 +563,10 @@ class NUIBridgeActor(Actor):
         self._notify_channel = config.notify_channel
         self._pg_conn = None
         self._pg_available = False
-        # I-4 H1: whether order_events has the tags TEXT[] column (migration 51).
-        # Probed at connect; gates the tags-carrying INSERT variant so a bridge
-        # started against the pre-migration schema keeps persisting order events
-        # (without tags) instead of failing every insert + reconnect-storming.
-        self._order_events_has_tags = False
+        # I-4 H1: latched once when order_events.tags is proven absent (SQLSTATE
+        # 42703 on a tagged insert) so the degraded-mode "persisting without tags"
+        # notice is logged a single time per process, not per order event.
+        self._order_events_tags_absent_logged = False
         # CONCURRENCY (2026-06-21): the bridge's PG work runs on TWO OS threads —
         # data/event handlers (on_quote_tick / order+position events) execute inline
         # on the asyncio event-loop thread, while clock.set_timer callbacks (recon,
@@ -5553,41 +5552,10 @@ class NUIBridgeActor(Actor):
             # recon — see _LockedPgConn). No call-site changes needed.
             self._pg_conn = _LockedPgConn(self._pg_lock, raw_conn)
             self._pg_available = True
-            # I-4 H1: (re)probe for the order_events.tags column on every connect,
-            # so the column becoming available (migration applied) is picked up on
-            # the next reconnect without a bridge restart.
-            self._probe_order_events_tags()
             self.log.info("[NUIBridge] PG connected (autocommit=True for NOTIFY)")
         except Exception as exc:
             self.log.warning(f"[NUIBridge] PG connect failed: {exc}")
             self._pg_available = False
-
-    def _probe_order_events_tags(self) -> None:
-        """Set ``self._order_events_has_tags`` from the live schema.
-
-        I-4 H1: the tags column (migration 51) is apply-gated, so the bridge may
-        boot before it exists. This probe lets ``_insert_order_event`` choose the
-        tags-carrying INSERT only when the column is present; on the pre-migration
-        schema it degrades to the historical INSERT (rows without tags) rather
-        than failing every order-event write. Any probe error → assume absent
-        (the safe degrade), never raise.
-        """
-        try:
-            with self._pg_conn.cursor() as cur:
-                # Schema-qualified to current_schema() (parity with the manager
-                # reader probe) so an order_events.tags in some other schema on
-                # the same DB cannot false-positive against public.order_events.
-                cur.execute(
-                    "SELECT 1 FROM information_schema.columns "
-                    "WHERE table_schema = current_schema() "
-                    "AND table_name = 'order_events' AND column_name = 'tags' LIMIT 1"
-                )
-                self._order_events_has_tags = cur.fetchone() is not None
-        except Exception as exc:
-            self._order_events_has_tags = False
-            self.log.warning(
-                f"[NUIBridge] order_events.tags probe failed, assuming absent: {exc}"
-            )
 
     @property
     def _pg_conn_dsn(self) -> str:
@@ -5604,18 +5572,49 @@ class NUIBridgeActor(Actor):
             self._pg_available = False
 
     def _insert_order_event(self, row: dict[str, Any]) -> None:
-        """INSERT a row into order_events table (AL-P1-OEVT-001)."""
+        """INSERT a row into order_events table (AL-P1-OEVT-001).
+
+        I-4 H1: ``row["tags"]`` (the cached Order's tags, e.g.
+        ``["safety", "cmd:53"]``) is written to the ``order_events.tags`` column
+        (NT-V3 migration 51) so the Failed Entries panel can badge protective /
+        exit orders. That column is apply-gated, so the write SELF-HEALS across
+        the migration boundary instead of relying on a connect-time probe:
+
+          * ``tags`` present   → attempt the tags-carrying INSERT; if the column
+            is not yet applied the statement raises, so retry once WITHOUT tags
+            — the order-event row is never dropped for a missing column.
+          * ``tags`` empty/None → the historical no-tags INSERT directly. This is
+            the common path (most orders are untagged), so it never makes a
+            doomed first attempt.
+
+        This mirrors ``pg_trade_writer.write_order_event`` (both writers store
+        identical values for the same input) and REPLACES the prior
+        ``_order_events_has_tags`` connect-probe, whose result latched stale
+        (``current_schema()`` returned 0 rows once at connect) and then, because
+        the probe only re-ran on reconnect, silently dropped EVERY tag for the
+        life of a healthy long-lived connection — fleet-wide (forensics
+        ``_forensics/2026-07-03/i4-tags-proof/RESULT.md``).
+
+        The no-tags downgrade fires ONLY on SQLSTATE 42703 (``UndefinedColumn``)
+        — the genuine pre-migration case. A transient failure (statement_timeout,
+        deadlock, socket blip) is NOT downgraded: downgrading it would either
+        strip tags off a protective order that mattered, or — because a statement
+        can commit server-side yet still raise on the client and order_events has
+        no natural-key unique constraint — duplicate the row. Such errors fall
+        through to log + reconnect so the row is retried intact. A guarded
+        rollback precedes the retry: the bridge conn is autocommit (NOTIFY), but
+        recon toggles it to autocommit=False for its transactions and only LOGS
+        if the restore fails — so the retry must clear any inherited aborted
+        transaction first (as ``pg_trade_writer`` does).
+        """
         if not self._pg_available:
             return
-        # I-4 H1: include the tags column only when the live schema has it
-        # (migration 51, apply-gated). The fragments are fixed literals — not
-        # user input — chosen by the connect-time probe. On the pre-migration
-        # schema the historical INSERT (no tags) runs unchanged, so a bridge
-        # started before the migration keeps persisting order events instead of
-        # failing every insert. `row` always carries a "tags" key.
-        cols_tail = ", tags" if self._order_events_has_tags else ""
-        vals_tail = ", %(tags)s" if self._order_events_has_tags else ""
-        try:
+        # empty list / None → historical no-tags INSERT (never a doomed attempt)
+        want_tags = bool(row.get("tags"))
+
+        def _do_insert(with_tags: bool) -> None:
+            cols_tail = ", tags" if with_tags else ""
+            vals_tail = ", %(tags)s" if with_tags else ""
             with self._pg_conn.cursor() as cur:
                 cur.execute(
                     f"""
@@ -5636,7 +5635,35 @@ class NUIBridgeActor(Actor):
                     """,
                     row,
                 )
+
+        try:
+            _do_insert(want_tags)
         except Exception as exc:
+            # I-4 H1: downgrade to the no-tags INSERT ONLY when the tags column is
+            # genuinely absent (SQLSTATE 42703 UndefinedColumn) — never on a
+            # transient error, which would strip tags or duplicate the row.
+            if want_tags and getattr(exc, "pgcode", None) == "42703":
+                try:
+                    # recon can leave this shared conn in an aborted txn if its
+                    # autocommit restore failed — clear it before the retry.
+                    try:
+                        self._pg_conn.rollback()
+                    except Exception:
+                        pass
+                    _do_insert(False)
+                    # getattr-guarded so a hot module reimport onto an actor
+                    # constructed before this attr existed can't AttributeError.
+                    if not getattr(self, "_order_events_tags_absent_logged", False):
+                        self._order_events_tags_absent_logged = True
+                        self.log.info(
+                            "[NUIBridge] order_events.tags column absent — persisting "
+                            "order events WITHOUT tags until migration 51 applies"
+                        )
+                    return
+                except Exception as exc2:
+                    self.log.warning(f"[NUIBridge] insert order_event no-tags retry failed: {exc2} (with-tags cause: {exc}) | error_code=PG_INSERT_FAIL table=order_events component=NUIBridgeActor severity=WARNING")
+                    self._reconnect_pg()
+                    return
             self.log.warning(f"[NUIBridge] insert order_event failed: {exc} | error_code=PG_INSERT_FAIL table=order_events error_description={str(exc)} component=NUIBridgeActor severity=WARNING")
             self._reconnect_pg()
 

@@ -5641,7 +5641,24 @@ class NUIBridgeActor(Actor):
             self._reconnect_pg()
 
     def _insert_funding_adjustment(self, row: dict[str, Any]) -> None:
-        """INSERT a funding/commission adjustment (AL-P1-POSADJ-001)."""
+        """INSERT a funding/commission adjustment (AL-P1-POSADJ-001).
+
+        Idempotent on the natural event identity
+        (position_id, ts_event, adjustment_type): a bridge reconnect/replay
+        re-emitting the same PositionAdjusted event is silently skipped via
+        ON CONFLICT DO NOTHING instead of double-counting funding PnL. This is
+        the coupled writer half of migration 44_funding_adjustments_unique.sql,
+        whose UNIQUE index (uniq_funding_adj_position_ts_type) is the arbiter.
+
+        The bare (untargeted) ON CONFLICT is deliberate: with no matching
+        unique/exclusion constraint it is a plain INSERT (never raises 42P10),
+        so this writer is safe to deploy before OR after the index is applied —
+        it simply becomes deduplicating once the index exists. `id` is
+        BIGSERIAL and never supplied here, so the natural-key index is the only
+        arbiter that can ever fire. DO NOTHING (not DO UPDATE) keeps the first
+        value; funding/commission amounts are immutable once settled, so a
+        corrected re-emit at the same key is not expected (migration 44 header).
+        """
         if not self._pg_available:
             return
         try:
@@ -5654,6 +5671,7 @@ class NUIBridgeActor(Actor):
                     VALUES
                         (%(position_id)s, %(strategy_id)s, %(instrument_id)s,
                          %(adjustment_type)s, %(pnl_change)s, %(ts_event)s, %(ts_init)s)
+                    ON CONFLICT DO NOTHING
                     """,
                     row,
                 )

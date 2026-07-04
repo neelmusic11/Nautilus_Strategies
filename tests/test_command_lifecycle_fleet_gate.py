@@ -200,3 +200,81 @@ def test_sdk_daemon_force_exit_default_removed():
     assert "NOT IN ('recon_adopt', 'force_exit')" in src, (
         "SDK check_commands must keep excluding force_exit from its claim"
     )
+
+
+# ── Phase E.5: NT StrategyId distinctness (commingling guard) ────────────────
+# NautilusTrader builds StrategyId = f"{config.strategy_id or ClassName}-{tag}"
+# (trading/strategy.pyx). When strategy_id is unset, the id == the Python class
+# name, so two strategies sharing a base class name collide on ONE StrategyId,
+# mis-attributing external_order_claims (the 2026 ElliotV5HO S5/S8 commingling,
+# previously fixable only by a manual class rename). run.py now pins strategy_id =
+# class name explicitly (zero migration), and this gate fails LOUD if the runnable
+# fleet ever resolves two strategies to the same NT StrategyId component.
+
+_YAML_STRATEGY_ID_RE = re.compile(r"(?m)^\s{2,}strategy_id:\s*['\"]?([A-Za-z0-9_-]+)")
+
+
+def _effective_nt_component_id(ns_cfg: Path, class_name: str) -> str:
+    """Mirror run.py: explicit ``strategy:strategy_id`` from the yaml if present,
+    else the class name from strategy_path (what run.py pins it to)."""
+    text = ns_cfg.read_text(encoding="utf-8")
+    # An explicit NT strategy_id lives under the top-level ``strategy:`` block, not
+    # under ``nui:`` (which is the bridge's nui_strategy_id, a different field).
+    strat_block = text.split("\nnui:")[0]
+    m = _YAML_STRATEGY_ID_RE.search(strat_block)
+    return (m.group(1) if m else class_name).strip()
+
+
+def _collisions(items: list[tuple[str, str]]) -> list[str]:
+    """Given ``(component_id, overlay)`` pairs, return collision lines for any
+    component id used by more than one strategy."""
+    seen: dict[str, str] = {}
+    dupes: list[str] = []
+    for comp, overlay in items:
+        if comp in seen:
+            dupes.append(f"{comp!r}: {seen[comp]} AND {overlay}")
+        seen[comp] = overlay
+    return dupes
+
+
+def test_strategy_id_collision_detector_is_not_vacuous():
+    """Meta-test: the detector flags two strategies sharing a component id (the S5/S8
+    ElliotV5HO shape) and passes a distinct set."""
+    assert _collisions([("ElliotV5HO", "s5.yml"), ("ElliotV5HO", "s8.yml")]) == [
+        "'ElliotV5HO': s5.yml AND s8.yml"
+    ]
+    assert _collisions([("A", "x.yml"), ("B", "y.yml")]) == []
+
+
+def test_every_runnable_strategy_has_a_distinct_nt_strategy_id():
+    """The commingling guard: no two runnable strategies may resolve to the same NT
+    StrategyId component. Adding another e.g. ``ElliotV5HO``-classed strategy without a
+    distinct class name / explicit strategy_id fails HERE, at CI, instead of silently
+    mis-attributing positions live."""
+    runnable = _runnable()
+    items = [
+        (_effective_nt_component_id(ns_cfg, cls), overlay)
+        for overlay, ns_cfg, _module_file, cls in runnable
+    ]
+    dupes = _collisions(items)
+    assert not dupes, (
+        "NT StrategyId collision across the runnable fleet (commingling) — give each "
+        "strategy a distinct class name or an explicit strategy:strategy_id:\n  "
+        + "\n  ".join(dupes)
+    )
+    # Surface the proven id set for the record (visible in -v / on failure).
+    assert len({c for c, _ in items}) == len(runnable), (sorted(items), len(runnable))
+
+
+def test_run_py_does_not_inject_strategy_id_into_the_config():
+    """Regression guard (R1 audit C1): run.py MUST NOT set
+    strategy_config_dict["strategy_id"]. NT-core types StrategyConfig.strategy_id as
+    StrategyId (must contain a hyphen) and builds StrategyId(f"{component_id}-{tag}")
+    where component_id = config.strategy_id when set — so injecting a bare class name
+    fails the hyphen rule (fleet won't boot) and injecting a full id double-appends the
+    tag (changes the live id). Distinctness is enforced by the gate above, not a pin."""
+    src = (NS_ROOT / "strategies" / "run.py").read_text(encoding="utf-8")
+    assert 'strategy_config_dict["strategy_id"]' not in src, (
+        "run.py injects strategy_id — this crashes the fleet on boot (StrategyId hyphen "
+        "rule) or double-appends order_id_tag. Enforce distinctness via the fleet gate."
+    )

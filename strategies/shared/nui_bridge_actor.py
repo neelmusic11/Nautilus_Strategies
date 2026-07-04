@@ -303,6 +303,18 @@ _CACHE_VERIFIED_STAMPABLE_PREDICATE: str = (
     "('cache_projected', 'cache_projected_recovered', 'cache_qty_synced'))"
 )
 
+# Option A (Layer 2 venue-truth): the recon_status values a 'venue_present' stamp may
+# OVERWRITE. Superset of the cache-verified set PLUS 'cache_verified' itself — because
+# venue-presence is STRONGER than cache truth (the venue was observed holding it), so it
+# upgrades a cache-level stamp to a venue-level one. Still excludes the exact-match
+# venue stamps ('confirmed', 'incomplete_basis', 'reconciliation_inserted') so it never
+# downgrades those, and excludes 'venue_present' itself (transition-only → no churn).
+# Same trusted-literal / imported-by-tests discipline as the predicate above.
+_VENUE_PRESENT_STAMPABLE_PREDICATE: str = (
+    "(recon_status IS NULL OR recon_status IN "
+    "('cache_projected', 'cache_projected_recovered', 'cache_qty_synced', 'cache_verified'))"
+)
+
 
 # AL-P2-ARCH-002: ComponentState → display color/severity mapping
 _COMPONENT_STATE_SEVERITY: dict[str, str] = {
@@ -679,6 +691,15 @@ class NUIBridgeActor(Actor):
         # `ExecEngine.generate_position_report` endpoint (one instrument = one REST call).
         self._venue_flat_confirmed_ns: dict[str, int] = {}
         self._last_flat_report_request_ns: dict[str, int] = {}
+        # Option A (Layer 2 venue-truth): `_venue_present_confirmed_ns[(instrument_id,
+        # direction)]` = ts_ns of the last EXPLICIT per-instrument PRESENT report
+        # (qty>0). Mirrors the FLAT map above with the SAME freshness discipline. A
+        # PG-open row invisible to the strategy-filtered cache (EXTERNAL-tagged on a
+        # shared account) is stamped 'venue_present' — instead of being treated as an
+        # orphan — ONLY when the venue was observed holding that instrument+direction
+        # recently. A stale present report is NOT trusted (same swallowed-error hazard
+        # as the FLAT gate). Positive-only: this never closes a row.
+        self._venue_present_confirmed_ns: dict[tuple[str, str], int] = {}
         # WS-2.1 audit (2026-05-01): one-shot flag set the first time
         # _project_cache_to_pg observes a populated cache. Used by the
         # orphan-cleanup pass cache-empty guard to distinguish a cold-start
@@ -2758,6 +2779,20 @@ class NUIBridgeActor(Actor):
             return False
         return (self.clock.timestamp_ns() - ts_ns) <= self._orphan_flat_max_age_ns()
 
+    def _venue_present_confirmed_recent(self, instrument_id: str, direction: str) -> bool:
+        """
+        Return True iff the venue was observed EXPLICITLY holding a position for this
+        (instrument, direction) within the max-age window. Option A (Layer 2): the ONLY
+        condition under which a cache-invisible PG-open row is stamped 'venue_present'
+        (positive verification) rather than left in orphan-close limbo. Uses the SAME
+        tight freshness window as the FLAT gate — a stale present report is not trusted,
+        because a position may have closed since (the OPEN→close race, inverted).
+        """
+        ts_ns = int(self._venue_present_confirmed_ns.get((instrument_id, direction), 0) or 0)
+        if ts_ns <= 0:
+            return False
+        return (self.clock.timestamp_ns() - ts_ns) <= self._orphan_flat_max_age_ns()
+
     def _resolve_instrument_id_for_symbol(self, symbol: str) -> "InstrumentId | None":
         """
         Best-effort resolution of a PG logical symbol (e.g. ``ETHUSDT``/``ETH``) to a
@@ -2993,6 +3028,11 @@ class NUIBridgeActor(Actor):
             ]
             for k in keys_to_remove:
                 self._native_position_reports.pop(k, None)
+            # Option A: a FLAT report also invalidates any stale PRESENT confirmation
+            # for this instrument, so a since-closed position can never be stamped
+            # 'venue_present' off an old report (mirror of the flat-pop above).
+            for k in [k for k in self._venue_present_confirmed_ns if k[0] == instrument_id]:
+                self._venue_present_confirmed_ns.pop(k, None)
             # Durable orphan-close: record an EXPLICIT, recent per-instrument FLAT.
             # This is venue-truth (the adapter only synthesizes qty=0 on a successful
             # query; an errored query yields no report at all), so it is the ONLY
@@ -3000,13 +3040,33 @@ class NUIBridgeActor(Actor):
             self._venue_flat_confirmed_ns[instrument_id] = self.clock.timestamp_ns()
         else:
             self._native_position_reports[(instrument_id, direction)] = row
+            # Option A (Layer 2): record an EXPLICIT, recent per-instrument PRESENT so a
+            # cache-invisible PG row for this instrument+direction can be positively
+            # stamped 'venue_present' this window instead of orphan-close limbo.
+            self._venue_present_confirmed_ns[(instrument_id, direction)] = self.clock.timestamp_ns()
             # Instrument is OPEN on the venue → it is NOT flat; drop any stale flat
             # confirmation so it can never be orphan-closed while a position exists.
+            # NOTE (pre-existing hedge asymmetry, R1 #3): FLAT is tracked per-instrument
+            # while PRESENT is per-(instrument, direction). In hedge mode a LONG-present
+            # report thus clears the instrument-level FLAT that a simultaneous SHORT-flat
+            # set — the SHORT orphan then re-defers until its own fresh report arrives
+            # (fail-safe: it never wrongly closes, only re-verifies a cycle later). Full
+            # per-direction FLAT tracking is a Phase-G/follow-up item, not this change.
             self._venue_flat_confirmed_ns.pop(instrument_id, None)
         self._native_position_reports_ts_ns = self.clock.timestamp_ns()
 
     def _capture_native_mass_status(self, report: ExecutionMassStatus) -> None:
         self._native_position_reports.clear()
+        # Option A (CR-1): a mass-status is the full account snapshot. A position that
+        # closed since the last snapshot is simply ABSENT here (no explicit per-symbol
+        # FLAT is generated for it), so clear the PRESENT confirmations too — otherwise
+        # a since-closed instrument would keep a stale 'venue_present' confirmation for
+        # up to the freshness window and be briefly (and wrongly) stamped venue_present
+        # instead of orphan-closed. Each still-open position is re-confirmed present
+        # below via _capture_native_position_report. (Mirrors the reports.clear() above;
+        # FLAT confirmations are intentionally NOT cleared — they are consumed by the
+        # tight-window flat gate and a real re-open drops them via the present branch.)
+        self._venue_present_confirmed_ns.clear()
         ts_ns = self.clock.timestamp_ns()
         self._native_mass_status_ts_ns = ts_ns
         self._native_position_reports_ts_ns = ts_ns
@@ -3249,7 +3309,7 @@ class NUIBridgeActor(Actor):
             revert this commit FIRST per postgres/rollback/
             36_live_trades_unique_open.rollback.sql operational note.
         """
-        summary = {"inserted": 0, "qty_synced": 0, "closed": 0, "race_recovered": 0, "verified": 0}
+        summary = {"inserted": 0, "qty_synced": 0, "closed": 0, "race_recovered": 0, "verified": 0, "venue_present": 0}
         _project_t0 = time.perf_counter()
         if not self._pg_available:
             return summary
@@ -3782,6 +3842,30 @@ class NUIBridgeActor(Actor):
                             f"(cannot confirm flat — leaving row open)"
                         )
                         continue
+                    orphan_dir = str(key[1] or "").lower()
+                    # Option A (Layer 2 venue-truth): BEFORE the flat gate, check whether
+                    # the venue was RECENTLY observed HOLDING this (instrument, direction).
+                    # If so, the PG row is venue-backed — invisible to the strategy-filtered
+                    # cache only because reconciliation tagged it EXTERNAL on the shared
+                    # account (position-id mismatch), NOT because it is a ghost. Positively
+                    # stamp 'venue_present' and skip the close. NEVER destructive (no close),
+                    # and gated by the SAME fresh-report freshness window as the flat close,
+                    # so a swallowed/stale report can neither close nor falsely-verify a row.
+                    if self._venue_present_confirmed_recent(str(orphan_iid), orphan_dir):
+                        for pg_row in pg_rows:
+                            cur.execute(
+                                f"""
+                                UPDATE live_trades
+                                SET recon_status = 'venue_present',
+                                    recon_ts = now()
+                                WHERE id = %s AND status = 'open'
+                                  AND {_VENUE_PRESENT_STAMPABLE_PREDICATE}
+                                """,
+                                (pg_row.get("id"),),
+                            )
+                            if cur.rowcount > 0:
+                                summary["venue_present"] += 1
+                        continue
                     if not self._venue_confirmed_flat_recent(str(orphan_iid)):
                         self._request_venue_position_report(orphan_iid)
                         self.log.info(
@@ -3874,6 +3958,7 @@ class NUIBridgeActor(Actor):
             or summary["closed"]
             or summary["race_recovered"]
             or summary["verified"]
+            or summary["venue_present"]
         ):
             self.log.info(
                 f"[NUIBridge] cache→PG projection: "
@@ -3881,6 +3966,7 @@ class NUIBridgeActor(Actor):
                 f"closed={summary['closed']} "
                 f"race_recovered={summary['race_recovered']} "
                 f"verified={summary['verified']} "
+                f"venue_present={summary['venue_present']} "
                 f"elapsed_ms={_project_elapsed_ms:.1f}"
             )
         # F5 instrumentation: the cache_verified stamp is transition-only, so

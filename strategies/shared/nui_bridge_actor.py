@@ -286,6 +286,21 @@ _QUOTE_PRIORITY: tuple[str, ...] = (
     "USDT", "USDC", "BUSD", "FDUSD", "TUSD", "USDP", "USD", "BTC", "ETH", "BNB",
 )
 
+# recon-cache-verified-stamp: the recon_status values a steady-state
+# 'cache_verified' stamp is permitted to OVERWRITE — transient cache-projection
+# states only (plus NULL). Higher-authority venue stamps ('confirmed',
+# 'incomplete_basis', 'reconciliation_inserted') are deliberately absent so the
+# stamp can never DOWNGRADE venue truth (precedence); 'cache_verified' itself is
+# absent so an already-verified row is not re-written every cycle (transition-
+# only → recon_ts moves once per transition, not on churn). Trusted SQL literal
+# (no user input) interpolated into the stamp UPDATE, and imported verbatim by
+# the tests so the guard and its proof cannot drift — mirrors the
+# _EXCLUDE_NON_PNL_RECON_SQL discipline in ops/telegram-relay/pg_live_trades.py.
+_CACHE_VERIFIED_STAMPABLE_PREDICATE: str = (
+    "(recon_status IS NULL OR recon_status IN "
+    "('cache_projected', 'cache_projected_recovered', 'cache_qty_synced'))"
+)
+
 
 # AL-P2-ARCH-002: ComponentState → display color/severity mapping
 _COMPONENT_STATE_SEVERITY: dict[str, str] = {
@@ -3044,13 +3059,16 @@ class NUIBridgeActor(Actor):
         re-latch loop where ZRO cycled adopt → close → re-adopt 7 times.
 
         Returns: summary dict with counts of `inserted`, `qty_synced`,
-            `closed`, and `race_recovered` (SLBT §6.1 NEW-1 race-guard
+            `closed`, `race_recovered` (SLBT §6.1 NEW-1 race-guard
             recovered via ON CONFLICT DO UPDATE — see ON CONFLICT block
-            below). If rolling back postgres/init/36_live_trades_unique_open.sql,
+            below), and `verified` (open rows stamped 'cache_verified' this
+            cycle — the steady-state clean-match transition stamp).
+            If rolling back postgres/init/36_live_trades_unique_open.sql,
             revert this commit FIRST per postgres/rollback/
             36_live_trades_unique_open.rollback.sql operational note.
         """
-        summary = {"inserted": 0, "qty_synced": 0, "closed": 0, "race_recovered": 0}
+        summary = {"inserted": 0, "qty_synced": 0, "closed": 0, "race_recovered": 0, "verified": 0}
+        _project_t0 = time.perf_counter()
         if not self._pg_available:
             return summary
 
@@ -3386,6 +3404,37 @@ class NUIBridgeActor(Actor):
                                 )
                                 if cur.rowcount > 0:
                                     summary["qty_synced"] += 1
+                            else:
+                                # Clean match: cache qty == PG qty (within
+                                # tolerance) → this open row is verified against
+                                # NT-cache truth THIS cycle. Stamp cache_verified
+                                # + recon_ts so the row stops rendering as the
+                                # NULL→"pending" UI default and carries a
+                                # last-verified timestamp.
+                                #
+                                # TRANSITION-ONLY + PRECEDENCE-GUARDED via
+                                # _CACHE_VERIFIED_STAMPABLE_PREDICATE (see its
+                                # definition): the allowlist admits only NULL +
+                                # transient cache-projection states, so a
+                                # higher-authority venue stamp ('confirmed' etc.)
+                                # is naturally excluded and never downgraded, and
+                                # an already-'cache_verified' row is not re-
+                                # written — recon_ts moves once per transition,
+                                # not on every 60s cycle. 'cache_verified' asserts
+                                # cache truth only; venue truth is the separate
+                                # 'confirmed' state (a row holds one status).
+                                cur.execute(
+                                    f"""
+                                    UPDATE live_trades
+                                    SET recon_status = 'cache_verified',
+                                        recon_ts = now()
+                                    WHERE id = %s AND status = 'open'
+                                      AND {_CACHE_VERIFIED_STAMPABLE_PREDICATE}
+                                    """,
+                                    (pg_row.get("id"),),
+                                )
+                                if cur.rowcount > 0:
+                                    summary["verified"] += 1
                         except (InvalidOperation, ValueError, TypeError):
                             pass
 
@@ -3603,17 +3652,33 @@ class NUIBridgeActor(Actor):
                 )
             self._pg_lock.release()
 
+        _project_elapsed_ms = (time.perf_counter() - _project_t0) * 1000.0
         if (
             summary["inserted"]
             or summary["qty_synced"]
             or summary["closed"]
             or summary["race_recovered"]
+            or summary["verified"]
         ):
             self.log.info(
                 f"[NUIBridge] cache→PG projection: "
                 f"inserted={summary['inserted']} qty_synced={summary['qty_synced']} "
                 f"closed={summary['closed']} "
-                f"race_recovered={summary['race_recovered']}"
+                f"race_recovered={summary['race_recovered']} "
+                f"verified={summary['verified']} "
+                f"elapsed_ms={_project_elapsed_ms:.1f}"
+            )
+        # F5 instrumentation: the cache_verified stamp is transition-only, so
+        # steady-state cycles add ~zero writes — but log a WARN if the whole
+        # projection (held under _pg_lock) ever runs slow, so lock-widening
+        # regressions surface before they cause tick-write contention.
+        if _project_elapsed_ms > 150.0:
+            self.log.warning(
+                "[NUIBridge] cache→PG projection slow: "
+                f"elapsed_ms={_project_elapsed_ms:.1f} (>150ms) "
+                f"inserted={summary['inserted']} qty_synced={summary['qty_synced']} "
+                f"closed={summary['closed']} race_recovered={summary['race_recovered']} "
+                f"verified={summary['verified']}"
             )
         return summary
 

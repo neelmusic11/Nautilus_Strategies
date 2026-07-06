@@ -1503,6 +1503,25 @@ class NUIBridgeActor(Actor):
         """
         # RECON-ADOPT 2026-04-25: capture NT StrategyId from event flow.
         self._capture_nt_strategy_id(event)
+        # AL-P1-SAFE-008: shared-account echo guard. On a commingled venue account
+        # (all futures strategies share one Binance demo key), EVERY strategy's
+        # ExecEngine sees EVERY account fill on the account-wide userDataStream, so
+        # a fill submitted by one strategy surfaces as an EXTERNAL PositionOpened/
+        # Closed on the `events.position.*` topic of every OTHER strategy's engine.
+        # No strategy owns an EXTERNAL position (NT never routes it to a strategy
+        # handler, so PgTradeWriter writes no live_trades row for it) — but this
+        # actor-level wildcard subscription still catches it and, before this guard,
+        # re-emitted a per-strategy TRADE_ENTRY/TRADE_EXIT with self._strategy_id,
+        # producing N telegram messages (one per running strategy) for ONE real
+        # trade. Suppress here so a real fill yields exactly one message from its
+        # owning strategy. Mirrors the _on_order_event AL-P1-SAFE-007 filter; a
+        # position CLAIMED via external_order_claims is assigned to its claiming
+        # strategy (is_external() is False) and correctly still emits. The proper
+        # structural fix is per-strategy sub-accounts (Phase G). See memory
+        # handover_2026_07_06_t_p2_03_deployed / telegram fan-out.
+        _sid = getattr(event, "strategy_id", None)
+        if _sid is not None and _sid.is_external():
+            return
         # AL-P1-POSADJ-001: PositionAdjusted (funding/commission) — separate path
         if isinstance(event, PositionAdjusted):
             adj_type = int(event.adjustment_type)  # 1=COMMISSION, 2=FUNDING

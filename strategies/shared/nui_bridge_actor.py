@@ -635,6 +635,10 @@ class NUIBridgeActor(Actor):
         # AL-P1-DATA-001/002: track which instruments have mark/funding subscriptions
         self._mark_subscribed: set = set()
         self._funding_subscribed: set = set()
+        # AL-P1-SAFE-008: count of shared-account EXTERNAL position echoes suppressed
+        # (foreign fills seen on this engine's events.position.* subscription). Kept
+        # observable so a mis-suppression is diagnosable (R1-audit F3).
+        self._external_position_echo_count: int = 0
         # AL-P2-DATA-001/007: quote tick throttle tracking (instrument_id → last_notify_ns)
         self._quote_last_notify_ns: dict = {}
         self._quote_throttle_ns: int = config.quote_throttle_ms * 1_000_000
@@ -1490,6 +1494,26 @@ class NUIBridgeActor(Actor):
 
     # ── Position Events ─────────────────────────────────────────────────
 
+    def _note_external_position_echo(self, event) -> None:
+        """AL-P1-SAFE-008 (R1-audit F3): make shared-account EXTERNAL position-echo
+        suppression OBSERVABLE. A bare silent ``return`` would hide a
+        mis-suppression, and you cannot alert on a missing Telegram — so count
+        every suppressed echo and log it at debug with the position/instrument id
+        so the suppressed pid can be cross-checked against ``live_trades`` to
+        confirm only genuinely-foreign positions are dropped (never an own one).
+        Mirrors the ``_on_order_event`` external-order log. Never raises."""
+        self._external_position_echo_count += 1
+        try:
+            self.log.debug(
+                "[NUIBridge] suppressed EXTERNAL position echo "
+                f"type={type(event).__name__} "
+                f"pid={getattr(event, 'position_id', '?')} "
+                f"iid={getattr(event, 'instrument_id', '?')} "
+                f"(total={self._external_position_echo_count})"
+            )
+        except Exception:
+            pass
+
     def _on_position_event(self, event) -> None:
         """Handle PositionOpened/Changed/Closed/Adjusted events.
 
@@ -1504,28 +1528,37 @@ class NUIBridgeActor(Actor):
         # RECON-ADOPT 2026-04-25: capture NT StrategyId from event flow.
         self._capture_nt_strategy_id(event)
         # AL-P1-SAFE-008: shared-account echo guard. On a commingled venue account
-        # (all futures strategies share one Binance demo key), EVERY strategy's
+        # (all futures strategies share one Binance demo key) EVERY strategy's
         # ExecEngine sees EVERY account fill on the account-wide userDataStream, so
         # a fill submitted by one strategy surfaces as an EXTERNAL PositionOpened/
-        # Closed on the `events.position.*` topic of every OTHER strategy's engine.
-        # No strategy owns an EXTERNAL position (NT never routes it to a strategy
-        # handler, so PgTradeWriter writes no live_trades row for it) — but this
-        # actor-level wildcard subscription still catches it and, before this guard,
-        # re-emitted a per-strategy TRADE_ENTRY/TRADE_EXIT with self._strategy_id,
-        # producing N telegram messages (one per running strategy) for ONE real
-        # trade. Suppress here so a real fill yields exactly one message from its
-        # owning strategy. Mirrors the _on_order_event AL-P1-SAFE-007 filter; a
-        # position CLAIMED via external_order_claims is assigned to its claiming
-        # strategy (is_external() is False) and correctly still emits. The proper
-        # structural fix is per-strategy sub-accounts (Phase G). See memory
-        # handover_2026_07_06_t_p2_03_deployed / telegram fan-out.
+        # Changed/Closed/Adjusted on the `events.position.*` topic of every OTHER
+        # strategy's engine. This actor-level wildcard subscription catches those
+        # echoes and, before this guard, re-emitted a per-strategy TRADE_ENTRY/
+        # TRADE_EXIT with self._strategy_id → N telegram messages (one per running
+        # strategy) for ONE real trade. Suppress the foreign-echo NOTIFYs so a real
+        # fill yields exactly one message from its owning strategy. Mirrors the
+        # _on_order_event AL-P1-SAFE-007 filter; a position CLAIMED via
+        # external_order_claims is assigned to its claiming strategy
+        # (is_external() is False) and correctly still emits. R1-audit hardening:
+        #  * F3 — suppression is LOGGED + COUNTED (not a silent return), so a
+        #    mis-suppression is diagnosable (you cannot alert on a missing
+        #    Telegram; cross-check the logged pid against live_trades).
+        #  * F4 — the funding-adjustment WRITE is kept for an EXTERNAL
+        #    PositionAdjusted: it is position-keyed + ON CONFLICT-idempotent, so
+        #    cross-strategy echoes dedup to one row and an orphaned-own position's
+        #    funding PnL is never lost.
+        # The proper structural fix is per-strategy sub-accounts (Phase G). See
+        # memory handover_2026_07_06_t_p2_03_deployed / telegram fan-out.
         _sid = getattr(event, "strategy_id", None)
-        if _sid is not None and _sid.is_external():
-            return
-        # AL-P1-POSADJ-001: PositionAdjusted (funding/commission) — separate path
+        _is_external_echo = _sid is not None and _sid.is_external()
+
+        # AL-P1-POSADJ-001: PositionAdjusted (funding/commission) — separate path.
         if isinstance(event, PositionAdjusted):
             adj_type = int(event.adjustment_type)  # 1=COMMISSION, 2=FUNDING
             pnl_change = float(event.pnl_change.as_double()) if event.pnl_change else 0.0
+            # F4: persist even for an EXTERNAL echo — idempotent on
+            # (position_id, ts_event, adjustment_type) so cross-strategy echoes
+            # dedup to one row; the funding PnL is never lost.
             self._insert_funding_adjustment({
                 "position_id": str(event.position_id),
                 "strategy_id": str(event.strategy_id),
@@ -1535,12 +1568,22 @@ class NUIBridgeActor(Actor):
                 "ts_event": event.ts_event,
                 "ts_init": event.ts_init,
             })
+            if _is_external_echo:
+                self._note_external_position_echo(event)
+                return
             self._pg_notify("POSITION_ADJUSTED", {
                 "strategy_id": str(event.strategy_id),
                 "position_id": str(event.position_id),
                 "adjustment_type": "FUNDING" if adj_type == 2 else "COMMISSION",
                 "pnl_change": str(pnl_change),
             })
+            return
+
+        # Foreign-echo guard for the telegram-facing position events (Opened/
+        # Changed/Closed). Owned + claimed positions are not external and fall
+        # through to normal handling below.
+        if _is_external_echo:
+            self._note_external_position_echo(event)
             return
 
         if isinstance(event, PositionOpened):

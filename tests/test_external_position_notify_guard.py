@@ -131,12 +131,15 @@ class _Side:
         self.name = name
 
 
-def _make_self():
-    """Minimal actor stand-in; captures every _pg_notify call."""
+def _make_self(m):
+    """Minimal actor stand-in; captures _pg_notify + funding writes, and binds
+    the REAL _note_external_position_echo so the suppression counter is exercised."""
     notifies = []
+    funding = []
     s = types.SimpleNamespace(
         _strategy_id="s3_machete_v8b_binance_nt",
         _pg_available=False,           # skip the opening_order_id UPDATE cursor path
+        _external_position_echo_count=0,
         _capture_nt_strategy_id=lambda e: None,
         _pg_notify=lambda etype, payload: notifies.append((etype, payload)),
         _subscribe_instrument_data=lambda iid: None,
@@ -144,13 +147,28 @@ def _make_self():
         _update_live_trade_close_fields=lambda e: "Position closed",
         _maybe_unsubscribe_instrument_data=lambda iid: None,
         _request_native_execution_reconciliation=lambda **k: None,
-        _insert_funding_adjustment=lambda row: None,
+        _insert_funding_adjustment=lambda row: funding.append(row),
         _command_projection=None,
         log=types.SimpleNamespace(info=lambda *a, **k: None,
                                   warning=lambda *a, **k: None,
                                   debug=lambda *a, **k: None),
     )
-    return s, notifies
+    s._note_external_position_echo = types.MethodType(
+        m.NUIBridgeActor._note_external_position_echo, s
+    )
+    return s, notifies, funding
+
+
+def _adjusted(m, strategy_id, adj_type=2):
+    e = m.PositionAdjusted.__new__(m.PositionAdjusted)
+    e.strategy_id = strategy_id
+    e.instrument_id = _Val("SAHARAUSDT.BINANCE")
+    e.position_id = _Val("P-1")
+    e.adjustment_type = adj_type            # 2 = FUNDING
+    e.pnl_change = None
+    e.ts_event = 1_000_000
+    e.ts_init = 1_000_000
+    return e
 
 
 def _opened(m, strategy_id):
@@ -188,23 +206,40 @@ def _entry_types(notifies):
 
 # ── behavioural assertions ───────────────────────────────────────────────────
 def test_external_position_open_emits_no_trade_entry(m):
-    s, notifies = _make_self()
+    s, notifies, _funding = _make_self(m)
     m.NUIBridgeActor._on_position_event(s, _opened(m, _StrategyId("EXTERNAL", external=True)))
     assert "TRADE_ENTRY" not in _entry_types(notifies), (
         "shared-account EXTERNAL echo must not emit a per-strategy TRADE_ENTRY"
     )
     assert notifies == [], "external position event must early-return with no NOTIFY at all"
+    # F3: suppression is observable, not silent.
+    assert s._external_position_echo_count == 1
 
 
 def test_external_position_close_emits_no_trade_exit(m):
-    s, notifies = _make_self()
+    s, notifies, _funding = _make_self(m)
     m.NUIBridgeActor._on_position_event(s, _closed(m, _StrategyId("EXTERNAL", external=True)))
     assert "TRADE_EXIT" not in _entry_types(notifies)
     assert notifies == []
+    assert s._external_position_echo_count == 1
+
+
+def test_external_funding_is_persisted_but_notify_suppressed(m):
+    # F4: an EXTERNAL PositionAdjusted must still WRITE funding_adjustments
+    # (idempotent → never double-counts, never lost) but emit NO POSITION_ADJUSTED.
+    s, notifies, funding = _make_self(m)
+    m.NUIBridgeActor._on_position_event(s, _adjusted(m, _StrategyId("EXTERNAL", external=True)))
+    assert len(funding) == 1, "external funding row must still be persisted (F4)"
+    assert funding[0]["position_id"] == "P-1"
+    assert "POSITION_ADJUSTED" not in _entry_types(notifies), (
+        "external funding echo must not emit a POSITION_ADJUSTED NOTIFY"
+    )
+    assert notifies == []
+    assert s._external_position_echo_count == 1
 
 
 def test_owned_position_open_emits_trade_entry(m):
-    s, notifies = _make_self()
+    s, notifies, _funding = _make_self(m)
     m.NUIBridgeActor._on_position_event(s, _opened(m, _StrategyId("Machete_V8b_NT-000", external=False)))
     assert "TRADE_ENTRY" in _entry_types(notifies), (
         "an owned (non-external) position must still emit TRADE_ENTRY"
@@ -212,11 +247,20 @@ def test_owned_position_open_emits_trade_entry(m):
     # and it carries the canonical strategy id, not the raw NT id
     entry = next(p for (t, p) in notifies if t == "TRADE_ENTRY")
     assert entry["strategy_id"] == "s3_machete_v8b_binance_nt"
+    assert s._external_position_echo_count == 0, "owned position must not be counted as suppressed"
 
 
 def test_owned_position_close_emits_trade_exit(m):
-    s, notifies = _make_self()
+    s, notifies, _funding = _make_self(m)
     m.NUIBridgeActor._on_position_event(s, _closed(m, _StrategyId("Machete_V8b_NT-000", external=False)))
     assert "TRADE_EXIT" in _entry_types(notifies), (
         "an owned (non-external) position close must still emit TRADE_EXIT"
     )
+    assert s._external_position_echo_count == 0
+
+
+def test_owned_funding_emits_position_adjusted(m):
+    s, notifies, funding = _make_self(m)
+    m.NUIBridgeActor._on_position_event(s, _adjusted(m, _StrategyId("Machete_V8b_NT-000", external=False)))
+    assert len(funding) == 1, "owned funding row is persisted"
+    assert "POSITION_ADJUSTED" in _entry_types(notifies), "owned funding still emits POSITION_ADJUSTED"

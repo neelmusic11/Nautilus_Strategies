@@ -105,7 +105,10 @@ def _query_pg_realized_pnl_since(pg, strategy_id: str, since_ts_ns: int) -> floa
         with pg._conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT COALESCE(SUM(pnl_usdt), 0)
+                -- T-P2-03: aggregate the NUMERIC companion so this second daily-kill
+                -- decision path matches the relay kill-switch (exact NUMERIC halt sum);
+                -- COALESCE(pnl_usdt_num, pnl_usdt::numeric) self-guards un-backfilled rows.
+                SELECT COALESCE(SUM(COALESCE(pnl_usdt_num, pnl_usdt::numeric)), 0)
                 FROM live_trades
                 WHERE strategy_id = %s
                   AND status IN ('closed', 'reconciled_closed')

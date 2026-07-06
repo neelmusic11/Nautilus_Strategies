@@ -4696,13 +4696,18 @@ class NUIBridgeActor(Actor):
                         cur.execute(
                             """
                             UPDATE live_trades
-                            SET current_price = %s,
-                                upnl_usdt     = %s,
-                                last_price_ts = now()
+                            SET current_price     = %s,
+                                upnl_usdt         = %s,
+                                current_price_num = %s,
+                                upnl_usdt_num     = %s,
+                                last_price_ts     = now()
                             WHERE nt_position_id = %s
                               AND status = 'open'
                             """,
-                            (price, upnl_val, nt_pid),
+                            # T-P2-03: current_price/upnl_usdt NUMERIC companions
+                            # (float→numeric(20,8) assignment cast). Columns added by
+                            # NT-V3 migration 003_live_trades_numeric — deploy migration FIRST.
+                            (price, upnl_val, price, upnl_val, nt_pid),
                         )
                         if cur.rowcount == 0:
                             # CACHE-HIT-FALLBACK 2026-04-25: legacy 'open' rows
@@ -5727,7 +5732,8 @@ class NUIBridgeActor(Actor):
                 cur.execute(
                     """
                     UPDATE live_trades
-                    SET upnl_usdt = COALESCE(%(upnl)s, upnl_usdt)
+                    SET upnl_usdt     = COALESCE(%(upnl)s, upnl_usdt),
+                        upnl_usdt_num = COALESCE(%(upnl)s, upnl_usdt_num)  -- T-P2-03: upnl_usdt_num companion (post-003 column)
                     WHERE nt_position_id = %(nt_position_id)s
                       AND status = 'open'
                     """,
@@ -5822,12 +5828,15 @@ class NUIBridgeActor(Actor):
                         pnl_currency     = %(pnl_currency)s,
                         closing_order_id = %(closing_order_id)s,
                         pnl_usdt         = %(pnl_usdt)s,
+                        pnl_usdt_num     = %(pnl_usdt)s,  -- T-P2-03: pnl_usdt_num companion
                         fee_usdt         = %(fee_usdt)s,
+                        fee_usdt_num     = %(fee_usdt)s,  -- T-P2-03: fee_usdt_num companion
                         -- 3G-C: authoritative event-driven close writeback. COALESCE
                         -- so a value an earlier recon already set is never clobbered
                         -- (idempotent / restart-safe alongside the status guard).
                         status           = 'closed',
                         exit_price       = COALESCE(exit_price, %(exit_price)s),
+                        exit_price_num   = COALESCE(exit_price_num, %(exit_price)s),  -- T-P2-03: exit_price_num companion
                         exit_ts          = COALESCE(exit_ts, to_timestamp(%(exit_ts_epoch)s)),
                         exit_ts_ns       = COALESCE(exit_ts_ns, %(exit_ts_ns)s),
                         recon_status     = COALESCE(recon_status, 'event_closed'),

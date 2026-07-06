@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -1499,7 +1500,11 @@ class NUIBridgeActor(Actor):
                 _sym = _iid  # never let symbol normalization crash the position handler
             _avg_px = event.avg_px_open
             self._pg_notify("TRADE_ENTRY", {
-                "strategy_id": str(event.strategy_id),
+                # Canonical, display-resolvable id (matches strategies.id →
+                # resolve_name). event.strategy_id is the NT-core StrategyId
+                # form (e.g. "ElliotV5HO_NT-000") which does NOT match the
+                # strategies registry and renders as a raw id on Telegram.
+                "strategy_id": self._strategy_id,
                 "sym": _sym,                       # normalized symbol (consumer contract)
                 "instrument_id": _iid,             # kept for back-compat
                 "position_id": str(event.position_id),
@@ -1539,8 +1544,11 @@ class NUIBridgeActor(Actor):
                 "realized_pnl": str(event.realized_pnl) if event.realized_pnl else None,
             })
         elif isinstance(event, PositionClosed):
-            # AL-P2-POS-001: extract position detail fields at close time
-            self._update_live_trade_close_fields(event)
+            # AL-P2-POS-001: extract position detail fields at close time.
+            # Returns the row's effective close `reason` (or None on a no-op
+            # update) so the single TRADE_EXIT message can carry it — the
+            # detail the retired PG-trigger path used to supply.
+            _close_reason = self._update_live_trade_close_fields(event)
             # Phase 15 M-CL3 3e: the POSITION path is the completion authority for
             # force_exit. A closed target position completes any force_exit command
             # all of whose target_position_ids are now flat (the just-closed pid is
@@ -1553,10 +1561,42 @@ class NUIBridgeActor(Actor):
                     event_type="PositionClosed",
                     ts=(event.ts_event / 1e9 if getattr(event, "ts_event", None) is not None else None),
                 )
+            # Enrich the single TRADE_EXIT message with the display fields the
+            # retired PG trigger used to supply, derived deterministically from
+            # the event (no extra query, no cross-producer race):
+            #   direction ← entry order side (BUY→long, SELL→short); event.side
+            #     is FLAT post-close, so `entry` is the authoritative direction.
+            #   entry/exit price ← avg_px_open / avg_px_close; non-positive →
+            #     None so the formatter omits the line (never "Exit: 0").
+            _entry_side = getattr(event.entry, "name", str(event.entry))
+            _direction = "short" if _entry_side == "SELL" else "long"
+
+            def _pos_px(v: object) -> float | None:
+                # bool is an int subclass: float(True)==1.0 would render a
+                # bogus price. Reject it (defence-in-depth; the NT-core double
+                # fields are never bool, but this matches the formatter's
+                # bool-is-int discipline).
+                if isinstance(v, bool):
+                    return None
+                try:
+                    f = float(v)  # type: ignore[arg-type]
+                except (TypeError, ValueError):
+                    return None
+                return f if (f > 0 and math.isfinite(f)) else None
+
             self._pg_notify("TRADE_EXIT", {
-                "strategy_id": str(event.strategy_id),
+                # Canonical, display-resolvable id (see TRADE_ENTRY note above).
+                "strategy_id": self._strategy_id,
                 "instrument_id": str(event.instrument_id),
                 "position_id": str(event.position_id),
+                "direction": _direction,
+                "entry_price": _pos_px(event.avg_px_open),
+                "exit_price": _pos_px(event.avg_px_close),
+                # Only surface a *meaningful* reason (force_exit / stop / target);
+                # the generic "Position closed" fallback is omitted so it doesn't
+                # add a noise line to every exit (mirrors the old trigger, which
+                # omitted empty reasons).
+                "reason": _close_reason if _close_reason and _close_reason != "Position closed" else None,
                 "realized_pnl": str(event.realized_pnl) if event.realized_pnl else None,
                 "realized_return": event.realized_return,
                 "duration_ns": event.duration_ns,
@@ -5956,8 +5996,12 @@ class NUIBridgeActor(Actor):
             self.log.warning(f"[NUIBridge] update live_trade failed: {exc}")
             self._reconnect_pg()
 
-    def _update_live_trade_close_fields(self, event) -> None:
+    def _update_live_trade_close_fields(self, event) -> str | None:
         """UPDATE live_trades with position detail fields on close (AL-P2-POS-001).
+
+        Returns the row's effective close ``reason`` (``RETURNING reason``) so
+        the TRADE_EXIT notification can carry it, or ``None`` when PG is
+        unavailable or the UPDATE was a no-op (row already closed by recon).
 
         Extracts peak_qty, duration_ns, avg_px_close, realized_return from the
         PositionClosed event. Commissions come from the Position object in cache.
@@ -6051,6 +6095,7 @@ class NUIBridgeActor(Actor):
                         reason           = COALESCE(reason, 'Position closed')
                     WHERE nt_position_id = %(nt_position_id)s
                       AND status = 'open'
+                    RETURNING reason
                     """,
                     {
                         "nt_position_id": str(event.position_id),
@@ -6068,9 +6113,15 @@ class NUIBridgeActor(Actor):
                         "exit_ts_ns": exit_ts_ns_val,
                     },
                 )
+                # RETURNING is empty when the WHERE (status='open') matched no
+                # row — i.e. recon already closed it. In that no-op case there
+                # is no reason to surface; the caller omits the reason line.
+                _row = cur.fetchone()
+                return _row[0] if _row else None
         except Exception as exc:
             self.log.warning(f"[NUIBridge] update live_trade close fields failed: {exc}")
             self._reconnect_pg()
+            return None
 
     def _insert_component_state(self, row: dict[str, Any]) -> None:
         """INSERT a component state transition (AL-P2-ARCH-002).

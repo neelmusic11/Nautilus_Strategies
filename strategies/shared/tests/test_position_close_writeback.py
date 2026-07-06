@@ -17,8 +17,9 @@ class _Log:
 
 
 class _Cursor:
-    def __init__(self, sink):
+    def __init__(self, sink, fetch_result):
         self._sink = sink
+        self._fetch_result = fetch_result
 
     def __enter__(self):
         return self
@@ -29,13 +30,19 @@ class _Cursor:
     def execute(self, *a, **k):
         self._sink.append(a)
 
+    def fetchone(self):
+        # Models `UPDATE ... RETURNING reason`: a matched row yields a
+        # 1-tuple; a 0-row (already-closed) update yields None.
+        return self._fetch_result
+
 
 class _Conn:
-    def __init__(self):
+    def __init__(self, fetch_result=("stop",)):
         self.executed: list = []
+        self._fetch_result = fetch_result
 
     def cursor(self):
-        return _Cursor(self.executed)
+        return _Cursor(self.executed, self._fetch_result)
 
 
 class _Cache:
@@ -63,8 +70,8 @@ class _Event:
 class _Bridge:
     _pg_available = True
 
-    def __init__(self):
-        self._pg_conn = _Conn()
+    def __init__(self, fetch_result=("stop",)):
+        self._pg_conn = _Conn(fetch_result)
         self.log = _Log()
         self.cache = _Cache()
         self._reconnects = 0
@@ -73,21 +80,24 @@ class _Bridge:
         self._reconnects += 1
 
 
-def _run(event=None):
-    b = _Bridge()
-    NUIBridgeActor._update_live_trade_close_fields(b, event or _Event())
+def _run(event=None, fetch_result=("stop",)):
+    b = _Bridge(fetch_result)
+    reason = NUIBridgeActor._update_live_trade_close_fields(b, event or _Event())
     assert len(b._pg_conn.executed) == 1, "expected exactly one UPDATE"
+    # The RETURNING+fetchone path must NOT fall into the exception handler
+    # (which would spuriously bump _reconnects) on a normal write.
+    assert b._reconnects == 0, "writeback took the exception path unexpectedly"
     sql, params = b._pg_conn.executed[0]
-    return b, " ".join(sql.split()), params
+    return b, " ".join(sql.split()), params, reason
 
 
 def test_writeback_sets_status_closed():
-    _b, sql, _p = _run()
+    _b, sql, _p, _r = _run()
     assert "status = 'closed'" in sql
 
 
 def test_writeback_sets_exit_price_exit_ts_idempotently():
-    _b, sql, params = _run()
+    _b, sql, params, _r = _run()
     assert "exit_price = COALESCE(exit_price, %(exit_price)s)" in sql
     assert "exit_ts = COALESCE(exit_ts, to_timestamp(%(exit_ts_epoch)s))" in sql
     assert "exit_ts_ns = COALESCE(exit_ts_ns, %(exit_ts_ns)s)" in sql
@@ -100,13 +110,13 @@ def test_writeback_sets_exit_price_exit_ts_idempotently():
 def test_writeback_guarded_by_status_open():
     """Idempotent / restart-safe: only an OPEN row is touched — a duplicate or
     replayed PositionClosed, or a recon that already closed it, is a no-op."""
-    _b, sql, _p = _run()
+    _b, sql, _p, _r = _run()
     assert "WHERE nt_position_id = %(nt_position_id)s AND status = 'open'" in sql
 
 
 def test_writeback_still_writes_pnl_and_close_detail():
     """The 3G-C additions must not drop the pre-existing close-detail columns."""
-    _b, sql, params = _run()
+    _b, sql, params, _r = _run()
     for col in ("peak_qty", "duration_ns", "avg_px_close", "realized_return",
                 "closing_order_id", "pnl_usdt"):
         assert col in sql
@@ -118,12 +128,37 @@ def test_writeback_handles_missing_close_price():
     """A PositionClosed with no avg_px_close → exit_price None, no crash."""
     class _E(_Event):
         avg_px_close = None
-    _b, _sql, params = _run(_E())
+    _b, _sql, params, _r = _run(_E())
     assert params["exit_price"] is None
 
 
 def test_writeback_noop_when_pg_unavailable():
     b = _Bridge()
     b._pg_available = False
-    NUIBridgeActor._update_live_trade_close_fields(b, _Event())
+    reason = NUIBridgeActor._update_live_trade_close_fields(b, _Event())
     assert b._pg_conn.executed == []
+    assert reason is None
+
+
+# ── RETURNING reason contract (2026-07-06 trade-notify dedup) ─────────────
+# The writeback ends with `RETURNING reason` and returns it so the single
+# TRADE_EXIT notification can carry the row's effective close reason.
+
+
+def test_writeback_sql_has_returning_reason():
+    """The UPDATE must carry `RETURNING reason` so the caller can surface it."""
+    _b, sql, _p, _r = _run()
+    assert "RETURNING reason" in sql
+
+
+def test_writeback_returns_reason_on_matched_row():
+    """A matched (status='open') row → fetchone() 1-tuple → reason returned."""
+    _b, _sql, _p, reason = _run(fetch_result=("stop",))
+    assert reason == "stop"
+
+
+def test_writeback_returns_none_on_noop_update():
+    """A 0-row update (row already closed by recon) → fetchone() None → the
+    method returns None so the caller omits the reason line."""
+    _b, _sql, _p, reason = _run(fetch_result=None)
+    assert reason is None

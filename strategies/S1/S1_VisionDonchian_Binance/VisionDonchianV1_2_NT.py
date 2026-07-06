@@ -1982,6 +1982,17 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
                 if df.empty:
                     continue
 
+                # F1 warmup fix (no-trades): seed the per-pair EMA from the FULL
+                # loaded close series BEFORE the close-buffer deque truncates it.
+                # on_bar updates _pair_ema live-only (lines ~920-929); the F1
+                # short-trend gate needs short_pair_sma_bars//2 (=2400) bars, but
+                # the alt close-buffer maxlen is only max(donchian_n,
+                # short_donchian_n)+100 (=1300) — so the EMA can never be
+                # reconstructed from the buffer post-hoc. Without this, shorts
+                # blackout ~100 days after every restart. See _seed_pair_ema.
+                if sym != "BTC" and self._cfg.short_pair_sma_gate:
+                    self._seed_pair_ema(sym, [float(x) for x in df["close"].tolist()])
+
                 for _, row in df.iterrows():
                     c = float(row["close"])
                     h = float(row["high"])
@@ -2004,6 +2015,28 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
                 log.warning(f"[V1.2] Failed to load {sym}: {e}")
 
         log.info(f"[V1.2] Warmup: {loaded}/{len(self._bar_types)} symbols loaded")
+
+    def _seed_pair_ema(self, sym: str, closes: list[float]) -> None:
+        """Seed the F1 short-trend EMA(short_pair_sma_bars) from preloaded closes.
+
+        Mirrors the exact recurrence in on_bar (lines ~920-929): the first close
+        seeds the EMA, subsequent closes apply alpha = 2/(n+1). Result is
+        byte-identical to live accumulation over the same close series, but it
+        also sets _pair_ema_count to the full number of preloaded bars — which
+        the deque-bounded close buffer (maxlen 1300) cannot, so the F1 gate
+        (needs short_pair_sma_bars//2 bars) is warm at startup instead of after
+        ~100 days of live uptime. Idempotent overwrite; safe to call before any
+        live bar (on_bar then continues incrementing from this seeded state).
+        """
+        if not closes:
+            return
+        n = self._cfg.short_pair_sma_bars
+        alpha = 2.0 / (n + 1)
+        ema = closes[0]
+        for c in closes[1:]:
+            ema = alpha * c + (1.0 - alpha) * ema
+        self._pair_ema[sym] = ema
+        self._pair_ema_count[sym] = len(closes)
 
     # ═══════════════════════════════════════════════════════════════════
     # Event Handlers

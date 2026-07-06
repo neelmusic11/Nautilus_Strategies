@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -35,6 +36,7 @@ from nautilus_trader.common.actor import Actor
 from nautilus_trader.common.config import ActorConfig
 from nautilus_trader.common.enums import component_state_to_str
 from nautilus_trader.execution.messages import GenerateExecutionMassStatus
+from nautilus_trader.execution.messages import GeneratePositionStatusReports
 from nautilus_trader.execution.reports import ExecutionMassStatus, PositionStatusReport
 from nautilus_trader.model.events.order import (
     OrderAccepted,
@@ -75,6 +77,7 @@ from nautilus_trader.model.identifiers import (
     AccountId,
     ClientId,
     ClientOrderId,
+    InstrumentId,
     PositionId,
     StrategyId,
     TradeId,
@@ -286,6 +289,33 @@ _QUOTE_PRIORITY: tuple[str, ...] = (
     "USDT", "USDC", "BUSD", "FDUSD", "TUSD", "USDP", "USD", "BTC", "ETH", "BNB",
 )
 
+# recon-cache-verified-stamp: the recon_status values a steady-state
+# 'cache_verified' stamp is permitted to OVERWRITE — transient cache-projection
+# states only (plus NULL). Higher-authority venue stamps ('confirmed',
+# 'incomplete_basis', 'reconciliation_inserted') are deliberately absent so the
+# stamp can never DOWNGRADE venue truth (precedence); 'cache_verified' itself is
+# absent so an already-verified row is not re-written every cycle (transition-
+# only → recon_ts moves once per transition, not on churn). Trusted SQL literal
+# (no user input) interpolated into the stamp UPDATE, and imported verbatim by
+# the tests so the guard and its proof cannot drift — mirrors the
+# _EXCLUDE_NON_PNL_RECON_SQL discipline in ops/telegram-relay/pg_live_trades.py.
+_CACHE_VERIFIED_STAMPABLE_PREDICATE: str = (
+    "(recon_status IS NULL OR recon_status IN "
+    "('cache_projected', 'cache_projected_recovered', 'cache_qty_synced'))"
+)
+
+# Option A (Layer 2 venue-truth): the recon_status values a 'venue_present' stamp may
+# OVERWRITE. Superset of the cache-verified set PLUS 'cache_verified' itself — because
+# venue-presence is STRONGER than cache truth (the venue was observed holding it), so it
+# upgrades a cache-level stamp to a venue-level one. Still excludes the exact-match
+# venue stamps ('confirmed', 'incomplete_basis', 'reconciliation_inserted') so it never
+# downgrades those, and excludes 'venue_present' itself (transition-only → no churn).
+# Same trusted-literal / imported-by-tests discipline as the predicate above.
+_VENUE_PRESENT_STAMPABLE_PREDICATE: str = (
+    "(recon_status IS NULL OR recon_status IN "
+    "('cache_projected', 'cache_projected_recovered', 'cache_qty_synced', 'cache_verified'))"
+)
+
 
 # AL-P2-ARCH-002: ComponentState → display color/severity mapping
 _COMPONENT_STATE_SEVERITY: dict[str, str] = {
@@ -445,7 +475,11 @@ class NUIBridgeConfig(ActorConfig, frozen=True, forbid_unknown_fields=True):
     trade_throttle_ms: int = 1000        # AL-P2-DATA-002: max 1 LTP NOTIFY per instrument per interval
     stats_calc_interval_min: int = 15    # AL-P2-STAT-001: recalculate portfolio stats every N minutes
     book_snapshot_interval_ms: int = 1000  # AL-P2-DATA-003: order book snapshot push interval
-    heartbeat_timeout_secs: int = 90       # AL-P2-DENG-004: alert if no heartbeat for this many seconds
+    # Disabled by default: current live command readiness is proven by the
+    # commands.exec.{strategy_id} subscriber. No strategy publishes the legacy
+    # health.heartbeat topic, so enabling this without a publisher creates a
+    # false Tier-1 warning.
+    heartbeat_timeout_secs: int = 0
     heartbeat_startup_grace_secs: int = 300  # P3-7: suppress stale alert for first N secs after actor start so publisher can boot
     recon_enabled: bool = True             # AL-P1-RECON-002: Binance/NT/PG reconciliation
     recon_interval_secs: int = 300         # was 60 — fleet hit Binance 6000/min IP limit (-1003) with 8 futures strategies all firing every 60s. 300s reduces base rate 5x; staggered per-strategy via hash(strategy_id) offset below.
@@ -649,6 +683,24 @@ class NUIBridgeActor(Actor):
         self._native_position_reports_ts_ns: int = 0
         self._native_mass_status_ts_ns: int = 0
         self._recon_empty_snapshot_count: int = 0
+        # Durable orphan-close (2026-07-02): per-instrument venue-truth confirmation.
+        # `_venue_flat_confirmed_ns[instrument_id]` = ts_ns of the last EXPLICIT
+        # per-instrument FLAT(qty=0) report from the venue. An orphan PG row is closed
+        # only when its instrument has a RECENT explicit FLAT here — never on cache-
+        # absence alone (a swallowed -1003 makes an account-with-positions look empty;
+        # see feedback-nt-core-recon-swallows-venue-errors). Requests are driven via the
+        # `ExecEngine.generate_position_report` endpoint (one instrument = one REST call).
+        self._venue_flat_confirmed_ns: dict[str, int] = {}
+        self._last_flat_report_request_ns: dict[str, int] = {}
+        # Option A (Layer 2 venue-truth): `_venue_present_confirmed_ns[(instrument_id,
+        # direction)]` = ts_ns of the last EXPLICIT per-instrument PRESENT report
+        # (qty>0). Mirrors the FLAT map above with the SAME freshness discipline. A
+        # PG-open row invisible to the strategy-filtered cache (EXTERNAL-tagged on a
+        # shared account) is stamped 'venue_present' — instead of being treated as an
+        # orphan — ONLY when the venue was observed holding that instrument+direction
+        # recently. A stale present report is NOT trusted (same swallowed-error hazard
+        # as the FLAT gate). Positive-only: this never closes a row.
+        self._venue_present_confirmed_ns: dict[tuple[str, str], int] = {}
         # WS-2.1 audit (2026-05-01): one-shot flag set the first time
         # _project_cache_to_pg observes a populated cache. Used by the
         # orphan-cleanup pass cache-empty guard to distinguish a cold-start
@@ -889,19 +941,26 @@ class NUIBridgeActor(Actor):
                 self._run_reconciliation_history_replay(reason="startup")
             self._run_reconciliation_cycle()
 
-        # AL-P2-DENG-004: monitor MessageBus heartbeat — check every 30s
+        # AL-P2-DENG-004: optional legacy MessageBus heartbeat monitor.
+        # Disabled by default because the live fleet has no health.heartbeat
+        # publisher; command readiness is checked through commands.exec.{sid}.
         self._last_heartbeat_ns = self.clock.timestamp_ns()
         self._actor_start_ns = self._last_heartbeat_ns  # P3-7: anchor grace window
-        self.clock.set_timer(
-            name="nui_bridge_heartbeat_check",
-            interval=timedelta(seconds=30),
-            callback=self._check_heartbeat,
-        )
-        # Subscribe to heartbeat topic if configured
-        self._msgbus.subscribe(
-            topic="health.heartbeat",
-            handler=self._on_heartbeat,
-        )
+        if self._heartbeat_timeout_ns > 0:
+            self.clock.set_timer(
+                name="nui_bridge_heartbeat_check",
+                interval=timedelta(seconds=30),
+                callback=self._check_heartbeat,
+            )
+            self._msgbus.subscribe(
+                topic="health.heartbeat",
+                handler=self._on_heartbeat,
+            )
+        else:
+            self.log.info(
+                "[NUIBridge] MessageBus heartbeat monitor disabled; "
+                "command readiness uses commands.exec subscriber"
+            )
 
         # AL-P2-ARCH-004: register command endpoint on MessageBus
         self._msgbus.subscribe(
@@ -1477,7 +1536,11 @@ class NUIBridgeActor(Actor):
                 _sym = _iid  # never let symbol normalization crash the position handler
             _avg_px = event.avg_px_open
             self._pg_notify("TRADE_ENTRY", {
-                "strategy_id": str(event.strategy_id),
+                # Canonical, display-resolvable id (matches strategies.id →
+                # resolve_name). event.strategy_id is the NT-core StrategyId
+                # form (e.g. "ElliotV5HO_NT-000") which does NOT match the
+                # strategies registry and renders as a raw id on Telegram.
+                "strategy_id": self._strategy_id,
                 "sym": _sym,                       # normalized symbol (consumer contract)
                 "instrument_id": _iid,             # kept for back-compat
                 "position_id": str(event.position_id),
@@ -1517,8 +1580,11 @@ class NUIBridgeActor(Actor):
                 "realized_pnl": str(event.realized_pnl) if event.realized_pnl else None,
             })
         elif isinstance(event, PositionClosed):
-            # AL-P2-POS-001: extract position detail fields at close time
-            self._update_live_trade_close_fields(event)
+            # AL-P2-POS-001: extract position detail fields at close time.
+            # Returns the row's effective close `reason` (or None on a no-op
+            # update) so the single TRADE_EXIT message can carry it — the
+            # detail the retired PG-trigger path used to supply.
+            _close_reason = self._update_live_trade_close_fields(event)
             # Phase 15 M-CL3 3e: the POSITION path is the completion authority for
             # force_exit. A closed target position completes any force_exit command
             # all of whose target_position_ids are now flat (the just-closed pid is
@@ -1531,10 +1597,42 @@ class NUIBridgeActor(Actor):
                     event_type="PositionClosed",
                     ts=(event.ts_event / 1e9 if getattr(event, "ts_event", None) is not None else None),
                 )
+            # Enrich the single TRADE_EXIT message with the display fields the
+            # retired PG trigger used to supply, derived deterministically from
+            # the event (no extra query, no cross-producer race):
+            #   direction ← entry order side (BUY→long, SELL→short); event.side
+            #     is FLAT post-close, so `entry` is the authoritative direction.
+            #   entry/exit price ← avg_px_open / avg_px_close; non-positive →
+            #     None so the formatter omits the line (never "Exit: 0").
+            _entry_side = getattr(event.entry, "name", str(event.entry))
+            _direction = "short" if _entry_side == "SELL" else "long"
+
+            def _pos_px(v: object) -> float | None:
+                # bool is an int subclass: float(True)==1.0 would render a
+                # bogus price. Reject it (defence-in-depth; the NT-core double
+                # fields are never bool, but this matches the formatter's
+                # bool-is-int discipline).
+                if isinstance(v, bool):
+                    return None
+                try:
+                    f = float(v)  # type: ignore[arg-type]
+                except (TypeError, ValueError):
+                    return None
+                return f if (f > 0 and math.isfinite(f)) else None
+
             self._pg_notify("TRADE_EXIT", {
-                "strategy_id": str(event.strategy_id),
+                # Canonical, display-resolvable id (see TRADE_ENTRY note above).
+                "strategy_id": self._strategy_id,
                 "instrument_id": str(event.instrument_id),
                 "position_id": str(event.position_id),
+                "direction": _direction,
+                "entry_price": _pos_px(event.avg_px_open),
+                "exit_price": _pos_px(event.avg_px_close),
+                # Only surface a *meaningful* reason (force_exit / stop / target);
+                # the generic "Position closed" fallback is omitted so it doesn't
+                # add a noise line to every exit (mirrors the old trigger, which
+                # omitted empty reasons).
+                "reason": _close_reason if _close_reason and _close_reason != "Position closed" else None,
                 "realized_pnl": str(event.realized_pnl) if event.realized_pnl else None,
                 "realized_return": event.realized_return,
                 "duration_ns": event.duration_ns,
@@ -2699,6 +2797,172 @@ class NUIBridgeActor(Actor):
             self.log.warning(f"[NUIBridge] native execution reconciliation request failed: {exc}")
             return False
 
+    # -- Durable orphan-close: per-instrument venue-flat verification ------------------
+
+    def _orphan_flat_max_age_ns(self) -> int:
+        # Tight window (R1 F1): the close consumes a FLAT confirmation at most this old.
+        # A short age minimises the OPEN→close race (a position re-opening after the
+        # confirmation). Liveness is preserved by the event-driven trigger
+        # (_maybe_trigger_orphan_close_on_flat): the close runs within ~1s of a fresh
+        # FLAT, not a full recon interval later.
+        secs = max(1, int(getattr(self.config, "orphan_close_flat_max_age_secs", 30) or 30))
+        return secs * 1_000_000_000
+
+    def _venue_confirmed_flat_recent(self, instrument_id: str) -> bool:
+        """
+        Return True iff the venue was observed EXPLICITLY flat for this instrument within
+        the max-age window. This is the ONLY condition under which an orphan PG row may be
+        closed — a swallowed venue error yields no report, so absence is treated as UNKNOWN.
+        """
+        ts_ns = int(self._venue_flat_confirmed_ns.get(instrument_id, 0) or 0)
+        if ts_ns <= 0:
+            return False
+        return (self.clock.timestamp_ns() - ts_ns) <= self._orphan_flat_max_age_ns()
+
+    def _venue_present_confirmed_recent(self, instrument_id: str, direction: str) -> bool:
+        """
+        Return True iff the venue was observed EXPLICITLY holding a position for this
+        (instrument, direction) within the max-age window. Option A (Layer 2): the ONLY
+        condition under which a cache-invisible PG-open row is stamped 'venue_present'
+        (positive verification) rather than left in orphan-close limbo. Uses the SAME
+        tight freshness window as the FLAT gate — a stale present report is not trusted,
+        because a position may have closed since (the OPEN→close race, inverted).
+        """
+        ts_ns = int(self._venue_present_confirmed_ns.get((instrument_id, direction), 0) or 0)
+        if ts_ns <= 0:
+            return False
+        return (self.clock.timestamp_ns() - ts_ns) <= self._orphan_flat_max_age_ns()
+
+    def _resolve_instrument_id_for_symbol(self, symbol: str) -> "InstrumentId | None":
+        """
+        Best-effort resolution of a PG logical symbol (e.g. ``ETHUSDT``/``ETH``) to a
+        cached ``InstrumentId`` (e.g. ``ETHUSDT-PERP.BINANCE``), preferring USDT-margined
+        perps. Returns None when no cached instrument matches (caller then skips — never
+        closes without a resolvable, confirmed instrument).
+        """
+        normalizer = _import_normalize_symbol()
+
+        def _norm(value: str) -> str:
+            if normalizer is not None:
+                try:
+                    return normalizer(value)
+                except Exception:
+                    pass
+            raw = str(value or "").upper().strip()
+            if "." in raw:
+                raw = raw.split(".", 1)[0]
+            if "-" in raw:
+                raw = raw.split("-", 1)[0]
+            if raw.endswith("USDT"):
+                raw = raw[:-4]
+            return raw
+
+        # R1 F2: score by the container's account type so a SPOT orphan never resolves
+        # to the futures (-PERP) leg (and vice versa) on a dual/commingled cache — a
+        # wrong-leg FLAT could otherwise release a still-open position's row. Each live
+        # container runs a single account type (self.config.account_type).
+        account_type = str(getattr(self.config, "account_type", "") or "").lower()
+        is_spot = "spot" in account_type
+
+        def _score(iid_text: str) -> int:
+            text = iid_text.upper()
+            is_perp = "USDT-PERP" in text
+            is_spot_usdt = text.endswith("USDT.BINANCE")
+            if is_spot:
+                # Spot container: prefer spot USDT pairs; strongly DISfavor a perp leg.
+                if is_spot_usdt:
+                    return 400
+                if is_perp:
+                    return 50
+                if "USDT" in text:
+                    return 200
+                return 10
+            # Futures (or unspecified → preserve prior futures-fleet behaviour): prefer -PERP.
+            if is_perp:
+                return 400
+            if is_spot_usdt:
+                return 300
+            if "USDT" in text:
+                return 200
+            return 10
+
+        try:
+            target = _norm(str(symbol))
+            candidates: list[tuple[Any, str]] = []
+            for instrument in self.cache.instruments():
+                iid_str = str(instrument.id)
+                if _norm(iid_str) == target:
+                    candidates.append((instrument.id, iid_str))
+            if not candidates:
+                return None
+            candidates.sort(key=lambda item: _score(item[1]), reverse=True)
+            return candidates[0][0]
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] instrument resolution failed for {symbol!r}: {exc}")
+            return None
+
+    def _maybe_trigger_orphan_close_on_flat(self, report) -> None:
+        """
+        Event-driven close (R1 F1): when a per-instrument FLAT we SOLICITED for
+        orphan-close lands, run a reconciliation cycle NOW so the close consumes a
+        FRESH confirmation (within the tight max-age) instead of waiting a full recon
+        interval — by which point the confirmation would be stale and the row would
+        never close. Re-entrancy is bounded: `_run_reconciliation_cycle` is a no-op
+        while a cycle is already running, and the solicitation marker is cleared so a
+        duplicate FLAT report cannot re-trigger.
+        """
+        try:
+            iid = str(getattr(report, "instrument_id", "") or "")
+            if not iid:
+                return
+            # Only a freshly-confirmed FLAT that we requested via the orphan path.
+            if iid not in self._venue_flat_confirmed_ns:
+                return
+            requested_ns = int(self._last_flat_report_request_ns.get(iid, 0) or 0)
+            if requested_ns <= 0:
+                return
+            if (self.clock.timestamp_ns() - requested_ns) > self._orphan_flat_max_age_ns():
+                return  # solicitation too old — a routine flat, not an active orphan wait
+            # Consume the solicitation so repeated FLAT reports don't re-trigger.
+            self._last_flat_report_request_ns.pop(iid, None)
+            self._run_reconciliation_cycle()
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] orphan-close FLAT trigger failed: {exc}")
+
+    def _request_venue_position_report(self, instrument_id: "InstrumentId") -> None:
+        """
+        Request a fresh per-instrument venue position report via the NT-core
+        ``ExecEngine.generate_position_report`` endpoint. The report is published to
+        ``reports.execution.{venue}.{symbol}`` and captured by ``_on_execution_report``.
+        Throttled per-instrument by the same cooldown as the native-recon request.
+        """
+        try:
+            now_ns = self.clock.timestamp_ns()
+            iid_key = str(instrument_id)
+            cooldown_ns = int(
+                max(0, int(getattr(self.config, "recon_native_trigger_cooldown_ms", 3000) or 0))
+                * 1_000_000,
+            )
+            last_ns = int(self._last_flat_report_request_ns.get(iid_key, 0) or 0)
+            if cooldown_ns and (now_ns - last_ns) < cooldown_ns:
+                return
+            trader_id_raw = getattr(self, "trader_id", None)
+            if trader_id_raw is None:
+                return
+            command = GeneratePositionStatusReports(
+                instrument_id=instrument_id,
+                start=None,
+                end=None,
+                command_id=UUID4(),
+                ts_init=now_ns,
+            )
+            self._msgbus.send(endpoint="ExecEngine.generate_position_report", msg=command)
+            self._last_flat_report_request_ns[iid_key] = now_ns
+        except Exception as exc:
+            self.log.warning(
+                f"[NUIBridge] venue position-report request failed for {instrument_id}: {exc}",
+            )
+
     def _native_snapshot_is_fresh(self, venue_positions: list[dict[str, Any]] | None) -> bool:
         ts_ns = int(self._native_mass_status_ts_ns or self._native_position_reports_ts_ns or 0)
         if ts_ns <= 0:
@@ -2804,12 +3068,45 @@ class NUIBridgeActor(Actor):
             ]
             for k in keys_to_remove:
                 self._native_position_reports.pop(k, None)
+            # Option A: a FLAT report also invalidates any stale PRESENT confirmation
+            # for this instrument, so a since-closed position can never be stamped
+            # 'venue_present' off an old report (mirror of the flat-pop above).
+            for k in [k for k in self._venue_present_confirmed_ns if k[0] == instrument_id]:
+                self._venue_present_confirmed_ns.pop(k, None)
+            # Durable orphan-close: record an EXPLICIT, recent per-instrument FLAT.
+            # This is venue-truth (the adapter only synthesizes qty=0 on a successful
+            # query; an errored query yields no report at all), so it is the ONLY
+            # signal safe to close an orphan on.
+            self._venue_flat_confirmed_ns[instrument_id] = self.clock.timestamp_ns()
         else:
             self._native_position_reports[(instrument_id, direction)] = row
+            # Option A (Layer 2): record an EXPLICIT, recent per-instrument PRESENT so a
+            # cache-invisible PG row for this instrument+direction can be positively
+            # stamped 'venue_present' this window instead of orphan-close limbo.
+            self._venue_present_confirmed_ns[(instrument_id, direction)] = self.clock.timestamp_ns()
+            # Instrument is OPEN on the venue → it is NOT flat; drop any stale flat
+            # confirmation so it can never be orphan-closed while a position exists.
+            # NOTE (pre-existing hedge asymmetry, R1 #3): FLAT is tracked per-instrument
+            # while PRESENT is per-(instrument, direction). In hedge mode a LONG-present
+            # report thus clears the instrument-level FLAT that a simultaneous SHORT-flat
+            # set — the SHORT orphan then re-defers until its own fresh report arrives
+            # (fail-safe: it never wrongly closes, only re-verifies a cycle later). Full
+            # per-direction FLAT tracking is a Phase-G/follow-up item, not this change.
+            self._venue_flat_confirmed_ns.pop(instrument_id, None)
         self._native_position_reports_ts_ns = self.clock.timestamp_ns()
 
     def _capture_native_mass_status(self, report: ExecutionMassStatus) -> None:
         self._native_position_reports.clear()
+        # Option A (CR-1): a mass-status is the full account snapshot. A position that
+        # closed since the last snapshot is simply ABSENT here (no explicit per-symbol
+        # FLAT is generated for it), so clear the PRESENT confirmations too — otherwise
+        # a since-closed instrument would keep a stale 'venue_present' confirmation for
+        # up to the freshness window and be briefly (and wrongly) stamped venue_present
+        # instead of orphan-closed. Each still-open position is re-confirmed present
+        # below via _capture_native_position_report. (Mirrors the reports.clear() above;
+        # FLAT confirmations are intentionally NOT cleared — they are consumed by the
+        # tight-window flat gate and a real re-open drops them via the present branch.)
+        self._venue_present_confirmed_ns.clear()
         ts_ns = self.clock.timestamp_ns()
         self._native_mass_status_ts_ns = ts_ns
         self._native_position_reports_ts_ns = ts_ns
@@ -3044,13 +3341,16 @@ class NUIBridgeActor(Actor):
         re-latch loop where ZRO cycled adopt → close → re-adopt 7 times.
 
         Returns: summary dict with counts of `inserted`, `qty_synced`,
-            `closed`, and `race_recovered` (SLBT §6.1 NEW-1 race-guard
+            `closed`, `race_recovered` (SLBT §6.1 NEW-1 race-guard
             recovered via ON CONFLICT DO UPDATE — see ON CONFLICT block
-            below). If rolling back postgres/init/36_live_trades_unique_open.sql,
+            below), and `verified` (open rows stamped 'cache_verified' this
+            cycle — the steady-state clean-match transition stamp).
+            If rolling back postgres/init/36_live_trades_unique_open.sql,
             revert this commit FIRST per postgres/rollback/
             36_live_trades_unique_open.rollback.sql operational note.
         """
-        summary = {"inserted": 0, "qty_synced": 0, "closed": 0, "race_recovered": 0}
+        summary = {"inserted": 0, "qty_synced": 0, "closed": 0, "race_recovered": 0, "verified": 0, "venue_present": 0}
+        _project_t0 = time.perf_counter()
         if not self._pg_available:
             return summary
 
@@ -3386,6 +3686,37 @@ class NUIBridgeActor(Actor):
                                 )
                                 if cur.rowcount > 0:
                                     summary["qty_synced"] += 1
+                            else:
+                                # Clean match: cache qty == PG qty (within
+                                # tolerance) → this open row is verified against
+                                # NT-cache truth THIS cycle. Stamp cache_verified
+                                # + recon_ts so the row stops rendering as the
+                                # NULL→"pending" UI default and carries a
+                                # last-verified timestamp.
+                                #
+                                # TRANSITION-ONLY + PRECEDENCE-GUARDED via
+                                # _CACHE_VERIFIED_STAMPABLE_PREDICATE (see its
+                                # definition): the allowlist admits only NULL +
+                                # transient cache-projection states, so a
+                                # higher-authority venue stamp ('confirmed' etc.)
+                                # is naturally excluded and never downgraded, and
+                                # an already-'cache_verified' row is not re-
+                                # written — recon_ts moves once per transition,
+                                # not on every 60s cycle. 'cache_verified' asserts
+                                # cache truth only; venue truth is the separate
+                                # 'confirmed' state (a row holds one status).
+                                cur.execute(
+                                    f"""
+                                    UPDATE live_trades
+                                    SET recon_status = 'cache_verified',
+                                        recon_ts = now()
+                                    WHERE id = %s AND status = 'open'
+                                      AND {_CACHE_VERIFIED_STAMPABLE_PREDICATE}
+                                    """,
+                                    (pg_row.get("id"),),
+                                )
+                                if cur.rowcount > 0:
+                                    summary["verified"] += 1
                         except (InvalidOperation, ValueError, TypeError):
                             pass
 
@@ -3496,20 +3827,30 @@ class NUIBridgeActor(Actor):
                         self._actor_start_ns > 0
                         and since_start_ns >= self._heartbeat_grace_ns
                     )
-                    venue_synced = self._native_mass_status_ts_ns > 0
-                    if grace_elapsed and venue_synced:
+                    # Durable orphan-close (2026-07-02): the cold-start guard now
+                    # only enforces the heartbeat grace (protection against the
+                    # early-boot race vs NT-core `_check_positions_consistency`).
+                    # The former global `venue_synced = _native_mass_status_ts_ns > 0`
+                    # latch is REMOVED: it never flipped (the bridge subscribes to
+                    # `reports.execution.*` only AFTER the kernel has already run and
+                    # consumed startup reconciliation, and the bridge's on-demand
+                    # `GenerateExecutionMassStatus` reached no subscriber for an
+                    # internal client — see the root-cause memo). It is replaced by
+                    # an AUTHORITATIVE per-instrument gate at the close site below:
+                    # a row is closed ONLY when its instrument has a RECENT explicit
+                    # venue FLAT(qty=0). So entering the loop here is safe — the loop
+                    # closes nothing without fresh venue truth, and drives the
+                    # per-instrument report requests that produce it.
+                    if grace_elapsed:
                         self.log.info(
                             f"[NUIBridge] cold-start guard released after grace "
                             f"(elapsed={since_start_ns / 1e9:.0f}s "
-                            f">= {self._heartbeat_grace_ns / 1e9:.0f}s, "
-                            f"venue mass-status reconciled at "
-                            f"ts_ns={self._native_mass_status_ts_ns}); "
-                            f"admit-set empty and venue confirmed flat — "
-                            f"proceeding with orphan-close for {len(pg_open)} "
-                            f"PG row(s) on {self._strategy_id}"
+                            f">= {self._heartbeat_grace_ns / 1e9:.0f}s); admit-set empty "
+                            f"— proceeding to per-instrument venue-flat verification for "
+                            f"{len(pg_open)} PG row(s) on {self._strategy_id}"
                         )
                         self._has_observed_populated_cache = True
-                        # Fall through to orphan-close pass below.
+                        # Fall through to orphan-close pass below (per-instrument gated).
                     else:
                         self.log.warning(
                             f"[NUIBridge] orphan-close skipped (cold-start guard): "
@@ -3518,13 +3859,60 @@ class NUIBridgeActor(Actor):
                             f"{len(cache_positions)} entries, all filtered out by "
                             f"stablecoin/log-truth gates) -- elapsed="
                             f"{since_start_ns / 1e9:.0f}s vs grace="
-                            f"{self._heartbeat_grace_ns / 1e9:.0f}s, "
-                            f"venue_synced={venue_synced}; will retry next cycle"
+                            f"{self._heartbeat_grace_ns / 1e9:.0f}s; will retry next cycle"
                         )
                         self._pg_conn.commit() if hasattr(self._pg_conn, "commit") else None
                         return summary
                 for key, pg_rows in pg_index.items():
                     if key in cache_index:
+                        continue
+                    # Durable orphan-close venue-flat gate (2026-07-02): a PG row is
+                    # closed ONLY when the venue is observed EXPLICITLY flat for its
+                    # instrument within the max-age window. Cache-absence alone is NOT
+                    # sufficient — a swallowed venue error (-1003) makes an account with
+                    # positions look empty (see feedback-nt-core-recon-swallows-venue-
+                    # errors). When no recent explicit FLAT is on record we request a
+                    # fresh per-instrument report and skip this cycle (fails safe).
+                    orphan_symbol = key[0]
+                    orphan_iid = self._resolve_instrument_id_for_symbol(orphan_symbol)
+                    if orphan_iid is None:
+                        self.log.warning(
+                            f"[NUIBridge] orphan-close skipped for {orphan_symbol}: "
+                            f"no cached instrument to verify venue-flat against "
+                            f"(cannot confirm flat — leaving row open)"
+                        )
+                        continue
+                    orphan_dir = str(key[1] or "").lower()
+                    # Option A (Layer 2 venue-truth): BEFORE the flat gate, check whether
+                    # the venue was RECENTLY observed HOLDING this (instrument, direction).
+                    # If so, the PG row is venue-backed — invisible to the strategy-filtered
+                    # cache only because reconciliation tagged it EXTERNAL on the shared
+                    # account (position-id mismatch), NOT because it is a ghost. Positively
+                    # stamp 'venue_present' and skip the close. NEVER destructive (no close),
+                    # and gated by the SAME fresh-report freshness window as the flat close,
+                    # so a swallowed/stale report can neither close nor falsely-verify a row.
+                    if self._venue_present_confirmed_recent(str(orphan_iid), orphan_dir):
+                        for pg_row in pg_rows:
+                            cur.execute(
+                                f"""
+                                UPDATE live_trades
+                                SET recon_status = 'venue_present',
+                                    recon_ts = now()
+                                WHERE id = %s AND status = 'open'
+                                  AND {_VENUE_PRESENT_STAMPABLE_PREDICATE}
+                                """,
+                                (pg_row.get("id"),),
+                            )
+                            if cur.rowcount > 0:
+                                summary["venue_present"] += 1
+                        continue
+                    if not self._venue_confirmed_flat_recent(str(orphan_iid)):
+                        self._request_venue_position_report(orphan_iid)
+                        self.log.info(
+                            f"[NUIBridge] orphan-close deferred for {orphan_iid}: "
+                            f"awaiting recent explicit venue FLAT (requested fresh "
+                            f"per-instrument position report; will retry next cycle)"
+                        )
                         continue
                     # Iterate every PG row matching this (symbol, direction)
                     # so duplicate orphans (CodeRabbit fix) all get closed,
@@ -3603,17 +3991,35 @@ class NUIBridgeActor(Actor):
                 )
             self._pg_lock.release()
 
+        _project_elapsed_ms = (time.perf_counter() - _project_t0) * 1000.0
         if (
             summary["inserted"]
             or summary["qty_synced"]
             or summary["closed"]
             or summary["race_recovered"]
+            or summary["verified"]
+            or summary["venue_present"]
         ):
             self.log.info(
                 f"[NUIBridge] cache→PG projection: "
                 f"inserted={summary['inserted']} qty_synced={summary['qty_synced']} "
                 f"closed={summary['closed']} "
-                f"race_recovered={summary['race_recovered']}"
+                f"race_recovered={summary['race_recovered']} "
+                f"verified={summary['verified']} "
+                f"venue_present={summary['venue_present']} "
+                f"elapsed_ms={_project_elapsed_ms:.1f}"
+            )
+        # F5 instrumentation: the cache_verified stamp is transition-only, so
+        # steady-state cycles add ~zero writes — but log a WARN if the whole
+        # projection (held under _pg_lock) ever runs slow, so lock-widening
+        # regressions surface before they cause tick-write contention.
+        if _project_elapsed_ms > 150.0:
+            self.log.warning(
+                "[NUIBridge] cache→PG projection slow: "
+                f"elapsed_ms={_project_elapsed_ms:.1f} (>150ms) "
+                f"inserted={summary['inserted']} qty_synced={summary['qty_synced']} "
+                f"closed={summary['closed']} race_recovered={summary['race_recovered']} "
+                f"verified={summary['verified']}"
             )
         return summary
 
@@ -3804,6 +4210,7 @@ class NUIBridgeActor(Actor):
         if isinstance(report, PositionStatusReport):
             self._capture_native_position_report(report)
             self._update_live_trade_from_position_report(report)
+            self._maybe_trigger_orphan_close_on_flat(report)
             return
 
         if isinstance(report, ExecutionMassStatus):
@@ -5740,8 +6147,12 @@ class NUIBridgeActor(Actor):
             self.log.warning(f"[NUIBridge] update live_trade failed: {exc}")
             self._reconnect_pg()
 
-    def _update_live_trade_close_fields(self, event) -> None:
+    def _update_live_trade_close_fields(self, event) -> str | None:
         """UPDATE live_trades with position detail fields on close (AL-P2-POS-001).
+
+        Returns the row's effective close ``reason`` (``RETURNING reason``) so
+        the TRADE_EXIT notification can carry it, or ``None`` when PG is
+        unavailable or the UPDATE was a no-op (row already closed by recon).
 
         Extracts peak_qty, duration_ns, avg_px_close, realized_return from the
         PositionClosed event. Commissions come from the Position object in cache.
@@ -5835,6 +6246,7 @@ class NUIBridgeActor(Actor):
                         reason           = COALESCE(reason, 'Position closed')
                     WHERE nt_position_id = %(nt_position_id)s
                       AND status = 'open'
+                    RETURNING reason
                     """,
                     {
                         "nt_position_id": str(event.position_id),
@@ -5852,9 +6264,15 @@ class NUIBridgeActor(Actor):
                         "exit_ts_ns": exit_ts_ns_val,
                     },
                 )
+                # RETURNING is empty when the WHERE (status='open') matched no
+                # row — i.e. recon already closed it. In that no-op case there
+                # is no reason to surface; the caller omits the reason line.
+                _row = cur.fetchone()
+                return _row[0] if _row else None
         except Exception as exc:
             self.log.warning(f"[NUIBridge] update live_trade close fields failed: {exc}")
             self._reconnect_pg()
+            return None
 
     def _insert_component_state(self, row: dict[str, Any]) -> None:
         """INSERT a component state transition (AL-P2-ARCH-002).

@@ -704,6 +704,8 @@ def _build_external_order_claims(cfg: dict) -> list[str]:
     # Source 2: PG live_trades (authoritative per-strategy ownership ledger)
     nui_strategy_id = str((cfg.get("nui", {}) or {}).get("strategy_id", "") or "")
     if nui_strategy_id:
+        for instrument_id in _pg_explicit_claim_instrument_ids_for_strategy(nui_strategy_id):
+            claims.add(instrument_id)
         for sym in _pg_claim_symbols_for_strategy(nui_strategy_id):
             base = _resolve_base(sym, "PG live_trades")
             if base is None:
@@ -711,6 +713,77 @@ def _build_external_order_claims(cfg: dict) -> list[str]:
             claims.add(f"{base}{suffix}.{venue}")
 
     return sorted(claims)
+
+
+def _pg_explicit_claim_instrument_ids_for_strategy(strategy_id: str) -> list[str]:
+    """Return operator-declared durable external-order claims for a strategy.
+
+    The `strategy_instrument_claims` table is the explicit ownership ledger for
+    dynamic-universe strategies. It is intentionally full-InstrumentId shaped
+    (`BTCUSDT-PERP.BINANCE`) so the runner does not broaden a claim by applying
+    current symbol-map logic to historical operator intent.
+
+    Missing table/DSN returns [] for rolling upgrades. Active duplicate claims
+    for the same instrument across strategies raise RuntimeError and stop boot:
+    shared-account reconciliation must fail closed rather than allowing two
+    strategies to claim the same venue position.
+    """
+    dsn, _src = _read_dsn_from_file_env("POSTGRES_DSN_FILE", "pg_strategy_dsn")
+    if not dsn:
+        return []
+    try:
+        conn = _pg_connect(dsn)
+    except Exception:
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT DISTINCT instrument_id
+                FROM strategy_instrument_claims
+                WHERE strategy_id = %s
+                  AND active IS TRUE
+                ORDER BY instrument_id
+                """,
+                (strategy_id,),
+            )
+            rows = cur.fetchall() or []
+            instrument_ids = [str(r[0]) for r in rows if r and r[0]]
+            if not instrument_ids:
+                return []
+            cur.execute(
+                """
+                SELECT mine.instrument_id, other.strategy_id
+                FROM strategy_instrument_claims AS mine
+                JOIN strategy_instrument_claims AS other
+                  ON other.instrument_id = mine.instrument_id
+                 AND other.active IS TRUE
+                 AND other.strategy_id <> mine.strategy_id
+                WHERE mine.strategy_id = %s
+                  AND mine.active IS TRUE
+                ORDER BY mine.instrument_id, other.strategy_id
+                """,
+                (strategy_id,),
+            )
+            conflicts = cur.fetchall() or []
+            if conflicts:
+                detail = ", ".join(f"{r[0]} owned by {r[1]}" for r in conflicts[:10])
+                raise RuntimeError(
+                    "conflicting active external_order_claims in "
+                    f"strategy_instrument_claims for {strategy_id}: {detail}"
+                )
+            return instrument_ids
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        if "strategy_instrument_claims" not in str(exc):
+            log.warning("[runner] explicit external_order_claims lookup failed: %s", exc)
+        return []
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def _pg_claim_symbols_for_strategy(strategy_id: str) -> list[str]:
@@ -1186,6 +1259,47 @@ def write_nui_runtime_metadata(
         conn.close()
 
 
+def write_nui_runtime_metadata_pg(
+    dsn: str,
+    strategy_id: str,
+    metadata: dict[str, Any],
+) -> None:
+    """Upsert flattened runtime config into the PG-canonical NUI metadata table."""
+    if not dsn or not strategy_id:
+        return
+
+    now = time.time()
+    rows = [
+        (strategy_id, f"config_{key}", _metadata_value_to_text(value), now)
+        for key, value in metadata.items()
+    ]
+    if not rows:
+        return
+
+    conn = _pg_connect(dsn)
+    try:
+        with conn.cursor() as cur:
+            cur.executemany(
+                """
+                INSERT INTO metadata (strategy_id, key, value, updated_at)
+                VALUES (%s,%s,%s,%s)
+                ON CONFLICT(strategy_id, key) DO UPDATE SET
+                    value      = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                rows,
+            )
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
 def publish_nui_runtime_metadata(
     cfg: dict,
     dry_run: bool,
@@ -1196,10 +1310,16 @@ def publish_nui_runtime_metadata(
     nui_cfg = cfg.get("nui", {})
     db_path = str(nui_cfg.get("db_path", "") or "")
     strategy_id = str(nui_cfg.get("strategy_id", "") or "")
-    if not db_path or not strategy_id:
+    if not strategy_id:
         return False
 
     metadata = build_nui_runtime_metadata(cfg, dry_run, demo, testnet)
+    dsn, _src = _read_dsn_from_file_env("POSTGRES_DSN_FILE", "pg_strategy_dsn")
+    if dsn:
+        write_nui_runtime_metadata_pg(dsn, strategy_id, metadata)
+        return True
+    if not db_path:
+        return False
     write_nui_runtime_metadata(db_path, strategy_id, metadata)
     return True
 

@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import importlib
+import shutil
+import subprocess
 import sys
 import threading
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.execution.reports import ExecutionMassStatus
@@ -25,6 +29,22 @@ def _load_reconciler():
 
 def _load_bridge():
     return importlib.import_module("strategies.shared.nui_bridge_actor")
+
+
+# Real-postgres gate for the DB-backed precedence tests (Layer 1 cache_verified +
+# Layer 2 venue_present). Defined at module top so skipif decorators anywhere below
+# can reference it. TEMP TABLE + ROLLBACK → never touches live data.
+_PG_CONTAINER = "nt-v3-postgres"
+
+
+def _pg_available() -> bool:
+    if shutil.which("docker") is None:
+        return False
+    r = subprocess.run(
+        ["docker", "inspect", "-f", "{{.State.Running}}", _PG_CONTAINER],
+        capture_output=True, text=True,
+    )
+    return r.returncode == 0 and r.stdout.strip() == "true"
 
 
 def test_reconcile_flags_cache_missing_for_managed_futures_position():
@@ -864,6 +884,7 @@ def test_bridge_empty_native_mass_status_is_treated_as_fresh_snapshot():
     )
     stub = SimpleNamespace(
         _native_position_reports={"STALE": {"logical_symbol": "AUDIO"}},
+        _venue_present_confirmed_ns={},
         _native_position_reports_ts_ns=0,
         _native_mass_status_ts_ns=0,
         _native_recon_waiting=False,
@@ -956,10 +977,11 @@ def _stablecoin_guard_stub(bridge, row_dict):
     """Build a stub for _capture_native_position_report that records what
     ends up in `_native_position_reports`."""
     captured = {}
-    captured_ts = []
     stub = SimpleNamespace(
         _native_position_reports=captured,
         _native_position_reports_ts_ns=0,
+        _venue_flat_confirmed_ns={},
+        _venue_present_confirmed_ns={},
         _position_status_report_to_row=lambda r: row_dict,
         clock=SimpleNamespace(timestamp_ns=lambda: 12345),
     )
@@ -1096,7 +1118,14 @@ class _ProjectionCursor:
         return rows
 
 
-def _make_projection_stub(bridge, cache_positions, pg_open_rows, has_observed_populated_cache=True):
+def _make_projection_stub(
+    bridge,
+    cache_positions,
+    pg_open_rows,
+    has_observed_populated_cache=True,
+    venue_confirmed_flat=True,
+    venue_present_confirmed=False,
+):
     """Stub a NUIBridgeActor for `_project_cache_to_pg`-style tests.
 
     `cache_positions`: list of SimpleNamespace simulating NT Position objects.
@@ -1107,6 +1136,7 @@ def _make_projection_stub(bridge, cache_positions, pg_open_rows, has_observed_po
         never observed it populated.
     """
     cursor = _ProjectionCursor(fetch_pg_open=[])
+    _flat_report_requests: list = []
     stub = SimpleNamespace(
         _pg_available=True,
         _pg_conn=SimpleNamespace(cursor=lambda: cursor),
@@ -1127,6 +1157,17 @@ def _make_projection_stub(bridge, cache_positions, pg_open_rows, has_observed_po
         # Tests that specifically exercise the dedupe path can override.
         _prepare_reconciliation_open_rows=lambda strategy_id: None,
         _has_observed_populated_cache=bool(has_observed_populated_cache),
+        # Durable orphan-close gate (2026-07-02): isolate the close MECHANISM (SQL /
+        # classification) under test here from the venue-flat GATE (tested in
+        # test_orphan_close_venue_flat_gate.py). Default = venue confirmed flat so the
+        # close proceeds; pass venue_confirmed_flat=False to exercise deferral.
+        _resolve_instrument_id_for_symbol=lambda symbol: f"{symbol}-PERP.BINANCE",
+        _venue_confirmed_flat_recent=lambda iid: bool(venue_confirmed_flat),
+        # Option A (Layer 2): default False → the venue-present branch never fires, so
+        # every existing orphan-close test behaves exactly as before. Pass
+        # venue_present_confirmed=True to exercise the venue_present stamp path.
+        _venue_present_confirmed_recent=lambda iid, direction: bool(venue_present_confirmed),
+        _request_venue_position_report=_flat_report_requests.append,
         config=SimpleNamespace(account_type="spot"),
         clock=SimpleNamespace(timestamp_ns=lambda: 1234567890),
         log=SimpleNamespace(
@@ -1135,6 +1176,7 @@ def _make_projection_stub(bridge, cache_positions, pg_open_rows, has_observed_po
             exception=lambda *args, **kwargs: None,
         ),
     )
+    stub._test_flat_report_requests = _flat_report_requests
     return stub, cursor
 
 
@@ -1209,6 +1251,204 @@ def test_project_cache_to_pg_closes_pg_row_when_cache_says_flat():
     # First close should reference the orphan PG row id 100
     sql, params = closes[0]
     assert 100 in (params or ()), f"close UPDATE should target id=100: {params}"
+
+
+def test_project_cache_to_pg_defers_close_without_recent_venue_flat():
+    """Durable orphan-close gate (2026-07-02): when the venue is NOT confirmed
+    explicitly flat for the instrument, the orphan row must NOT be closed — even
+    though cache says flat — and a fresh per-instrument report must be requested.
+    Cache-absence alone is unsafe (a swallowed -1003 makes an account-with-positions
+    look empty)."""
+    bridge = _load_bridge()
+    pg_aave = {
+        "id": 100,
+        "strategy_id": "ns4dca_ctl_binance_nt",
+        "symbol": "AAVE",
+        "pos_dir": 1,
+        "qty": "2.956",
+        "entry_price": "93.4",
+        "status": "open",
+        "nt_position_id": "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+    }
+    stub, cursor = _make_projection_stub(
+        bridge,
+        [],
+        [pg_aave],
+        venue_confirmed_flat=False,  # venue NOT confirmed flat
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    closes = [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower() and "status = 'closed'" in c[0].lower()
+    ]
+    assert closes == [], f"must NOT close without a recent explicit venue FLAT: {closes}"
+    # A fresh per-instrument venue report must have been requested to drive resolution.
+    assert stub._test_flat_report_requests, "expected a per-instrument report request"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Layer 2 — Option A: venue-present verification (positive, non-destructive)
+#
+# A PG-open row invisible to the strategy-filtered cache (EXTERNAL-tagged on the
+# shared account) is stamped 'venue_present' — instead of being orphan-closed —
+# WHEN AND ONLY WHEN the venue was observed holding that (instrument, direction)
+# recently (`_venue_present_confirmed_recent`). Positive-only: it never closes.
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _pg_orphan_row():
+    return {
+        "id": 100, "strategy_id": "ns4dca_ctl_binance_nt", "symbol": "AAVE",
+        "pos_dir": 1, "qty": "2.956", "entry_price": "93.4", "status": "open",
+        "nt_position_id": "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+    }
+
+
+def _venue_present_updates(cursor):
+    return [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower() and "venue_present" in c[0].lower()
+    ]
+
+
+def _close_updates(cursor):
+    return [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower() and "status = 'closed'" in c[0].lower()
+    ]
+
+
+def test_venue_present_stamps_and_does_not_close_when_venue_holds_it():
+    """VP1: cache-invisible open row + venue RECENTLY holds (instrument,direction)
+    → exactly one venue_present stamp, and NO close (positive-only)."""
+    bridge = _load_bridge()
+    stub, cursor = _make_projection_stub(
+        bridge, [], [_pg_orphan_row()],
+        venue_present_confirmed=True,   # venue observed holding it recently
+        venue_confirmed_flat=False,     # (irrelevant — present is checked first)
+    )
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    stamps = _venue_present_updates(cursor)
+    assert len(stamps) == 1, f"expected 1 venue_present stamp, got {stamps}"
+    sql, params = stamps[0]
+    assert "recon_status = 'venue_present'" in sql.lower(), sql
+    assert params == (100,), params
+    assert _close_updates(cursor) == [], "venue-present row must NEVER be closed"
+
+
+def test_venue_present_not_stamped_when_venue_not_recently_present():
+    """VP2 (freshness): if the venue was NOT recently observed holding it (stale or
+    absent present report) and not flat → no venue_present stamp, and it defers
+    (requests a fresh report) exactly as before. A stale present is not trusted."""
+    bridge = _load_bridge()
+    stub, cursor = _make_projection_stub(
+        bridge, [], [_pg_orphan_row()],
+        venue_present_confirmed=False,  # not recently present (stale/absent)
+        venue_confirmed_flat=False,     # not flat either
+    )
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    assert _venue_present_updates(cursor) == [], "must not stamp without a FRESH present report"
+    assert _close_updates(cursor) == [], "must not close without a recent explicit venue FLAT"
+    assert stub._test_flat_report_requests, "expected a per-instrument report request (defer)"
+
+
+def test_venue_flat_still_closes_and_is_not_venue_present():
+    """VP3: venue confirmed FLAT (and not present) → the row is closed exactly as
+    before, and is NOT stamped venue_present (flat wins; presence didn't fire)."""
+    bridge = _load_bridge()
+    stub, cursor = _make_projection_stub(
+        bridge, [], [_pg_orphan_row()],
+        venue_present_confirmed=False,
+        venue_confirmed_flat=True,      # venue confirmed flat → close
+    )
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    assert _venue_present_updates(cursor) == [], "flat row must not be venue_present"
+    assert len(_close_updates(cursor)) == 1, "flat-confirmed orphan must still close"
+
+
+def test_venue_present_predicate_precedence():
+    """VP4 (structural): the venue_present allowlist upgrades cache-level stamps
+    (incl. cache_verified) + NULL, but never downgrades the exact venue stamps and
+    excludes 'venue_present' itself (transition-only). Runtime proof: DB-backed below."""
+    bridge = _load_bridge()
+    predicate = bridge._VENUE_PRESENT_STAMPABLE_PREDICATE.lower()
+    assert "recon_status is null" in predicate, predicate
+    for allowed in ("cache_projected", "cache_projected_recovered", "cache_qty_synced", "cache_verified"):
+        assert allowed in predicate, f"{allowed} must be upgradable: {predicate}"
+    for protected in ("'confirmed'", "'incomplete_basis'", "'reconciliation_inserted'", "'venue_present'"):
+        assert protected not in predicate, f"{protected} must NOT be in allowlist: {predicate}"
+    # and the live stamp UPDATE interpolates that exact constant (no drift)
+    stub, cursor = _make_projection_stub(
+        bridge, [], [_pg_orphan_row()], venue_present_confirmed=True, venue_confirmed_flat=False,
+    )
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+    assert predicate in _venue_present_updates(cursor)[0][0].lower()
+
+
+@pytest.mark.skipif(not _pg_available(), reason="postgres container not reachable")
+def test_venue_present_precedence_against_real_postgres():
+    """VP5 (DB-backed): prove the venue_present WHERE semantics against real postgres —
+    NULL + cache-level states (incl. cache_verified) flip to venue_present; the exact
+    venue stamps and an already-venue_present row are untouched."""
+    bridge = _load_bridge()
+    predicate = bridge._VENUE_PRESENT_STAMPABLE_PREDICATE
+    sql = f"""
+BEGIN;
+CREATE TEMP TABLE lt_vp (id BIGINT PRIMARY KEY, status TEXT NOT NULL, recon_status TEXT) ON COMMIT DROP;
+INSERT INTO lt_vp (id, status, recon_status) VALUES
+    (1,'open',NULL),(2,'open','cache_projected'),(3,'open','cache_qty_synced'),
+    (4,'open','cache_verified'),(5,'open','confirmed'),(6,'open','incomplete_basis'),
+    (7,'open','reconciliation_inserted'),(8,'open','venue_present');
+UPDATE lt_vp SET recon_status='venue_present' WHERE status='open' AND {predicate};
+SELECT 'RESULT=' || string_agg(COALESCE(recon_status,'NULL'), ',' ORDER BY id) FROM lt_vp;
+ROLLBACK;
+"""
+    r = subprocess.run(
+        ["docker", "exec", _PG_CONTAINER, "psql", "-U", "nt_trading_ops",
+         "-d", "nt_trading", "-t", "-A", "-v", "ON_ERROR_STOP=1", "-c", sql],
+        capture_output=True, text=True,
+    )
+    assert r.returncode == 0, f"behaviour SQL failed: {r.stderr}"
+    expected = (
+        "RESULT=venue_present,venue_present,venue_present,venue_present,"
+        "confirmed,incomplete_basis,reconciliation_inserted,venue_present"
+    )
+    assert expected in r.stdout, r.stdout
+
+
+def test_venue_present_confirmed_recent_freshness_gate():
+    """VP6 (A1): exercise the REAL _venue_present_confirmed_recent — the swallowed-error
+    safety property VP1/VP2 only mock. A present confirmation is trusted ONLY within the
+    max-age window; absent/zero/stale/wrong-direction → False (never falsely-verify)."""
+    bridge = _load_bridge()
+    MAX_AGE_SECS = 30
+    max_age_ns = MAX_AGE_SECS * 1_000_000_000
+    IID, DIR = "BCH-PERP.BINANCE", "long"
+
+    def _stub(now_ns, present_ts_ns):
+        ns = {(IID, DIR): present_ts_ns} if present_ts_ns is not None else {}
+        return SimpleNamespace(
+            _venue_present_confirmed_ns=ns,
+            # _venue_present_confirmed_recent calls self._orphan_flat_max_age_ns();
+            # stub it to the real value so we test the freshness COMPARISON directly.
+            _orphan_flat_max_age_ns=lambda: max_age_ns,
+            config=SimpleNamespace(orphan_close_flat_max_age_secs=MAX_AGE_SECS),
+            clock=SimpleNamespace(timestamp_ns=lambda: now_ns),
+        )
+
+    recent = bridge.NUIBridgeActor._venue_present_confirmed_recent
+    assert recent(_stub(1000, None), IID, DIR) is False, "absent → not recent"
+    assert recent(_stub(1000, 0), IID, DIR) is False, "ts<=0 → not recent"
+    assert recent(_stub(max_age_ns, max_age_ns - 5), IID, DIR) is True, "fresh → recent"
+    # boundary: age == window exactly (ts>0 so it clears the ts<=0 guard) → recent
+    assert recent(_stub(max_age_ns + 100, 100), IID, DIR) is True, "at boundary (age==window) → recent"
+    # over-stale: age == window+1 → not recent
+    assert recent(_stub(max_age_ns + 101, 100), IID, DIR) is False, "over-stale (age>window) → not recent"
+    assert recent(_stub(1000, 999), IID, "short") is False, "wrong direction key → not recent"
 
 
 def test_project_cache_to_pg_drops_stablecoin_cache_positions():
@@ -1318,6 +1558,206 @@ def test_project_cache_to_pg_idempotent_when_cache_pg_agree():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# recon-cache-verified-stamp — steady-state open-row verification stamp
+#
+# Before this change, a normally-opened live_trades row (inserted by the
+# strategy's own log_trade_open) was stamped by NEITHER the cache-projection
+# path (row already exists → no INSERT; no qty drift → no UPDATE) NOR the
+# startup native-report path (venue position-id ≠ cache-prefixed id) — so
+# recon_status stayed NULL forever and the UI rendered a permanent "pending".
+# The clean-match branch stamps 'cache_verified' + recon_ts so a healthy open
+# row that agrees with NT-cache truth this cycle carries a last-verified
+# signal. NB harness limitation: _ProjectionCursor does not evaluate the SQL
+# WHERE clause, so the precedence/transition-only GUARDS are asserted against
+# the emitted SQL text (T3/T4); the live-DB behavioural proof is the DoD query
+# on S8's open rows post-deploy.
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _clean_match_stub(bridge):
+    """cache and PG agree on one open AAVE position with matching qty/entry."""
+    aave_pos = SimpleNamespace(
+        id="AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        instrument_id=SimpleNamespace(
+            value="AAVEUSDT.BINANCE",
+            symbol=SimpleNamespace(value="AAVEUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("2.956"),
+        avg_px_open=Decimal("93.4"),
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-000",
+    )
+    pg_aave = {
+        "id": 100,
+        "strategy_id": "ns4dca_ctl_binance_nt",
+        "symbol": "AAVE",
+        "pos_dir": 1,
+        "qty": "2.956",
+        "entry_price": "93.4",
+        "status": "open",
+        "nt_position_id": "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+    }
+    return _make_projection_stub(bridge, [aave_pos], [pg_aave])
+
+
+def _cache_verified_updates(cursor):
+    return [
+        c for c in cursor.calls
+        if "update live_trades" in c[0].lower()
+        and "cache_verified" in c[0].lower()
+    ]
+
+
+def test_cache_verified_stamped_on_clean_match():
+    """T1: cache qty == PG qty → exactly one UPDATE sets recon_status=
+    'cache_verified' + recon_ts=now() on the matched open row."""
+    bridge = _load_bridge()
+    stub, cursor = _clean_match_stub(bridge)
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    stamps = _cache_verified_updates(cursor)
+    assert len(stamps) == 1, f"expected 1 cache_verified UPDATE, got {stamps}"
+    sql, params = stamps[0]
+    sql_l = sql.lower()
+    assert "recon_status = 'cache_verified'" in sql_l, sql
+    assert "recon_ts = now()" in sql_l, sql
+    # scoped to the matched row id (100), open only
+    assert params == (100,), params
+    assert "status = 'open'" in sql_l, sql
+
+
+def test_qty_drift_uses_cache_qty_synced_not_cache_verified():
+    """T2: when cache qty differs from PG qty, the row takes the
+    cache_qty_synced path and does NOT also get cache_verified (precedence of
+    the more-specific drift signal)."""
+    bridge = _load_bridge()
+    aave_pos = SimpleNamespace(
+        id="AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        instrument_id=SimpleNamespace(
+            value="AAVEUSDT.BINANCE",
+            symbol=SimpleNamespace(value="AAVEUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("2.956"),
+        avg_px_open=Decimal("93.4"),
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-000",
+    )
+    pg_aave = {
+        "id": 100, "strategy_id": "ns4dca_ctl_binance_nt", "symbol": "AAVE",
+        "pos_dir": 1, "qty": "2.000", "entry_price": "93.4", "status": "open",
+        "nt_position_id": "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+    }
+    stub, cursor = _make_projection_stub(bridge, [aave_pos], [pg_aave])
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    synced = [c for c in cursor.calls
+              if "update live_trades" in c[0].lower()
+              and "cache_qty_synced" in c[0].lower()]
+    assert len(synced) == 1, f"expected 1 cache_qty_synced UPDATE, got {synced}"
+    assert _cache_verified_updates(cursor) == [], "drift row must not be cache_verified"
+
+
+def test_cache_verified_stamp_is_precedence_guarded():
+    """T3 (structural): the clean-match UPDATE must never downgrade a higher-
+    authority venue stamp. Assert the emitted SQL uses the shared allowlist
+    constant, and that the constant admits NULL + transient cache states but NOT
+    'confirmed' / 'incomplete_basis' / 'reconciliation_inserted'. The RUNTIME
+    proof that this WHERE actually protects those rows is the DB-backed test
+    below (_pg_available)."""
+    bridge = _load_bridge()
+    predicate = bridge._CACHE_VERIFIED_STAMPABLE_PREDICATE.lower()
+    # constant admits the transient states + NULL
+    assert "recon_status is null" in predicate, predicate
+    for transient in ("cache_projected", "cache_projected_recovered", "cache_qty_synced"):
+        assert transient in predicate, f"{transient} must be stampable: {predicate}"
+    # constant excludes every venue-authority state
+    for authoritative in ("'confirmed'", "'incomplete_basis'", "'reconciliation_inserted'"):
+        assert authoritative not in predicate, f"{authoritative} must not be stampable: {predicate}"
+    # and the live UPDATE actually interpolates that constant (no drift)
+    stub, cursor = _clean_match_stub(bridge)
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+    sql_l = _cache_verified_updates(cursor)[0][0].lower()
+    assert predicate in sql_l, f"stamp UPDATE must use the shared predicate: {sql_l}"
+
+
+def test_cache_verified_stamp_is_transition_only():
+    """T4 (structural): an already-'cache_verified' row must not be re-stamped, so
+    recon_ts moves once per transition, not every cycle. Enforced by the allowlist
+    excluding 'cache_verified' itself. Runtime proof: the DB-backed test below."""
+    bridge = _load_bridge()
+    predicate = bridge._CACHE_VERIFIED_STAMPABLE_PREDICATE.lower()
+    assert "cache_verified" not in predicate, (
+        f"'cache_verified' must not be in its own stampable allowlist: {predicate}"
+    )
+
+
+# ── DB-backed behavioural proof (real postgres, session TEMP TABLE) ──────────
+# T3/T4 above assert the SQL *text*; the _ProjectionCursor mock cannot evaluate a
+# WHERE clause, so this test proves the predicate's real SEMANTICS against
+# postgres: seed one row per recon_status, run the ACTUAL stamp UPDATE (built
+# from the imported constant — no drift), and assert exactly the transient/NULL
+# rows flip to 'cache_verified' while venue-authority rows and an already-verified
+# row are untouched (precedence + transition-only). TEMP TABLE + ROLLBACK never
+# touches live data; skips (paired with the always-on structural tests, per
+# feedback_skip_in_acceptance_gates_is_silent_failure) when the container is
+# unreachable. Mirrors ops/telegram-relay pattern in
+# test_kill_switch_recon_cleanup_exclusion.py.
+# _PG_CONTAINER / _pg_available() are defined near the top of this module (shared by
+# the Layer 1 cache_verified and Layer 2 venue_present DB-backed precedence tests).
+
+
+def _precedence_behaviour_sql(predicate: str) -> str:
+    # One open row per recon_status of interest. After the stamp UPDATE, the
+    # RESULT line lists, in id order, each row's recon_status. Expected:
+    # ids 1-4 (NULL + 3 transient) -> cache_verified; ids 5-7 (venue authority)
+    # -> unchanged; id 8 (already cache_verified) -> unchanged (transition-only).
+    return f"""
+BEGIN;
+CREATE TEMP TABLE lt_prec (
+    id           BIGINT PRIMARY KEY,
+    status       TEXT NOT NULL,
+    recon_status TEXT
+) ON COMMIT DROP;
+INSERT INTO lt_prec (id, status, recon_status) VALUES
+    (1, 'open', NULL),
+    (2, 'open', 'cache_projected'),
+    (3, 'open', 'cache_projected_recovered'),
+    (4, 'open', 'cache_qty_synced'),
+    (5, 'open', 'confirmed'),
+    (6, 'open', 'incomplete_basis'),
+    (7, 'open', 'reconciliation_inserted'),
+    (8, 'open', 'cache_verified');
+UPDATE lt_prec
+   SET recon_status = 'cache_verified'
+ WHERE status = 'open' AND {predicate};
+SELECT 'RESULT=' || string_agg(COALESCE(recon_status, 'NULL'), ',' ORDER BY id)
+  FROM lt_prec;
+ROLLBACK;
+"""
+
+
+@pytest.mark.skipif(not _pg_available(), reason="postgres container not reachable")
+def test_cache_verified_precedence_and_transition_only_against_real_postgres():
+    bridge = _load_bridge()
+    sql = _precedence_behaviour_sql(bridge._CACHE_VERIFIED_STAMPABLE_PREDICATE)
+    r = subprocess.run(
+        ["docker", "exec", _PG_CONTAINER, "psql", "-U", "nt_trading_ops",
+         "-d", "nt_trading", "-t", "-A", "-v", "ON_ERROR_STOP=1", "-c", sql],
+        capture_output=True, text=True,
+    )
+    assert r.returncode == 0, f"behaviour SQL failed: {r.stderr}"
+    # ids 1-4 flipped to cache_verified; 5-7 venue-authority preserved; 8 already
+    # verified stays (not re-stamped — but indistinguishable in value, the point
+    # is it is NOT downgraded and the row set is otherwise exactly as predicted).
+    expected = (
+        "RESULT=cache_verified,cache_verified,cache_verified,cache_verified,"
+        "confirmed,incomplete_basis,reconciliation_inserted,cache_verified"
+    )
+    assert expected in r.stdout, r.stdout
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # WS-2 Stage 3d — Bridge startup sweep
 #
 # Bridge.on_start() must run a one-shot Cache→PG projection (Stage 3b) AT
@@ -1335,7 +1775,7 @@ def test_bridge_startup_sweep_calls_project_cache_to_pg():
     calls = []
     stub = SimpleNamespace(
         _pg_available=True,
-        _project_cache_to_pg=lambda: calls.append("project_cache_to_pg") or {"inserted": 0, "qty_synced": 0, "closed": 0},
+        _project_cache_to_pg=lambda: calls.append("project_cache_to_pg") or {"inserted": 0, "qty_synced": 0, "closed": 0, "verified": 0},
         _project_recovered_managed_positions_to_pg=lambda: calls.append("DEPRECATED_should_not_run"),
         log=SimpleNamespace(
             info=lambda *args, **kwargs: None,
@@ -1400,7 +1840,7 @@ def _timer_cycle_stub(bridge):
         _publish_venue_positions_snapshot=lambda v: calls.append(("publish_snapshot", bool(v))),
         _project_cache_to_pg=lambda: (
             calls.append(("project_cache_to_pg",))
-            or {"inserted": 0, "qty_synced": 0, "closed": 0}
+            or {"inserted": 0, "qty_synced": 0, "closed": 0, "verified": 0}
         ),
         # DEPRECATED methods that the new cycle MUST NOT call:
         _native_snapshot_is_fresh=lambda v: calls.append(("DEPRECATED_freshness_gate",)) or True,
@@ -2185,10 +2625,21 @@ def test_project_cache_to_pg_no_external_row_churn_in_steady_state():
         f"got {inserts} (this would indicate the prune-then-rebuild churn "
         f"pattern has regressed)"
     )
-    assert updates == [], (
-        f"steady state with cache+PG agree should produce zero UPDATEs "
-        f"(no qty drift, no orphan close); got {updates}"
+    # recon-cache-verified-stamp: a clean match now emits ONE cache_verified
+    # transition stamp (NULL→cache_verified) on the SAME row id. That is not
+    # churn — the stable-id contract this test guards is about never
+    # closing+reinserting (no INSERT above, no orphan-close below), and the
+    # stamp is transition-only (WHERE excludes cache_verified) so it does not
+    # repeat on subsequent cycles.
+    assert len(updates) == 1, (
+        f"expected exactly the one-time cache_verified transition stamp; "
+        f"got {updates}"
     )
+    sql, params = updates[0]
+    assert "cache_verified" in sql.lower(), f"the lone UPDATE must be the stamp: {sql}"
+    assert params == (485,), f"stamp must target the existing row id, not reinsert: {params}"
+    closes = [c for c in updates if "closed" in repr(c[1] or "").lower()]
+    assert closes == [], f"steady state must not orphan-close: {closes}"
 
 
 # ─────────────────────────────────────────────────────────────────────────────

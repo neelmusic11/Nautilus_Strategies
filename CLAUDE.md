@@ -50,4 +50,19 @@ deadlock, 2026-06-02) that gave rise to it.
 > memory `project_phase_e_chronic_zero_trades.md` for the canonical
 > Phase E doc with detailed scope, fix options, and dependencies.
 
-Read NT-V3/CLAUDE.md before starting any meaningful change here.
+> **2026-06-11 Anti-drift discipline + current operating state.** NT-V3
+> CLAUDE.md now carries a mandatory **§5 anti-drift development & audit
+> discipline** (ten enforced rules: Done = runtime-evidence artifact;
+> single status source of truth = canonical plan §20 + tracker memory;
+> CI-blocking gates; delete-in-the-same-PR; no abstraction before
+> deletion; golden baseline + per-strategy preserve-vs-fix before
+> migration; 8-step per-item loop; kill criterion; forensic capture
+> before destructive runtime change; cross-repo changes are atomic) and a
+> living **§6 operating-state** section. **Current state (LD-RD-1): FULL
+> BLACKOUT — demo fleet out of active trading, hard feature/incident
+> freeze, redesign queue only; forensic capture MUST precede any
+> shutdown.** Per-strategy migrations in THIS repo (B.0.2.\* / B.2 / B.3 /
+> Phase E strategy-touching work) are governed by §5 + the §4 ceremony +
+> the §1 2×2 review. Tracker: memory `project_redesign_execution_plan_2026_06_10.md`.
+
+Read NT-V3/CLAUDE.md (§1 2×2 review, §5 anti-drift discipline, §6 operating state) before starting any meaningful change here.

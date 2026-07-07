@@ -1543,22 +1543,32 @@ class NUIBridgeActor(Actor):
         #  * F3 — suppression is LOGGED + COUNTED (not a silent return), so a
         #    mis-suppression is diagnosable (you cannot alert on a missing
         #    Telegram; cross-check the logged pid against live_trades).
-        #  * F4 — the funding-adjustment WRITE is kept for an EXTERNAL
-        #    PositionAdjusted: it is position-keyed + ON CONFLICT-idempotent, so
-        #    cross-strategy echoes dedup to one row and an orphaned-own position's
-        #    funding PnL is never lost.
+        #  * The funding-adjustment WRITE is ALSO suppressed for an EXTERNAL
+        #    echo (R2-audit): the funding position_id embeds the owning strategy
+        #    id (`S8-ELLIOT-…-LONG`) while an EXTERNAL echo's is `…-EXTERNAL`
+        #    (NT execution/engine PositionId = f"{instr}-{fill.strategy_id}"),
+        #    so the uniq_funding_adj_position_ts_type key (position_id, ts_event,
+        #    adjustment_type — no strategy_id) does NOT collide across engines;
+        #    writing the EXTERNAL echo would produce a SECOND row → the exact
+        #    funding-PnL double-count migration 44 exists to prevent. The owning
+        #    strategy's own engine writes its own funding row on the non-external
+        #    path, so nothing is lost by suppressing the echo here.
         # The proper structural fix is per-strategy sub-accounts (Phase G). See
         # memory handover_2026_07_06_t_p2_03_deployed / telegram fan-out.
         _sid = getattr(event, "strategy_id", None)
         _is_external_echo = _sid is not None and _sid.is_external()
 
+        # Foreign-echo guard: suppress ALL processing for a shared-account EXTERNAL
+        # echo (no NOTIFY, no funding write). Owned + claimed positions are not
+        # external and fall through to normal handling below.
+        if _is_external_echo:
+            self._note_external_position_echo(event)
+            return
+
         # AL-P1-POSADJ-001: PositionAdjusted (funding/commission) — separate path.
         if isinstance(event, PositionAdjusted):
             adj_type = int(event.adjustment_type)  # 1=COMMISSION, 2=FUNDING
             pnl_change = float(event.pnl_change.as_double()) if event.pnl_change else 0.0
-            # F4: persist even for an EXTERNAL echo — idempotent on
-            # (position_id, ts_event, adjustment_type) so cross-strategy echoes
-            # dedup to one row; the funding PnL is never lost.
             self._insert_funding_adjustment({
                 "position_id": str(event.position_id),
                 "strategy_id": str(event.strategy_id),
@@ -1568,22 +1578,12 @@ class NUIBridgeActor(Actor):
                 "ts_event": event.ts_event,
                 "ts_init": event.ts_init,
             })
-            if _is_external_echo:
-                self._note_external_position_echo(event)
-                return
             self._pg_notify("POSITION_ADJUSTED", {
                 "strategy_id": str(event.strategy_id),
                 "position_id": str(event.position_id),
                 "adjustment_type": "FUNDING" if adj_type == 2 else "COMMISSION",
                 "pnl_change": str(pnl_change),
             })
-            return
-
-        # Foreign-echo guard for the telegram-facing position events (Opened/
-        # Changed/Closed). Owned + claimed positions are not external and fall
-        # through to normal handling below.
-        if _is_external_echo:
-            self._note_external_position_echo(event)
             return
 
         if isinstance(event, PositionOpened):

@@ -224,16 +224,17 @@ def test_external_position_close_emits_no_trade_exit(m):
     assert s._external_position_echo_count == 1
 
 
-def test_external_funding_is_persisted_but_notify_suppressed(m):
-    # F4: an EXTERNAL PositionAdjusted must still WRITE funding_adjustments
-    # (idempotent → never double-counts, never lost) but emit NO POSITION_ADJUSTED.
+def test_external_funding_is_fully_suppressed(m):
+    # R2-audit: an EXTERNAL PositionAdjusted must write NO funding_adjustments row
+    # and emit NO POSITION_ADJUSTED. The funding position_id embeds the owning
+    # strategy id while the echo's is `…-EXTERNAL`, so the uniq index (which omits
+    # strategy_id) would NOT dedup them → writing the echo double-counts funding
+    # PnL (the exact bug migration 44 prevents). The owner's own engine records
+    # its own funding on the non-external path, so nothing is lost.
     s, notifies, funding = _make_self(m)
     m.NUIBridgeActor._on_position_event(s, _adjusted(m, _StrategyId("EXTERNAL", external=True)))
-    assert len(funding) == 1, "external funding row must still be persisted (F4)"
-    assert funding[0]["position_id"] == "P-1"
-    assert "POSITION_ADJUSTED" not in _entry_types(notifies), (
-        "external funding echo must not emit a POSITION_ADJUSTED NOTIFY"
-    )
+    assert funding == [], "external funding echo must NOT be persisted (avoids double-count)"
+    assert "POSITION_ADJUSTED" not in _entry_types(notifies)
     assert notifies == []
     assert s._external_position_echo_count == 1
 

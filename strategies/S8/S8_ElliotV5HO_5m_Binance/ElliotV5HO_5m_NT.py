@@ -574,6 +574,10 @@ class ElliotV5HO_NT(
             return
 
         # ── Entry ─────────────────────────────────────────────────────────────
+        if self._entries_paused():
+            log.debug("[SL-04] %s entry skip — entries paused by operator", canon)
+            return
+
         if (canon not in self._positions and not nt_has_pos
                 and st.ema_buy is not None and st.ema50 is not None
                 and st.ema200 is not None and st.rsi_val is not None):
@@ -835,9 +839,22 @@ class ElliotV5HO_NT(
         avg_daily = (sum(list(st.vol_not)[-n:]) / n) * 288
         return avg_daily >= self.cfg.min_daily_notional_usdt
 
+    def _entries_paused(self) -> bool:
+        nui_client = getattr(self, "_nui_client", None)
+        return bool(nui_client is not None and getattr(nui_client, "is_paused", False))
+
     def _flush_signal_queue(self, current_ts_nanos: int) -> None:
         stale_keys = [ts for ts in self._signal_queue if ts < current_ts_nanos]
         if not stale_keys:
+            return
+        if self._entries_paused():
+            dropped = sum(len(self._signal_queue.get(ts, [])) for ts in stale_keys)
+            for ts in stale_keys:
+                self._signal_queue.pop(ts, None)
+            log.info(
+                "[SL-04] G7 flush: dropped %d queued signal(s) while entries paused",
+                dropped,
+            )
             return
         pending: list[dict] = []
         for ts in stale_keys:
@@ -845,6 +862,9 @@ class ElliotV5HO_NT(
         pending.sort(key=lambda x: x["volume"], reverse=True)
         log.info("[SL-04] G7 flush: %d signals pending (sorted by USDT notional)", len(pending))
         for sig in pending:
+            if self._entries_paused():
+                log.info("[SL-04] G7 flush halted — entries paused by operator")
+                break
             sym = sig["sym"]
             if sym in self._positions:
                 continue

@@ -87,6 +87,10 @@ log = logging.getLogger(__name__)
 _HEALTH_FILE = _Path("/tmp/machete_15m_health")
 
 
+def _write_health() -> None:
+    _HEALTH_FILE.write_text(str(_time.time()))
+
+
 @dataclass
 class _EntryMeta:
     canon: str
@@ -430,6 +434,7 @@ class MacheteV8b_NT(
 
     def on_start(self) -> None:
         super().on_start()
+        _write_health()
         # B-007: OrderLogService — re-assign with the real strategy id now that
         # self.id is valid (was OrderLifecycleMixin._init_order_lifecycle, which
         # set self._olm_strategy_id = str(self.id)). The __init__ seed with id=""
@@ -526,7 +531,7 @@ class MacheteV8b_NT(
     # ── Bar handler ───────────────────────────────────────────────────────────
 
     def on_bar(self, bar: Bar) -> None:
-        _HEALTH_FILE.write_text(str(_time.time()))
+        _write_health()
         # F-A14 (Item 1): anchor funding-rate lookups to this bar's timestamp.
         self._sl_current_bar_ts_ns = bar.ts_event
         # N-12: capture equity once per bar so reset + blocks_entry see the

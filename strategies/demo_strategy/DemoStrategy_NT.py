@@ -102,6 +102,8 @@ from nautilus_trader.model.enums import BarAggregation, OrderSide, TimeInForce
 from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.trading.strategy import Strategy
 
+from strategies.shared.prefixed_hedging_strategy import PrefixedHedgingStrategy
+
 # ── Shared modules (L2) ──────────────────────────────────────────────────────
 from strategies.shared.boot_checks import assert_bnb_burn_disabled
 from strategies.shared.futures_risk import get_strategy_equity
@@ -305,7 +307,7 @@ class DemoStrategy_NT(
     PositionMetadataForwarder,
     OrderEventLogForwarder,
     RiskGateForwarder,
-    Strategy,
+    PrefixedHedgingStrategy,  # fleet-standardized prefixed HEDGING position ids
 ):
     """Demo strategy — canonical wiring reference for the NT-V3 fleet.
 

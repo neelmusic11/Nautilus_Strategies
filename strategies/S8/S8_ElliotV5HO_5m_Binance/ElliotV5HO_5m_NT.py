@@ -63,6 +63,8 @@ from nautilus_trader.model.data import Bar, BarType, MarkPriceUpdate
 from nautilus_trader.model.enums import BarAggregation, OrderSide, PositionSide, TimeInForce
 from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.trading.strategy import Strategy
+
+from strategies.shared.prefixed_hedging_strategy import PrefixedHedgingStrategy
 from strategies.shared.boot_checks import assert_bnb_burn_disabled
 from strategies.shared.position_id import build_hedging_position_id
 from strategies.shared.hard_floor_stop import SAFETY_ORDER_TAG  # I-1 safety-order tag
@@ -253,7 +255,7 @@ class ElliotV5HO_NT(
     PositionMetadataForwarder,
     OrderEventLogForwarder,
     RiskGateForwarder,
-    Strategy,
+    PrefixedHedgingStrategy,  # fleet-standardized prefixed HEDGING position ids
 ):
     """SL-04 ElliotV5HO — 5m EWO dip-buy (slot S8).
 

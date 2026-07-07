@@ -38,6 +38,8 @@ from nautilus_trader.model.enums import (
 from nautilus_trader.model.identifiers import InstrumentId, PositionId
 from nautilus_trader.trading.strategy import Strategy
 
+from strategies.shared.prefixed_hedging_strategy import PrefixedHedgingStrategy
+
 from strategies.shared.boot_checks import (
     BootCheckError,
     assert_bnb_burn_disabled,
@@ -163,7 +165,7 @@ class RalliV1_NTStrategy(
     PositionMetadataForwarder,
     OrderEventLogForwarder,
     RiskGateForwarder,
-    Strategy,
+    PrefixedHedgingStrategy,  # fleet-standardized prefixed HEDGING position ids
 ):
     """SL-08 RalliV1 — long-only 5m EWO dip-buy with HMA50-based exit.
 

@@ -99,6 +99,8 @@ from nautilus_trader.model.identifiers import InstrumentId, PositionId
 from nautilus_trader.model.objects import Price
 from nautilus_trader.trading.strategy import Strategy
 
+from strategies.shared.prefixed_hedging_strategy import PrefixedHedgingStrategy
+
 from strategies.shared.hard_floor_stop import (
     cancel_hard_floor_stop,
     cancel_protective_orders_for_positions,
@@ -362,7 +364,7 @@ class _S11EntryMetadata:
 class Newstrategy4dcaCTL_NTStrategy(
     PositionMetadataForwarder,
     OrderEventLogForwarder,
-    Strategy,
+    PrefixedHedgingStrategy,  # fleet-standardized position-id base (spot: opted out below)
 ):
     """
     NautilusTrader execution for ns4dca CTL on Binance Spot.
@@ -393,6 +395,14 @@ class Newstrategy4dcaCTL_NTStrategy(
       4. For each non-position symbol: compute indicators → 10 entry signals → open if clear
       5. Cap enforcement: max 15 open positions
     """
+
+    # ns4dca trades Binance SPOT (one-way / NETTING) on a dedicated account, not
+    # the shared futures account. Spot positions must NOT carry a HEDGING
+    # -LONG/-SHORT position-id suffix, so this strategy opts out of the shared
+    # base's auto-mint. Bare spot submit_order(order) calls keep NT's default
+    # NETTING position ids, which is correct and has no cross-strategy attribution
+    # problem (dedicated account). Explicit position_id pass-through is unaffected.
+    HEDGING_POSITION_IDS: bool = False
 
     # B-007 (M6) migration marker. Recognized by nui/sdk/strategy_checks.py
     # check #3 (check_canonical_mro), tests/test_mixin_mro_canonical.py, and NS

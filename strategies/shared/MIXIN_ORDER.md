@@ -26,12 +26,24 @@ class is a constructor arg). They are the OPPOSITE of the deprecated v1 mixins
 held the logic in the MRO; the forwarders only forward to a service that owns it.
 
 So a migrated strategy's filtered MRO is no longer `[Strategy]` — it is now e.g.
-`[PositionMetadataForwarder, OrderEventLogForwarder, RiskGateForwarder, Strategy]`
-(S5) or `[PositionMetadataForwarder, OrderEventLogForwarder, Strategy]` (S11, no
-risk services). The forwarders sit before `Strategy` exactly where the v1 mixins
-did, a shape NT has always supported. The runtime check #3
-(`check_canonical_mro`) is unaffected — it only forbids the 4 *deprecated* mixin
-names, which the forwarders are not.
+`[PositionMetadataForwarder, OrderEventLogForwarder, RiskGateForwarder, PrefixedHedgingStrategy, Strategy]`
+(S5) or `[PositionMetadataForwarder, OrderEventLogForwarder, PrefixedHedgingStrategy, Strategy]`
+(S11, no risk services). The forwarders sit before `PrefixedHedgingStrategy`
+exactly where the v1 mixins did, a shape NT has always supported. The runtime
+check #3 (`check_canonical_mro`) is unaffected — it only forbids the 4
+*deprecated* mixin names, which neither the forwarders nor
+`PrefixedHedgingStrategy` are.
+
+**`PrefixedHedgingStrategy` (fleet-standardized position-id base).** Every live
+strategy now inherits `strategies/shared/prefixed_hedging_strategy.py`'s
+`PrefixedHedgingStrategy` (a subclass of NT's `Strategy`) in place of `Strategy`
+directly. It overrides `submit_order` to guarantee a strategy-prefixed HEDGING
+position id on every entry (attribution on the shared venue account); it is the
+tail of the canonical MRO just above `Strategy`. Enforced by
+`strategies/shared/tests/test_prefixed_position_id_fleet_gate.py` (no strategy
+may subclass `Strategy` directly). Spot/one-way strategies (S11) set
+`HEDGING_POSITION_IDS = False` to opt out of auto-minting while still inheriting
+the base.
 
 **Order-event coverage.** `OrderEventLogForwarder` provides the **11** uniformly-thin
 events (9 informational + `cancel_rejected` + `modify_rejected`). It does NOT

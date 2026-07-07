@@ -53,6 +53,10 @@ STRATEGY_PREFIX_TOKENS: frozenset[str] = frozenset({
                      # "S8-ELLIOT-" venue PositionId namespace. Omitting it
                      # mislabelled S8's own positions as cross_strategy_orphan
                      # (2026-06-21 S8 kill-switch incident).
+    "DEMO-",         # demo_strategy template placeholder (position_id_prefix).
+                     # The template is never deployed live; registered so the
+                     # canonical-wiring reference + its parity tests admit their
+                     # own positions. Clones MUST override to a unique slot token.
     "NEWSTRATEGY",   # ns4dca NT-internal id (Newstrategy4dcaCTL_NTStrategy-...)
     "VISION",        # S1 V1 / V1.2 NT-internal id (VisionDonchianV1...)
     "ADAPTIVE",      # AT-V11 NT-internal id (AdaptiveTrendV11...)

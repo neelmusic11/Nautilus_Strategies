@@ -46,6 +46,8 @@ from nautilus_trader.model.data import Bar, BarSpecification, BarType, MarkPrice
 from nautilus_trader.model.enums import BarAggregation, OrderSide, PriceType, TimeInForce
 from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.trading.strategy import Strategy
+
+from strategies.shared.prefixed_hedging_strategy import PrefixedHedgingStrategy
 from strategies.shared.boot_checks import assert_bnb_burn_disabled
 from strategies.shared.futures_risk import get_strategy_equity
 from strategies.shared.hard_floor_stop import SAFETY_ORDER_TAG  # I-1 safety-order tag
@@ -322,7 +324,7 @@ class MacheteV8b_NT(
     PositionMetadataForwarder,
     OrderEventLogForwarder,
     RiskGateForwarder,
-    Strategy,
+    PrefixedHedgingStrategy,  # fleet-standardized prefixed HEDGING position ids
 ):
     """SL-05 MacheteV8b — 15m SSL+Ichimoku multi-signal (slot S3).
 

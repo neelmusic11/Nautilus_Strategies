@@ -37,6 +37,8 @@ from nautilus_trader.model.enums import (
 from nautilus_trader.model.identifiers import InstrumentId, PositionId
 from nautilus_trader.trading.strategy import Strategy
 
+from strategies.shared.prefixed_hedging_strategy import PrefixedHedgingStrategy
+
 from strategies.shared.position_id import build_hedging_position_id
 from strategies.shared.seq_recovery import (
     hedging_position_id_parser,
@@ -196,7 +198,7 @@ class ElliotV5HO_30m_NTStrategy(
     PositionMetadataForwarder,
     OrderEventLogForwarder,
     RiskGateForwarder,
-    Strategy,
+    PrefixedHedgingStrategy,  # fleet-standardized prefixed HEDGING position ids
 ):
     """SL-11 ElliotV5HO 30m strategy (long-only, futures HEDGING).
 

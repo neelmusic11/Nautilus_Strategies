@@ -206,6 +206,8 @@ from nautilus_trader.model.identifiers import InstrumentId, PositionId
 from nautilus_trader.model.objects import Price
 from nautilus_trader.trading.strategy import Strategy
 
+from strategies.shared.prefixed_hedging_strategy import PrefixedHedgingStrategy
+
 from strategies.shared.futures_risk import (
     FuturesRiskError,
     configure as _fr_configure,
@@ -1815,7 +1817,7 @@ def _try_import_sdk():
 class AdaptiveTrendV11_NTStrategy(
     PositionMetadataForwarder,
     OrderEventLogForwarder,
-    Strategy,
+    PrefixedHedgingStrategy,  # fleet-standardized prefixed HEDGING position ids
 ):
     """
     NautilusTrader execution layer wrapping the full AdaptiveTrendV11HO signal pipeline.

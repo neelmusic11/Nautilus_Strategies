@@ -100,7 +100,7 @@ log = logging.getLogger(__name__)
 
 
 # Container healthcheck heartbeat — strategies.d/s5-elliot-v5ho-30m.yml reads
-# this file to confirm liveness. Touched on every on_bar.
+# this file to confirm liveness. Touched on startup and every on_bar.
 _HEALTH_FILE = _Path("/tmp/elliotv5ho_30m_health")
 
 
@@ -317,6 +317,7 @@ class ElliotV5HO_30m_NTStrategy(
 
     def on_start(self) -> None:
         super().on_start()
+        _heartbeat()
         # B-007: OrderLogService — re-assign with the real strategy id now that
         # self.id is valid (was OrderLifecycleMixin._init_order_lifecycle, which
         # set self._olm_strategy_id = str(self.id)). The __init__ seed with id=""
@@ -1280,4 +1281,3 @@ class ElliotV5HO_30m_NTStrategy(
         st.peak_price = None
         st.entry_bar_count = 0
         st.position_id = None
-

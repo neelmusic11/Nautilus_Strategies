@@ -158,13 +158,22 @@ from core.signals import (
 log = logging.getLogger(__name__)
 
 
-def _read_pg_dsn() -> str:
-    """Delegates to canonical sdk.dsn.resolve_dsn_or_none("strategy") (AUD-025).
+def _read_pg_marketdata_dsn() -> str:
+    """Delegates to canonical sdk.dsn.resolve_dsn_or_none("marketdata") (AUD-025).
 
     Bind-mounted at /app/sdk via ./nui/sdk:/app/sdk:ro per strategies.d/*.yml.
     Returns "" on ImportError (host test harness) or miss — call-sites treat
     empty as PG-unavailable and skip silently.
     """
+    try:
+        from sdk.dsn import resolve_dsn_or_none  # type: ignore[import-not-found]
+    except ImportError:
+        return ""
+    return resolve_dsn_or_none("marketdata") or ""
+
+
+def _read_pg_dsn() -> str:
+    """Delegates to canonical sdk.dsn.resolve_dsn_or_none("strategy") (AUD-025)."""
     try:
         from sdk.dsn import resolve_dsn_or_none  # type: ignore[import-not-found]
     except ImportError:
@@ -562,6 +571,7 @@ class Newstrategy4dcaCTL_NTStrategy(
         self._1h_low_buffers:    dict[str, deque[float]] = {}
         self._1h_close_buffers:  dict[str, deque[float]] = {}
         self._1h_volume_buffers: dict[str, deque[float]] = {}
+        self._1h_ts_buffers:     dict[str, deque[int]]   = {}
         self._1h_bar_types:      dict[str, BarType] = {}  # sym -> 1h BarType
         self._1H_BUF_SIZE = _1H_BUF_SIZE
         self._1H_WARMUP   = 480  # min 1h bars before 1h indicators are valid
@@ -740,6 +750,7 @@ class Newstrategy4dcaCTL_NTStrategy(
             self._1h_low_buffers[sym]    = deque(maxlen=self._1H_BUF_SIZE)
             self._1h_close_buffers[sym]  = deque(maxlen=self._1H_BUF_SIZE)
             self._1h_volume_buffers[sym] = deque(maxlen=self._1H_BUF_SIZE)
+            self._1h_ts_buffers[sym]     = deque(maxlen=self._1H_BUF_SIZE)
 
             self._subscribe_bars(bar_type_1h)
 
@@ -829,6 +840,7 @@ class Newstrategy4dcaCTL_NTStrategy(
             self._1h_low_buffers[base].append(float(bar.low))
             self._1h_close_buffers[base].append(float(bar.close))
             self._1h_volume_buffers[base].append(float(bar.volume))
+            self._1h_ts_buffers[base].append(int(bar.ts_event))
             # BTC 1h also feeds the gate buffers
             if base == "BTC":
                 self._btc_1h_close.append(float(bar.close))
@@ -1089,8 +1101,10 @@ class Newstrategy4dcaCTL_NTStrategy(
             # Not enough 1h history yet — use neutral fallback
             return {k: np.full(n_5m, v) for k, v in _NEUTRAL_1H.items()}
 
-        # Cache: recompute only when a new 1h bar has arrived
-        last_1h_ts = close_1h[-1]
+        # Cache: recompute only when a new 1h bar has arrived. Key by candle
+        # timestamp, not close price, because equal consecutive closes are valid.
+        ts_1h = self._1h_ts_buffers.get(sym)
+        last_1h_ts = ts_1h[-1] if ts_1h else len(close_1h)
         cached_1h = self._ind1h_cache.get(sym)
         if cached_1h is not None and cached_1h[0] == last_1h_ts:
             # Same 1h bar — re-expand cached scalars to current 5m length
@@ -1764,10 +1778,18 @@ class Newstrategy4dcaCTL_NTStrategy(
 
     def _update_btc_gates(self) -> None:
         """Update S13/S14 gate state and G1 SMA gate from BTC 1h buffer."""
-        if len(self._btc_1h_close) < 210:
-            self._btc_ema200_bull = True
-            self._btc_ema200_slope_pos = True
-            self._btc_g1_bull = True  # fail-open during warmup
+        btc_len = len(self._btc_1h_close)
+        if btc_len < 210:
+            self._btc_ema200_bull = False
+            self._btc_ema200_slope_pos = False
+            self._btc_g1_bull = False
+            if not getattr(self, "_btc_gate_history_warned", False):
+                log.warning(
+                    "[GATE] BTC 1h history insufficient: %s/210 bars loaded; "
+                    "BTC-gated entries blocked until marketdata backfill is available",
+                    btc_len,
+                )
+                self._btc_gate_history_warned = True
             return
 
         btc_arr = np.array(self._btc_1h_close)
@@ -1782,7 +1804,7 @@ class Newstrategy4dcaCTL_NTStrategy(
                 btc_ema200[-1] - btc_ema200[-BTC_EMA200_SLOPE_BARS - 1] > 0
             )
         else:
-            self._btc_ema200_slope_pos = True
+            self._btc_ema200_slope_pos = False
 
         # G1: BTC close > SMA(4800 × 1h) — fleet-wide entry gate
         if self._cfg.g1_enabled:
@@ -1790,7 +1812,15 @@ class Newstrategy4dcaCTL_NTStrategy(
                 self._btc_sma200d = float(btc_arr[-self._cfg.btc_sma_bars:].mean())
                 self._btc_g1_bull = bool(btc_arr[-1] > self._btc_sma200d)
             else:
-                self._btc_g1_bull = True  # insufficient history → fail-open
+                self._btc_g1_bull = False
+                if not getattr(self, "_btc_g1_history_warned", False):
+                    log.warning(
+                        "[GATE] BTC G1 history insufficient: %s/%s bars loaded; "
+                        "G1-gated entries blocked until marketdata backfill is available",
+                        len(btc_arr),
+                        self._cfg.btc_sma_bars,
+                    )
+                    self._btc_g1_history_warned = True
 
     # ═══════════════════════════════════════════════════════════════════
     # Array building + data loading
@@ -1857,9 +1887,9 @@ class Newstrategy4dcaCTL_NTStrategy(
             log.warning("[HIST] pg_marketdata not available -- warmup from live bars only")
             return
 
-        dsn = _read_pg_dsn()
+        dsn = _read_pg_marketdata_dsn()
         if not dsn:
-            log.warning("[HIST] No PG DSN configured -- warmup from live bars only")
+            log.warning("[HIST] No marketdata PG DSN configured -- warmup from live bars only")
             return
 
         try:
@@ -1888,6 +1918,7 @@ class Newstrategy4dcaCTL_NTStrategy(
                         self._1h_low_buffers[sym].append(float(l))
                         self._1h_close_buffers[sym].append(float(c))
                         self._1h_volume_buffers[sym].append(float(v))
+                        self._1h_ts_buffers[sym].append(int(ts_ns))
                     loaded_1h += 1
                 except Exception as e:
                     log.warning(f"[HIST] Failed to load 1h for {sym}: {e}")

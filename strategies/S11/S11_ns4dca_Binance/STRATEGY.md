@@ -56,7 +56,7 @@ Only the highest-priority signal fires per bar. Maximum 1 entry per pair per bar
 | **S13** | BTC 1h close < BTC 1h EMA200 | Suppress `clucha_signal` entries |
 | **S14** | BTC 1h EMA200 24-bar slope <= 0 | Suppress `nfix29` entries |
 
-G1 is an entry-block-only gate for Phase 1 (no force-exit). `_btc_1h_close` buffer raised to `max(300, btc_sma_bars + 100)` = 4900 bars when `g1_enabled` (`Newstrategy4dcaCTL_NT.py:1728`).
+G1 is an entry-block-only gate for Phase 1 (no force-exit). `_btc_1h_close` buffer raised to `max(300, btc_sma_bars + 100)` = 4900 bars when `g1_enabled`. The NT live port loads this from the platform marketdata DSN and fails closed until enough BTC 1h history is present, so a restart cannot trade with uninitialized BTC gates.
 
 S13 eliminates the clucha regime flip (IS: +$957, OOS without gate: -$143). S14 prevents nfix29 from entering during BTC downtrends.
 
@@ -142,8 +142,8 @@ which the core `MARKET_EXIT_CHECK` timer will later BUY back.
 
 - **Universe source**: `core/config.py UNIVERSE` list (~152 pairs)
 - **Dynamic discovery**: empty `universe: []` triggers full auto-discovery
-- **Data**: BTC 1h bars loaded from SQLite DB (300 bars for S13/S14 gates); 5m bars warm up from live WebSocket (~18h for 220 bars)
-- **No 5m data in DB**: only 1h and 6h candles stored. 5m bars are live-only.
+- **Data**: BTC 1h, per-pair 1h, and 5m warmup bars load from the NT-V3 marketdata PostgreSQL store when available.
+- **Fallback**: if marketdata is unavailable, 5m bars warm up from live WebSocket and BTC gates remain fail-closed until enough BTC 1h history is loaded.
 
 ---
 
@@ -319,7 +319,7 @@ Per-signal IS to OOS:
 
 ## 10. Known Issues & Lessons
 
-1. **No 5m data in DB**: Only 1h and 6h candles stored. 5m bars warm up from live WebSocket (~18h for 220 bars). First 18h after startup will have limited signal coverage.
+1. **Marketdata warmup required**: Live NT deployment expects the data-updater to maintain BTC 1h, pair 1h, and 5m candles in PostgreSQL. If the marketdata DSN or history is missing, BTC-gated entries fail closed and 5m indicators warm up from live WebSocket.
 2. **Clucha regime flip**: Without S13 gate, clucha flips from +$957 IS to -$143 OOS. The S13 gate (BTC 1h < EMA200) keeps it positive.
 3. **nfix29 negative IS**: -$123 IS but +$101 OOS. S14 gate suppresses the worst entries. Net effect: marginal, but gate prevents downside in bear.
 4. **W2 is structural**: Jan-Jul 2022 (LUNA/FTX crash) fails in both VBT and NT. This is a known bear market window, not a strategy bug.
@@ -383,8 +383,8 @@ S11/S11_ns4dca_Binance/
 
 | Data | Source | Table | Notes |
 |------|--------|-------|-------|
-| BTC 1h close | binance_master_data.sqlite | candles | For S13/S14 gates (300 bars loaded) |
-| 5m bars | Live WebSocket | N/A | Not stored in DB; warm up ~18h |
+| BTC 1h close | NT-V3 marketdata PG | candles | For G1/S13/S14 gates (4900 bars loaded when G1 enabled) |
+| 5m bars | NT-V3 marketdata PG + live WebSocket fallback | candles / live feed | DB warmup passes immediately when updater has history |
 | Universe list | core/config.py | N/A | ~152 USDT spot pairs |
 
 ---

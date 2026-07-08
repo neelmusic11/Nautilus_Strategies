@@ -59,6 +59,7 @@ def test_fallback_poll_claims_force_exit_and_kill_switch_lease_free_force_exit()
     )
     assert "UPDATE nui_commands" in body and "RETURNING" in body
     assert "status = 'pending'" in body or "status='pending'" in body
+    assert "lifecycle_state = 'claimed'" in body
     # force_exit is claimed lease-free so the lease-reaper can't double-execute it.
     assert "WHEN lower(command) = 'force_exit'" in body and "THEN NULL" in body, (
         "force_exit must be claimed with lease_expires_ts=NULL (projection owns "
@@ -79,6 +80,12 @@ def test_poll_force_exit_publishes_not_executes_not_marks_done():
         "regression: the reverted cache.strategy()/_resolve_strategy_obj executor "
         "was reintroduced into the poll"
     )
+
+
+def test_mark_command_done_writes_terminal_lifecycle_state():
+    body = _method_body("def _mark_command_done(")
+    assert "lifecycle_state = %s" in body
+    assert '"completed" if success else "failed"' in body
 
 
 def test_handle_pg_command_no_longer_executes_force_exit():

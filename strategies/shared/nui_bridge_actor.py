@@ -5290,6 +5290,7 @@ class NUIBridgeActor(Actor):
                     """
                     UPDATE nui_commands
                        SET status = 'processing',
+                           lifecycle_state = 'claimed',
                            lease_id = substring(replace(gen_random_uuid()::text, '-', '') FROM 1 FOR 16),
                            lease_expires_ts = EXTRACT(EPOCH FROM NOW()) + 120,
                            acked_at = EXTRACT(EPOCH FROM NOW())
@@ -5354,6 +5355,7 @@ class NUIBridgeActor(Actor):
                     """
                     UPDATE nui_commands
                        SET status = 'processing',
+                           lifecycle_state = 'claimed',
                            lease_id = substring(replace(gen_random_uuid()::text, '-', '') FROM 1 FOR 16),
                            -- M-CL3 (audit M1/M2): force_exit is projection-completed,
                            -- NOT bridge-completed, so it must NOT carry a live lease
@@ -5769,6 +5771,7 @@ class NUIBridgeActor(Actor):
         if not self._pg_available:
             return
         status_value = "done" if success else "failed"
+        lifecycle_state = "completed" if success else "failed"
         detail = error or result
         try:
             with self._pg_conn.cursor() as cur:
@@ -5777,12 +5780,13 @@ class NUIBridgeActor(Actor):
                         """
                         UPDATE nui_commands
                            SET status = %s,
+                               lifecycle_state = %s,
                                completed_at = EXTRACT(EPOCH FROM now()),
                                acked_at = COALESCE(acked_at, EXTRACT(EPOCH FROM now())),
                                error_detail = %s
                          WHERE id = %s AND lease_id = %s
                         """,
-                        (status_value, detail, command_id, lease_id),
+                        (status_value, lifecycle_state, detail, command_id, lease_id),
                     )
                     if cur.rowcount == 0:
                         self.log.warning(
@@ -5794,12 +5798,13 @@ class NUIBridgeActor(Actor):
                         """
                         UPDATE nui_commands
                            SET status = %s,
+                               lifecycle_state = %s,
                                completed_at = EXTRACT(EPOCH FROM now()),
                                acked_at = COALESCE(acked_at, EXTRACT(EPOCH FROM now())),
                                error_detail = %s
                          WHERE id = %s
                         """,
-                        (status_value, detail, command_id),
+                        (status_value, lifecycle_state, detail, command_id),
                     )
         except Exception as exc:
             self.log.warning(f"[NUIBridge] mark_command_done failed (command_id={command_id}): {exc}")

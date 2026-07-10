@@ -509,9 +509,19 @@ class MacheteV8b_NT(
         if self.cfg.rc1_enabled and self.cfg.db_path:
             self._load_first_bar_times()
 
-        # Preload historical bars for warm-up
-        if self.cfg.db_path and self.cfg.preload_end_ts_ns:
-            self._preload_from_db()
+        # Preload historical bars for warm-up.
+        # E.4 fix (2026-07-10): previously this only fired when both db_path and
+        # preload_end_ts_ns were set (backtest replay). Live config has
+        # preload_end_ts_ns=0 and no sqlite file, so S3 booted cold on every
+        # restart and never warmed — its 15m indicators (500-bar warmup) and the
+        # G1 BTC-SMA gate (fails CLOSED until 4800 1h BTC bars) never populated,
+        # so it never traded. Now fire when a live PG marketdata DSN resolves
+        # too, warming from PG (1h direct, 15m aggregated 3:1 from 5m). Mirrors
+        # S4/S5's _marketdata_dsn()-gated preload.
+        if self._marketdata_dsn() or (
+            self.cfg.preload_end_ts_ns and self.cfg.db_path
+        ):
+            self._run_cold_start_preload()
 
         self._sl_gates_init()
         log.info(
@@ -521,6 +531,131 @@ class MacheteV8b_NT(
             "ON" if self.cfg.g1_enabled else "off",
             "ON" if self.cfg.g9_enabled else "off",
             "ON" if self.cfg.rc1_enabled else "off",
+        )
+
+    # ── Cold-start preload ────────────────────────────────────────────────────
+
+    def _marketdata_dsn(self) -> str:
+        # PG marketdata DSN for cold-start preload: explicit config wins, else
+        # fall back to the shared universe-discovery PG DSN (POSTGRES_DSN_FILE).
+        # Mirrors S4/S5/S8 so live/paper preload fires without a separate
+        # pg_marketdata_dsn secret. E.4 fix (2026-07-10).
+        dsn = str(self.cfg.pg_marketdata_dsn or "").strip()
+        if dsn:
+            return dsn
+        try:
+            from strategies.shared.universe_discovery import read_pg_dsn
+        except Exception:
+            return ""
+        return read_pg_dsn()
+
+    def _run_cold_start_preload(self) -> None:
+        """Warm 15m + 1h indicators and the G1 BTC-SMA gate before live trading.
+
+        Backtest point-in-time replay stays on the proven SQLite path
+        (``_preload_from_db``, unchanged). Live/paper warms from PG: 1h bars are
+        read directly; 15m bars are aggregated COUNT-BASED from 5m (3 consecutive
+        5m bars -> 1 15m bar, timestamps ignored, mirroring the reviewed S5
+        ``Agg5to30``). PG carries 5m + 1h candles but not 15m, hence the
+        aggregation. E.4 fix (2026-07-10) — see on_start guard note.
+        """
+        # Backtest replay: delegate to the proven SQLite path unchanged.
+        if self.cfg.preload_end_ts_ns and self.cfg.db_path:
+            self._preload_from_db()
+            return
+
+        # A point-in-time cutoff was requested but there is no sqlite db_path to
+        # honour it — do NOT fall through to the live PG path, which loads the
+        # most-recent N bars with no cutoff (would inject lookahead in a
+        # backtest). Skip preload instead.
+        if self.cfg.preload_end_ts_ns:
+            log.warning(
+                "[SL-05] preload_end_ts_ns set without db_path — skipping "
+                "preload (no point-in-time PG path)"
+            )
+            return
+
+        dsn = self._marketdata_dsn()
+        if not dsn:
+            log.warning("[SL-05] cold-start preload skipped: no marketdata DSN")
+            return
+
+        # 5m bars requested = (15m warmup + buffer) * 3, so the 3:1 aggregation
+        # yields ~startup_bars_15m+100 warmed 15m bars per symbol.
+        n_5m = (self.cfg.startup_bars_15m + 100) * 3
+        bar_specs: dict[tuple[str, str], int] = {
+            ("BTC", "1h"): self.cfg.btc_sma_bars + 100,
+        }
+        for canon in self._s15:
+            bar_specs[(canon, "1h")] = 250
+            bar_specs[(canon, "5m")] = n_5m
+
+        # Per-symbol 5m accumulator: 3 consecutive 5m bars -> one 15m bar.
+        # Count-based (timestamps ignored) — preload_indicators_from_pg delivers
+        # each (sym,tf)'s bars contiguously in chronological order, so a plain
+        # 3-bar rolling emit is correct.
+        agg: dict[str, list[dict]] = {}
+
+        def _bar_cb(sym: str, tf: str, bar: dict) -> None:
+            if sym == "BTC" and tf == "1h":
+                self._btc_1h.append(float(bar["close"]))
+                return
+            if sym not in self._s15:
+                return
+            if tf == "1h":
+                self._apply_1h_bar(
+                    sym, float(bar["high"]), float(bar["low"]), float(bar["close"])
+                )
+                return
+            if tf == "5m":
+                buf = agg.setdefault(sym, [])
+                buf.append(bar)
+                if len(buf) < 3:
+                    return
+                first, last = buf[0], buf[2]
+                self._apply_15m_bar(
+                    sym,
+                    open_=float(first["open"]),
+                    high=max(float(b["high"]) for b in buf),
+                    low=min(float(b["low"]) for b in buf),
+                    close=float(last["close"]),
+                    vol=sum(float(b["volume"]) for b in buf),
+                )
+                # Parity with the sqlite _preload_from_db path (F-A17): seed the
+                # mixin-owned VSCORE/basket close buffer per 15m bar. No-op while
+                # vscore_enabled=False, but keeps live-preload behaviour identical.
+                self._sl_observe_close(sym, float(last["close"]))
+                buf.clear()
+
+        self._preloading = True
+        try:
+            from strategies.shared.pg_cold_start_preload import (
+                preload_indicators_from_pg,
+            )
+            preload_indicators_from_pg(
+                dsn=dsn,
+                bar_specs=bar_specs,
+                bar_callback=_bar_cb,
+                timeout_sec=600,
+            )
+        except Exception as e:
+            # Preload is a warm-up optimisation, not a correctness gate. A
+            # failure here (PG unavailable, timeout, sdk import gap) must NOT
+            # crash-loop the strategy. Degrade to a cold boot: indicators warm
+            # from live bars and the per-symbol warmup gate + G1 fail-closed
+            # block entries until ready. E.4 (2026-07-10).
+            log.error(
+                "[SL-05] cold-start preload FAILED (%s); booting cold — "
+                "warming from live bars instead", e
+            )
+        finally:
+            self._preloading = False
+
+        warmed_15m = sum(1 for st in self._s15.values() if st.bar_count > 0)
+        log.info(
+            "[SL-05] cold-start preload complete: BTC 1h buffer=%d, "
+            "%d/%d symbols 15m-warmed",
+            len(self._btc_1h), warmed_15m, len(self._s15),
         )
 
     def on_stop(self) -> None:

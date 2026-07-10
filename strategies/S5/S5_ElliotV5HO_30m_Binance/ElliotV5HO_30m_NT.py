@@ -278,6 +278,12 @@ class ElliotV5HO_30m_NTStrategy(
         self._btc_inds: dict = {}
         self._btc_bar_type_1h: Optional[BarType] = None
         self._preloading: bool = False    # suppresses entries/exits during cold-start replay
+        # Boot-health signals for ops/NUI introspection. Initialised here so they
+        # ALWAYS exist — including the no-DSN / preload-skipped path where
+        # _run_cold_start_preload never runs — so any future reader can't hit
+        # AttributeError. The preload method refreshes them on each boot.
+        self._boot_preload_failed: bool = False
+        self._boot_underwarmed_count: int = 0
         # Strategy-local mark cache for get_strategy_equity unrealized-PnL
         # path (G3.T1, fixes I-1). The realized accumulator was removed in
         # PG-8 — durability-critical realized PnL now comes from the PG
@@ -743,9 +749,9 @@ class ElliotV5HO_30m_NTStrategy(
             verify_all_initialized,
         )
 
-        # Boot-health signals for ops/NUI introspection. Set here so the
-        # attributes always exist even on the cold-boot path. Ops log-alerting
-        # rules key off the "[ALERT][SL-11]" markers in the failure branches.
+        # Refresh boot-health signals for this preload attempt (they are also
+        # initialised in __init__ so they exist on the preload-skipped path).
+        # Ops log-alerting rules key off the "[ALERT][SL-11]" markers below.
         self._boot_preload_failed = False
         self._boot_underwarmed_count = 0
 

@@ -468,10 +468,15 @@ class ElliotV5HO_30m_NTStrategy(
             )
 
         # Cold-start preload — replay historical candles to warm indicators.
-        # Phase 3a PG-2: trigger if PG marketdata DSN is configured (live /
-        # paper mode) OR a point-in-time backtest replay is requested via
-        # db_path + preload_end_ts_ns. Both empty -> skip (e.g., unit tests).
-        if self.cfg.pg_marketdata_dsn or (
+        # Phase 3a PG-2: trigger if a PG marketdata DSN resolves (live / paper
+        # mode — explicit pg_marketdata_dsn OR the shared POSTGRES_DSN_FILE
+        # fallback) OR a point-in-time backtest replay is requested via
+        # db_path + preload_end_ts_ns. All empty -> skip (e.g., unit tests).
+        # E.4 fix (2026-07-10): use _marketdata_dsn() so preload fires from the
+        # main PG DSN even when pg_marketdata_dsn is unset — mirrors S8's guard
+        # (ElliotV5HO_5m_NT.py:424). Without this the 400x30m warmup never
+        # completes from live bars alone (~8.3 days, resets every restart).
+        if self._marketdata_dsn() or (
             self.cfg.preload_end_ts_ns and self.cfg.db_path
         ):
             self._run_cold_start_preload()
@@ -701,6 +706,20 @@ class ElliotV5HO_30m_NTStrategy(
                 v=float(bar["volume"]),
             )
 
+    def _marketdata_dsn(self) -> str:
+        # PG marketdata DSN for cold-start preload: explicit config wins, else
+        # fall back to the shared universe-discovery PG DSN (POSTGRES_DSN_FILE).
+        # Mirrors S8 ElliotV5HO_5m_NT.py:882 so live/paper preload fires without
+        # a separate pg_marketdata_dsn secret. E.4 fix (2026-07-10).
+        dsn = str(self.cfg.pg_marketdata_dsn or "").strip()
+        if dsn:
+            return dsn
+        try:
+            from strategies.shared.universe_discovery import read_pg_dsn
+        except Exception:
+            return ""
+        return read_pg_dsn()
+
     def _run_cold_start_preload(self) -> None:
         """Replay historical bars to warm indicators before live trading.
 
@@ -740,7 +759,7 @@ class ElliotV5HO_30m_NTStrategy(
                     preload_indicators_from_pg,
                 )
                 counts = preload_indicators_from_pg(
-                    dsn=self.cfg.pg_marketdata_dsn,
+                    dsn=self._marketdata_dsn(),
                     bar_specs=specs,
                     bar_callback=self._preload_bar_callback,
                     timeout_sec=600,

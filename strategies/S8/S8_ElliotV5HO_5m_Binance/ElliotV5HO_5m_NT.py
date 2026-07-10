@@ -454,8 +454,7 @@ class ElliotV5HO_NT(
         if canon == "BTC" and spec.aggregation == BarAggregation.HOUR:
             self._btc_sma_buf.append(float(bar.close))
             self._sl_on_btc_bar(float(bar.high), float(bar.low))
-            if len(self._btc_sma_buf) >= self.cfg.btc_sma_bars:
-                self._btc_sma = sum(self._btc_sma_buf) / self.cfg.btc_sma_bars
+            self._recompute_btc_sma()
             return
 
         if canon not in self._st:
@@ -971,22 +970,8 @@ class ElliotV5HO_NT(
             from strategies.shared.pg_cold_start_preload import preload_indicators_from_pg
 
             specs = {(_FM.get(canon, canon), "5m"): n_bars for canon in self._st}
-            # G1 gates entries on a 4800-bar BTC 1h SMA. If the BTC 1h buffer is
-            # never seeded from PG it stays empty across every reboot, _btc_sma
-            # stays None, and _g1_ok() returns True unconditionally — the
-            # bear-regime safety gate is silently inert (fail-open). Preload the
-            # BTC 1h closes so G1 computes a real bull/bear verdict from bar 1.
-            # (REG-V11 regime state is a separate rolling buffer with its own
-            # 365d-backfill seeding blocker — not warmed here; reg_v11 is off.)
-            if self.cfg.g1_enabled or self.cfg.reg_v11_enabled:
-                specs[("BTC", "1h")] = self.cfg.btc_sma_bars + 100
 
             def _bar_callback(sym: str, tf: str, bar: dict) -> None:
-                if sym == "BTC" and tf == "1h":
-                    self._btc_sma_buf.append(float(bar["close"]))
-                    if len(self._btc_sma_buf) >= self.cfg.btc_sma_bars:
-                        self._btc_sma = sum(self._btc_sma_buf) / self.cfg.btc_sma_bars
-                    return
                 if tf != "5m":
                     return
                 base = str(sym).replace("USDT", "")
@@ -1004,12 +989,7 @@ class ElliotV5HO_NT(
                 st.bar_count += 1
                 self._sl_observe_close(canon, float(bar["close"]))
 
-            _btc_1h = ("BTC", "1h") in specs
-            log.info(
-                "[SL-04] PG preloading %d 5m bars per symbol%s",
-                n_bars,
-                f" + {self.cfg.btc_sma_bars + 100} BTC 1h bars (G1 seed)" if _btc_1h else "",
-            )
+            log.info("[SL-04] PG preloading %d 5m bars per symbol", n_bars)
             counts = preload_indicators_from_pg(
                 dsn=dsn,
                 bar_specs=specs,
@@ -1018,12 +998,66 @@ class ElliotV5HO_NT(
                 timeout_sec=600,
             )
             total = sum(int(v or 0) for v in counts.values())
-            log.info(
-                "[SL-04] preload complete from PG: %d rows; BTC 1h buffer=%d/%d g1_sma=%s",
-                total,
-                len(self._btc_sma_buf),
-                self.cfg.btc_sma_bars,
-                f"{self._btc_sma:.2f}" if self._btc_sma is not None else "None(fail-open)",
-            )
+            log.info("[SL-04] preload complete from PG: %d rows", total)
+
+            # G1 (and REG-V11) gate on a 4800-bar BTC 1h SMA. Seed it from PG in a
+            # SEPARATE, guarded call so a BTC-1h read failure degrades G1 to its
+            # pre-seed fail-open behavior instead of aborting the boot of this
+            # live strategy and discarding the 5m warmup above (MEDIUM-4).
+            if self.cfg.g1_enabled or self.cfg.reg_v11_enabled:
+                self._preload_btc_sma(dsn)
         finally:
             self._preloading = False
+
+    def _recompute_btc_sma(self) -> None:
+        """Recompute G1's 4800-bar BTC 1h SMA from the trailing window.
+
+        `_sl_gates_init` expands `_btc_sma_buf.maxlen` to `btc_sma_bars + 9000`
+        for REG-V11, so once live bars accrue the deque holds MORE than
+        `btc_sma_bars` closes. Always divide the trailing `btc_sma_bars` slice
+        (mirrors REG-V11's own windowing at sl_gate_service.py:148) so the SMA
+        stays a true 4800-bar mean instead of an ever-inflating `sum(buf)/4800`
+        that would drift G1 toward permanent false-bear force-exits.
+        """
+        n = self.cfg.btc_sma_bars
+        if len(self._btc_sma_buf) >= n:
+            self._btc_sma = sum(list(self._btc_sma_buf)[-n:]) / n
+
+    def _preload_btc_sma(self, dsn: str) -> None:
+        """Seed the G1 BTC-1h SMA buffer from PG (guarded, non-fatal).
+
+        Runs BEFORE `_sl_gates_init` (maxlen still `btc_sma_bars`), so the deque
+        fills to exactly `btc_sma_bars` and `_recompute_btc_sma` yields the true
+        trailing mean. A failure here leaves `_btc_sma=None` → `_g1_ok()` returns
+        True (fail-open, same as pre-seed) rather than crashing the live boot.
+        """
+        n_btc = self.cfg.btc_sma_bars + 100
+
+        def _btc_cb(sym: str, tf: str, bar: dict) -> None:
+            if sym != "BTC" or tf != "1h":
+                return
+            self._btc_sma_buf.append(float(bar["close"]))
+            self._recompute_btc_sma()
+
+        try:
+            from strategies.shared.pg_cold_start_preload import preload_indicators_from_pg
+            log.info("[SL-04] PG preloading %d BTC 1h bars (G1 SMA seed)", n_btc)
+            preload_indicators_from_pg(
+                dsn=dsn,
+                bar_specs={("BTC", "1h"): n_btc},
+                bar_callback=_btc_cb,
+                venue=self.cfg.venue,
+                timeout_sec=600,
+            )
+        except Exception as exc:
+            log.error(
+                "[SL-04] BTC 1h G1 seed FAILED (%s) — G1 stays fail-open until "
+                "live 1h bars accrue", exc,
+            )
+        log.info(
+            "[SL-04] G1 seed: BTC 1h buffer=%d/%d g1_sma=%s (g1 verdict activates "
+            "on next BTC 1h bar; last_close>sma => bull/allow)",
+            len(self._btc_sma_buf),
+            self.cfg.btc_sma_bars,
+            f"{self._btc_sma:.2f}" if self._btc_sma is not None else "None(fail-open)",
+        )

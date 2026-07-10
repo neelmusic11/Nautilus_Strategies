@@ -475,10 +475,15 @@ class RalliV1_NTStrategy(
                 len(actually_seeded), dict(sorted(actually_seeded.items())),
             )
 
-        # Phase 3c PG-2: trigger if PG marketdata DSN is configured (live /
-        # paper mode) OR a point-in-time backtest replay is requested via
-        # db_path + preload_end_ts_ns. Both empty -> skip (unit tests).
-        if self.cfg.pg_marketdata_dsn or (
+        # Phase 3c PG-2: trigger if a PG marketdata DSN resolves (live / paper
+        # mode — explicit pg_marketdata_dsn OR the shared POSTGRES_DSN_FILE
+        # fallback) OR a point-in-time backtest replay via db_path +
+        # preload_end_ts_ns. All empty -> skip (unit tests).
+        # E.4 fix (2026-07-10): use _marketdata_dsn() so preload fires from the
+        # main PG DSN even when pg_marketdata_dsn is unset — mirrors S8/S5. S4
+        # was left behind on this fix, so its PG preload was dead code and every
+        # restart booted the strategy cold (~16.7h to re-warm 200x5m/symbol).
+        if self._marketdata_dsn() or (
             self.cfg.preload_end_ts_ns and self.cfg.db_path
         ):
             self._run_cold_start_preload()
@@ -511,13 +516,30 @@ class RalliV1_NTStrategy(
             v=float(bar["volume"]), bar_ts_ns=int(bar.get("ts_ns", 0)),
         )
 
+    def _marketdata_dsn(self) -> str:
+        # PG marketdata DSN for cold-start preload: explicit config wins, else
+        # fall back to the shared universe-discovery PG DSN (POSTGRES_DSN_FILE).
+        # Mirrors S8 ElliotV5HO_5m_NT.py:882 / S5 so live/paper preload fires
+        # without a separate pg_marketdata_dsn secret. E.4 fix (2026-07-10).
+        dsn = str(self.cfg.pg_marketdata_dsn or "").strip()
+        if dsn:
+            return dsn
+        try:
+            from strategies.shared.universe_discovery import read_pg_dsn
+        except Exception:
+            return ""
+        return read_pg_dsn()
+
     def _run_cold_start_preload(self) -> None:
         """Replay historical bars to warm indicators before live trading.
 
         Phase 3c PG-2: PG-primary with SQLite fallback for backtest
         point-in-time replay. Mirrors SL-11 ElliotV5HO_30m_NT.py:506-557.
         """
-        from strategies.shared.indicator_health import verify_all_initialized
+        from strategies.shared.indicator_health import (
+            IndicatorHealthError,
+            verify_all_initialized,
+        )
 
         self._preloading = True
         try:
@@ -538,17 +560,38 @@ class RalliV1_NTStrategy(
                     preload_indicators_from_pg,
                 )
                 counts = preload_indicators_from_pg(
-                    dsn=self.cfg.pg_marketdata_dsn,
+                    dsn=self._marketdata_dsn(),
                     bar_specs=specs,
                     bar_callback=self._preload_bar_callback,
                     timeout_sec=600,
                 )
             log.info("[SL-08] preload counts: %s", counts)
+        except Exception as e:
+            # Preload is a warm-up optimisation, not a correctness gate. A
+            # failure here (PG unavailable, timeout, sdk import gap) must NOT
+            # crash-loop the strategy and abandon open-position management.
+            # Degrade to a cold boot: indicators warm from live bars and the
+            # per-symbol warmup gate blocks entries until ready. E.4 (2026-07-10).
+            log.error(
+                "[SL-08] cold-start preload FAILED (%s); booting cold — "
+                "warming from live bars instead", e
+            )
         finally:
             self._preloading = False
-        verify_all_initialized(self._registry)
-        log.info("[SL-08] preload complete; %d indicators verified",
-                 sum(1 for _ in self._registry.items()))
+        # Indicator health: on the LIVE dynamic universe (rc1 admits thin
+        # symbols), a hard fail-fast here would crash-loop the whole strategy on
+        # a single under-warmed symbol. Downgrade to a warning and rely on the
+        # per-symbol runtime warmup gate (bar_count_5m < startup_bars). Mirrors
+        # S5's E.4 fix; S8 has no verify gate at all. (2026-07-10)
+        try:
+            verify_all_initialized(self._registry)
+            log.info("[SL-08] preload complete; %d indicators verified",
+                     sum(1 for _ in self._registry.items()))
+        except IndicatorHealthError as e:
+            log.warning(
+                "[SL-08] preload complete with under-warmed indicators; the "
+                "per-symbol warmup gate will block them until ready: %s", e
+            )
 
     # ── Phase 3c PG-8: PG-primary realized-PnL gate for daily-kill ────────
 

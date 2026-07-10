@@ -971,8 +971,22 @@ class ElliotV5HO_NT(
             from strategies.shared.pg_cold_start_preload import preload_indicators_from_pg
 
             specs = {(_FM.get(canon, canon), "5m"): n_bars for canon in self._st}
+            # G1 gates entries on a 4800-bar BTC 1h SMA. If the BTC 1h buffer is
+            # never seeded from PG it stays empty across every reboot, _btc_sma
+            # stays None, and _g1_ok() returns True unconditionally — the
+            # bear-regime safety gate is silently inert (fail-open). Preload the
+            # BTC 1h closes so G1 computes a real bull/bear verdict from bar 1.
+            # (REG-V11 regime state is a separate rolling buffer with its own
+            # 365d-backfill seeding blocker — not warmed here; reg_v11 is off.)
+            if self.cfg.g1_enabled or self.cfg.reg_v11_enabled:
+                specs[("BTC", "1h")] = self.cfg.btc_sma_bars + 100
 
             def _bar_callback(sym: str, tf: str, bar: dict) -> None:
+                if sym == "BTC" and tf == "1h":
+                    self._btc_sma_buf.append(float(bar["close"]))
+                    if len(self._btc_sma_buf) >= self.cfg.btc_sma_bars:
+                        self._btc_sma = sum(self._btc_sma_buf) / self.cfg.btc_sma_bars
+                    return
                 if tf != "5m":
                     return
                 base = str(sym).replace("USDT", "")
@@ -990,7 +1004,12 @@ class ElliotV5HO_NT(
                 st.bar_count += 1
                 self._sl_observe_close(canon, float(bar["close"]))
 
-            log.info("[SL-04] PG preloading %d 5m bars per symbol", n_bars)
+            _btc_1h = ("BTC", "1h") in specs
+            log.info(
+                "[SL-04] PG preloading %d 5m bars per symbol%s",
+                n_bars,
+                f" + {self.cfg.btc_sma_bars + 100} BTC 1h bars (G1 seed)" if _btc_1h else "",
+            )
             counts = preload_indicators_from_pg(
                 dsn=dsn,
                 bar_specs=specs,
@@ -999,6 +1018,12 @@ class ElliotV5HO_NT(
                 timeout_sec=600,
             )
             total = sum(int(v or 0) for v in counts.values())
-            log.info("[SL-04] preload complete from PG: %d rows", total)
+            log.info(
+                "[SL-04] preload complete from PG: %d rows; BTC 1h buffer=%d/%d g1_sma=%s",
+                total,
+                len(self._btc_sma_buf),
+                self.cfg.btc_sma_bars,
+                f"{self._btc_sma:.2f}" if self._btc_sma is not None else "None(fail-open)",
+            )
         finally:
             self._preloading = False

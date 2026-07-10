@@ -454,8 +454,7 @@ class ElliotV5HO_NT(
         if canon == "BTC" and spec.aggregation == BarAggregation.HOUR:
             self._btc_sma_buf.append(float(bar.close))
             self._sl_on_btc_bar(float(bar.high), float(bar.low))
-            if len(self._btc_sma_buf) >= self.cfg.btc_sma_bars:
-                self._btc_sma = sum(self._btc_sma_buf) / self.cfg.btc_sma_bars
+            self._recompute_btc_sma()
             return
 
         if canon not in self._st:
@@ -1000,5 +999,94 @@ class ElliotV5HO_NT(
             )
             total = sum(int(v or 0) for v in counts.values())
             log.info("[SL-04] preload complete from PG: %d rows", total)
+
+            # G1 (and REG-V11) gate on a 4800-bar BTC 1h SMA. Seed it from PG in a
+            # SEPARATE, guarded call so a BTC-1h read failure degrades G1 to its
+            # pre-seed fail-open behavior instead of aborting the boot of this
+            # live strategy and discarding the 5m warmup above (MEDIUM-4).
+            if self.cfg.g1_enabled or self.cfg.reg_v11_enabled:
+                self._preload_btc_sma(dsn)
         finally:
             self._preloading = False
+
+    def _recompute_btc_sma(self) -> None:
+        """Recompute G1's 4800-bar BTC 1h SMA from the trailing window.
+
+        `_sl_gates_init` expands `_btc_sma_buf.maxlen` to `btc_sma_bars + 9000`
+        for REG-V11, so once live bars accrue the deque holds MORE than
+        `btc_sma_bars` closes. Always divide the trailing `btc_sma_bars` slice
+        (mirrors REG-V11's own windowing at sl_gate_service.py:148) so the SMA
+        stays a true 4800-bar mean instead of an ever-inflating `sum(buf)/4800`
+        that would drift G1 toward permanent false-bear force-exits.
+        """
+        n = self.cfg.btc_sma_bars
+        if len(self._btc_sma_buf) >= n:
+            self._btc_sma = sum(list(self._btc_sma_buf)[-n:]) / n
+
+    def _preload_btc_sma(self, dsn: str) -> None:
+        """Seed the G1 BTC-1h SMA buffer from PG (guarded, non-fatal).
+
+        Runs BEFORE `_sl_gates_init` (maxlen still `btc_sma_bars`), so the deque
+        fills to exactly `btc_sma_bars` and `_recompute_btc_sma` yields the true
+        trailing mean. A failure here leaves `_btc_sma=None` → `_g1_ok()` returns
+        True (fail-open, same as pre-seed) rather than crashing the live boot.
+        """
+        n_btc = self.cfg.btc_sma_bars + 100
+        seeded_ts: list = []
+
+        def _btc_cb(sym: str, tf: str, bar: dict) -> None:
+            if sym != "BTC" or tf != "1h":
+                return
+            seeded_ts.append(int(bar["ts_ns"]))
+            self._btc_sma_buf.append(float(bar["close"]))
+            self._recompute_btc_sma()
+
+        try:
+            from strategies.shared.pg_cold_start_preload import preload_indicators_from_pg
+            log.info("[SL-04] PG preloading %d BTC 1h bars (G1 SMA seed)", n_btc)
+            preload_indicators_from_pg(
+                dsn=dsn,
+                bar_specs={("BTC", "1h"): n_btc},
+                bar_callback=_btc_cb,
+                venue=self.cfg.venue,
+                timeout_sec=600,
+            )
+        except Exception as exc:
+            log.error(
+                "[SL-04] BTC 1h G1 seed FAILED (%s) — G1 stays fail-open until "
+                "live 1h bars accrue", exc,
+            )
+
+        # Contiguity guard: the SMA is 4800 ROWS, not 200 calendar days. If PG's
+        # BTC 1h history is gappy the trailing-4800 window spans far more than
+        # 200d, anchoring the SMA to stale prices and biasing G1 toward a
+        # wrongful bear force-exit — and that does NOT trip the len<n fail-open
+        # path. Fail OPEN on a stale window rather than trust a mis-windowed SMA
+        # on the live account (G1's safe direction is to NOT force-exit).
+        n = self.cfg.btc_sma_bars
+        if self._btc_sma is not None and len(seeded_ts) >= n:
+            span_days = (seeded_ts[-1] - seeded_ts[-n]) / 1e9 / 86400.0
+            max_days = n / 24.0 * 1.10  # 200d contiguous + 10% gap tolerance
+            if span_days > max_days:
+                log.error(
+                    "[SL-04] BTC 1h G1 seed REJECTED: trailing %d bars span "
+                    "%.1fd (> %.1fd cap) — gappy history; G1 fail-open",
+                    n, span_days, max_days,
+                )
+                self._btc_sma = None
+
+        verdict = "n/a(fail-open)"
+        if self._btc_sma is not None and self._btc_sma_buf:
+            verdict = (
+                "bull/allow" if self._btc_sma_buf[-1] > self._btc_sma
+                else "BEAR/force-exit-on-restart"
+            )
+        log.info(
+            "[SL-04] G1 seed: BTC 1h buffer=%d/%d g1_sma=%s last_close=%s verdict=%s "
+            "(G1 verdict is live on the NEXT 5m bar, not the next 1h bar)",
+            len(self._btc_sma_buf),
+            self.cfg.btc_sma_bars,
+            f"{self._btc_sma:.2f}" if self._btc_sma is not None else "None",
+            f"{self._btc_sma_buf[-1]:.2f}" if self._btc_sma_buf else "n/a",
+            verdict,
+        )

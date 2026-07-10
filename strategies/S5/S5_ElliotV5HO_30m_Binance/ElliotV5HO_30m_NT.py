@@ -738,7 +738,10 @@ class ElliotV5HO_30m_NTStrategy(
             ``cfg.pg_marketdata_dsn`` (POSTGRES_DSN_FILE secret in the
             compose overlay).
         """
-        from strategies.shared.indicator_health import verify_all_initialized
+        from strategies.shared.indicator_health import (
+            IndicatorHealthError,
+            verify_all_initialized,
+        )
 
         self._preloading = True
         try:
@@ -765,13 +768,37 @@ class ElliotV5HO_30m_NTStrategy(
                     timeout_sec=600,
                 )
             log.info("[SL-11] preload counts: %s", counts)
+        except Exception as e:
+            # Preload is a warm-up optimisation, not a correctness gate. A
+            # failure here (PG unavailable, timeout on the heavy 2-timeframe
+            # ×~535-symbol replay, sdk import gap) must NOT crash-loop the
+            # strategy and abandon open-position management. Degrade to a cold
+            # boot: indicators warm from live bars and the per-symbol warmup
+            # gate blocks entries until ready. E.4 fix (2026-07-10).
+            log.error(
+                "[SL-11] cold-start preload FAILED (%s); booting cold — "
+                "warming from live bars instead", e
+            )
         finally:
             self._preloading = False
 
-        # Fail-fast: every registered indicator must be initialised.
-        verify_all_initialized(self._registry)
-        log.info("[SL-11] preload complete; %d indicators verified initialised",
-                 sum(1 for _ in self._registry.items()))
+        # Indicator health: on the LIVE dynamic universe (rc1_enabled=false),
+        # newly-listed / thin symbols can lack the ~200×1h/30m history an
+        # EMA(200)/EWO needs. A hard fail-fast here (the original C0.3 gate)
+        # would crash-loop the WHOLE strategy — abandoning open-position
+        # management — on a single thin symbol. Downgrade to a warning and rely
+        # on the per-symbol runtime warmup gate (bar_count_30m < startup_bars),
+        # which blocks under-warmed symbols from trading. This matches S8, the
+        # proven sibling, which has no verify gate at all. E.4 fix (2026-07-10).
+        try:
+            verify_all_initialized(self._registry)
+            log.info("[SL-11] preload complete; %d indicators verified initialised",
+                     sum(1 for _ in self._registry.items()))
+        except IndicatorHealthError as e:
+            log.warning(
+                "[SL-11] preload complete with under-warmed indicators; the "
+                "per-symbol warmup gate will block them until ready: %s", e
+            )
 
     # ── L1 event hook stubs (Phase 3a PG-5 + PG-7) ────────────────────────
     #

@@ -468,10 +468,15 @@ class ElliotV5HO_30m_NTStrategy(
             )
 
         # Cold-start preload — replay historical candles to warm indicators.
-        # Phase 3a PG-2: trigger if PG marketdata DSN is configured (live /
-        # paper mode) OR a point-in-time backtest replay is requested via
-        # db_path + preload_end_ts_ns. Both empty -> skip (e.g., unit tests).
-        if self.cfg.pg_marketdata_dsn or (
+        # Phase 3a PG-2: trigger if a PG marketdata DSN resolves (live / paper
+        # mode — explicit pg_marketdata_dsn OR the shared POSTGRES_DSN_FILE
+        # fallback) OR a point-in-time backtest replay is requested via
+        # db_path + preload_end_ts_ns. All empty -> skip (e.g., unit tests).
+        # E.4 fix (2026-07-10): use _marketdata_dsn() so preload fires from the
+        # main PG DSN even when pg_marketdata_dsn is unset — mirrors S8's guard
+        # (ElliotV5HO_5m_NT.py:424). Without this the 400x30m warmup never
+        # completes from live bars alone (~8.3 days, resets every restart).
+        if self._marketdata_dsn() or (
             self.cfg.preload_end_ts_ns and self.cfg.db_path
         ):
             self._run_cold_start_preload()
@@ -701,6 +706,20 @@ class ElliotV5HO_30m_NTStrategy(
                 v=float(bar["volume"]),
             )
 
+    def _marketdata_dsn(self) -> str:
+        # PG marketdata DSN for cold-start preload: explicit config wins, else
+        # fall back to the shared universe-discovery PG DSN (POSTGRES_DSN_FILE).
+        # Mirrors S8 ElliotV5HO_5m_NT.py:882 so live/paper preload fires without
+        # a separate pg_marketdata_dsn secret. E.4 fix (2026-07-10).
+        dsn = str(self.cfg.pg_marketdata_dsn or "").strip()
+        if dsn:
+            return dsn
+        try:
+            from strategies.shared.universe_discovery import read_pg_dsn
+        except Exception:
+            return ""
+        return read_pg_dsn()
+
     def _run_cold_start_preload(self) -> None:
         """Replay historical bars to warm indicators before live trading.
 
@@ -719,7 +738,10 @@ class ElliotV5HO_30m_NTStrategy(
             ``cfg.pg_marketdata_dsn`` (POSTGRES_DSN_FILE secret in the
             compose overlay).
         """
-        from strategies.shared.indicator_health import verify_all_initialized
+        from strategies.shared.indicator_health import (
+            IndicatorHealthError,
+            verify_all_initialized,
+        )
 
         self._preloading = True
         try:
@@ -740,19 +762,43 @@ class ElliotV5HO_30m_NTStrategy(
                     preload_indicators_from_pg,
                 )
                 counts = preload_indicators_from_pg(
-                    dsn=self.cfg.pg_marketdata_dsn,
+                    dsn=self._marketdata_dsn(),
                     bar_specs=specs,
                     bar_callback=self._preload_bar_callback,
                     timeout_sec=600,
                 )
             log.info("[SL-11] preload counts: %s", counts)
+        except Exception as e:
+            # Preload is a warm-up optimisation, not a correctness gate. A
+            # failure here (PG unavailable, timeout on the heavy 2-timeframe
+            # ×~535-symbol replay, sdk import gap) must NOT crash-loop the
+            # strategy and abandon open-position management. Degrade to a cold
+            # boot: indicators warm from live bars and the per-symbol warmup
+            # gate blocks entries until ready. E.4 fix (2026-07-10).
+            log.error(
+                "[SL-11] cold-start preload FAILED (%s); booting cold — "
+                "warming from live bars instead", e
+            )
         finally:
             self._preloading = False
 
-        # Fail-fast: every registered indicator must be initialised.
-        verify_all_initialized(self._registry)
-        log.info("[SL-11] preload complete; %d indicators verified initialised",
-                 sum(1 for _ in self._registry.items()))
+        # Indicator health: on the LIVE dynamic universe (rc1_enabled=false),
+        # newly-listed / thin symbols can lack the ~200×1h/30m history an
+        # EMA(200)/EWO needs. A hard fail-fast here (the original C0.3 gate)
+        # would crash-loop the WHOLE strategy — abandoning open-position
+        # management — on a single thin symbol. Downgrade to a warning and rely
+        # on the per-symbol runtime warmup gate (bar_count_30m < startup_bars),
+        # which blocks under-warmed symbols from trading. This matches S8, the
+        # proven sibling, which has no verify gate at all. E.4 fix (2026-07-10).
+        try:
+            verify_all_initialized(self._registry)
+            log.info("[SL-11] preload complete; %d indicators verified initialised",
+                     sum(1 for _ in self._registry.items()))
+        except IndicatorHealthError as e:
+            log.warning(
+                "[SL-11] preload complete with under-warmed indicators; the "
+                "per-symbol warmup gate will block them until ready: %s", e
+            )
 
     # ── L1 event hook stubs (Phase 3a PG-5 + PG-7) ────────────────────────
     #

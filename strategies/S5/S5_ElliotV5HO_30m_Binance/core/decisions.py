@@ -30,6 +30,7 @@ def evaluate_entry(
     ewo_high: float,
     ewo_low: float,
     rsi_buy: int,
+    macro_1h_ready: bool = True,
 ) -> str | None:
     """SLBT lines 510-555. Returns 'entry_1', 'entry_2', or None.
 
@@ -41,9 +42,16 @@ def evaluate_entry(
     Entry 2 (macro capitulation; requires uptrend confirmation):
         close < ema_buy * dyn_offset_val
         AND ewo < ewo_low
+        AND macro_1h_ready                (1h + BTC-1h EMAs all initialised)
         AND ema50_1h > ema200_1h          (pair-trend uptick)
         AND btc_ema50_1h > btc_ema200_1h  (BTC-trend uptick)
         AND health_ok_flag
+
+    ``macro_1h_ready`` fails Entry 2 CLOSED while the 1h/BTC-1h EMAs are still
+    warming. Without it, an uninitialised slower EMA reads as 0.0 at the call
+    site, so ``ema50_1h > ema200_1h`` (or the BTC pair) is spuriously True
+    (``positive > 0.0``) and Entry 2's trend confirmation evaporates during
+    warmup. Entry 1 does not consult the 1h trend, so it is unaffected.
     """
     price_in_band = close < ema_buy * dyn_offset_val
 
@@ -58,6 +66,7 @@ def evaluate_entry(
     if (
         price_in_band
         and ewo < ewo_low
+        and macro_1h_ready
         and ema50_1h > ema200_1h
         and btc_ema50_1h > btc_ema200_1h
         and health_ok_flag

@@ -278,6 +278,12 @@ class ElliotV5HO_30m_NTStrategy(
         self._btc_inds: dict = {}
         self._btc_bar_type_1h: Optional[BarType] = None
         self._preloading: bool = False    # suppresses entries/exits during cold-start replay
+        # Boot-health signals for ops/NUI introspection. Initialised here so they
+        # ALWAYS exist — including the no-DSN / preload-skipped path where
+        # _run_cold_start_preload never runs — so any future reader can't hit
+        # AttributeError. The preload method refreshes them on each boot.
+        self._boot_preload_failed: bool = False
+        self._boot_underwarmed_count: int = 0
         # Strategy-local mark cache for get_strategy_equity unrealized-PnL
         # path (G3.T1, fixes I-1). The realized accumulator was removed in
         # PG-8 — durability-critical realized PnL now comes from the PG
@@ -743,6 +749,12 @@ class ElliotV5HO_30m_NTStrategy(
             verify_all_initialized,
         )
 
+        # Refresh boot-health signals for this preload attempt (they are also
+        # initialised in __init__ so they exist on the preload-skipped path).
+        # Ops log-alerting rules key off the "[ALERT][SL-11]" markers below.
+        self._boot_preload_failed = False
+        self._boot_underwarmed_count = 0
+
         self._preloading = True
         try:
             specs = self._required_preload_bar_specs()
@@ -775,8 +787,9 @@ class ElliotV5HO_30m_NTStrategy(
             # strategy and abandon open-position management. Degrade to a cold
             # boot: indicators warm from live bars and the per-symbol warmup
             # gate blocks entries until ready. E.4 fix (2026-07-10).
+            self._boot_preload_failed = True
             log.error(
-                "[SL-11] cold-start preload FAILED (%s); booting cold — "
+                "[ALERT][SL-11] cold-start preload FAILED (%s); booting cold — "
                 "warming from live bars instead", e
             )
         finally:
@@ -795,9 +808,17 @@ class ElliotV5HO_30m_NTStrategy(
             log.info("[SL-11] preload complete; %d indicators verified initialised",
                      sum(1 for _ in self._registry.items()))
         except IndicatorHealthError as e:
+            # Count the under-warmed indicators so ops can alert when the boot
+            # leaves an unexpectedly large share of the universe cold (e.g. a PG
+            # depth regression) rather than the usual thin-symbol tail.
+            self._boot_underwarmed_count = sum(
+                1 for _, _, entry in self._registry.items()
+                if not getattr(entry.indicator, "initialized", False)
+            )
             log.warning(
-                "[SL-11] preload complete with under-warmed indicators; the "
-                "per-symbol warmup gate will block them until ready: %s", e
+                "[ALERT][SL-11] preload complete with %d under-warmed indicators; "
+                "the per-symbol warmup gate will block them until ready: %s",
+                self._boot_underwarmed_count, e,
             )
 
     # ── L1 event hook stubs (Phase 3a PG-5 + PG-7) ────────────────────────
@@ -1050,6 +1071,19 @@ class ElliotV5HO_30m_NTStrategy(
         btc50 = self._btc_inds["ema_50_1h_btc"].value if self._btc_inds["ema_50_1h_btc"].initialized else 0.0
         btc200 = self._btc_inds["ema_200_1h_btc"].value if self._btc_inds["ema_200_1h_btc"].initialized else 0.0
 
+        # Entry-2's macro trend filter (ema50_1h>ema200_1h, btc50>btc200) is only
+        # meaningful once ALL four 1h EMAs are initialised. While the slower
+        # 200-EMA is still warming it reads as 0.0 above, making `>0.0`
+        # spuriously True and bypassing the trend confirmation — so gate Entry 2
+        # on genuine 1h readiness (Entry 1 does not use these). Pre-Gate-3
+        # hardening (2026-07-10).
+        macro_1h_ready = (
+            inds["ema_50_1h"].initialized
+            and inds["ema_200_1h"].initialized
+            and self._btc_inds["ema_50_1h_btc"].initialized
+            and self._btc_inds["ema_200_1h_btc"].initialized
+        )
+
         # NT-core RSI returns [0, 1] range (not canonical [0, 100]). SLBT's
         # rsi_buy threshold (60) is canonical-scale; rescale at the read site
         # so evaluate_entry can compare against canonical thresholds.
@@ -1067,6 +1101,7 @@ class ElliotV5HO_30m_NTStrategy(
             ewo_high=self.cfg.ewo_high,
             ewo_low=self.cfg.ewo_low,
             rsi_buy=self.cfg.rsi_buy,
+            macro_1h_ready=macro_1h_ready,
         )
         if tag is not None:
             self._open_position(canon, st, entry_tag=tag, entry_price=c)

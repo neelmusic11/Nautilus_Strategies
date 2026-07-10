@@ -1032,10 +1032,12 @@ class ElliotV5HO_NT(
         True (fail-open, same as pre-seed) rather than crashing the live boot.
         """
         n_btc = self.cfg.btc_sma_bars + 100
+        seeded_ts: list = []
 
         def _btc_cb(sym: str, tf: str, bar: dict) -> None:
             if sym != "BTC" or tf != "1h":
                 return
+            seeded_ts.append(int(bar["ts_ns"]))
             self._btc_sma_buf.append(float(bar["close"]))
             self._recompute_btc_sma()
 
@@ -1054,10 +1056,37 @@ class ElliotV5HO_NT(
                 "[SL-04] BTC 1h G1 seed FAILED (%s) — G1 stays fail-open until "
                 "live 1h bars accrue", exc,
             )
+
+        # Contiguity guard: the SMA is 4800 ROWS, not 200 calendar days. If PG's
+        # BTC 1h history is gappy the trailing-4800 window spans far more than
+        # 200d, anchoring the SMA to stale prices and biasing G1 toward a
+        # wrongful bear force-exit — and that does NOT trip the len<n fail-open
+        # path. Fail OPEN on a stale window rather than trust a mis-windowed SMA
+        # on the live account (G1's safe direction is to NOT force-exit).
+        n = self.cfg.btc_sma_bars
+        if self._btc_sma is not None and len(seeded_ts) >= n:
+            span_days = (seeded_ts[-1] - seeded_ts[-n]) / 1e9 / 86400.0
+            max_days = n / 24.0 * 1.10  # 200d contiguous + 10% gap tolerance
+            if span_days > max_days:
+                log.error(
+                    "[SL-04] BTC 1h G1 seed REJECTED: trailing %d bars span "
+                    "%.1fd (> %.1fd cap) — gappy history; G1 fail-open",
+                    n, span_days, max_days,
+                )
+                self._btc_sma = None
+
+        verdict = "n/a(fail-open)"
+        if self._btc_sma is not None and self._btc_sma_buf:
+            verdict = (
+                "bull/allow" if self._btc_sma_buf[-1] > self._btc_sma
+                else "BEAR/force-exit-on-restart"
+            )
         log.info(
-            "[SL-04] G1 seed: BTC 1h buffer=%d/%d g1_sma=%s (g1 verdict activates "
-            "on next BTC 1h bar; last_close>sma => bull/allow)",
+            "[SL-04] G1 seed: BTC 1h buffer=%d/%d g1_sma=%s last_close=%s verdict=%s "
+            "(G1 verdict is live on the NEXT 5m bar, not the next 1h bar)",
             len(self._btc_sma_buf),
             self.cfg.btc_sma_bars,
-            f"{self._btc_sma:.2f}" if self._btc_sma is not None else "None(fail-open)",
+            f"{self._btc_sma:.2f}" if self._btc_sma is not None else "None",
+            f"{self._btc_sma_buf[-1]:.2f}" if self._btc_sma_buf else "n/a",
+            verdict,
         )

@@ -85,6 +85,27 @@ def test_evaluate_entry_blocks_entry_2_on_btc_trend_down():
                                         btc_ema50_1h=99.0, btc_ema200_1h=100.0)) is None
 
 
+def test_evaluate_entry_blocks_entry_2_when_macro_1h_not_ready():
+    """Pre-Gate-3: while the 1h/BTC-1h EMAs are still warming, Entry 2 must NOT
+    fire even though the (0.0-defaulted) trend values look bullish. Without the
+    gate, an uninitialised 200-EMA reads 0.0 → `ema50_1h > 0.0` spuriously True."""
+    from strategies.S5.S5_ElliotV5HO_30m_Binance.core.decisions import evaluate_entry
+
+    # ewo < ewo_low so only Entry 2 is a candidate; trend values are bullish but
+    # macro_1h_ready=False must veto it.
+    assert evaluate_entry(**_entry_args(ewo=-20.0, macro_1h_ready=False)) is None
+    # Sanity: the SAME args with readiness True DO fire Entry 2.
+    assert evaluate_entry(**_entry_args(ewo=-20.0, macro_1h_ready=True)) == "entry_2"
+
+
+def test_evaluate_entry_1_unaffected_by_macro_1h_not_ready():
+    """Entry 1 does not consult the 1h trend, so an unwarmed 1h state must not
+    block it — the warmup veto is scoped to Entry 2 only."""
+    from strategies.S5.S5_ElliotV5HO_30m_Binance.core.decisions import evaluate_entry
+
+    assert evaluate_entry(**_entry_args(ewo=5.0, macro_1h_ready=False)) == "entry_1"
+
+
 def test_evaluate_entry_blocks_both_when_health_fails():
     from strategies.S5.S5_ElliotV5HO_30m_Binance.core.decisions import evaluate_entry
 

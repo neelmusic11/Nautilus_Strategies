@@ -85,7 +85,13 @@ strategy:
   # S8 is one of the SLGateMixin-wired strategies. Toggles set true below are
   # live; toggles set false are wired-but-off. New strategies should copy this
   # block verbatim from demo_strategy/strategy_config.yaml.
-  g1_enabled: true
+  # G1 DISABLED 2026-07-11 for BACKTEST FIDELITY. SL-04 (ElliotV5HO 5m) has no
+  # valid G1 backtest (re-sweep incomplete + pre-fix BTC-bar-bug invalid), the
+  # fleet-wide ISO-G1 verdict is "hurts more than helps" (−0.152 mean, 6/8 hurt),
+  # and G1 is in NO production-eligible config. It was `true` only via verbatim
+  # demo-template copy — never validated for S8. Do NOT re-enable without a
+  # completed SL-04 sweep showing G1 helps. See sl-backtest-master-synthesis.md.
+  g1_enabled: false
   btc_sma_bars: 4800
   g9_enabled: true
   min_daily_notional_usdt: 5000000.0   # $5M/day → ~185 symbols (calibrated 2026-05-18)

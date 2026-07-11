@@ -288,8 +288,11 @@ strategy:
   risk_state_persistence_enabled: false
 
   # ── G1: BTC SMA-200d regime gate (entry block only — Phase 1) ───────────
-  # Force-exit deferred to Phase 2 pending backtest validation.
-  g1_enabled: true
+  # G1 DISABLED 2026-07-11 for BACKTEST FIDELITY. SL-11 (ns4dca) valid backtest
+  # ranks G1 as its WORST gate (ISO-G1 −0.694, "hates G1") and excludes it from
+  # the validated CFG-7; force-exit was already deferred. Do NOT re-enable.
+  # See sl-backtest-master-synthesis.md (ISO Gate × Strategy heatmap).
+  g1_enabled: false
   btc_sma_bars: 4800          # 200d × 24h 1h bars
 
   # ── G9: Volume gate (rolling 30d per-entry, SPOT threshold) ─────────────

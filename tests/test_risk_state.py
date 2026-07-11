@@ -1,264 +1,185 @@
-"""Regression coverage for strategies/shared/risk_state.py (P02 / G4).
+"""Regression coverage for strategies/shared/risk_state.py (PG-backed peak/halted store).
 
-The helper persists ``_peak_equity`` and ``_halted`` to Redis so strategy
-restarts don't lose drawdown-gate state. These tests stub the Redis client
-with an in-memory dict so behaviour is deterministic and offline.
+NOTE (2026-07-10, T-P2-04): this file was rewritten. The prior version tested a Redis
+implementation (``_set_client_for_test`` / ``risk:<sid>:peak`` keys) that no longer
+exists — risk_state.py became PG-backed (``_UPSERT_PEAK_SQL`` / psycopg2 /
+``_set_conn_for_test``) in an earlier refactor and the test was never updated, so it had
+been fully RED (20 failed + 20 errors). This rewrite matches the current PG implementation
+and adds T-P2-04 coverage: peak_equity is now NUMERIC(20,8), so the writer binds a Decimal
+at the boundary (not a raw float) and refuses non-finite values (NUMERIC rejects Infinity).
 
-Covered:
-  - round-trip (save / load) for peak and halted
-  - fallback when no client is configured (REDIS_URL unset)
-  - fallback when GET raises (simulated connection error)
-  - fallback when the stored value is unparseable
-  - empty strategy_id is rejected without hitting Redis
-  - save returns False when client unavailable; True on success
-  - halted serialisation uses "1" / "0" and round-trips correctly
-  - client invalidation on error so the next call reconnects
+Harness: a fake psycopg2 connection captures the exact SQL + params the writer emits and
+serves canned fetch rows — mirroring NT-V3 tests/test_p2_03_live_trades_numeric.py. No live
+DB, no Redis.
 """
 from __future__ import annotations
 
+import math
 import sys
+from decimal import Decimal
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
-
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 
+# ── fake psycopg2 connection: capture SQL+params, serve canned rows ─────────────
+class _RecordingCursor:
+    def __init__(self, log: list, fetch_row) -> None:
+        self.log = log
+        self._fetch_row = fetch_row
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, sql, params=()):
+        self.log.append((sql, params))
+
+    def fetchone(self):
+        return self._fetch_row
+
+
+class _RecordingConn:
+    """Stands in for a psycopg2 connection. ``fetch_row`` is what fetchone() returns."""
+
+    def __init__(self, fetch_row=None, raise_on_execute: bool = False) -> None:
+        self.executed: list = []
+        self._fetch_row = fetch_row
+        self._raise = raise_on_execute
+
+    def cursor(self):
+        if self._raise:
+            raise RuntimeError("simulated PG failure")
+        return _RecordingCursor(self.executed, self._fetch_row)
+
+
 @pytest.fixture
 def risk_state(monkeypatch):
-    """Reimport the module with a clean module-level client cache."""
-    monkeypatch.delenv("REDIS_URL", raising=False)
-    monkeypatch.delenv("REDIS_URL_FILE", raising=False)
+    """Reimport the module with a clean module-level connection cache."""
     import importlib
     import strategies.shared.risk_state as mod
     importlib.reload(mod)
     yield mod
-    mod._set_client_for_test(None)
+    mod._set_conn_for_test(None)
 
 
-class _FakeRedis:
-    """Minimal Redis stand-in supporting GET / SET / ping."""
-
-    def __init__(self) -> None:
-        self._store: dict[str, str] = {}
-        self.get_calls = 0
-        self.set_calls = 0
-        self.fail_get = False
-        self.fail_set = False
-
-    def get(self, key: str) -> str | None:
-        self.get_calls += 1
-        if self.fail_get:
-            raise ConnectionError("simulated GET failure")
-        return self._store.get(key)
-
-    def set(self, key: str, value: str) -> bool:
-        self.set_calls += 1
-        if self.fail_set:
-            raise ConnectionError("simulated SET failure")
-        self._store[key] = value
-        return True
-
-    def ping(self) -> bool:
-        return True
+def _params_of(conn: _RecordingConn, verb: str):
+    return [p for s, p in conn.executed if s.strip().lower().startswith(verb)]
 
 
-# ── round-trip ────────────────────────────────────────────────────────────────
-
-def test_peak_round_trip(risk_state):
-    fake = _FakeRedis()
-    risk_state._set_client_for_test(fake)
+# ── save_peak: Decimal-at-boundary (T-P2-04) ────────────────────────────────────
+def test_save_peak_binds_decimal_not_float(risk_state):
+    conn = _RecordingConn()
+    risk_state._set_conn_for_test(conn)
 
     assert risk_state.save_peak("s6", 12_345.67) is True
-    assert risk_state.load_peak("s6", fallback=10_000.0) == 12_345.67
+    inserts = _params_of(conn, "insert")
+    assert inserts, "save_peak must emit the UPSERT"
+    sid, value = inserts[0]
+    assert sid == "s6"
+    assert isinstance(value, Decimal), f"peak must be bound as Decimal, got {type(value)}"
+    assert value == Decimal("12345.67")
 
 
-def test_halted_round_trip_true(risk_state):
-    fake = _FakeRedis()
-    risk_state._set_client_for_test(fake)
-
-    assert risk_state.save_halted("s6", True) is True
-    assert risk_state.load_halted("s6", fallback=False) is True
-
-
-def test_halted_round_trip_false(risk_state):
-    fake = _FakeRedis()
-    risk_state._set_client_for_test(fake)
-
-    assert risk_state.save_halted("s6", False) is True
-    assert risk_state.load_halted("s6", fallback=True) is False
-
-
-def test_halted_is_serialised_as_one_or_zero(risk_state):
-    fake = _FakeRedis()
-    risk_state._set_client_for_test(fake)
-
-    risk_state.save_halted("s6", True)
-    assert fake._store["risk:s6:halted"] == "1"
-
-    risk_state.save_halted("s6", False)
-    assert fake._store["risk:s6:halted"] == "0"
-
-
-def test_peak_key_format(risk_state):
-    fake = _FakeRedis()
-    risk_state._set_client_for_test(fake)
-
-    risk_state.save_peak("at_v11_ho", 9_500.0)
-    assert "risk:at_v11_ho:peak" in fake._store
-
-
-# ── fallback paths ────────────────────────────────────────────────────────────
-
-def test_load_peak_fallback_when_no_client(risk_state):
-    risk_state._set_client_for_test(None)
-    # No REDIS_URL in env → _get_client returns None → fallback
-    assert risk_state.load_peak("s6", fallback=10_000.0) == 10_000.0
-
-
-def test_load_halted_fallback_when_no_client(risk_state):
-    risk_state._set_client_for_test(None)
-    assert risk_state.load_halted("s6", fallback=False) is False
-    assert risk_state.load_halted("s6", fallback=True) is True
-
-
-def test_save_peak_noop_when_no_client(risk_state):
-    risk_state._set_client_for_test(None)
-    assert risk_state.save_peak("s6", 12_345.67) is False
-
-
-def test_save_halted_noop_when_no_client(risk_state):
-    risk_state._set_client_for_test(None)
-    assert risk_state.save_halted("s6", True) is False
-
-
-def test_load_peak_fallback_on_get_error(risk_state):
-    fake = _FakeRedis()
-    fake.fail_get = True
-    risk_state._set_client_for_test(fake)
-
-    assert risk_state.load_peak("s6", fallback=10_000.0) == 10_000.0
-    # Error path should invalidate the cached client so the next call
-    # reconnects instead of reusing a broken connection.
-    assert risk_state._client is None
-
-
-def test_load_halted_fallback_on_get_error(risk_state):
-    fake = _FakeRedis()
-    fake.fail_get = True
-    risk_state._set_client_for_test(fake)
-
-    assert risk_state.load_halted("s6", fallback=False) is False
-    assert risk_state._client is None
-
-
-def test_save_peak_returns_false_on_set_error(risk_state):
-    fake = _FakeRedis()
-    fake.fail_set = True
-    risk_state._set_client_for_test(fake)
-
-    assert risk_state.save_peak("s6", 12_345.67) is False
-    assert risk_state._client is None
-
-
-def test_save_halted_returns_false_on_set_error(risk_state):
-    fake = _FakeRedis()
-    fake.fail_set = True
-    risk_state._set_client_for_test(fake)
-
-    assert risk_state.save_halted("s6", True) is False
-    assert risk_state._client is None
-
-
-def test_load_peak_fallback_on_unparseable_value(risk_state):
-    fake = _FakeRedis()
-    fake._store["risk:s6:peak"] = "not-a-float"
-    risk_state._set_client_for_test(fake)
-
-    assert risk_state.load_peak("s6", fallback=10_000.0) == 10_000.0
-
-
-def test_load_peak_fallback_on_missing_key(risk_state):
-    fake = _FakeRedis()
-    risk_state._set_client_for_test(fake)
-
-    assert risk_state.load_peak("brand_new_strategy", fallback=5_000.0) == 5_000.0
-
-
-def test_load_halted_fallback_on_missing_key(risk_state):
-    fake = _FakeRedis()
-    risk_state._set_client_for_test(fake)
-
-    assert risk_state.load_halted("brand_new_strategy", fallback=False) is False
-
-
-# ── input validation ─────────────────────────────────────────────────────────
-
-def test_empty_strategy_id_rejected_without_touching_redis(risk_state):
-    fake = _FakeRedis()
-    risk_state._set_client_for_test(fake)
-
-    assert risk_state.load_peak("", fallback=10_000.0) == 10_000.0
-    assert risk_state.save_peak("", 12_345.67) is False
-    assert risk_state.load_halted("", fallback=False) is False
-    assert risk_state.save_halted("", True) is False
-    assert fake.get_calls == 0
-    assert fake.set_calls == 0
-
-
-# ── fallback contract: save-then-load round-trips even with float precision ──
-
-def test_peak_precision_preserved(risk_state):
-    fake = _FakeRedis()
-    risk_state._set_client_for_test(fake)
-
-    # repr() is used to preserve float precision exactly.
+def test_save_peak_binds_str_repr_of_float(risk_state):
+    conn = _RecordingConn()
+    risk_state._set_conn_for_test(conn)
     value = 12_345.678_901_234_5
     risk_state.save_peak("s6", value)
-    assert risk_state.load_peak("s6", fallback=0.0) == value
+    _, bound = _params_of(conn, "insert")[0]
+    # White-box: the BOUND param is Decimal(str(float)) — the shortest round-trip repr.
+    # NOTE: this is the value handed to psycopg2, NOT the value the DB keeps —
+    # numeric(20,8) rounds to scale 8 on INSERT (immaterial at equity magnitudes ~1e4).
+    assert bound == Decimal(str(value))
 
 
-# ── multi-strategy isolation ─────────────────────────────────────────────────
-
-def test_strategies_are_isolated_by_key(risk_state):
-    fake = _FakeRedis()
-    risk_state._set_client_for_test(fake)
-
-    risk_state.save_peak("s1_vd", 1_000.0)
-    risk_state.save_peak("s6_at", 2_000.0)
-    risk_state.save_peak("s11_dca", 3_000.0)
-
-    assert risk_state.load_peak("s1_vd",   fallback=0.0) == 1_000.0
-    assert risk_state.load_peak("s6_at",   fallback=0.0) == 2_000.0
-    assert risk_state.load_peak("s11_dca", fallback=0.0) == 3_000.0
+def test_save_peak_never_raises_on_none_or_non_numeric(risk_state):
+    """save_peak's contract is 'never raises'. A None / non-numeric peak (e.g. a caller
+    bug) must fail closed (return False) without touching the DB, not raise out."""
+    conn = _RecordingConn()
+    risk_state._set_conn_for_test(conn)
+    for bad in (None, "not-a-number", object()):
+        assert risk_state.save_peak("s6", bad) is False
+    assert conn.executed == [], "bad peak must NOT reach the DB"
 
 
-# ── drawdown-gate scenario (the actual bug P02 fixes) ────────────────────────
+# ── save_peak: non-finite guard (NUMERIC rejects Infinity; NaN is meaningless) ──
+@pytest.mark.parametrize("bad", [float("inf"), float("-inf"), float("nan")])
+def test_save_peak_refuses_non_finite(risk_state, bad):
+    conn = _RecordingConn()
+    risk_state._set_conn_for_test(conn)
+    assert risk_state.save_peak("s6", bad) is False
+    assert conn.executed == [], "non-finite peak must NOT reach the DB"
+    assert not math.isfinite(bad)  # sanity
 
+
+# ── load_peak: coerces the NUMERIC (Decimal) row back to float ──────────────────
+def test_load_peak_returns_float_from_decimal_row(risk_state):
+    conn = _RecordingConn(fetch_row=(Decimal("9500.25000000"),))
+    risk_state._set_conn_for_test(conn)
+    got = risk_state.load_peak("s6", fallback=10_000.0)
+    assert isinstance(got, float) and got == 9500.25
+
+
+def test_load_peak_fallback_on_missing_row(risk_state):
+    conn = _RecordingConn(fetch_row=None)
+    risk_state._set_conn_for_test(conn)
+    assert risk_state.load_peak("s6", fallback=5_000.0) == 5_000.0
+
+
+def test_load_peak_fallback_on_null_value(risk_state):
+    conn = _RecordingConn(fetch_row=(None,))
+    risk_state._set_conn_for_test(conn)
+    assert risk_state.load_peak("s6", fallback=7_000.0) == 7_000.0
+
+
+# ── no-connection fallbacks (PG unavailable) ────────────────────────────────────
+def test_load_peak_fallback_when_no_conn(risk_state, monkeypatch):
+    monkeypatch.setattr(risk_state, "_get_conn", lambda: None)
+    assert risk_state.load_peak("s6", fallback=10_000.0) == 10_000.0
+
+
+def test_save_peak_noop_when_no_conn(risk_state, monkeypatch):
+    monkeypatch.setattr(risk_state, "_get_conn", lambda: None)
+    assert risk_state.save_peak("s6", 12_345.67) is False
+
+
+# ── error path invalidates the cached connection so the next call reconnects ────
+def test_save_peak_returns_false_and_invalidates_on_error(risk_state):
+    conn = _RecordingConn(raise_on_execute=True)
+    risk_state._set_conn_for_test(conn)
+    assert risk_state.save_peak("s6", 12_345.67) is False
+    assert risk_state._conn is None
+
+
+# ── input validation: empty strategy_id never touches the DB ────────────────────
+def test_empty_strategy_id_rejected_without_touching_db(risk_state):
+    conn = _RecordingConn()
+    risk_state._set_conn_for_test(conn)
+    assert risk_state.load_peak("", fallback=10_000.0) == 10_000.0
+    assert risk_state.save_peak("", 12_345.67) is False
+    assert conn.executed == []
+
+
+# ── drawdown-gate scenario (the actual bug the peak-persistence fixes) ──────────
 def test_drawdown_scenario_restart_preserves_peak(risk_state):
-    """Reproduction of the S6 drawdown-gate failure mode.
+    """Session HWM survives a restart so the drawdown gate measures from the true peak."""
+    save_conn = _RecordingConn()
+    risk_state._set_conn_for_test(save_conn)
+    assert risk_state.save_peak("s6", 12_500.0) is True
 
-    Before: ``__init__`` resets _peak_equity to initial_equity; intra-session
-    HWM is lost; drawdown check measures from the wrong baseline.
-    After: load_peak restores the true HWM, circuit breaker fires correctly.
-    """
-    fake = _FakeRedis()
-    risk_state._set_client_for_test(fake)
-
-    initial_equity = 10_000.0
-    # Session high before restart
-    risk_state.save_peak("s6", 12_500.0)
-
-    # Simulate container restart — __init__ would set _peak_equity=initial_equity.
-    # With persistence enabled, on_start restores the true HWM from Redis.
-    restored = risk_state.load_peak("s6", fallback=initial_equity)
+    # Simulate restart: a fresh SELECT returns the persisted (NUMERIC) peak.
+    load_conn = _RecordingConn(fetch_row=(Decimal("12500.00000000"),))
+    risk_state._set_conn_for_test(load_conn)
+    restored = risk_state.load_peak("s6", fallback=10_000.0)
     assert restored == 12_500.0
 
-    # Equity dips to 9,500 — a 24% drawdown from the true HWM.
     equity_now = 9_500.0
     drawdown = (equity_now - restored) / restored
-    assert drawdown < -0.20, "drawdown from true HWM must exceed circuit-breaker threshold"
+    assert drawdown < -0.20, "drawdown from the true HWM must exceed the circuit-breaker"

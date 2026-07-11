@@ -81,8 +81,10 @@ used by ``pg_events.py`` so no new infra wiring is required.
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
+from decimal import Decimal
 from typing import Any
 
 log = logging.getLogger(__name__)
@@ -222,12 +224,27 @@ def save_peak(strategy_id: str, peak: float) -> bool:
     """
     if not strategy_id:
         return False
+    # T-P2-04: peak_equity is NUMERIC(20,8) — which rejects Infinity, and for which NaN is
+    # a meaningless equity HWM. Coerce + validate BEFORE touching the DB so a None / non-
+    # numeric / non-finite input fails closed (returns False) rather than raising — this
+    # helper's contract is "never raises". (The old `float(peak)` at the bind laundered
+    # precision; a Decimal(str(...)) bind is the money-boundary-correct form.)
+    try:
+        peak_f = float(peak)
+    except (TypeError, ValueError):
+        log.warning("[risk_state] non-numeric peak %r for %s — not persisting", peak, strategy_id)
+        return False
+    if not math.isfinite(peak_f):
+        log.warning("[risk_state] refusing to persist non-finite peak %r for %s", peak, strategy_id)
+        return False
     c = _get_conn()
     if c is None:
         return False
     try:
         with c.cursor() as cur:
-            cur.execute(_UPSERT_PEAK_SQL, (strategy_id, float(peak)))
+            # Decimal-at-boundary: bind a Decimal from the value's exact string repr rather
+            # than a raw float, so no float-representation drift enters the money column.
+            cur.execute(_UPSERT_PEAK_SQL, (strategy_id, Decimal(str(peak_f))))
         return True
     except Exception as exc:
         log.debug("[risk_state] UPSERT peak failed: %s", type(exc).__name__)

@@ -474,7 +474,6 @@ class NUIBridgeConfig(ActorConfig, frozen=True, forbid_unknown_fields=True):
     quote_throttle_ms: int = 500         # AL-P2-DATA-001: max 1 quote NOTIFY per instrument per interval
     trade_throttle_ms: int = 1000        # AL-P2-DATA-002: max 1 LTP NOTIFY per instrument per interval
     stats_calc_interval_min: int = 15    # AL-P2-STAT-001: recalculate portfolio stats every N minutes
-    book_snapshot_interval_ms: int = 1000  # AL-P2-DATA-003: order book snapshot push interval
     # Disabled by default: current live command readiness is proven by the
     # commands.exec.{strategy_id} subscriber. No strategy publishes the legacy
     # health.heartbeat topic, so enabling this without a publisher creates a
@@ -648,10 +647,6 @@ class NUIBridgeActor(Actor):
         self._trade_throttle_ns: int = config.trade_throttle_ms * 1_000_000
         # AL-P2-DATA-004: instruments with status subscriptions
         self._status_subscribed: set = set()
-        # AL-P2-DATA-003: order book state per instrument
-        self._book_subscribed: set = set()
-        self._book_snapshot_ns: int = config.book_snapshot_interval_ms * 1_000_000
-        self._book_last_push_ns: dict = {}
         # AL-P2-DATA-005: signal event tracking
         self._last_signal_values: dict = {}  # {signal_name: signal_value} dedup
         # AL-P2-DENG-004: heartbeat monitoring
@@ -2235,71 +2230,6 @@ class NUIBridgeActor(Actor):
             )
         except Exception as exc:
             self.log.debug(f"[NUIBridge] adapter config publish failed: {exc}")
-
-    # ── Order Book Display (AL-P2-DATA-003) ───────────────────────────
-
-    def on_order_book_deltas(self, deltas) -> None:
-        """Handle OrderBookDeltas — maintain mutable book state.
-
-        AL-P2-DATA-003: Process incoming deltas to update local order book
-        copy. Push snapshot to PG + NOTIFY at throttled interval.
-        """
-        iid_str = str(deltas.instrument_id)
-        now_ns = self.clock.timestamp_ns()
-
-        # Throttle: only push snapshot at configured interval
-        last_push = self._book_last_push_ns.get(iid_str, 0)
-        if now_ns - last_push < self._book_snapshot_ns:
-            return
-        self._book_last_push_ns[iid_str] = now_ns
-
-        # Get the current order book from cache
-        book = self.cache.order_book(deltas.instrument_id)
-        if book is None:
-            return
-
-        # Extract top 10 bids/asks
-        bids = []
-        asks = []
-        try:
-            for level in book.bids()[:10]:
-                bids.append({"price": float(level.price), "size": float(level.size)})
-            for level in book.asks()[:10]:
-                asks.append({"price": float(level.price), "size": float(level.size)})
-        except Exception:
-            return
-
-        if not bids or not asks:
-            return
-
-        bid_depth = sum(b["size"] for b in bids)
-        ask_depth = sum(a["size"] for a in asks)
-        midpoint = (bids[0]["price"] + asks[0]["price"]) / 2.0
-        spread = asks[0]["price"] - bids[0]["price"]
-        spread_bps = (spread / midpoint * 10_000) if midpoint > 0 else 0.0
-
-        self._upsert_order_book_snapshot({
-            "instrument_id": iid_str,
-            "bids": json.dumps(bids),
-            "asks": json.dumps(asks),
-            "bid_depth_10": bid_depth,
-            "ask_depth_10": ask_depth,
-            "midpoint": midpoint,
-            "spread": spread,
-            "spread_bps": spread_bps,
-            "ts_event": now_ns,
-        })
-
-        self._pg_notify("ORDER_BOOK_SNAPSHOT", {
-            "instrument_id": iid_str,
-            "best_bid": str(bids[0]["price"]),
-            "best_ask": str(asks[0]["price"]),
-            "midpoint": f"{midpoint:.8f}",
-            "spread_bps": f"{spread_bps:.2f}",
-            "bid_depth_10": f"{bid_depth:.4f}",
-            "ask_depth_10": f"{ask_depth:.4f}",
-            "ts_event": now_ns,
-        })
 
     # ── Signal Data (AL-P2-DATA-005) ─────────────────────────────────
 
@@ -6651,38 +6581,6 @@ class NUIBridgeActor(Actor):
                 )
         except Exception as exc:
             self.log.warning(f"[NUIBridge] insert position_check_event failed: {exc}")
-            self._reconnect_pg()
-
-    def _upsert_order_book_snapshot(self, row: dict[str, Any]) -> None:
-        """UPSERT latest L2 order book snapshot (AL-P2-DATA-003)."""
-        if not self._pg_available:
-            return
-        try:
-            with self._pg_conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO order_book_snapshots
-                        (instrument_id, bids, asks, bid_depth_10, ask_depth_10,
-                         midpoint, spread, spread_bps, ts_event, updated_at)
-                    VALUES
-                        (%(instrument_id)s, %(bids)s::jsonb, %(asks)s::jsonb,
-                         %(bid_depth_10)s, %(ask_depth_10)s, %(midpoint)s,
-                         %(spread)s, %(spread_bps)s, %(ts_event)s, now())
-                    ON CONFLICT (instrument_id) DO UPDATE SET
-                        bids         = EXCLUDED.bids,
-                        asks         = EXCLUDED.asks,
-                        bid_depth_10 = EXCLUDED.bid_depth_10,
-                        ask_depth_10 = EXCLUDED.ask_depth_10,
-                        midpoint     = EXCLUDED.midpoint,
-                        spread       = EXCLUDED.spread,
-                        spread_bps   = EXCLUDED.spread_bps,
-                        ts_event     = EXCLUDED.ts_event,
-                        updated_at   = now()
-                    """,
-                    row,
-                )
-        except Exception as exc:
-            self.log.warning(f"[NUIBridge] upsert order_book_snapshot failed: {exc}")
             self._reconnect_pg()
 
     def _insert_timestamp_audit(self, row: dict[str, Any]) -> None:

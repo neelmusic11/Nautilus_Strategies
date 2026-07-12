@@ -209,6 +209,33 @@ def test_cache_integrity_details_not_double_encoded(writers):
     assert pl["result"] == "PASS"
 
 
+# ── queue_fill_alert → category='queue_fill_alert' (T-P2-11 events cutover) ───
+# The 8th telemetry writer, migrated in the same manner as the Plan-14 S3 seven:
+# queue_fill_alerts (dropped by alembic 006) → events(category='queue_fill_alert').
+# The parallel _pg_notify('QUEUE_ALERT', …) live-alert path is intentionally
+# unchanged — only the durable table INSERT is repointed.
+
+def test_queue_fill_alert_maps_to_events(writers):
+    sink: list = []
+    bridge = _fake_bridge(sink)
+    writers._insert_queue_fill_alert(bridge, {
+        "queue_name": "EXEC_ENGINE", "current_depth": 9600, "max_depth": 10000,
+        "fill_pct": 96.0, "strategy_id": "S8",
+    })
+    sql, params = _last(sink)
+    assert "INSERT INTO events" in sql
+    assert "'queue_fill_alert'" in sql              # category literal
+    assert "queue_fill_alerts" not in sql           # NOT the dropped table
+    assert params["queue_name"] == "EXEC_ENGINE"    # type ← queue_name
+    assert params["strategy_id"] == "S8"            # preserved top-level column
+    pl = json.loads(params["payload"])
+    assert pl["current_depth"] == 9600
+    assert pl["max_depth"] == 10000
+    assert pl["fill_pct"] == 96.0
+    # payload must NOT double-store the promoted top-level columns (R2-3 fence).
+    assert "queue_name" not in pl and "strategy_id" not in pl
+
+
 # ── guard: every writer no-ops when PG is unavailable ────────────────────────
 
 def test_writers_noop_without_pg(writers):
@@ -218,6 +245,7 @@ def test_writers_noop_without_pg(writers):
     writers._insert_component_state(bridge, {"state": "READY"})
     writers._insert_signal_event(bridge, {"signal_type": "ENTRY"})
     writers._insert_cache_integrity(bridge, {"check_type": "X"})
+    writers._insert_queue_fill_alert(bridge, {"queue_name": "EXEC_ENGINE"})
     assert sink == []  # nothing executed
 
 

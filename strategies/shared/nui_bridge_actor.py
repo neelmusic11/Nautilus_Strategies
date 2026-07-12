@@ -6753,20 +6753,34 @@ class NUIBridgeActor(Actor):
             self._reconnect_pg()
 
     def _insert_queue_fill_alert(self, row: dict[str, Any]) -> None:
-        """INSERT queue fill alert (AL-P2-CAT-011)."""
+        """INSERT queue fill alert (AL-P2-CAT-011).
+
+        T-P2-11: queue_fill_alerts → events(category='queue_fill_alert').
+        type=queue_name; strategy_id kept as a top-level column; the depth/pct
+        metrics go to payload. Mirrors the Plan-14 S3 cutover pattern. No NOTIFY
+        here — the parallel _pg_notify('QUEUE_ALERT', …) in _check_queue_fill is
+        unchanged and remains the live-alert path.
+        """
         if not self._pg_available:
             return
         try:
+            payload = json.dumps({
+                "current_depth": row.get("current_depth"),
+                "max_depth": row.get("max_depth"),
+                "fill_pct": row.get("fill_pct"),
+            })
             with self._pg_conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO queue_fill_alerts
-                        (queue_name, current_depth, max_depth, fill_pct, strategy_id)
-                    VALUES
-                        (%(queue_name)s, %(current_depth)s, %(max_depth)s,
-                         %(fill_pct)s, %(strategy_id)s)
+                    INSERT INTO events (category, type, strategy_id, payload)
+                    VALUES ('queue_fill_alert', %(queue_name)s, %(strategy_id)s,
+                            %(payload)s::jsonb)
                     """,
-                    row,
+                    {
+                        "queue_name": row.get("queue_name"),
+                        "strategy_id": row.get("strategy_id"),
+                        "payload": payload,
+                    },
                 )
         except Exception as exc:
             self.log.warning(f"[NUIBridge] insert queue_fill_alert failed: {exc}")

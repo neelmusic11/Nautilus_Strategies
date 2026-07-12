@@ -30,7 +30,8 @@ def test_recon_adopt_poll_claims_with_update_returning():
     assert "UPDATE nui_commands" in body, "recon_adopt poll must claim, not bare SELECT"
     assert "status = 'pending'" in body or "status='pending'" in body
     assert "RETURNING" in body
-    assert "command = 'recon_adopt'" in body
+    # I-2 (2026-06-24): claim is case-insensitive via lower(command).
+    assert "lower(command) = 'recon_adopt'" in body
     # The non-atomic SELECT-then-execute pattern must be gone.
     assert "SELECT id, payload" not in body, (
         "regression: recon_adopt reverted to SELECT-then-execute (double-adopt race)"

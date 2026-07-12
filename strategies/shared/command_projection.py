@@ -576,8 +576,12 @@ class CommandProjection:
                     error_detail     = COALESCE(%(error_detail)s, error_detail),
                     next_action      = COALESCE(%(next_action)s, next_action),
                     venue_raw        = COALESCE(%(venue_raw)s::jsonb, venue_raw),
-                    acked_at         = COALESCE(acked_at, %(acked_at)s),
-                    completed_at     = COALESCE(%(completed_at)s, completed_at),
+                    -- T-P2-05: acked_at/completed_at are timestamptz; `ts` is a
+                    -- float epoch-seconds param (kept float for the nui_audit_log.ts
+                    -- carve-out below) → cast to tz here. to_timestamp(NULL)=NULL,
+                    -- so the COALESCE keep-earliest / keep-existing semantics hold.
+                    acked_at         = COALESCE(acked_at, to_timestamp(%(acked_at)s)),
+                    completed_at     = COALESCE(to_timestamp(%(completed_at)s), completed_at),
                     client_order_ids = CASE
                         WHEN %(coid)s IS NULL THEN client_order_ids
                         WHEN %(coid)s = ANY(COALESCE(client_order_ids, ARRAY[]::text[]))

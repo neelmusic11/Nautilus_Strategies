@@ -300,7 +300,7 @@ def publish_risk_state() -> None:
                     cur.execute(
                         """
                         INSERT INTO metadata (strategy_id, key, value, updated_at)
-                        VALUES (%s, 'risk_trading_state', %s, EXTRACT(EPOCH FROM now()))
+                        VALUES (%s, 'risk_trading_state', %s, now())
                         ON CONFLICT (strategy_id, key) DO UPDATE
                           SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at
                         """,

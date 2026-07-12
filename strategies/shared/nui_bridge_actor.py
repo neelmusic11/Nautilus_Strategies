@@ -759,7 +759,7 @@ class NUIBridgeActor(Actor):
                     cur.execute(
                         """
                         INSERT INTO metadata (strategy_id, key, value, updated_at)
-                        VALUES (%s, 'config_account', %s, EXTRACT(EPOCH FROM now()))
+                        VALUES (%s, 'config_account', %s, now())
                         ON CONFLICT (strategy_id, key) DO UPDATE
                           SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at
                         """,
@@ -5249,7 +5249,7 @@ class NUIBridgeActor(Actor):
                 cur.execute(
                     """
                     INSERT INTO metadata (strategy_id, key, value, updated_at)
-                    VALUES (%s, 'nt_strategy_id', %s, EXTRACT(EPOCH FROM now()))
+                    VALUES (%s, 'nt_strategy_id', %s, now())
                     ON CONFLICT (strategy_id, key) DO UPDATE
                       SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at
                     """,
@@ -5292,8 +5292,8 @@ class NUIBridgeActor(Actor):
                        SET status = 'processing',
                            lifecycle_state = 'claimed',
                            lease_id = substring(replace(gen_random_uuid()::text, '-', '') FROM 1 FOR 16),
-                           lease_expires_ts = EXTRACT(EPOCH FROM NOW()) + 120,
-                           acked_at = EXTRACT(EPOCH FROM NOW())
+                           lease_expires_ts = now() + interval '120 seconds',
+                           acked_at = now()
                      WHERE strategy_id = %s
                        -- I-2: case-insensitive (symmetry with the SDK daemon's
                        -- lower(command) NOT IN exclusion — else an un-normalized
@@ -5368,8 +5368,8 @@ class NUIBridgeActor(Actor):
                            -- lease here = lease-reaper re-queue = DOUBLE force_exit.
                            lease_expires_ts = CASE WHEN lower(command) = 'force_exit'
                                                    THEN NULL
-                                                   ELSE EXTRACT(EPOCH FROM NOW()) + 120 END,
-                           acked_at = EXTRACT(EPOCH FROM NOW())
+                                                   ELSE now() + interval '120 seconds' END,
+                           acked_at = now()
                      WHERE strategy_id = %s
                        -- I-2: case-insensitive claim so a future un-normalized
                        -- producer can't silently misroute force_exit to the SDK
@@ -5781,8 +5781,8 @@ class NUIBridgeActor(Actor):
                         UPDATE nui_commands
                            SET status = %s,
                                lifecycle_state = %s,
-                               completed_at = EXTRACT(EPOCH FROM now()),
-                               acked_at = COALESCE(acked_at, EXTRACT(EPOCH FROM now())),
+                               completed_at = now(),
+                               acked_at = COALESCE(acked_at, now()),
                                error_detail = %s
                          WHERE id = %s AND lease_id = %s
                         """,
@@ -5799,8 +5799,8 @@ class NUIBridgeActor(Actor):
                         UPDATE nui_commands
                            SET status = %s,
                                lifecycle_state = %s,
-                               completed_at = EXTRACT(EPOCH FROM now()),
-                               acked_at = COALESCE(acked_at, EXTRACT(EPOCH FROM now())),
+                               completed_at = now(),
+                               acked_at = COALESCE(acked_at, now()),
                                error_detail = %s
                          WHERE id = %s
                         """,

@@ -1282,7 +1282,10 @@ def write_nui_runtime_metadata_pg(
             cur.executemany(
                 """
                 INSERT INTO metadata (strategy_id, key, value, updated_at)
-                VALUES (%s,%s,%s,%s)
+                -- T-P2-05: metadata.updated_at is timestamptz; the 4th bind is a
+                -- float epoch (time.time()) → cast on the PG side. (The SQLite
+                -- fallback above is untyped and binds the float directly.)
+                VALUES (%s,%s,%s,to_timestamp(%s))
                 ON CONFLICT(strategy_id, key) DO UPDATE SET
                     value      = excluded.value,
                     updated_at = excluded.updated_at

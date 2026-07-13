@@ -43,7 +43,9 @@ from typing import Optional
 from nautilus_trader.config import StrategyConfig
 from nautilus_trader.core.datetime import unix_nanos_to_dt
 from nautilus_trader.model.data import Bar, BarSpecification, BarType, MarkPriceUpdate
-from nautilus_trader.model.enums import BarAggregation, OrderSide, PriceType, TimeInForce
+from nautilus_trader.model.enums import BarAggregation, OrderSide, PositionSide, PriceType, TimeInForce
+
+from strategies.shared.position_id import build_hedging_position_id
 from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.trading.strategy import Strategy
 from strategies.shared.boot_checks import assert_bnb_burn_disabled
@@ -414,6 +416,13 @@ class MacheteV8b_NT(
 
         # Open position tracking: canon → entry_price
         self._positions: dict[str, float] = {}
+
+        # Per-symbol monotonic entry counter → unique HEDGING PositionId per entry
+        # so opens land under the strategy namespace (S3-MACHETE-…), matching
+        # live_trades.nt_position_id and what force_exit / log-truth targets.
+        # Without this, submit_order(order) has position_id=None which NT rejects
+        # under the Binance HEDGING OMS ("position_id argument was None").
+        self._entry_sequence: dict[str, int] = {}
 
         # Preload mode: suppress signals during warm-up
         self._preloading: bool = False
@@ -1351,8 +1360,15 @@ class MacheteV8b_NT(
             instrument_id=inst_id, order_side=OrderSide.BUY,
             quantity=qty, time_in_force=TimeInForce.IOC,
         )
+        self._entry_sequence[canon] = self._entry_sequence.get(canon, 0) + 1
+        pid = build_hedging_position_id(
+            self.cfg.position_id_prefix.rstrip("-"),
+            inst_id.symbol.value,
+            self._entry_sequence[canon],
+            PositionSide.LONG,
+        )
         self.register_pending_entry(order.client_order_id.value, _EntryMeta(canon=canon, entry_price=price))
-        self.submit_order(order)
+        self.submit_order(order, position_id=pid)
         self._positions[canon] = price
 
     def _close_position(self, canon: str, bar: Bar, reason: str = "") -> None:

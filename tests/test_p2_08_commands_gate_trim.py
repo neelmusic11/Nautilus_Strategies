@@ -28,12 +28,13 @@ NS_ROOT = Path(__file__).resolve().parents[1]
 RUNNER_PATH = NS_ROOT / "strategies" / "run.py"
 
 # Every table the gate checks EXCEPT the dropped legacy `commands`.
+# (T-P2-07 later trimmed `order_attempts` + `fills` from the required set too — they
+# are omitted here so this fixture reflects the current gate, not a stale superset.)
 _PRESENT_AFTER_DROP = {
     # marketdata
     "candles", "candles_5m", "funding_rates", "market_caps",
-    # trading ops (post-T-P2-08 required set)
-    "order_attempts", "fills", "position_snapshots", "strategy_state",
-    "audit_log", "events",
+    # trading ops (post-T-P2-07 required set)
+    "position_snapshots", "strategy_state", "audit_log", "events",
 }
 
 

@@ -58,7 +58,7 @@ strategy:
 
   db_path: "/mnt/data/master_data.sqlite"
   preload_end_ts_ns: 0
-  initial_equity: 1000.0
+  initial_equity: 400.0   # normalized 1000->400 to match the shared demo balance + the rest of the fleet (s3/s8/ns4dca/at_v11 = 400); per-trade stake = initial_equity/max_open_trades
   max_open_trades: 10
   fee: 0.0005
 

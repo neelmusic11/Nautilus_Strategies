@@ -21,6 +21,7 @@ at module level without crashing on import.
 from __future__ import annotations
 
 import logging
+import time
 from typing import Optional
 
 log = logging.getLogger(__name__)
@@ -67,6 +68,16 @@ except ImportError:
     _load_first_bar_spot = None  # type: ignore[assignment]
 
 try:
+    from sdk.pg_marketdata import load_last_bar_per_symbol_s1 as _load_last_bar  # type: ignore[import-not-found]
+except ImportError:
+    _load_last_bar = None  # type: ignore[assignment]
+
+try:
+    from sdk.pg_marketdata import load_last_bar_per_symbol_s1_spot as _load_last_bar_spot  # type: ignore[import-not-found]
+except ImportError:
+    _load_last_bar_spot = None  # type: ignore[assignment]
+
+try:
     from sdk.pg_marketdata import load_latest_market_caps as _load_market_caps  # type: ignore[import-not-found]
 except ImportError:
     _load_market_caps = None  # type: ignore[assignment]
@@ -82,10 +93,14 @@ def discover_symbols_from_pg(
     venue: str = "BINANCE",
     timeframe: str = "1h",
     account_type: str = "futures",
+    max_staleness_hours: float = 72.0,
 ) -> set[str]:
     """Return the set of active symbols from the PG candles table.
 
-    Removes the hard blacklist (LUNA / LUNC / USTC) from the result.
+    Removes the hard blacklist (LUNA / LUNC / USTC) from the result, then drops
+    stale/delisted symbols whose most recent bar is older than
+    ``max_staleness_hours`` (recency filter — see below).
+
     Returns an empty set on ImportError (sdk not available) or on any PG
     failure; the caller is responsible for deciding whether to abort or
     fall back to a config-file universe.
@@ -98,6 +113,28 @@ def discover_symbols_from_pg(
       * "spot" — queries the ``candles_5m`` table (N-08 / S11 ns4dca). The
         ``timeframe`` parameter is ignored for SPOT (5m only). Universe is
         whatever has bars in the last 60d via load_candles_s1_spot.
+
+    ``max_staleness_hours``:
+        A symbol is DROPPED if its latest bar is older than this many hours
+        (default 72h). ``load_candles_s1`` admits anything with bars in the
+        last 60 days and RC1 only filters *first*-bar history depth, so a
+        delisted symbol (e.g. TON, dead since 2026-06-23) keeps passing while
+        its price is frozen — strategies then churn-trade the stale bar. The
+        recency filter closes that gap. Set to 0 (or negative) to disable.
+        Values above 30 days (720h) are capped (the last-bar loader only looks
+        back 30 days). Default is 72h, not tighter, because the candles table
+        is a *backfill* that LAGS the live WS feed and catches up in multi-hour
+        cycles — a tight cutoff would false-drop live-but-lagging symbols.
+
+        FAIL-OPEN, two ways (a freshness hiccup must never starve the fleet):
+          1. If the last-bar loader/query is unavailable or errors, the
+             unfiltered set is returned.
+          2. PROPORTIONAL: if the filter would drop more than
+             ``_RECENCY_MAX_DROP_FRACTION`` of the discovered set, that is
+             treated as a market-data backfill fault (partial/non-uniform
+             staleness), NOT a wave of delistings — the full universe is kept
+             and an ERROR is logged. Real delistings are a handful of symbols;
+             a large drop means the data pipeline is behind.
     """
     account_type_lc = (account_type or "futures").strip().lower()
 
@@ -136,7 +173,133 @@ def discover_symbols_from_pg(
         "%d removed by hard blacklist → %d symbols",
         before, account_type_lc, venue, timeframe, before - after, after,
     )
+
+    syms_set = _filter_by_recency(
+        syms_set, dsn, account_type_lc, venue, timeframe, max_staleness_hours
+    )
     return syms_set
+
+
+# Recency-filter safety rails (2026-07-13 adversarial audit O-1/O-4/C-1/R2-1).
+_RECENCY_MAX_DROP_FRACTION = 0.35        # drop more than this ⇒ infra fault, keep all
+_RECENCY_NOTABLE_DROP_FRACTION = 0.10    # drop more than this ⇒ log at ERROR (operator-visible)
+_RECENCY_LOADER_WINDOW_HOURS = 30 * 24   # SDK last-bar loaders only see the last 30 days
+
+
+def _filter_by_recency(
+    symbols: set[str],
+    dsn: str,
+    account_type_lc: str,
+    venue: str,
+    timeframe: str,
+    max_staleness_hours: float,
+) -> set[str]:
+    """Drop symbols whose most recent bar is older than ``max_staleness_hours``.
+
+    Two-way FAIL-OPEN so a market-data hiccup can never starve the fleet:
+      * any missing loader / query error / non-dict result → keep all;
+      * PROPORTIONAL: if the drop would exceed ``_RECENCY_MAX_DROP_FRACTION`` of
+        the discovered set, that is a backfill fault (partial staleness), not a
+        wave of delistings → keep all + ERROR. An all-or-nothing "only if 100%
+        stale" guard is useless here because a lagging updater fails the tail
+        of symbols, not every symbol at once.
+
+    A symbol absent from the last-bar map has no recent data at all → stale.
+    """
+    if not max_staleness_hours or max_staleness_hours <= 0:
+        return symbols
+    if not symbols:
+        return symbols
+
+    # C-1: the last-bar loaders only look back 30 days, so anything older is
+    # indistinguishable from "no data". Honoring a wider window would silently
+    # drop keep-intended symbols — cap it and say so loudly.
+    if max_staleness_hours > _RECENCY_LOADER_WINDOW_HOURS:
+        log.error(
+            "[universe_discovery] max_staleness_hours=%.0f exceeds the 30-day "
+            "last-bar lookback; capping at 30 days (symbols older than that "
+            "cannot be distinguished from delisted).",
+            max_staleness_hours,
+        )
+        max_staleness_hours = float(_RECENCY_LOADER_WINDOW_HOURS)
+
+    last_bar_loader = _load_last_bar_spot if account_type_lc == "spot" else _load_last_bar
+    if last_bar_loader is None:
+        log.warning(
+            "[universe_discovery] last-bar loader unavailable — skipping recency "
+            "filter (keeping all %d symbols)",
+            len(symbols),
+        )
+        return symbols
+
+    try:
+        if account_type_lc == "spot":
+            last_ts = last_bar_loader(dsn, venue)
+        else:
+            # C-2: pin to 1h. Discovery (load_candles_s1) is hardcoded to 1h, so
+            # the recency map must query 1h too, or a non-1h caller drops fresh
+            # symbols that merely lack bars at the requested timeframe.
+            last_ts = last_bar_loader(dsn, venue, "1h")
+        # C-4: reject a non-dict that still has a ``.get`` (e.g. a pandas
+        # Series) — it would silently filter on the wrong structure instead of
+        # raising. A None/list return raises AttributeError, already caught by
+        # the ``except`` below; this guard covers the mapping-lookalike case.
+        if not isinstance(last_ts, dict):
+            raise TypeError(
+                f"last-bar loader returned {type(last_ts).__name__}, expected dict"
+            )
+        cutoff_ns = int((time.time() - max_staleness_hours * 3600.0) * 1_000_000_000)
+        fresh = {s for s in symbols if last_ts.get(s, 0) >= cutoff_ns}
+    except Exception as exc:
+        log.warning(
+            "[universe_discovery] recency query failed: %s — skipping recency "
+            "filter (keeping all %d symbols)",
+            exc, len(symbols),
+        )
+        return symbols
+
+    dropped = symbols - fresh
+    drop_fraction = len(dropped) / len(symbols)
+
+    # O-1/O-2: the realistic backfill failure is PARTIAL staleness (majors fresh,
+    # the tail stale), which slips past an "all dropped" guard and silently
+    # amputates the universe fleet-wide (and it is a sticky boot-time snapshot,
+    # so a fleet-restart during a lag window poisons every strategy). If the
+    # filter wants to drop an implausibly large share, it is the backfill that
+    # is behind, not the market that delisted — keep the whole universe + ERROR.
+    # (``not fresh`` is subsumed: empty fresh ⇒ drop_fraction == 1.0 > threshold.)
+    if drop_fraction > _RECENCY_MAX_DROP_FRACTION:
+        log.error(
+            "[universe_discovery] Recency filter would drop %d of %d symbols "
+            "(%.0f%%, threshold %.0f%%) — treating as a market-data backfill "
+            "fault, NOT delistings; keeping the full universe. Check the "
+            "binance-data-updater.",
+            len(dropped), len(symbols), drop_fraction * 100.0,
+            _RECENCY_MAX_DROP_FRACTION * 100.0,
+        )
+        return symbols
+
+    if dropped:
+        shown = sorted(dropped)
+        # R2-1: a drop above the "notable" fraction is very likely the backfill
+        # lagging (partial staleness), not that many real delistings (which are a
+        # handful, ~2%). Escalate to ERROR so a partial-lag amputation is
+        # operator-visible even below the keep-all threshold; a small drop stays
+        # WARNING (routine). The keep-all guard above still covers > 35%.
+        level = (
+            logging.ERROR
+            if drop_fraction > _RECENCY_NOTABLE_DROP_FRACTION
+            else logging.WARNING
+        )
+        log.log(
+            level,
+            "[universe_discovery] Dropped %d of %d symbol(s) (%.0f%%) with no bar "
+            "in the last %.0fh (kept %d): %s",
+            len(dropped), len(symbols), drop_fraction * 100.0,
+            max_staleness_hours, len(fresh),
+            ", ".join(shown[:30]) + (" …" if len(shown) > 30 else ""),
+        )
+    return fresh
 
 
 def filter_by_market_cap(

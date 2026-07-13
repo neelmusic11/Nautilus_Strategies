@@ -54,7 +54,12 @@ nt:
     stream_per_topic: false
 
 # ── Strategy config ───────────────────────────────────────────────────────
-config:
+# NOTE: this section MUST be named `strategy:` — run.py builds the strategy
+# config from cfg.get("strategy", {}) (run.py:940). It was previously mislabeled
+# `config:`, so run.py silently ignored the entire section and the strategy ran
+# on core/config.py dataclass DEFAULTS (e.g. initial_equity=1000, not the 400
+# declared here). Renamed to make this YAML authoritative, matching s3/s4/s8.
+strategy:
   # Universe is intentionally empty here — operator fills at Gate 3 from
   # the SLBT W9 OOS universe. Each name is the CANONICAL form (no 1000*
   # prefix; the strategy applies _FM internally for PEPE/BONK/etc).

@@ -2237,8 +2237,12 @@ def run_dbv3_startup_gates(*, mode: str) -> None:
             # is `nui_commands`; its readers were removed/repointed). It is NO LONGER
             # a required ops table — leaving it here would fail-closed SystemExit(2)
             # every strategy boot after the drop (trim-before-drop rule).
-            "order_attempts",
-            "fills",
+            # T-P2-07: the dead 01/11 cluster `order_attempts` + `fills` was likewise
+            # dropped (0 live rows, no live writer; the execution_quality view and the
+            # /pnl_decomposition + /execution_quality endpoints that read them were
+            # removed). Both are NO LONGER required ops tables — leaving either here
+            # would fail-closed SystemExit(2) every strategy boot after the drop
+            # (trim-before-drop rule).
             "position_snapshots",
             "strategy_state",
             "audit_log",

@@ -155,9 +155,9 @@ def check_commission_currency_on_first_fill(strategy, event) -> None:
     Parameters
     ----------
     strategy : object
-        Must expose ``cfg.settlement_currency`` (defaults to "USDT" if
-        absent) and ``log``. ``_commission_ccy_checked`` attr will be
-        created if not present.
+        Must expose ``config.settlement_currency`` (the canonical NT-base
+        config; defaults to "USDT" if the field is absent) and ``log``.
+        ``_commission_ccy_checked`` attr will be created if not present.
     event : OrderFilled
         NT-core fill event. If ``event.commission`` is None (defensive
         guard — NT-core enforces not None at construction), the check
@@ -175,7 +175,13 @@ def check_commission_currency_on_first_fill(strategy, event) -> None:
         return  # can't determine — skip silently
 
     commission_ccy = str(commission.currency)
-    settlement_ccy = str(getattr(strategy.cfg, "settlement_currency", "USDT"))
+    # Use the canonical NT-base ``strategy.config`` (always present, holds the
+    # same config object) rather than the per-strategy ``self.cfg`` alias —
+    # S6/at-v11 names it ``self._cfg``, so ``strategy.cfg`` AttributeError'd and
+    # crashed on_order_filled on the FIRST fill (position never finalized /
+    # persisted). ``entry_finalize`` already uses ``strategy.config`` for the
+    # same reason.
+    settlement_ccy = str(getattr(strategy.config, "settlement_currency", "USDT"))
 
     if commission_ccy == settlement_ccy:
         return  # happy path

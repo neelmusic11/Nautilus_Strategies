@@ -2233,7 +2233,10 @@ def run_dbv3_startup_gates(*, mode: str) -> None:
 
     try:
         required_ops_tables = (
-            "commands",
+            # T-P2-08: the legacy `commands` table was dropped (durable command bus
+            # is `nui_commands`; its readers were removed/repointed). It is NO LONGER
+            # a required ops table — leaving it here would fail-closed SystemExit(2)
+            # every strategy boot after the drop (trim-before-drop rule).
             "order_attempts",
             "fills",
             "position_snapshots",

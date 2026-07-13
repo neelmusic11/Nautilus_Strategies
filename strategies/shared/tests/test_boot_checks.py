@@ -103,7 +103,7 @@ def _make_cfg(**overrides):
 def test_check_commission_currency_no_op_on_match():
     """commission.currency == settlement -> no log, sets _commission_ccy_checked."""
     strategy = make_strategy_stub()
-    strategy.cfg = _make_cfg(settlement_currency="USDT")
+    strategy.config = _make_cfg(settlement_currency="USDT")
     event = make_order_filled(order_side=OrderSide.BUY, currency=USDT)
 
     check_commission_currency_on_first_fill(strategy, event)
@@ -114,7 +114,7 @@ def test_check_commission_currency_no_op_on_match():
 def test_check_commission_currency_logs_error_on_mismatch(caplog):
     """commission.currency != settlement -> ERROR log, still marks checked."""
     strategy = make_strategy_stub()
-    strategy.cfg = _make_cfg(settlement_currency="USDT")
+    strategy.config = _make_cfg(settlement_currency="USDT")
     # BNB-denominated commission simulates BNB-burn discount mismatch
     from nautilus_trader.model.objects import Currency
     bnb = Currency.from_internal_map("BNB")
@@ -133,7 +133,7 @@ def test_check_commission_currency_is_one_shot(caplog):
     """Second call is a no-op even on mismatch — _commission_ccy_checked
     short-circuits."""
     strategy = make_strategy_stub()
-    strategy.cfg = _make_cfg(settlement_currency="USDT")
+    strategy.config = _make_cfg(settlement_currency="USDT")
     from nautilus_trader.model.objects import Currency
     bnb = Currency.from_internal_map("BNB")
     event1 = make_order_filled(order_side=OrderSide.BUY, currency=bnb)
@@ -156,11 +156,33 @@ def test_check_commission_currency_defaults_settlement_to_usdt_when_cfg_missing(
     """cfg without settlement_currency attr -> defaults to USDT (the SLBT
     fleet's standard settlement currency for Binance USDT-M perps)."""
     strategy = make_strategy_stub()
-    strategy.cfg = types.SimpleNamespace()  # no settlement_currency attr at all
+    strategy.config = types.SimpleNamespace()  # no settlement_currency attr at all
     event = make_order_filled(order_side=OrderSide.BUY, currency=USDT)  # match the default
 
     # Should not raise and should not log error.
     check_commission_currency_on_first_fill(strategy, event)
+    assert strategy._commission_ccy_checked is True
+
+
+def test_check_commission_currency_reads_config_not_cfg_alias(caplog):
+    """Regression (at-v11/S6, 2026-07-13): the helper must read the canonical
+    NT-base ``strategy.config``, NOT the ``strategy.cfg`` alias. S6/at-v11 names
+    its config ``self._cfg`` and has no ``.cfg`` — reading ``strategy.cfg`` here
+    raised AttributeError and crashed on_order_filled on the FIRST fill, so the
+    position was never finalized/persisted. Use a distinctive non-USDT
+    settlement so a pass cannot come from the "USDT" default."""
+    strategy = make_strategy_stub()
+    # Simulate at-v11: config lives ONLY on ``.config``; no ``.cfg`` attribute.
+    strategy.config = _make_cfg(settlement_currency="BUSD")
+    if hasattr(strategy, "cfg"):
+        del strategy.cfg
+    event = make_order_filled(order_side=OrderSide.BUY, currency=USDT)  # != BUSD
+
+    with caplog.at_level(logging.ERROR, logger="strategy_stub"):
+        check_commission_currency_on_first_fill(strategy, event)  # must NOT raise
+
+    assert any("settlement=BUSD" in rec.message for rec in caplog.records), \
+        "settlement must be read from strategy.config, not the USDT default"
     assert strategy._commission_ccy_checked is True
 
 

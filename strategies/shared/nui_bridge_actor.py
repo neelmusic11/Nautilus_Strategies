@@ -24,6 +24,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 import uuid
@@ -62,6 +63,37 @@ from nautilus_trader.model.events.position import (
     PositionClosed,
     PositionOpened,
 )
+
+_ORDER_TAG_BY_NUI_STRATEGY_ID = {
+    "at_v11_ho_binance_nt": "AT",
+    "ns4dca_ctl_binance_nt": "N4",
+    "s3_machete_v8b_binance_nt": "S3",
+    "s4_ralli_v1_binance_nt": "S4",
+    "s5_elliotv5ho_30m_binance_nt": "S5",
+    "s8_elliotv5ho_5m_binance_nt": "S8",
+}
+_NT_CLIENT_ORDER_TAG_RE = re.compile(r"(?:^|-)NT-([A-Z0-9]{2,8})-(?:[0-9]+|[A-Z0-9]+)$")
+
+
+def _extract_nt_client_order_tag(client_order_id: object) -> str | None:
+    value = str(client_order_id or "").strip().upper()
+    match = _NT_CLIENT_ORDER_TAG_RE.search(value)
+    if not match:
+        return None
+    tag = match.group(1)
+    # NT's old per-process fallback was numeric (typically 000). It is not an
+    # account-unique owner signal, so the bridge treats it as legacy/untagged.
+    return None if tag.isdigit() else tag
+
+
+def _derive_local_order_tag(strategy_id: object) -> str | None:
+    value = str(strategy_id or "").strip().lower()
+    if value in _ORDER_TAG_BY_NUI_STRATEGY_ID:
+        return _ORDER_TAG_BY_NUI_STRATEGY_ID[value]
+    match = re.match(r"^s(\d{1,2})(?:[_-]|$)", value)
+    if match:
+        return f"S{match.group(1)}"
+    return None
 
 # RECON-ADOPT 2026-04-25: identifiers/types used to inject Position into NT
 # cache from PG live_trades when standard fill-replay fails (Binance demo
@@ -1366,6 +1398,12 @@ class NUIBridgeActor(Actor):
         # RECON-ADOPT 2026-04-25: capture NT StrategyId from event flow as a
         # fallback for cache.strategy_ids() during early lifecycle.
         self._capture_nt_strategy_id(event)
+        if NUIBridgeActor._skip_foreign_tagged_event(
+            self,
+            client_order_id=getattr(event, "client_order_id", None),
+            source=type(event).__name__,
+        ):
+            return
         # AL-P1-SAFE-007: filter external orders from reconciliation
         if hasattr(event, "strategy_id") and event.strategy_id.is_external():
             self.log.info(
@@ -1491,7 +1529,7 @@ class NUIBridgeActor(Actor):
 
     def _note_external_position_echo(self, event) -> None:
         """Count/log shared-account EXTERNAL position echoes suppressed by the bridge."""
-        self._external_position_echo_count += 1
+        self._external_position_echo_count = getattr(self, "_external_position_echo_count", 0) + 1
         try:
             self.log.debug(
                 "[NUIBridge] suppressed EXTERNAL position echo "
@@ -1502,6 +1540,30 @@ class NUIBridgeActor(Actor):
             )
         except Exception:
             pass
+
+    def _is_foreign_tagged_client_order(self, client_order_id: object) -> bool:
+        """Return True when an NT client_order_id explicitly belongs elsewhere."""
+        owner_tag = _extract_nt_client_order_tag(client_order_id)
+        if owner_tag is None:
+            return False
+        local_tag = _derive_local_order_tag(self._strategy_id)
+        if local_tag is None:
+            return False
+        return owner_tag != local_tag
+
+    def _skip_foreign_tagged_event(self, *, client_order_id: object, source: str) -> bool:
+        if not NUIBridgeActor._is_foreign_tagged_client_order(self, client_order_id):
+            return False
+        try:
+            self.log.info(
+                "[NUIBridge] skip foreign tagged order: "
+                f"coid={client_order_id} local_strategy={self._strategy_id} "
+                f"owner_tag={_extract_nt_client_order_tag(client_order_id)} "
+                f"local_tag={_derive_local_order_tag(self._strategy_id)} source={source}"
+            )
+        except Exception:
+            pass
+        return True
 
     def _on_position_event(self, event) -> None:
         """Handle PositionOpened/Changed/Closed/Adjusted events.
@@ -1523,6 +1585,14 @@ class NUIBridgeActor(Actor):
         # still allowing owned/claimed positions to fall through.
         _sid = getattr(event, "strategy_id", None)
         if _sid is not None and _sid.is_external():
+            self._note_external_position_echo(event)
+            return
+        opening_order_id = getattr(event, "opening_order_id", None)
+        if opening_order_id is not None and NUIBridgeActor._skip_foreign_tagged_event(
+            self,
+            client_order_id=opening_order_id,
+            source=type(event).__name__,
+        ):
             self._note_external_position_echo(event)
             return
 

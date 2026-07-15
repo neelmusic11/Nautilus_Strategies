@@ -595,12 +595,16 @@ def _to_venue_base(sym: str) -> str:
     return to_futures_ticker(normalize_logical_symbol(sym))
 
 
-def _build_external_order_claims(cfg: dict) -> list[str]:
+def _build_external_order_claims(cfg: dict, *, include_universe: bool = False) -> list[str]:
     """Derive NT `external_order_claims` InstrumentId strings.
 
     Two sources are merged:
 
-    1. ``strategy.universe`` + ``symbol_map`` (YAML-declared seed universe).
+    1. ``strategy.universe`` + ``symbol_map`` (YAML-declared seed universe)
+       only when ``include_universe=True``. This mode is for
+       ``reconciliation_instrument_ids`` scoping only; universe membership is
+       not ownership and must not be registered as StrategyConfig
+       ``external_order_claims`` on shared accounts.
     2. ``live_trades`` ownership hints from Postgres:
        - currently open rows with positive quantity
        - recently ``reconciled_closed`` rows
@@ -635,8 +639,11 @@ def _build_external_order_claims(cfg: dict) -> list[str]:
     ``"USDT-PERP.BINANCE"`` claim. The downstream NT-core
     ``InstrumentId.from_str`` call cannot recover from such a claim.
 
-    Returns [] if neither source yields any symbol (e.g. dry-run with
-    empty universe and no prior trades).
+    Returns [] if no ownership source yields any symbol. Normal
+    StrategyConfig external claims call this with ``include_universe=False``;
+    the exec-engine reconciliation include-list calls it with
+    ``include_universe=True`` to keep position checks scoped without granting
+    order ownership.
     """
     strat_cfg = cfg.get("strategy", {}) or {}
     account = str(cfg.get("account", "") or "").lower()
@@ -713,13 +720,17 @@ def _build_external_order_claims(cfg: dict) -> list[str]:
         # canonical-as-passthrough.
         return str(symbol_map.get(sym, symbol_map.get(canonical, canonical)))
 
-    # Source 1: YAML universe (static seed — may be empty for dynamic strategies)
+    # Source 1: YAML universe (static seed — may be empty for dynamic strategies).
+    # This is reconciliation scope only. Do NOT use it for external order
+    # ownership claims on a shared account; broad static ownership let AT claim
+    # S3/S8 tagged live orders by instrument.
     claims: set[str] = set()
-    for sym in strat_cfg.get("universe", []) or []:
-        base = _resolve_base(sym, "YAML universe")
-        if base is None:
-            continue
-        claims.add(f"{base}{suffix}.{venue}")
+    if include_universe:
+        for sym in strat_cfg.get("universe", []) or []:
+            base = _resolve_base(sym, "YAML universe")
+            if base is None:
+                continue
+            claims.add(f"{base}{suffix}.{venue}")
 
     # Source 2: PG live_trades (authoritative per-strategy ownership ledger)
     nui_strategy_id = str((cfg.get("nui", {}) or {}).get("strategy_id", "") or "")
@@ -924,9 +935,9 @@ def _pg_claim_symbols_for_strategy(strategy_id: str) -> list[str]:
 def _build_reconciliation_instrument_ids(cfg: dict) -> list:
     """Derive NT ``reconciliation_instrument_ids`` for the exec engine.
 
-    Reuses ``_build_external_order_claims`` to produce the include-list
-    of InstrumentIds that NT-core should reconcile in its continuous
-    position-check loop (``LiveExecutionEngine._check_positions_consistency``).
+    Reuses the same normalization as ``_build_external_order_claims`` but
+    includes YAML universe symbols for reconciliation scope only. This does
+    not register those symbols as strategy ownership claims.
 
     The set is exactly: strategy YAML universe (∪ symbol_map) ∪ live PG
     claims for this strategy_id — i.e. everything we'd want NT-core to
@@ -939,7 +950,7 @@ def _build_reconciliation_instrument_ids(cfg: dict) -> list:
     omit the field rather than pass an empty list, since NT-core treats
     empty as "reconcile all" (live/config.py:91).
     """
-    claim_strings = _build_external_order_claims(cfg)
+    claim_strings = _build_external_order_claims(cfg, include_universe=True)
     if not claim_strings:
         return []
     # Lazy import — only fired when there are actual instruments to

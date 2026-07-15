@@ -368,6 +368,32 @@ def test_build_external_order_claims_merges_explicit_pg_claims(monkeypatch):
     assert claims == ["BTCUSDT-PERP.BINANCE", "ETHUSDT-PERP.BINANCE"]
 
 
+def test_build_external_order_claims_does_not_claim_yaml_universe_without_ownership(monkeypatch):
+    """2x2 audit: static universe membership is not ownership.
+
+    AT may trade AAVE/NEAR, but those symbols being in its universe must
+    not let AT claim S3's tagged live orders on the shared account.
+    """
+    runner = _load_runner()
+    cfg = {
+        "account": "futures",
+        "symbol_map": {},
+        "strategy": {
+            "venue": "BINANCE",
+            "universe": ["AAVE", "NEAR"],
+        },
+        "nui": {
+            "strategy_id": "at_v11_ho_binance_nt",
+        },
+    }
+    monkeypatch.setattr(runner, "_pg_claim_symbols_for_strategy", lambda _sid: [])
+    monkeypatch.setattr(runner, "_pg_explicit_claim_instrument_ids_for_strategy", lambda _sid: [])
+
+    claims = runner._build_external_order_claims(cfg)
+
+    assert claims == []
+
+
 def test_explicit_pg_claim_conflict_fails_closed(monkeypatch):
     runner = _load_runner()
 
@@ -480,11 +506,9 @@ def test_build_external_order_claims_handles_pg_returning_already_suffixed_symbo
         )
 
 
-def test_build_external_order_claims_handles_yaml_universe_with_already_suffixed_symbols():
-    """Defense-in-depth: a YAML universe entry that mistakenly carries
-    the venue suffix MUST also normalize cleanly. Source 1 was not the
-    affected path in NT-V3 #44 but the same f-string append lives
-    there too, so the fix should cover both sources symmetrically."""
+def test_build_reconciliation_ids_handles_yaml_universe_with_already_suffixed_symbols():
+    """Reconciliation scoping may use YAML universe, but ownership claims may not."""
+    pytest.importorskip("nautilus_trader.model.identifiers")
     runner = _load_runner()
     cfg = {
         "account": "futures",
@@ -498,15 +522,17 @@ def test_build_external_order_claims_handles_yaml_universe_with_already_suffixed
         },
     }
 
+    ids = runner._build_reconciliation_instrument_ids(cfg)
     claims = runner._build_external_order_claims(cfg)
 
     # Both "LAB" and "LABUSDT-PERP" must collapse to a single canonical
     # claim; BTC stays as-is. Dedupe via the set in the implementation
     # makes this a single-element output for LAB.
-    assert claims == sorted([
+    assert [str(iid) for iid in ids] == sorted([
         "BTCUSDT-PERP.BINANCE",
         "LABUSDT-PERP.BINANCE",
-    ]), f"YAML universe mixed-shape symbols must dedupe to single-suffix; got {claims!r}"
+    ])
+    assert claims == []
 
 
 def test_build_external_order_claims_preserves_1000_prefix_for_pepe(monkeypatch):
@@ -552,12 +578,13 @@ def test_build_external_order_claims_symbol_map_override_still_works(monkeypatch
         "symbol_map": {"LAB": "LABSPECIAL"},
         "strategy": {
             "venue": "BINANCE",
-            "universe": ["LAB"],
+            "universe": [],
         },
         "nui": {
-            "strategy_id": "",
+            "strategy_id": "stress_test_strategy",
         },
     }
+    monkeypatch.setattr(runner, "_pg_claim_symbols_for_strategy", lambda _sid: ["LAB"])
 
     claims = runner._build_external_order_claims(cfg)
 
@@ -665,7 +692,7 @@ def test_build_external_order_claims_skips_empty_normalize_with_warn(
     }
     monkeypatch.setattr(
         runner, "_pg_claim_symbols_for_strategy",
-        lambda _sid: ["BTC", "", "USDT-PERP", "USD"],
+        lambda _sid: ["BTC", "LAB", "LABUSDT-PERP", "", "USDT-PERP", "USD"],
     )
 
     # The runner module's logger uses the module name. caplog captures
@@ -686,27 +713,21 @@ def test_build_external_order_claims_skips_empty_normalize_with_warn(
             f"skip guard must reject `USD` as a non-instrument literal"
         )
         assert ".BINANCE" in claim
-    # Only the well-formed claims remain. ``LABUSDT-PERP.BINANCE``
-    # appears EXACTLY once even though ``LAB`` and ``LABUSDT-PERP``
-    # are both in the universe (R2-5 mutation-sensitivity lock — a
-    # reverted ``_to_venue_base`` would emit a doubled-suffix variant
-    # alongside ``LABUSDT-PERP.BINANCE``).
+    # Only the well-formed ownership claims remain. YAML universe symbols
+    # no longer enter external_order_claims; PG live_trades still does.
     lab_claims = [c for c in claims if "LAB" in c]
     assert lab_claims == ["LABUSDT-PERP.BINANCE"], (
-        f"LAB+LABUSDT-PERP must collapse to exactly one canonical "
+        f"PG LAB+LABUSDT-PERP must collapse to exactly one canonical "
         f"claim; got {lab_claims!r}"
     )
     assert "BTCUSDT-PERP.BINANCE" in claims
-    # WARN messages were emitted for the empty-normalize cases (at
-    # least one per source — YAML universe + PG live_trades).
+    # WARN messages were emitted for the empty-normalize cases from the
+    # ownership source. YAML universe is not ownership and must not emit
+    # external-claim warnings here.
     warn_messages = [
         r.getMessage() for r in caplog.records
         if r.name == runner_logger_name and r.levelno >= _logging.WARNING
     ]
-    assert any("YAML universe" in m for m in warn_messages), (
-        f"YAML universe WARN must fire on empty-normalize; got "
-        f"{warn_messages!r}"
-    )
     assert any("PG live_trades" in m for m in warn_messages), (
         f"PG live_trades WARN must fire on empty-normalize; got "
         f"{warn_messages!r}"
@@ -783,12 +804,13 @@ def test_build_external_order_claims_symbol_map_raw_key_override_still_fires(
         "symbol_map": {"PEPE": "PEPESPECIAL"},
         "strategy": {
             "venue": "BINANCE",
-            "universe": ["PEPE"],
+            "universe": [],
         },
         "nui": {
-            "strategy_id": "",
+            "strategy_id": "stress_test_strategy",
         },
     }
+    monkeypatch.setattr(runner, "_pg_claim_symbols_for_strategy", lambda _sid: ["PEPE"])
 
     claims = runner._build_external_order_claims(cfg)
 
@@ -933,7 +955,7 @@ def _spot_cfg(universe=None, claims=None):
 
 
 def test_reconciliation_instrument_ids_combines_universe_and_claims(monkeypatch):
-    """Universe symbols and PG-claim symbols both feed the include-list."""
+    """Universe symbols and PG-claim symbols scope reconciliation, not ownership."""
     pytest.importorskip("nautilus_trader.model.identifiers")
     monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "local")
     runner = _load_runner()
@@ -946,6 +968,9 @@ def test_reconciliation_instrument_ids_combines_universe_and_claims(monkeypatch)
     assert "reconciliation_instrument_ids" in values
     ids = [str(iid) for iid in values["reconciliation_instrument_ids"]]
     assert ids == ["AAVEUSDT.BINANCE", "BNBUSDT.BINANCE", "STRKUSDT.BINANCE"]
+
+    claims = runner._build_external_order_claims(_spot_cfg(universe=["BNB"]))
+    assert claims == ["AAVEUSDT.BINANCE", "STRKUSDT.BINANCE"]
 
 
 def test_reconciliation_instrument_ids_dedupes_overlap(monkeypatch):

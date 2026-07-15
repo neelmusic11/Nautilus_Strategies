@@ -83,6 +83,29 @@ Scope: Nautilus_Strategies live runner, strategy configs, bridge notifications, 
 - [x] Produce a deployment note listing containers that were rebuilt/restarted to activate new client order ID tags.
 - [x] Acceptance: final report includes exact tests run, exact failures if any, and remaining live deployment steps.
 
+### T7 - Second-Pass Ownership Firewall (Static Universe Is Not Ownership)
+
+- [x] Evidence gathered: post-UID-fix order IDs were unique and readable, for example `O-20260715-084500-NT-S3-1`, `O-20260715-084500-NT-S8-1`, and later S8 IDs such as `O-20260715-090500-NT-S8-14`.
+- [x] Misfunction found: the UID format itself was working, but `external_order_claims` still let a strategy claim another strategy's tagged orders by instrument when the claimant had a broad static universe.
+- [x] Concrete duplicate evidence before this second-pass fix:
+  - `O-20260715-085000-NT-S8-3` was journaled under both `ElliotV5HO_NT-S8` and `AdaptiveTrendV11_NTStrategy-AT` at 2026-07-15 08:50:00 UTC.
+  - `O-20260715-085001-NT-S8-4` was journaled under both `ElliotV5HO_NT-S8` and `AdaptiveTrendV11_NTStrategy-AT` at 2026-07-15 08:50:01 UTC.
+- [x] Fix boundary: no NT core code was changed. The fix is entirely in the strategy runner and bridge layer.
+- [x] Runner fix: `strategy.universe` is no longer a StrategyConfig `external_order_claims` ownership source. It remains available only for `reconciliation_instrument_ids`, so position-check scope is preserved without granting cross-strategy order ownership.
+- [x] Bridge fix: before journaling an order event or emitting a position-entry Telegram notification, parse `-NT-<TAG>-` from `client_order_id` / `opening_order_id` and drop the event when the parsed owner tag is a different live strategy tag.
+- [x] Legacy behavior preserved: numeric fallback tags such as `NT-000` and manual/untagged IDs are treated as legacy/unknown, not foreign, so the new firewall does not silently delete historical/manual events.
+- [x] Active fleet tag map used by the bridge: `AT`, `N4`, `S3`, `S4`, `S5`, `S8`; future `sNN_...` strategy IDs derive `SNN`.
+- [x] 2x2/adversarial tests added:
+  - foreign tagged order on a claimed instrument is dropped before journal insert.
+  - own tagged order on a claimed instrument still journals.
+  - legacy/manual untagged order still journals.
+  - foreign tagged `PositionOpened` is dropped before Telegram `TRADE_ENTRY`.
+  - own tagged `PositionOpened` still emits one `TRADE_ENTRY`.
+- [x] Post-deploy evidence at 2026-07-15 09:14:50 UTC restart:
+  - duplicate `client_order_id` rows across distinct strategies since deploy: 0.
+  - `order_events.client_order_id LIKE '%-NT-000-%'` since deploy: 0.
+  - live S8 container imports `/app/strategies/shared/nui_bridge_actor.py` and parses `S3` / `S8` tags while returning `None` for legacy `NT-000`.
+
 ## Deployment Execution - 2026-07-15
 
 - Runtime reset backup: `/home/neelesh/NT-V3/backups/manual_runtime_reset_20260715T075640Z.dump`.

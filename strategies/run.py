@@ -53,6 +53,7 @@ import importlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import sys
 import threading
@@ -182,6 +183,18 @@ _ALLOWED_NT_CAPABILITIES = frozenset({
     "managed_gtd",
     "external_order_claims",
 })
+_ORDER_ID_TAG_RE = re.compile(r"^[A-Z0-9]{2,8}$")
+_ORDER_ID_TAG_BY_NUI_STRATEGY_ID = {
+    "at_v11_ho_binance_nt": "AT",
+    "ns4dca_ctl_binance_nt": "N4",
+    "s3_machete_v8b_binance_nt": "S3",
+    "s4_ralli_v1_binance_nt": "S4",
+    "s5_elliotv5ho_30m_binance_nt": "S5",
+    "s8_elliotv5ho_5m_binance_nt": "S8",
+    "s17_elliotwave_binance_nt": "S17",
+    "demo_strategy_binance_nt": "DEMO",
+    "doomed_binance_nt": "DOOM",
+}
 _ALLOWED_EXEC_ENGINE_KEYS = frozenset({
     "reconciliation",
     "reconciliation_lookback_mins",       # RR-W0-003: NT live/config.py:200 NonNegativeInt|None
@@ -507,6 +520,13 @@ def build_exec_engine_config_values(
         values["reconciliation_instrument_ids"] = recon_ids
     else:
         values["position_check_interval_secs"] = None
+        log.warning(
+            "[runner] continuous position-check disabled: no "
+            "reconciliation_instrument_ids could be derived from strategy.universe, "
+            "strategy_instrument_claims, or open live_trades. Startup reconciliation "
+            "and open-order checks remain active, but venue positions outside a "
+            "future claim scope will not be continuously checked by this process."
+        )
 
     return values
 
@@ -930,6 +950,44 @@ def _build_reconciliation_instrument_ids(cfg: dict) -> list:
     return [InstrumentId.from_str(s) for s in claim_strings]
 
 
+def _validate_order_id_tag(tag: object, *, source: str) -> str:
+    value = str(tag or "").strip().upper()
+    if not _ORDER_ID_TAG_RE.fullmatch(value):
+        raise ValueError(
+            f"Invalid NT order_id_tag {tag!r} from {source}: expected 2-8 "
+            "uppercase ASCII alphanumeric characters. Keep this short because "
+            "Binance receives it inside newClientOrderId."
+        )
+    return value
+
+
+def _derive_order_id_tag(cfg: dict) -> str:
+    """Return the stable NT ``order_id_tag`` used in ClientOrderId generation.
+
+    Live runs are one strategy per process, so NT-core's in-process fallback
+    assigns ``000`` in every container. That is not account-unique. Derive the
+    tag from the NUI strategy identity instead so journal scans and venue order
+    reports carry the strategy slot directly, e.g. ``O-...-NT-S8-1``.
+    """
+    strat_cfg = cfg.get("strategy", {}) or {}
+    explicit = strat_cfg.get("order_id_tag")
+    if explicit not in (None, "", "None"):
+        return _validate_order_id_tag(explicit, source="strategy.order_id_tag")
+
+    nui_strategy_id = str((cfg.get("nui", {}) or {}).get("strategy_id", "") or "").strip().lower()
+    if nui_strategy_id in _ORDER_ID_TAG_BY_NUI_STRATEGY_ID:
+        return _ORDER_ID_TAG_BY_NUI_STRATEGY_ID[nui_strategy_id]
+
+    slot_match = re.match(r"^s(\d{1,2})(?:[_-]|$)", nui_strategy_id)
+    if slot_match:
+        return _validate_order_id_tag(f"S{slot_match.group(1)}", source="nui.strategy_id")
+
+    raise ValueError(
+        "Cannot derive NT order_id_tag: set strategy.order_id_tag explicitly "
+        "or provide a nui.strategy_id with a known strategy slot prefix."
+    )
+
+
 def _build_strategy_config_dict(
     cfg: dict,
     dry_run: bool,
@@ -952,6 +1010,13 @@ def _build_strategy_config_dict(
     # full id double-appends the tag (changes the live id). The id is therefore left
     # as NT derives it from the class name (component_id), and the gate fails loud if
     # two runnable strategies ever resolve to the same class-name component.
+    if "order_id_tag" not in strategy_config_dict:
+        strategy_config_dict["order_id_tag"] = _derive_order_id_tag(cfg)
+    else:
+        strategy_config_dict["order_id_tag"] = _validate_order_id_tag(
+            strategy_config_dict["order_id_tag"],
+            source="strategy.order_id_tag",
+        )
     if nt_contract["strategy_oms_type"] is not None:
         strategy_config_dict["oms_type"] = nt_contract["strategy_oms_type"]
     if "contingent_orders" in nt_contract["capabilities"]:

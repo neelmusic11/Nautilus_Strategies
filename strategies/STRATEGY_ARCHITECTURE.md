@@ -1099,6 +1099,7 @@ def _force_exit_cb(payload: dict) -> None:
 | Attribute | Source | Required by |
 |---|---|---|
 | `cfg.nui_strategy_id` | strategy config | PgTradeWriter + NautilusUIClient + telegram routing |
+| `cfg.order_id_tag` | runner effective config | NT-core ClientOrderId namespace + journal/order attribution |
 | `cfg.nui_display_name` | strategy config | dashboard display |
 | `cfg.nui_version` | strategy config | SDK registration audit log |
 | `cfg.dry_run` | strategy config | NUI mode ("dry" vs "live") |
@@ -1106,6 +1107,15 @@ def _force_exit_cb(payload: dict) -> None:
 | `cfg.heartbeat_interval_secs` (optional) | strategy config | falls back to 180 via `or` |
 | `strategy._nui_heartbeat(self, _)` | strategy method | clock timer callback (validated at wiring time) |
 | `strategy.clock.set_timer(...)` | NT Actor | scheduling primitive |
+
+`order_id_tag` is a deployment-critical identity field, not cosmetic metadata.
+It namespaces NT-core generated ClientOrderIds as
+`O-YYYYMMDD-HHMMSS-NT-<TAG>-<SEQ>` so order, entry, exit, and journal records
+cannot collide between strategies. The 2026-07-15 fleet hardening pass verified
+the six active deployed strategies as `AT`, `N4`, `S3`, `S4`, `S5`, and `S8`.
+The runner can derive tags for future `sNN_...` strategy ids from the leading
+slot token, but any new nonstandard strategy id must still be checked for a
+unique explicit or derived `order_id_tag` before deployment.
 
 ### 4.8 Conditional `sdk` imports — same pattern as Phase 1.5
 

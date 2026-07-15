@@ -20,11 +20,13 @@ gate which reads the NS sibling.
 from __future__ import annotations
 
 import ast
+import importlib.util
 import os
 import re
 from pathlib import Path
 
 import pytest
+import yaml
 
 
 def _called_names(src: str) -> set:
@@ -54,6 +56,15 @@ def _calls_set_command_callback_force_exit(src: str) -> bool:
     return False
 
 NS_ROOT = Path(__file__).resolve().parents[1]  # …/Nautilus_Strategies
+RUNNER_PATH = NS_ROOT / "strategies" / "run.py"
+
+
+def _load_runner():
+    spec = importlib.util.spec_from_file_location("nt_v3_runner_module_for_fleet_gate", RUNNER_PATH)
+    module = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
 
 
 def _find_ntv3() -> Path | None:
@@ -278,3 +289,41 @@ def test_run_py_does_not_inject_strategy_id_into_the_config():
         "run.py injects strategy_id — this crashes the fleet on boot (StrategyId hyphen "
         "rule) or double-appends order_id_tag. Enforce distinctness via the fleet gate."
     )
+
+
+# ── ClientOrderId namespace guard: every live process needs a non-000 tag ────
+
+def _effective_order_id_tag(ns_cfg: Path) -> str | None:
+    """Resolve the NT ``order_id_tag`` exactly through run.py's effective config path."""
+    runner = _load_runner()
+    cfg = yaml.safe_load(ns_cfg.read_text(encoding="utf-8")) or {}
+    effective = runner._build_strategy_config_dict(  # noqa: SLF001 - intentional fleet gate
+        cfg,
+        dry_run=False,
+        demo=True,
+        testnet=False,
+    )
+    tag = effective.get("order_id_tag")
+    return str(tag).strip() if tag is not None else None
+
+
+def test_s8_effective_order_id_tag_is_strategy_prefix():
+    """Regression for the 2026-07-14 S8 LA/NEAR/UNI contamination: S8 must not
+    mint O-...-NT-000-* client order IDs in a single-strategy container."""
+    s8_cfg = NS_ROOT / "strategies" / "S8" / "S8_ElliotV5HO_5m_Binance" / "strategy_config.yaml"
+
+    assert _effective_order_id_tag(s8_cfg) == "S8"
+
+
+def test_every_runnable_strategy_has_unique_non_default_order_id_tag():
+    """Separate live containers each host one strategy, so NT-core's per-process
+    default tag would be 000 in every container. The runner must provide a stable
+    per-strategy tag before the order factory can generate unique client IDs."""
+    items = [(_effective_order_id_tag(ns_cfg), overlay) for overlay, ns_cfg, _module, _cls in _runnable()]
+    missing = [overlay for tag, overlay in items if not tag]
+    defaults = [overlay for tag, overlay in items if tag in {"000", "None"}]
+    dupes = _collisions([(tag or "<missing>", overlay) for tag, overlay in items])
+
+    assert not missing, "runnable strategies missing order_id_tag: " + ", ".join(missing)
+    assert not defaults, "runnable strategies still use NT-core default order_id_tag: " + ", ".join(defaults)
+    assert not dupes, "duplicate order_id_tag values across runnable fleet:\n  " + "\n  ".join(dupes)

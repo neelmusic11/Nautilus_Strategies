@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
 from pathlib import Path
 
 import pytest
@@ -97,6 +98,39 @@ def test_runtime_metadata_treats_release_wheel_as_trusted(monkeypatch):
     assert metadata["nt_core_build_mode"] == "release-wheel"
     assert metadata["operator_reduce_enabled"] is True
     assert metadata["exec_reconciliation"] is True
+
+
+def test_strategy_config_dict_derives_readable_order_id_tag_for_s8(monkeypatch):
+    monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "local")
+    runner = _load_runner()
+    cfg = _base_cfg()
+    cfg["nui"]["strategy_id"] = "s8_elliotv5ho_5m_binance_nt"
+
+    values = runner._build_strategy_config_dict(cfg, dry_run=False, demo=True, testnet=False)
+
+    assert values["order_id_tag"] == "S8"
+    assert "strategy_id" not in values
+
+
+def test_strategy_config_dict_preserves_valid_explicit_order_id_tag(monkeypatch):
+    monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "local")
+    runner = _load_runner()
+    cfg = _base_cfg()
+    cfg["strategy"]["order_id_tag"] = "QA7"
+
+    values = runner._build_strategy_config_dict(cfg, dry_run=False, demo=True, testnet=False)
+
+    assert values["order_id_tag"] == "QA7"
+
+
+def test_strategy_config_dict_rejects_binance_unsafe_order_id_tag(monkeypatch):
+    monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "local")
+    runner = _load_runner()
+    cfg = _base_cfg()
+    cfg["strategy"]["order_id_tag"] = "s8-prod-too-long"
+
+    with pytest.raises(ValueError, match="Invalid NT order_id_tag"):
+        runner._build_strategy_config_dict(cfg, dry_run=False, demo=True, testnet=False)
 
 
 class _MockCursor:
@@ -944,6 +978,23 @@ def test_reconciliation_instrument_ids_omitted_when_empty(monkeypatch):
 
     assert "reconciliation_instrument_ids" not in values
     assert values["position_check_interval_secs"] is None
+
+
+def test_empty_reconciliation_scope_warns_position_check_disabled(monkeypatch, caplog):
+    """Dynamic-universe strategies with no claims disable continuous position checks;
+    startup logs must say that plainly so operators do not assume recon coverage."""
+    monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "local")
+    runner = _load_runner()
+    monkeypatch.setattr(runner, "_pg_claim_symbols_for_strategy", lambda _sid: [])
+
+    with caplog.at_level(logging.WARNING, logger="nautilus_runner"):
+        values = runner.build_exec_engine_config_values(
+            _spot_cfg(universe=[]), dry_run=False, demo=True, testnet=False,
+        )
+
+    assert values["position_check_interval_secs"] is None
+    assert "continuous position-check disabled" in caplog.text
+    assert "no reconciliation_instrument_ids" in caplog.text
 
 
 def test_reconciliation_instrument_ids_skipped_in_vendor_build(monkeypatch):

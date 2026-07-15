@@ -626,6 +626,10 @@ class NUIBridgeActor(Actor):
             if _CommandProjection is not None
             else None
         )
+        # AL-P1-SAFE-008: count suppressed shared-account EXTERNAL position echoes.
+        # A counter plus debug log makes suppression auditable without turning a
+        # foreign fill into a strategy-scoped Telegram/journal event.
+        self._external_position_echo_count: int = 0
         # AL-P1-SAFE-002/003: separate PG connection for LISTEN (non-autocommit)
         self._pg_listen_conn = None
         self._pg_listen_available = False
@@ -1485,6 +1489,20 @@ class NUIBridgeActor(Actor):
 
     # ── Position Events ─────────────────────────────────────────────────
 
+    def _note_external_position_echo(self, event) -> None:
+        """Count/log shared-account EXTERNAL position echoes suppressed by the bridge."""
+        self._external_position_echo_count += 1
+        try:
+            self.log.debug(
+                "[NUIBridge] suppressed EXTERNAL position echo "
+                f"type={type(event).__name__} "
+                f"pid={getattr(event, 'position_id', '?')} "
+                f"iid={getattr(event, 'instrument_id', '?')} "
+                f"(total={self._external_position_echo_count})"
+            )
+        except Exception:
+            pass
+
     def _on_position_event(self, event) -> None:
         """Handle PositionOpened/Changed/Closed/Adjusted events.
 
@@ -1498,6 +1516,16 @@ class NUIBridgeActor(Actor):
         """
         # RECON-ADOPT 2026-04-25: capture NT StrategyId from event flow.
         self._capture_nt_strategy_id(event)
+        # AL-P1-SAFE-008: shared-account echo guard. Every strategy process sees
+        # account-wide userDataStream position events; foreign fills arrive here
+        # as EXTERNAL position events. Suppress all side effects for those echoes
+        # (Telegram trade notifications, funding writes, command projection), while
+        # still allowing owned/claimed positions to fall through.
+        _sid = getattr(event, "strategy_id", None)
+        if _sid is not None and _sid.is_external():
+            self._note_external_position_echo(event)
+            return
+
         # AL-P1-POSADJ-001: PositionAdjusted (funding/commission) — separate path
         if isinstance(event, PositionAdjusted):
             adj_type = int(event.adjustment_type)  # 1=COMMISSION, 2=FUNDING

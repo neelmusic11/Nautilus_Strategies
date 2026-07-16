@@ -133,6 +133,30 @@ def test_strategy_config_dict_rejects_binance_unsafe_order_id_tag(monkeypatch):
         runner._build_strategy_config_dict(cfg, dry_run=False, demo=True, testnet=False)
 
 
+def test_native_stop_does_not_enable_manage_stop_by_default(monkeypatch):
+    monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "local")
+    monkeypatch.delenv("NTV3_ENABLE_NATIVE_STOP_ON_SHUTDOWN", raising=False)
+    runner = _load_runner()
+    cfg = _base_cfg()
+    cfg["nt"]["capabilities"] = ["native_stop"]
+
+    values = runner._build_strategy_config_dict(cfg, dry_run=False, demo=True, testnet=False)
+
+    assert "manage_stop" not in values
+
+
+def test_native_stop_manage_stop_requires_operator_opt_in(monkeypatch):
+    monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "local")
+    monkeypatch.setenv("NTV3_ENABLE_NATIVE_STOP_ON_SHUTDOWN", "1")
+    runner = _load_runner()
+    cfg = _base_cfg()
+    cfg["nt"]["capabilities"] = ["native_stop"]
+
+    values = runner._build_strategy_config_dict(cfg, dry_run=False, demo=True, testnet=False)
+
+    assert values["manage_stop"] is True
+
+
 class _MockCursor:
     """Cursor that records execute() calls and returns a configured fetchall."""
 

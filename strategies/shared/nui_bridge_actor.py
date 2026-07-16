@@ -667,6 +667,9 @@ class NUIBridgeActor(Actor):
         self._pg_listen_available = False
         # N-22: monotonic time (seconds) after which the next reconnect attempt is allowed
         self._pg_listen_reconnect_at: float = 0.0
+        # Write-side PG reconnect cooldown. The LISTEN connection has its own
+        # lifecycle; quote/uPnL persistence must also self-heal after PG restarts.
+        self._pg_reconnect_at: float = 0.0
         # AL-P1-DATA-001/002: track which instruments have mark/funding subscriptions
         self._mark_subscribed: set = set()
         self._funding_subscribed: set = set()
@@ -705,6 +708,7 @@ class NUIBridgeActor(Actor):
         self._recon_running: bool = False
         self._recon_initial_done: bool = False
         self._last_recon_trigger_ns: int = 0
+        self._last_recon_trigger_monotonic_ns: int = 0
         self._last_native_recon_request_ns: int = 0
         self._native_recon_waiting: bool = False
         # Keyed by (instrument_id, direction) — hedge mode allows a venue
@@ -892,6 +896,11 @@ class NUIBridgeActor(Actor):
             interval=timedelta(seconds=30),
             callback=self._poll_pending_nui_commands,
         )
+        self.clock.set_timer(
+            name="nui_bridge_pg_write_watchdog",
+            interval=timedelta(seconds=30),
+            callback=self._pg_write_connection_watchdog,
+        )
 
         # AL-P2-ACCT-002: periodic purge of account events to bound memory
         self.clock.set_timer(
@@ -963,6 +972,11 @@ class NUIBridgeActor(Actor):
                 interval=timedelta(seconds=recon_interval),
                 start_time=start_dt,
                 callback=self._run_reconciliation_cycle,
+            )
+            self.clock.set_timer(
+                name="nui_bridge_reconciliation_watchdog",
+                interval=timedelta(seconds=60),
+                callback=self._run_reconciliation_watchdog,
             )
             self.log.info(
                 f"[NUIBridge] recon timer scheduled: interval={recon_interval}s, "
@@ -2729,6 +2743,11 @@ class NUIBridgeActor(Actor):
             return
 
         self._recon_running = True
+        self._last_recon_trigger_monotonic_ns = time.monotonic_ns()
+        try:
+            self._last_recon_trigger_ns = self.clock.timestamp_ns()
+        except Exception:
+            self._last_recon_trigger_ns = 0
         cycle_id = str(uuid.uuid4())
         try:
             # 1. Trigger NT-core's own cache↔venue reconciliation.
@@ -2766,6 +2785,32 @@ class NUIBridgeActor(Actor):
             })
         finally:
             self._recon_running = False
+
+    def _run_reconciliation_watchdog(self, event=None) -> None:
+        """Run reconciliation if the scheduled timer stops firing.
+
+        This is deliberately monotonic-wall-clock based, independent of the NT
+        clock. It catches runtime timer scheduling gaps while preserving the
+        staggered primary timer as the normal path.
+        """
+        if self._recon_running or not self._reconciliation_runtime_enabled():
+            return
+        if not self._pg_available:
+            return
+
+        now_ns = time.monotonic_ns()
+        interval_secs = max(30, int(getattr(self.config, "recon_interval_secs", 300) or 300))
+        overdue_ns = interval_secs * 1_000_000_000
+        last_ns = int(getattr(self, "_last_recon_trigger_monotonic_ns", 0) or 0)
+        if last_ns > 0 and (now_ns - last_ns) < overdue_ns:
+            return
+
+        self.log.warning(
+            "[NUIBridge] reconciliation watchdog firing: "
+            f"last_cycle_age_s={(now_ns - last_ns) / 1e9:.0f} "
+            f"threshold_s={interval_secs}"
+        )
+        self._run_reconciliation_cycle(event)
 
     def _request_native_execution_reconciliation(self, *, force: bool, reason: str) -> bool:
         now_ns = self.clock.timestamp_ns()
@@ -5076,6 +5121,9 @@ class NUIBridgeActor(Actor):
         iid = mark_price.instrument_id
         positions = self.cache.positions_open(instrument_id=iid)
         current_price = float(mark_price.value)
+        ensure_pg = getattr(self, "_ensure_pg_available", None)
+        if callable(ensure_pg):
+            ensure_pg()
 
         if not positions:
             # Fallback for rows not currently recoverable into NT cache:
@@ -5173,7 +5221,7 @@ class NUIBridgeActor(Actor):
         while iid_str is full NT format (e.g. 'BTCUSDT-PERP.BINANCE').
         """
         now_s = ts_event / 1_000_000_000
-        if not self._pg_available:
+        if not self._ensure_pg_available():
             return
 
         # Extract the base symbol from NT instrument_id
@@ -6016,6 +6064,48 @@ class NUIBridgeActor(Actor):
             self._pg_conn = None
             self._pg_available = False
 
+    def _ensure_pg_available(self) -> bool:
+        """Reconnect the bridge write connection when hot data paths notice PG is down."""
+        if self._pg_available and self._pg_conn is not None:
+            return True
+
+        now = time.monotonic()
+        reconnect_at = float(getattr(self, "_pg_reconnect_at", 0.0) or 0.0)
+        if now < reconnect_at:
+            return False
+
+        self._pg_reconnect_at = now + 5.0
+        self._log_pg_write_reconnect("warning", "[NUIBridge] PG write connection unavailable; attempting reconnect")
+        self._reconnect_pg()
+        ok = bool(self._pg_available and self._pg_conn is not None)
+        if ok:
+            self._log_pg_write_reconnect("info", "[NUIBridge] PG write connection reconnected")
+        return ok
+
+    def _log_pg_write_reconnect(self, level: str, message: str) -> None:
+        try:
+            logger = self.log
+        except Exception:
+            logger = logging.getLogger(__name__)
+        if logger is None:
+            logger = logging.getLogger(__name__)
+        getattr(logger, level)(message)
+
+    def _pg_write_connection_watchdog(self, event=None) -> None:
+        """Probe and self-heal the bridge write connection independent of LISTEN."""
+        if not self._ensure_pg_available():
+            return
+
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute("SELECT 1")
+        except Exception as exc:
+            self._log_pg_write_reconnect(
+                "warning",
+                f"[NUIBridge] PG write watchdog probe failed: {exc}",
+            )
+            self._reconnect_pg()
+
     def _insert_order_event(self, row: dict[str, Any]) -> None:
         """INSERT a row into order_events table (AL-P1-OEVT-001).
 
@@ -6349,7 +6439,7 @@ class NUIBridgeActor(Actor):
 
     def _upsert_quote_snapshot(self, row: dict[str, Any]) -> None:
         """UPSERT latest quote for an instrument (AL-P2-DATA-001/007)."""
-        if not self._pg_available:
+        if not self._ensure_pg_available():
             return
         try:
             with self._pg_conn.cursor() as cur:
@@ -6784,7 +6874,7 @@ class NUIBridgeActor(Actor):
 
     def _pg_notify(self, event_type: str, payload: dict) -> None:
         """Issue PG NOTIFY on the nautilus_events channel."""
-        if not self._pg_available:
+        if not self._ensure_pg_available():
             return
         try:
             msg = json.dumps({"type": event_type, **payload}, default=str)

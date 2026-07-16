@@ -999,6 +999,11 @@ def _derive_order_id_tag(cfg: dict) -> str:
     )
 
 
+def _env_flag_enabled(name: str) -> bool:
+    value = str(os.environ.get(name, "") or "").strip().lower()
+    return value in {"1", "true", "yes", "on"}
+
+
 def _build_strategy_config_dict(
     cfg: dict,
     dry_run: bool,
@@ -1034,10 +1039,14 @@ def _build_strategy_config_dict(
         strategy_config_dict["manage_contingent_orders"] = True
     if "managed_gtd" in nt_contract["capabilities"]:
         strategy_config_dict["manage_gtd_expiry"] = True
-    # AL-P1-CFG-001: native_stop → manage_stop=True
-    # NT auto-calls market_exit() on strategy.stop(), ensuring positions are
-    # flattened before shutdown. market_exit_reduce_only defaults to True.
-    if "native_stop" in nt_contract["capabilities"]:
+    # `manage_stop=True` makes NT auto-call market_exit() during strategy.stop().
+    # In container deployments that turns an ordinary restart/recompile into live
+    # position flattening; the NUI bridge can already be stopped before those fills
+    # are journaled. Keep it as an explicit operator action only.
+    if (
+        "native_stop" in nt_contract["capabilities"]
+        and _env_flag_enabled("NTV3_ENABLE_NATIVE_STOP_ON_SHUTDOWN")
+    ):
         strategy_config_dict["manage_stop"] = True
     if "external_order_claims" in nt_contract["capabilities"]:
         claims = _build_external_order_claims(cfg)

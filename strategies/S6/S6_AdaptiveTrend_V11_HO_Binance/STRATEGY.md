@@ -11,9 +11,9 @@ _Last updated: 2026-07-17_
 
 ## 1. Overview
 
-AdaptiveTrend V11 HO is a **monthly-rebalanced long/short momentum strategy** on cryptocurrency perpetual futures, based on arXiv paper 2602.11708v1 ("Systematic Trend-Following with Adaptive Portfolio Construction").
+AdaptiveTrend V11 HO is a **monthly-rebalanced long-only live momentum strategy** on cryptocurrency perpetual futures, based on arXiv paper 2602.11708v1 ("Systematic Trend-Following with Adaptive Portfolio Construction"). The research model can still form a short plan, but live config now blocks new short entries.
 
-It runs on **6-hour bars**, holds up to **10 longs + 5 shorts** simultaneously, and exits exclusively via **ATR trailing stops**. Three layers compose the full system:
+It runs on **6-hour bars**, holds up to **10 longs + 0 shorts** simultaneously, and exits exclusively via **ATR trailing stops**. Three layers compose the full system:
 
 1. **V9a Core** -- paper-faithful Algorithm 1 (momentum signal, grid-search calibration, ATR stop)
 2. **V11 RegimeGuard** -- 4-state BTC regime classifier that adjusts position sizing
@@ -37,7 +37,7 @@ It runs on **6-hour bars**, holds up to **10 longs + 5 shorts** simultaneously, 
    - alpha in {1.5, 2.0, 2.5, 3.0, 3.5} (ATR multiplier)
    - L in {5, 10, 20, 40} (momentum lookback bars)
    - 100 combinations per symbol; alpha >= ALPHA_FLOOR (2.5) enforced
-5. **Select**: top 10 longs (IS-Sharpe >= 1.3), top 5 shorts (IS-Sharpe >= 1.7)
+5. **Select**: top 10 longs (IS-Sharpe >= 1.3). Short-plan calibration may still be logged by the research model, but `max_short_trades: 0` blocks new short entries in live execution.
 6. **Compute regime** from BTC bar history (see Section 3)
 7. **Compute carry multiplier** from funding rates (HO variant only)
 
@@ -45,10 +45,10 @@ It runs on **6-hour bars**, holds up to **10 longs + 5 shorts** simultaneously, 
 
 - Symbol must be in the calibrated plan for current month
 - Max 1 entry per symbol per month
-- Entry signal: `MOM = (close - close[L]) / close[L]`; long if MOM > theta, short if MOM < -theta
-- Initial ATR stop: `close - alpha * ATR` (long) or `close + alpha * ATR` (short)
+- Entry signal: `MOM = (close - close[L]) / close[L]`; live entries are long-only (`MOM > theta`)
+- Initial ATR stop: `close - alpha * ATR` for longs
 - **Position weight = base_weight x regime_mult x carry_mult**
-- Capital: 70% to longs (divided equally), 30% to shorts (divided equally)
+- Capital: 70% to the long sleeve under the current model; the 30% short sleeve is inactive/unallocated in live long-only config.
 
 ### 2.3 Exit Rules
 
@@ -101,7 +101,7 @@ State D was observed in 9 months. Long trades in those months would have lost -$
 | GAMMA_L | 1.3 | Min IS-Sharpe for long candidates |
 | GAMMA_S | 1.7 | Min IS-Sharpe for short candidates |
 | MAX_LONG_TRADES | 10 | Max simultaneous longs |
-| MAX_SHORT_TRADES | 5 | Max simultaneous shorts |
+| MAX_SHORT_TRADES | 0 | Live short entries disabled; existing shorts, if any, remain managed for exit/recovery |
 | LAMBDA | 0.70 | Capital fraction to longs |
 | ALPHA_FLOOR | 2.5 | Min ATR multiplier for stops |
 | ATR_WINDOW | 14 | Wilder's ATR period (alpha = 1/k, NOT 2/(k+1)) |
@@ -114,6 +114,7 @@ State D was observed in 9 months. Long trades in those months would have lost -$
 | Parameter | Value | Meaning |
 |-----------|-------|---------|
 | hard_floor_pct | 0.0 | Exchange hard-floor disabled; ATR trailing stop remains the only strategy exit |
+| calibration_lookback_days | 365 | Long-only calibration lookback; 730d is only required for the 18-month short-quality filter |
 | daily_kill_threshold | 0.08 | Fleet field present but S6 uses its own -25% circuit breaker |
 | g1_enabled | false | Fleet G1 toggle present for schema/NUI uniformity; S6 does not use it for entries |
 

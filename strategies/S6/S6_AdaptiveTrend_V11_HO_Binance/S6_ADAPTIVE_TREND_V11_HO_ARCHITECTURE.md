@@ -35,7 +35,7 @@ nt-v3-at-v11-ho
 
 The YAML resolves `strategy_path` to `AdaptiveTrendV11_NT:AdaptiveTrendV11_NTStrategy`, `config_path` to `AdaptiveTrendV11_NT:AdaptiveTrendV11_NTConfig`, and account to `futures`.
 
-The strategy is a futures trend strategy on `6h` bars with a seeded universe. Calibration loads wider history from SQLite/PG inside the code, while live subscriptions start from the configured seed and are updated from the monthly plan. Position limits are `max_long_trades: 10` and `max_short_trades: 5`. The HO variant adds AJ carry-gate parameters `carry_lo`, `carry_hi`, `carry_up`, and `carry_dn`.
+The strategy is a futures trend strategy on `6h` bars with a seeded universe. Calibration loads wider history from SQLite/PG inside the code, while live subscriptions start from the configured seed and are updated from the monthly plan. Current live position limits are `max_long_trades: 10` and `max_short_trades: 0`, so new short entries are disabled. The HO variant adds AJ carry-gate parameters `carry_lo`, `carry_hi`, `carry_up`, and `carry_dn`.
 
 The config explicitly states the fleet SLBT gate toggles are no-ops in S6 today because S6 has its own 4-state regime plus AJ carry gate.
 
@@ -89,6 +89,7 @@ AdaptiveTrendV11 provides the base trend strategy interface and signal model. Ad
 
 - Futures risk helpers set leverage, evaluate margin, and read strategy equity.
 - `hard_floor_stop` helpers are imported, but current S6 config sets `hard_floor_pct: 0.0`; exchange hard-floor protection is disabled so ATR trailing remains the only strategy exit.
+- Current live S6 is long-only: `max_short_trades: 0` blocks new short entries while preserving exit/recovery handling for any existing short exposure.
 - Daily PnL kill exists as a mixin, but the YAML notes the fleet `daily_kill_threshold` is a no-op in S6 because S6 uses a -25% circuit breaker.
 - `on_save`/`on_load` persist state; cache recovery reconstructs open positions.
 - Mark-price handling updates uPnL and NUI overlays.

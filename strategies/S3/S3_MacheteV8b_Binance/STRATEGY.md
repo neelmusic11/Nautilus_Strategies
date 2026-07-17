@@ -61,7 +61,7 @@ SSL params (1h): length=10, ATR(14) Wilder.
 | REG-V11 | `reg_v11_enabled: false` — disabled until BTC 365d 1h backfill + REG-V11 seeding are validated |
 | RC1 history | `rc1_enabled: false` — DEFERRED (instrument_listing_dates table not ready) |
 | Universe | `universe: []` — dynamic, PG-discovered via `shared/universe_discovery.py` |
-| Capacity | Long-only `max_open_trades: 10`; live capacity counts PG-recovered open rows, NT cache positions, in-memory open positions, and pending exits. A pending exit does not free a slot until a confirmed fill closes it. |
+| Capacity | Long-only `max_open_trades: 10`; live capacity counts PG-recovered open rows, NT cache positions, in-memory open positions, and pending exits. A pending exit does not free a slot until a confirmed fill closes it. Boot-recovered PG rows are refreshed and released only after PG/cache confirm they are closed. |
 
 **Bug fixed 2026-05-18:** `_sl_on_btc_bar` call site was passing 4 args `(high, low, volume, ts_event)`. Mixin signature takes only `(self, high, low)`. Fixed at `MacheteV8b_NT.py:438`.
 

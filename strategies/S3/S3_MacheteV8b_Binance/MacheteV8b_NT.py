@@ -417,6 +417,8 @@ class MacheteV8b_NT(
 
         # Open position tracking: canon → entry_price
         self._positions: dict[str, float] = {}
+        self._pg_recovered_symbols: set[str] = set()
+        self._last_pg_capacity_refresh_s: float = 0.0
 
         # Per-symbol monotonic entry counter → unique HEDGING PositionId per entry
         # so opens land under the strategy namespace (S3-MACHETE-…), matching
@@ -1342,10 +1344,26 @@ class MacheteV8b_NT(
         return symbols
 
     def _effective_open_count(self) -> int:
+        self._refresh_pg_recovered_positions()
         return max(self._cache_open_count(), len(self._effective_open_symbols()))
 
     def _has_open_or_pending(self, canon: str) -> bool:
         return canon in self._effective_open_symbols()
+
+    def _cache_has_open_symbol(self, canon: str) -> bool:
+        raw = _FM.get(canon, canon)
+        try:
+            inst_id = InstrumentId.from_str(f"{raw}USDT-PERP.{self.cfg.venue}")
+            return bool(self.cache.positions_open(instrument_id=inst_id))
+        except Exception:
+            return False
+
+    def _pending_exit_canons(self) -> set[str]:
+        return {
+            canon
+            for canon in (self._canon_from_symbol(symbol) for symbol in self._pending_exit_ctx.values())
+            if canon
+        }
 
     @staticmethod
     def _canon_from_symbol(symbol: object) -> str:
@@ -1379,6 +1397,7 @@ class MacheteV8b_NT(
             if not canon or canon == "BTC":
                 continue
             recovered_symbols.add(canon)
+            self._pg_recovered_symbols.add(canon)
             self._positions[canon] = row.entry_price if row.entry_price > 0 else 0.0
             if row.pos_dir < 0 or row.side.lower() == "sell":
                 short_rows.append(canon)
@@ -1396,14 +1415,62 @@ class MacheteV8b_NT(
                 "against capacity and requiring operator reconciliation: %s",
                 sorted(set(short_rows)),
             )
-        if self._effective_open_count() > self.cfg.max_open_trades:
+        effective_count = max(self._cache_open_count(), len(self._effective_open_symbols()))
+        if effective_count > self.cfg.max_open_trades:
             log.error(
                 "[SL-05] live open count %d exceeds max_open_trades=%d; new entries "
                 "will be blocked until confirmed closes reduce exposure",
-                self._effective_open_count(),
+                effective_count,
                 self.cfg.max_open_trades,
             )
         return recovered_symbols
+
+    def _refresh_pg_recovered_positions(self) -> None:
+        if not self._pg_recovered_symbols:
+            return
+        now = _time.time()
+        if now - self._last_pg_capacity_refresh_s < 30.0:
+            return
+        self._last_pg_capacity_refresh_s = now
+
+        pg = getattr(self, "_pg", None)
+        conn = getattr(pg, "_conn", None)
+        if conn is None:
+            return
+
+        try:
+            recovered = load_open_positions_from_pg(conn, self.cfg.nui_strategy_id)
+        except Exception as exc:
+            log.warning("[SL-05] PG capacity refresh failed: %s", exc)
+            return
+
+        pg_symbols: set[str] = set()
+        for row in recovered:
+            canon = self._canon_from_symbol(row.symbol)
+            if not canon or canon == "BTC":
+                continue
+            pg_symbols.add(canon)
+            self._pg_recovered_symbols.add(canon)
+            if canon not in self._positions:
+                self._positions[canon] = row.entry_price if row.entry_price > 0 else 0.0
+
+        pending_exits = self._pending_exit_canons()
+        stale_symbols = self._pg_recovered_symbols - pg_symbols
+        released: list[str] = []
+        for canon in sorted(stale_symbols):
+            if canon in pending_exits or self._cache_has_open_symbol(canon):
+                continue
+            self._positions.pop(canon, None)
+            self._pg_recovered_symbols.discard(canon)
+            released.append(canon)
+
+        if released:
+            log.info(
+                "[SL-05] released %d stale PG-recovered capacity slots after "
+                "PG/cache confirmed closed: %s",
+                len(released),
+                released,
+            )
 
     def _nui_heartbeat(self, _) -> None:
         try:

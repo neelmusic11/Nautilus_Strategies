@@ -132,15 +132,11 @@ strategy:
 
   # Position limits
   max_long_trades: 10
-  # Long-only live posture: max_short_trades=0 blocks all new short entries
-  # in _process_entry while preserving exit/recovery handling for any existing
-  # short exposure.
-  max_short_trades: 0
-  # 365d is enough for long-only calibration: longs require the prior-month
-  # grid search, 6-month listing eligibility, BTC regime context, and carry
-  # context. The previous 730d value was for the 18-month short-quality filter.
-  calibration_lookback_days: 365
-  opposite_side_lock_mode: "off"
+  max_short_trades: 5
+  # 730d keeps the loader above the 18-month short-quality filter while also
+  # covering long-side listing, regime, carry, and prior-month calibration needs.
+  calibration_lookback_days: 730
+  opposite_side_lock_mode: "symbol"
   short_regime_filter_mode: "off"
 
   # AT-V11-HO canonical exit is the ATR trailing stop. Keep exchange hard-floor

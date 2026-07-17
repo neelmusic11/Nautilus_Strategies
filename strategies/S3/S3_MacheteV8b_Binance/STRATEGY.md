@@ -22,6 +22,8 @@ Exit: 1h SSL crossover AND Tenkan/Kijun cross OR close < Kijun. Hard stop -10%.
 
 **Source backtest:** `research_NTC/strategy_league/strategies/MacheteV8b_NT.py`.
 
+**Short-side status:** no S3/MacheteV8b short-side variant is approved for live. The validated Strategy League evidence is the long-only SL-05/MacheteV8b run (`research/strategy_league/BACKTEST_METHODOLOGY.md`, SL-05 rank #2, Sharpe +2.064, 9/9 windows). Repo history also records S3 as long-only in the HEDGING PositionId fix (`fix(S3/machete): mint HEDGING position_id on entry so orders fill + persist`). Short-side research found in this repo applies to S1/S7-style VisionDonchian bear-regime systems, not S3/MacheteV8b.
+
 **Class MRO:** `[OrderLifecycleMixin, PositionMetadataMixin, SLGateMixin, DailyPnLKillMixin, Strategy]` — see [`strategies/shared/MIXIN_ORDER.md`](../../shared/MIXIN_ORDER.md).
 
 ---
@@ -59,6 +61,7 @@ SSL params (1h): length=10, ATR(14) Wilder.
 | REG-V11 | `reg_v11_enabled: false` — disabled until BTC 365d 1h backfill + REG-V11 seeding are validated |
 | RC1 history | `rc1_enabled: false` — DEFERRED (instrument_listing_dates table not ready) |
 | Universe | `universe: []` — dynamic, PG-discovered via `shared/universe_discovery.py` |
+| Capacity | Long-only `max_open_trades: 10`; live capacity counts PG-recovered open rows, NT cache positions, in-memory open positions, and pending exits. A pending exit does not free a slot until a confirmed fill closes it. |
 
 **Bug fixed 2026-05-18:** `_sl_on_btc_bar` call site was passing 4 args `(high, low, volume, ts_event)`. Mixin signature takes only `(self, high, low)`. Fixed at `MacheteV8b_NT.py:438`.
 
@@ -90,5 +93,6 @@ the signed-off table into the deployment PR description.
 | 2026-05-17 | C1 port | Production wiring applied (imports, MRO, bootstrap, event hooks) |
 | 2026-05-18 | Dynamic Universe | G9($5M)/G1/G7/REG-V11 code wired; `universe:[]`→PG-discovered; `_sl_on_btc_bar` 4-arg bug fixed |
 | 2026-07-17 | Gate config audit | G1 documented as universally disabled; REG-V11 documented disabled in current YAML |
+| 2026-07-17 | Capacity drift fix | S3 remains long-only; no S3 short-side validation found. Live entry capacity now fails closed to the 10-long design by seeding open rows from PG and keeping rejected/pending exits counted until confirmed close. |
 | _TBD_ | T12 smoke | trade count vs SLBT W9 |
 | _TBD_ | Gate 3 | operator sign-off |

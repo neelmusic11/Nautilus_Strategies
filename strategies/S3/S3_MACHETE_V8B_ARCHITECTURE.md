@@ -30,7 +30,7 @@ nt-v3-s3-machete-v8b
 
 `strategy_path` is `MacheteV8b_NT:MacheteV8b_NT`; `config_path` is `MacheteV8b_NT:MacheteV8bConfig`; account is `futures`.
 
-The strategy is a long-only multi-signal 15m system with 1h informative filter/exit. Configured runtime includes dynamic universe, SQLite cold start path, `initial_equity: 400.0`, `max_open_trades: 10`, `startup_bars_15m: 500`, `stoploss: 0.10`, G1 disabled universally, G9 enabled at `$5M/day`, REG-V11 disabled pending BTC 365d 1h backfill and seeding validation, G7 volume sorting enabled, daily kill, hard floor, and position id prefix `S3-MACHETE-`.
+The strategy is a long-only multi-signal 15m system with 1h informative filter/exit. Configured runtime includes dynamic universe, SQLite cold start path, `initial_equity: 400.0`, `max_open_trades: 10`, `startup_bars_15m: 500`, `stoploss: 0.10`, G1 disabled universally, G9 enabled at `$5M/day`, REG-V11 disabled pending BTC 365d 1h backfill and seeding validation, G7 volume sorting enabled, daily kill, hard floor, and position id prefix `S3-MACHETE-`. No S3/MacheteV8b short-side backtest or development-history approval exists in this repo; short-side validation references belong to other strategies. Live capacity must therefore preserve the long-only 10-slot design: PG-recovered rows, NT cache positions, in-memory positions, and pending exits all count until a close is confirmed.
 
 ## Strategy Components
 

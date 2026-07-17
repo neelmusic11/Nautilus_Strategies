@@ -52,6 +52,7 @@ from strategies.shared.boot_checks import assert_bnb_burn_disabled
 from strategies.shared.futures_risk import get_strategy_equity
 from strategies.shared.hard_floor_stop import SAFETY_ORDER_TAG  # I-1 safety-order tag
 from strategies.shared.nui_pg_wiring import init_nui_and_pg, register_force_exit_callback
+from strategies.shared.position_recovery import load_open_positions_from_pg
 
 # B-007 (S3, 5th fleet deletion): S3 no longer inherits the 4 shared mixins.
 # All four CARRIED BEHAVIOR in S3 (like S5, unlike S6/S1V1C/S11 where SLGate +
@@ -462,6 +463,7 @@ class MacheteV8b_NT(
         )
         init_nui_and_pg(self)
         register_force_exit_callback(self)
+        recovered_open_symbols = self._seed_positions_from_pg()
 
         venue = self.cfg.venue
         btc_raw = _FM.get("BTC", "BTC")  # "BTC"
@@ -485,6 +487,13 @@ class MacheteV8b_NT(
                 _raw = set(filter_by_rc1(read_pg_dsn(), sorted(_raw), self.cfg.min_history_months))
             _universe = sorted(s for s in _raw if s not in _BL and s != "BTC")
             log.info("[S3] Dynamic universe: %d symbols after blacklist", len(_universe))
+
+        if recovered_open_symbols:
+            _universe = sorted(set(_universe) | recovered_open_symbols)
+            log.info(
+                "[S3] Added %d PG-recovered open symbols to subscription universe",
+                len(recovered_open_symbols),
+            )
 
         self._signal_queue: dict[int, list[dict]] = {}
 
@@ -1006,11 +1015,11 @@ class MacheteV8b_NT(
             "aw_macd=%s g_moist=%s hlhb=%s → entry=%s in_pos=%s",
             canon, st.bar_count,
             quickie, scalp, adx_smas, awesome_macd_, gettin_moist, hlhb,
-            entry_signal, (canon in self._positions),
+            entry_signal, self._has_open_or_pending(canon),
         )
 
         # ── Entry ─────────────────────────────────────────────────────────────
-        if entry_signal and canon not in self._positions:
+        if entry_signal and not self._has_open_or_pending(canon):
             # NT cache sync (HEDGING guard — BUG-3 pattern)
             raw = _FM.get(canon, canon)
             inst_id = InstrumentId.from_str(f"{raw}USDT-PERP.{self.cfg.venue}")
@@ -1019,12 +1028,13 @@ class MacheteV8b_NT(
                 self._positions[canon] = close
 
             elif self._rc1_ok(canon, bar.ts_event):
-                if len(self._positions) < self.cfg.max_open_trades:
+                open_count = self._effective_open_count()
+                if open_count < self.cfg.max_open_trades:
                     log.info(
                         "[SL-05] %s ENTRY close=%.4f bar#%d open=%d/%d "
                         "(q=%s sc=%s as=%s am=%s gm=%s hl=%s)",
                         canon, close, st.bar_count,
-                        len(self._positions) + 1, self.cfg.max_open_trades,
+                        open_count + 1, self.cfg.max_open_trades,
                         quickie, scalp, adx_smas, awesome_macd_, gettin_moist, hlhb,
                     )
                     if self.cfg.g7_volume_sort:
@@ -1038,7 +1048,7 @@ class MacheteV8b_NT(
                     else:
                         self._open_position(canon, bar)
                 else:
-                    log.debug("[SL-05] %s capacity BLOCK (%d/%d)", canon, len(self._positions), self.cfg.max_open_trades)
+                    log.debug("[SL-05] %s capacity BLOCK (%d/%d)", canon, open_count, self.cfg.max_open_trades)
             else:
                 log.debug("[SL-05] %s RC1 BLOCK", canon)
 
@@ -1250,13 +1260,26 @@ class MacheteV8b_NT(
         if coid in self._pending_entry_ctx:
             fill_handlers.handle_entry_fill(self, event)
         elif coid in self._pending_exit_ctx:
+            canon = self._canon_from_symbol(self._pending_exit_ctx.get(coid))
             fill_handlers.handle_exit_fill(self, event)
+            if canon:
+                self._positions.pop(canon, None)
 
     def on_order_rejected(self, event) -> None:
         # B-007: mixin logged the WARNING denial line then chained super();
         # OrderLogService now emits the (byte-identical) line, super()→Strategy.
         self._order_log.log_denial(event, "REJECTED", str(event.reason))
         super().on_order_rejected(event)
+        coid = event.client_order_id.value
+        if coid in self._pending_exit_ctx:
+            canon = self._canon_from_symbol(self._pending_exit_ctx.get(coid))
+            if canon and canon not in self._positions:
+                self._positions[canon] = 0.0
+                log.warning(
+                    "[SL-05] restored %s as open after rejected pending exit; "
+                    "capacity remains consumed until confirmed close",
+                    canon,
+                )
         from strategies.shared import fill_handlers
         fill_handlers.handle_rejection(self, event)
 
@@ -1302,10 +1325,85 @@ class MacheteV8b_NT(
         return resp.json()
 
     def _count_open_positions(self) -> int:
+        return self._effective_open_count()
+
+    def _cache_open_count(self) -> int:
         try:
             return len(self.cache.positions_open(strategy_id=self.id))
         except Exception:
-            return len(self._positions)
+            return 0
+
+    def _effective_open_symbols(self) -> set[str]:
+        symbols = set(self._positions)
+        for symbol in self._pending_exit_ctx.values():
+            canon = self._canon_from_symbol(symbol)
+            if canon:
+                symbols.add(canon)
+        return symbols
+
+    def _effective_open_count(self) -> int:
+        return max(self._cache_open_count(), len(self._effective_open_symbols()))
+
+    def _has_open_or_pending(self, canon: str) -> bool:
+        return canon in self._effective_open_symbols()
+
+    @staticmethod
+    def _canon_from_symbol(symbol: object) -> str:
+        text = str(symbol or "").upper().strip()
+        if not text:
+            return ""
+        text = text.split(".", 1)[0]
+        if text.endswith("-PERP"):
+            text = text[:-5]
+        if text.endswith("USDT"):
+            text = text[:-4]
+        return _FR.get(text, text)
+
+    def _seed_positions_from_pg(self) -> set[str]:
+        pg = getattr(self, "_pg", None)
+        conn = getattr(pg, "_conn", None)
+        if conn is None:
+            log.warning("[SL-05] PG open-position seed skipped: PgTradeWriter has no connection")
+            return set()
+
+        try:
+            recovered = load_open_positions_from_pg(conn, self.cfg.nui_strategy_id)
+        except Exception as exc:
+            log.warning("[SL-05] PG open-position seed failed: %s", exc)
+            return set()
+
+        recovered_symbols: set[str] = set()
+        short_rows: list[str] = []
+        for row in recovered:
+            canon = self._canon_from_symbol(row.symbol)
+            if not canon or canon == "BTC":
+                continue
+            recovered_symbols.add(canon)
+            self._positions[canon] = row.entry_price if row.entry_price > 0 else 0.0
+            if row.pos_dir < 0 or row.side.lower() == "sell":
+                short_rows.append(canon)
+
+        if recovered_symbols:
+            log.warning(
+                "[SL-05] seeded %d open S3 positions from PG live_trades for "
+                "capacity fidelity: %s",
+                len(recovered_symbols),
+                sorted(recovered_symbols),
+            )
+        if short_rows:
+            log.error(
+                "[SL-05] PG shows short rows for long-only S3; leaving them counted "
+                "against capacity and requiring operator reconciliation: %s",
+                sorted(set(short_rows)),
+            )
+        if self._effective_open_count() > self.cfg.max_open_trades:
+            log.error(
+                "[SL-05] live open count %d exceeds max_open_trades=%d; new entries "
+                "will be blocked until confirmed closes reduce exposure",
+                self._effective_open_count(),
+                self.cfg.max_open_trades,
+            )
+        return recovered_symbols
 
     def _nui_heartbeat(self, _) -> None:
         try:
@@ -1377,7 +1475,12 @@ class MacheteV8b_NT(
 
         open_positions = self.cache.positions_open(instrument_id=inst_id)
         if not open_positions:
-            self._positions.pop(canon, None)
+            log.warning(
+                "[SL-05] close requested for %s but NT cache has no open position; "
+                "keeping capacity slot consumed until PG/venue reconciliation "
+                "confirms close",
+                canon,
+            )
             return
 
         for pos in open_positions:
@@ -1392,7 +1495,6 @@ class MacheteV8b_NT(
             )
             self.register_pending_exit(close_order.client_order_id.value, inst_id.symbol.value)
             self.submit_order(close_order, position_id=pos.id)
-        self._positions.pop(canon, None)
 
     # ── Gate helpers ──────────────────────────────────────────────────────────
 
@@ -1423,9 +1525,9 @@ class MacheteV8b_NT(
         log.info("[SL-05] G7 flush: %d signals pending (sorted by USDT notional)", len(pending))
         for sig in pending:
             sym = sig["sym"]
-            if sym in self._positions:
+            if self._has_open_or_pending(sym):
                 continue
-            if len(self._positions) >= self.cfg.max_open_trades:
+            if self._effective_open_count() >= self.cfg.max_open_trades:
                 break
             self._open_position(sym, sig["bar"])
 

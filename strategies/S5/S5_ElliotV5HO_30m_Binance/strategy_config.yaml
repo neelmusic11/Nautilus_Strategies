@@ -114,8 +114,8 @@ strategy:
   max_atr_pct: 0.10
   max_candle_range_pct: 0.12
 
-  # SLGate / shared-gate configs — leave OFF initially; flip via NUI ack
-  # once SL-08 G-VWAP equivalents are calibrated for SL-11 universe.
+  # SLGate / shared-gate configs — leave OFF. G1 is universally disabled; do
+  # not enable any shared gate without a new backtest-approved decision.
   g1_enabled: false
   btc_sma_bars: 4800
   g9_enabled: false

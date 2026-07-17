@@ -114,7 +114,7 @@ replay). Preload window per pair:
 | ROI tiers | 4.0 / 3.2 / 1.8 / 0.0 % at 0 / 40 / 87 / 201 bars (FIX-SL08-A) |
 | Daily PnL kill | `daily_kill_threshold = 0.08` (live equity via `get_strategy_equity`) |
 | Hard-floor (exchange-side) | 12% via `shared.hard_floor_stop` |
-| SLGate stack | G2 / S13 / S14 / G9-LIQ / GAMMA / G1 / G9 / RC1 — all OFF by default |
+| SLGate stack | G1 disabled universally; G9 + RC1 are ON in current YAML; G2 / S13 / S14 / G9-LIQ / GAMMA / REG-V11 are OFF |
 | G-VWAP regime gates | macro / dev / width — all OFF by default (W3 bear-grind fix configurable) |
 
 ---

@@ -133,6 +133,13 @@ strategy:
   # Position limits
   max_long_trades: 10
   max_short_trades: 5
+  calibration_lookback_days: 730
+  opposite_side_lock_mode: symbol
+  short_regime_filter_mode: off
+
+  # AT-V11-HO canonical exit is the ATR trailing stop. Keep exchange hard-floor
+  # disabled unless the safety-order path is validated not to block ATR exits.
+  hard_floor_pct: 0.0
 
   # ── SLBT GATE STACK ───────────────────────────────────────────────────
   # Canonical schema (16 toggles + 1 threshold). ALL toggles are no-ops

@@ -1,6 +1,6 @@
 # SL-05 MacheteV8b — Strategy Reference
 
-Last updated: 2026-05-18
+Last updated: 2026-07-17
 
 ---
 
@@ -53,10 +53,10 @@ SSL params (1h): length=10, ATR(14) Wilder.
 | Hard stop | 10% (`cfg.stoploss`) |
 | Daily PnL kill | `daily_kill_threshold = 0.08` |
 | Hard-floor | 12% via `shared.hard_floor_stop` |
-| G1 BTC SMA | `g1_enabled: true` — entry block + force-exit open longs when BTC < SMA(4800×1h) |
+| G1 BTC SMA | `g1_enabled: false` — universally disabled by operator ruling 2026-07-11; code path remains but is inactive in YAML |
 | G9 volume | `min_daily_notional_usdt: 5_000_000` ($5M/day, ~185 symbols) — ON |
 | G7 signal sort | `g7_volume_sort: true` — signals sorted by `close × volume` desc per bar |
-| REG-V11 | `reg_v11_enabled: true` — ON |
+| REG-V11 | `reg_v11_enabled: false` — disabled until BTC 365d 1h backfill + REG-V11 seeding are validated |
 | RC1 history | `rc1_enabled: false` — DEFERRED (instrument_listing_dates table not ready) |
 | Universe | `universe: []` — dynamic, PG-discovered via `shared/universe_discovery.py` |
 
@@ -88,6 +88,7 @@ the signed-off table into the deployment PR description.
 | Date | Phase | Outcome |
 | --- | --- | --- |
 | 2026-05-17 | C1 port | Production wiring applied (imports, MRO, bootstrap, event hooks) |
-| 2026-05-18 | Dynamic Universe | G9($5M)/G1/G7/REG-V11 wired; `universe:[]`→PG-discovered; `_sl_on_btc_bar` 4-arg bug fixed |
+| 2026-05-18 | Dynamic Universe | G9($5M)/G1/G7/REG-V11 code wired; `universe:[]`→PG-discovered; `_sl_on_btc_bar` 4-arg bug fixed |
+| 2026-07-17 | Gate config audit | G1 documented as universally disabled; REG-V11 documented disabled in current YAML |
 | _TBD_ | T12 smoke | trade count vs SLBT W9 |
 | _TBD_ | Gate 3 | operator sign-off |

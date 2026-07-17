@@ -1,5 +1,5 @@
 # S11 ns4dca CTL — Consolidated Strategy Reference
-_Last updated: 2026-05-18_
+_Last updated: 2026-07-17_
 
 ---
 
@@ -52,11 +52,11 @@ Only the highest-priority signal fires per bar. Maximum 1 entry per pair per bar
 
 | Gate | Condition | Effect |
 |------|-----------|--------|
-| **G1** | BTC 1h close < SMA(4800×1h) | Block all entries (`g1_enabled: true`, 2026-05-18); **no force-exit Phase 1** |
+| **G1** | BTC 1h close < SMA(4800×1h) | Code path is valid entry-block-only logic, but current YAML has `g1_enabled: false`; no force-exit path |
 | **S13** | BTC 1h close < BTC 1h EMA200 | Suppress `clucha_signal` entries |
 | **S14** | BTC 1h EMA200 24-bar slope <= 0 | Suppress `nfix29` entries |
 
-G1 is an entry-block-only gate for Phase 1 (no force-exit). `_btc_1h_close` buffer raised to `max(300, btc_sma_bars + 100)` = 4900 bars when `g1_enabled`. The NT live port loads this from the platform marketdata DSN and fails closed until enough BTC 1h history is present, so a restart cannot trade with uninitialized BTC gates.
+G1 remains correct in code as an entry-block-only gate: `_check_entry` blocks only when `self._cfg.g1_enabled and not self._btc_g1_bull`, and BTC SMA state is updated only when the toggle is on. Current live YAML keeps `g1_enabled: false`, so the filter is inert while preserving the implementation for any future backtest-approved enablement.
 
 S13 eliminates the clucha regime flip (IS: +$957, OOS without gate: -$143). S14 prevents nfix29 from entering during BTC downtrends.
 
@@ -92,11 +92,9 @@ When multiple entries fire at the same timestamp and the cap is reached:
 | Control | Value / Status |
 |---|---|
 | Hard stop | 12% (`STOPLOSS_FLOOR`) |
-| G1 BTC SMA | `g1_enabled: true` — entry block only; no force-exit (Phase 1 decision) |
-| G9 volume | `min_daily_notional_usdt: 1_000_000` ($1M/day) — rolling per-entry on live 5m buffers |
-| G7 signal sort | disabled — not wired for S11 |
-| REG-V11 | disabled — not wired for S11 |
-| RC1 history | disabled — not applicable (SPOT; no PG coverage) |
+| G1 BTC SMA | `g1_enabled: false` — code path OK, YAML-disabled universally |
+| G9 volume | `g9_enabled: true`, `min_daily_notional_usdt: 1_000_000` ($1M/day) — rolling per-entry on live 5m buffers |
+| Other SLBT YAML filters | G2 / G9-LIQ / G7 / RC1 / REG-V11 / S13 / S14 / VSCORE / GAMMA / G2-HO / G-VWAP all disabled in current YAML |
 | Universe | **explicit list** — kept in `core/config.py UNIVERSE`; PG discovery blocked (SPOT: no futures candles) |
 
 **Bug fixed 2026-05-18:** `_sl_on_btc_bar` call — S11 does not call `_sl_on_btc_bar` (no `SLGateMixin` in MRO); this fix applied to S2/S3/S7/S8 only.
@@ -383,7 +381,7 @@ S11/S11_ns4dca_Binance/
 
 | Data | Source | Table | Notes |
 |------|--------|-------|-------|
-| BTC 1h close | NT-V3 marketdata PG | candles | For G1/S13/S14 gates (4900 bars loaded when G1 enabled) |
+| BTC 1h close | NT-V3 marketdata PG | candles | For G1/S13/S14 gates; 4900 bars are loaded only if G1 is enabled |
 | 5m bars | NT-V3 marketdata PG + live WebSocket fallback | candles / live feed | DB warmup passes immediately when updater has history |
 | Universe list | core/config.py | N/A | ~152 USDT spot pairs |
 

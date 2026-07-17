@@ -37,7 +37,7 @@ nt-v3-s5-elliot-v5ho-30m
 
 `strategy_path` is `ElliotV5HO_30m_NT:ElliotV5HO_30m_NTStrategy`; `config_path` is `ElliotV5HO_30m_NT:ElliotV5HO_30m_NTConfig`; account is `futures`.
 
-The strategy is a long-only EWO dip-buy variant on 30m bars synthesized from a 5m feed. It includes dynamic volatility-adjusted low offset, pair 1h and BTC 1h trend filters, ROI tiers, trailing stop, time-based exit, custom stop tightening, health filters, daily kill, hard floor, position id prefix `S5-E5HO30-`, and disabled UPNL streaming because no mark/quote subscription is wired.
+The strategy is a long-only EWO dip-buy variant on 30m bars synthesized from a 5m feed. It includes dynamic volatility-adjusted low offset, pair 1h and BTC 1h trend filters used by the Entry-2 signal, ROI tiers, trailing stop, time-based exit, custom stop tightening, health filters, daily kill, hard floor, position id prefix `S5-E5HO30-`, and disabled UPNL streaming because no mark/quote subscription is wired. Fleet SLGate filters, including G1, are present in code/config but YAML-disabled for the current live configuration.
 
 ## Strategy Components
 
@@ -254,7 +254,7 @@ v            v                                       +------+ +-----------------
 +---------+ +---------------------------------------+          |NO        |YES
 | SELL    | | profit>=0.03 and close <              |          v          v
 | stop or | | peak*(1-0.005)?                       |       +------+ +----------------------+
-| custom  | +---------------------------------------+       | END  | | G1/G9/RC1 ok?       |
+| custom  | +---------------------------------------+       | END  | | SLGate toggles ok?  |
 +---------+ |YES       |NO                                  +------+ +----------------------+
             v          v                                            |NO        |YES
        +---------+ +--------------------------------------+          v          v

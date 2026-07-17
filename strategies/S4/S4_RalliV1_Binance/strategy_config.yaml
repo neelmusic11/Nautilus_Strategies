@@ -88,7 +88,9 @@ strategy:
   custom_sl_profit: 0.001
   custom_sl_value: 0.005
 
-  # SLGate / shared-gate configs — leave OFF; flip via NUI at Gate 3.
+  # SLGate / shared-gate configs. G1 is universally disabled; G9 and RC1 are
+  # intentionally ON for this strategy; remaining optional filters stay OFF
+  # unless a new backtest-approved enablement decision exists.
   g1_enabled: false
   btc_sma_bars: 4800
   g9_enabled: true            # ON (2026-06-16): liquidity filter design-intent; backtest edge holds on 43 liquid syms

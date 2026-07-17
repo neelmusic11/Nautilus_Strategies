@@ -169,7 +169,24 @@ class AdaptiveTrendV11_NTConfig(StrategyConfig, frozen=True, forbid_unknown_fiel
     # Fraction of entry price for the hard floor stop. 0.20 = 20% from entry.
     # Set to 0.0 to disable. The stop lives on the exchange and survives
     # process crashes.
-    hard_floor_pct: float = 0.20
+    # AT-V11-HO uses ATR as the canonical exit. The exchange hard-floor stop is
+    # disabled by default because it can block normal ATR exits via the open-exit
+    # gate; re-enable only after validating the safety order path separately.
+    hard_floor_pct: float = 0.0
+
+    # Short-quality filter requires 18 months of loaded history. Keep the
+    # calibration loader above that floor so the short leg can form.
+    calibration_lookback_days: int = 730
+
+    # Entry-side exposure guard. "off" preserves original behavior, "symbol"
+    # prevents simultaneous long/short exposure on the same symbol, and
+    # "global" prevents any mixed long/short exposure across the strategy.
+    opposite_side_lock_mode: str = "off"
+
+    # Entry-side short regime guard. "off" preserves original behavior.
+    # "bear_only" blocks new shorts in BTC bull regimes A/B while preserving
+    # the existing C/D sizing rules for bear regimes.
+    short_regime_filter_mode: str = "off"
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -930,6 +947,17 @@ REGIME_VOL_THRESHOLD = 0.40   # ATR rank below this pct -> "stable" volatility
 REGIME_D_SHORT_MULT  = 0.50   # State D: shorts run at half size (regime_dhybrid rule)
 
 _REGIME_MIN_BARS = REGIME_SMA_BARS + ATR_WINDOW + 5   # = 219
+
+
+def _short_regime_filter_blocks(mode: str, regime_state: str) -> bool:
+    """Return True when a configured short-only regime filter blocks entry."""
+    mode_norm = str(mode or "off").strip().lower().replace("-", "_")
+    if mode_norm in {"off", "none", "false", "0"}:
+        return False
+    state = str(regime_state or "").strip().upper()
+    if mode_norm in {"bear_only", "btc_bear_only", "g1_bear_only"}:
+        return state in {"A", "B"}
+    return False
 
 
 def compute_regime_state(btc_df: pd.DataFrame) -> tuple[str, float, float]:
@@ -1949,6 +1977,23 @@ class AdaptiveTrendV11_NTStrategy(
             except Exception:
                 return set()
         return set(self._open_positions)
+
+    def _opposite_side_lock_blocks(self, sym: str, direction: str) -> bool:
+        """Return True when the configured mixed-side exposure guard blocks entry."""
+        mode = str(getattr(self._cfg, "opposite_side_lock_mode", "off") or "off").lower()
+        if mode in {"", "off", "none", "false"}:
+            return False
+        if mode == "symbol":
+            if sym not in self._current_open_position_symbols():
+                return False
+            meta = self._get_sym_metadata(sym)
+            existing_direction = str(getattr(meta, "direction", "") or "").lower()
+            return existing_direction != direction
+        if mode == "global":
+            n_long, n_short = self._get_long_short_counts()
+            return (direction == "long" and n_short > 0) or (direction == "short" and n_long > 0)
+        log.warning(f"[ENTRY] Unknown opposite_side_lock_mode={mode!r}; preserving original behavior")
+        return False
 
     def __init__(self, config: AdaptiveTrendV11_NTConfig) -> None:
         super().__init__(config)
@@ -3010,12 +3055,28 @@ class AdaptiveTrendV11_NTStrategy(
                 f"sets {direction} multiplier=0.0"
             )
             return
+        if is_short and _short_regime_filter_blocks(
+            getattr(self._cfg, "short_regime_filter_mode", "off"),
+            plan.regime_state,
+        ):
+            log.info(
+                f"[ENTRY] {sym}: SHORT REGIME BLOCK — State {plan.regime_state} "
+                f"mode={self._cfg.short_regime_filter_mode}"
+            )
+            return
 
         # Position limit check (RR-W1-001: dry-run/live split)
         n_long, n_short = self._get_long_short_counts()
         if direction == "long" and n_long >= self._cfg.max_long_trades:
             return
         if direction == "short" and n_short >= self._cfg.max_short_trades:
+            return
+
+        if self._opposite_side_lock_blocks(sym, direction):
+            log.debug(
+                f"[ENTRY] {sym}: skip — opposite-side lock "
+                f"mode={self._cfg.opposite_side_lock_mode} direction={direction}"
+            )
             return
 
         # Compute weight: base_weight × regime_mult × carry_gate
@@ -3549,7 +3610,8 @@ class AdaptiveTrendV11_NTStrategy(
             log.warning("[NT] No PG DSN configured — calibration load failed")
             return {}
 
-        lookback_ns = int(pd.Timedelta(days=365).value)
+        lookback_days = int(getattr(self._cfg, "calibration_lookback_days", 730))
+        lookback_ns = int(pd.Timedelta(days=lookback_days).value)
         start_ns    = int(bar_ts.value) - lookback_ns
 
         try:

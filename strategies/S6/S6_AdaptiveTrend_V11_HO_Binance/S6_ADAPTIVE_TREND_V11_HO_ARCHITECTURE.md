@@ -88,7 +88,7 @@ AdaptiveTrendV11 provides the base trend strategy interface and signal model. Ad
 ## Risk And Operations
 
 - Futures risk helpers set leverage, evaluate margin, and read strategy equity.
-- `hard_floor_stop` provides exchange-level floor stop protection.
+- `hard_floor_stop` helpers are imported, but current S6 config sets `hard_floor_pct: 0.0`; exchange hard-floor protection is disabled so ATR trailing remains the only strategy exit.
 - Daily PnL kill exists as a mixin, but the YAML notes the fleet `daily_kill_threshold` is a no-op in S6 because S6 uses a -25% circuit breaker.
 - `on_save`/`on_load` persist state; cache recovery reconstructs open positions.
 - Mark-price handling updates uPnL and NUI overlays.
@@ -480,8 +480,8 @@ SIGNAL FLOW EXTENSION - DATA AND ORDER FEEDBACK
 | Fill feedback            |
 | attaches _S6 metadata    |
 | records open PG/NUI      |
-| hard floor stop submitted|
-| floor_pct=0.20 if enabled|
+| hard floor disabled      |
+| hard_floor_pct=0.0       |
 +--------------------------+
            |
            v

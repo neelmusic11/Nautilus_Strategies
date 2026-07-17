@@ -1,5 +1,5 @@
 # AdaptiveTrend V11 HO — Consolidated Strategy Reference
-_Last updated: 2026-05-06_
+_Last updated: 2026-07-17_
 
 ---
 
@@ -56,6 +56,7 @@ It runs on **6-hour bars**, holds up to **10 longs + 5 shorts** simultaneously, 
 - Stop ratchets: `stop = max(stop, close - alpha * ATR)` for longs (every bar)
 - Positions carry across month boundaries -- never force-closed at month end
 - `entry_after` carryover: if a symbol exits mid-month, re-entry is blocked until after the exit timestamp (inclusive: `bar_ts <= entry_after`)
+- The exchange hard-floor stop is intentionally disabled in live config: `hard_floor_pct: 0.0`. The original/backtest intention is ATR-only exits; a separate hard-floor can block normal ATR exits through the open-exit gate unless the safety-order path is separately validated.
 
 ### 2.4 Carry Gate (HO variant)
 
@@ -107,6 +108,14 @@ State D was observed in 9 months. Long trades in those months would have lost -$
 | FEE_RATE | 0.0004 | Taker fee per side |
 | MIN_VOL_USDT_6H | 5,000,000 | Min 6H volume for universe |
 | MIN_LISTING_MONTHS | 6 | Min months listed to qualify |
+
+### Live Runtime Guardrails
+
+| Parameter | Value | Meaning |
+|-----------|-------|---------|
+| hard_floor_pct | 0.0 | Exchange hard-floor disabled; ATR trailing stop remains the only strategy exit |
+| daily_kill_threshold | 0.08 | Fleet field present but S6 uses its own -25% circuit breaker |
+| g1_enabled | false | Fleet G1 toggle present for schema/NUI uniformity; S6 does not use it for entries |
 
 ### V11 Regime (immutable)
 

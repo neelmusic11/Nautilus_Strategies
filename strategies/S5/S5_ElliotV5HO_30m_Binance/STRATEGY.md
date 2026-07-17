@@ -1,5 +1,5 @@
 # SL-11 ElliotV5HO_30m — Strategy Reference
-_Last updated: 2026-05-15_
+_Last updated: 2026-07-17_
 
 ---
 
@@ -132,7 +132,7 @@ Budget: 600s wall-clock. Typical observed latency: TBD at T12 smoke.
 | Time exit | `cfg.time_exit_*` | 24 bars + profit <= -1% |
 | Daily PnL kill | `DailyPnLKillMixin` (C0.5) | `daily_kill_threshold = 0.08` (block entries on -8% intraday) |
 | Hard-floor stop | `cfg.hard_floor_pct` | 0.12 (synthetic; not yet wired in this port) |
-| SLGate stack | `SLGateMixin` (G1/G2/S13/S14/G9/RC1/REG-V11) | all disabled by default; flip via NUI at Gate 3 |
+| SLGate stack | `SLGateMixin` (G1/G2/S13/S14/G9/RC1/REG-V11) | all YAML-disabled; G1 is universally disabled and must not be re-enabled without a new backtest decision |
 
 ---
 
@@ -151,7 +151,7 @@ These are documented now and revisited at Gate 3 or post-live:
 - **NT-core RSI returns `[0, 1]` (not canonical `[0, 100]`)**: discovered during T12 smoke. The strategy compensates by multiplying RSI by 100 at the read site so `cfg.rsi_buy = 60` keeps its canonical-scale semantics. SL-08 (RalliV1) and SL-05 (MacheteV8b) ports will need the same compensation when they wire RSI gates.
 - **Hard-floor stop not yet wired**: `cfg.hard_floor_pct = 0.12` is configured but not enforced by a separate stop submission. Pre-live gate (§7 of plan) requires this.
 - **Order routing TODOs**: `_open_position` / `_close_position` currently log-and-mutate `_SymState` only. Real NT order submission lands before live promotion.
-- **SLGate funding state**: requires PG `funding_rates` table populated. Strategy currently runs with `g2_enabled: false`; flip after operator confirms funding data is fresh.
+- **SLGate funding state**: requires PG `funding_rates` table populated. Strategy currently runs with `g2_enabled: false`; keep disabled until a backtest-approved enablement decision exists.
 - **Sample-size caveat**: SL-11 W3=1 in OOS distribution — single-window outlier. Aggregated W1-W9 result is the metric; document any single-window anomaly per Rule 5.
 
 ### Gate-3 review items — Phase G3 wire-ups (RESOLVED 2026-05-15)

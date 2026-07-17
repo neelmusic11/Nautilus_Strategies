@@ -82,7 +82,7 @@ incoming bar
         + if open: _check_exit()
         + if flat and capacity: _check_entry()
               |
-              +-- G1 BTC SMA-200d entry block
+              +-- G1 BTC SMA-200d entry block (code path present; YAML disabled)
               +-- G9 rolling 30d spot notional gate
               +-- compute cached 5m indicators
               +-- compute/expand 1h indicators
@@ -217,7 +217,7 @@ SIGNAL FLOW
   |           +-- _close_position()
   |
   +-- if flat and capacity:
-        +-- G1 BTC SMA-200d
+        +-- G1 BTC SMA-200d (only when g1_enabled is true)
         +-- G9 rolling 30d notional
         +-- _get_5m_indicators()
         +-- _compute_1h_scalars_expanded()

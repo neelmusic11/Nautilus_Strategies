@@ -30,7 +30,7 @@ nt-v3-s3-machete-v8b
 
 `strategy_path` is `MacheteV8b_NT:MacheteV8b_NT`; `config_path` is `MacheteV8b_NT:MacheteV8bConfig`; account is `futures`.
 
-The strategy is a long-only multi-signal 15m system with 1h informative filter/exit. Configured runtime includes dynamic universe, SQLite cold start path, `initial_equity: 400.0`, `max_open_trades: 10`, `startup_bars_15m: 500`, `stoploss: 0.10`, G1 enabled, G9 enabled at `$5M/day`, REG-V11 enabled, G7 volume sorting enabled, daily kill, hard floor, and position id prefix `S3-MACHETE-`.
+The strategy is a long-only multi-signal 15m system with 1h informative filter/exit. Configured runtime includes dynamic universe, SQLite cold start path, `initial_equity: 400.0`, `max_open_trades: 10`, `startup_bars_15m: 500`, `stoploss: 0.10`, G1 disabled universally, G9 enabled at `$5M/day`, REG-V11 disabled pending BTC 365d 1h backfill and seeding validation, G7 volume sorting enabled, daily kill, hard floor, and position id prefix `S3-MACHETE-`.
 
 ## Strategy Components
 
@@ -224,7 +224,7 @@ _close_position()
 v                 v                +------+ +-------------------------+
 +---------------+ +----------------------+ | END  | | All warmup gates?      |
 | SELL market    | | Exit priority 2     | +------+ | 1h entry filter        |
-| IOC reduce_only| | 1h exit signal      |          | G1/G9/RC1/SLGate       |
+| IOC reduce_only| | 1h exit signal      |          | G9/SLGate live toggles |
 | reason=STOP    | +----------------------+          | daily kill             |
 +---------------+ |YES          |NO                 +-------------------------+
                   v             v                   |NO             |YES

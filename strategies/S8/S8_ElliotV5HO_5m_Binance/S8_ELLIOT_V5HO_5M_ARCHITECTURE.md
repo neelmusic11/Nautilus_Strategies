@@ -30,7 +30,7 @@ nt-v3-s8-elliotv5ho-5m
 
 `strategy_path` is `ElliotV5HO_5m_NT:ElliotV5HO_NT`; `config_path` is `ElliotV5HO_5m_NT:ElliotV5HOConfig`; account is `futures`.
 
-The strategy is the 5m original ElliotV5HO, long-only, using EWO dip-buy with EMA offset and trailing stop. It differs from S5 by staying pure 5m and not using the 30m dynamic low-offset plus 1h trend filter variant. Configured controls include startup bars `79`, buy/sell EMA windows, low/high offsets, EWO high/low thresholds, RSI buy threshold, stoploss, trailing stop, G1/G9/REG-V11/G7 gates enabled, hard floor, daily kill, position id prefix `S8-ELLIOT-`, and UPNL streaming enabled.
+The strategy is the 5m original ElliotV5HO, long-only, using EWO dip-buy with EMA offset, Freqtrade ROI exits, and trailing stop. It differs from S5 by staying pure 5m and not using the 30m dynamic low-offset plus 1h trend filter variant. Configured controls include startup bars `79`, buy/sell EMA windows, low/high offsets, EWO high/low thresholds, RSI buy threshold, stoploss, ROI tiers, trailing stop, G1 disabled universally, G9/G7 enabled, REG-V11 disabled pending BTC 365d 1h backfill and seeding validation, hard floor, daily kill, position id prefix `S8-ELLIOT-`, and UPNL streaming enabled.
 
 ## Strategy Components
 
@@ -61,17 +61,17 @@ Main moving methods: `on_start`, `on_bar`, `_process_5m`, `_update_indicators`, 
         +-- RSI
         +-- trailing state
   |
-  +--> if open: stop/trail/signal exit
+  +--> if open: stop/ROI/trail/signal exit
   +--> if flat:
-        +-- G1 BTC SMA gate
+        +-- G1 BTC SMA gate (code path present; YAML disabled)
         +-- G9 $5M/day gate
-        +-- REG-V11 size/regime gate
+        +-- REG-V11 size/regime gate (YAML disabled)
         +-- G7 volume-sorted queue
         +-- max 10 positions
         +-- market BUY
 ```
 
-Entry is the classic 5m EWO dip-buy: price below EMA buy offset with EWO/RSI thresholds. Exit includes stoploss, trailing-positive/trailing-offset behavior, and signal close logic inside the strategy.
+Entry is the classic 5m EWO dip-buy: price below EMA buy offset with EWO/RSI thresholds. Exit includes stoploss, ROI tiers, trailing-positive/trailing-offset behavior, and signal close logic inside the strategy.
 
 ## Risk And Operations
 
@@ -205,7 +205,7 @@ _close_position()
                                            |YES        |NO
                                            v           v
 +-------------------------------------+ +------------------------+
-| Update peak=max(peak,close)         | | G1 enabled and bear?   |
+| Update peak=max(peak,close)         | | G1 YAML enabled + bear?|
 | profit=(close-entry)/entry          | +------------------------+
 +-------------------------------------+ |YES          |NO
               |                         v             v
@@ -301,7 +301,8 @@ STRATEGY LOGIC EXTENSION - EXACT VALUES
 | peak=max(peak,close)         |
 | trail_level=peak*(1-0.005)   |
 | exit if close < trail_level  |
-| 3 signal exit                |
+| ROI table before signal path |
+| signal exit                  |
 | close > EMA39 * 1.011        |
 | all exits market SELL IOC    |
 +------------------------------+
@@ -310,7 +311,7 @@ STRATEGY LOGIC EXTENSION - EXACT VALUES
 | Entry disqualifiers          |
 | preloading true              |
 | bar_count < 79               |
-| G1 enabled and BTC not bull  |
+| G1 YAML enabled and BTC bear |
 | G9 enabled and avg daily     |
 | notional < 5000000           |
 | daily kill threshold=0.08    |

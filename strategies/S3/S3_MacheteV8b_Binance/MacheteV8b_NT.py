@@ -379,6 +379,10 @@ class MacheteV8b_NT(
         self._order_log.log_denial(event, "DENIED", str(event.reason))
         super().on_order_denied(event)
 
+    def on_order_cancel_rejected(self, event) -> None:
+        # Explicit shim for lifecycle_preflight; shared forwarder owns logging.
+        super().on_order_cancel_rejected(event)
+
     def __init__(self, config: MacheteV8bConfig):
         super().__init__(config)
         self.cfg = config
@@ -1540,7 +1544,10 @@ class MacheteV8b_NT(
         raw     = _FM.get(canon, canon)
         inst_id = InstrumentId.from_str(f"{raw}USDT-PERP.{self.cfg.venue}")
 
-        open_positions = self.cache.positions_open(instrument_id=inst_id)
+        open_positions = self.cache.positions_open(
+            strategy_id=self.id,
+            instrument_id=inst_id,
+        )
         if not open_positions:
             log.warning(
                 "[SL-05] close requested for %s but NT cache has no open position; "

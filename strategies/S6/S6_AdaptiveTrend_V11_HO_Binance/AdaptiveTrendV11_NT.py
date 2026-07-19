@@ -1896,6 +1896,10 @@ class AdaptiveTrendV11_NTStrategy(
     # provided by PositionMetadataForwarder (inherited above), forwarding to
     # self._pos_meta. See strategies/shared/services/forwarders.py.
 
+    def on_order_cancel_rejected(self, event) -> None:
+        # Explicit shim for lifecycle_preflight; shared forwarder owns logging.
+        super().on_order_cancel_rejected(event)
+
     # ── RR-W1-001: Symbol-based position helpers ────────────────────────
     def _has_open_position(self, sym: str) -> bool:
         if self._cfg.dry_run:

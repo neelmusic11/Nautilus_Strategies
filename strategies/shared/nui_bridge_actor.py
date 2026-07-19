@@ -5972,11 +5972,14 @@ class NUIBridgeActor(Actor):
 
         iid = instrument_id
         if iid in self._mark_subscribed:
-            try:
-                self.unsubscribe_mark_prices(iid)
-            except Exception:
-                pass
-            self._mark_subscribed.discard(iid)
+            # Binance futures mark-price unsubscribe is not implemented in the
+            # current NT adapter. Keep the subscription tracked so later opens
+            # do not submit duplicate subscribe requests, and let container
+            # restart be the teardown boundary for this stream type.
+            self.log.debug(
+                f"[NUIBridge] mark price unsubscribe suppressed for {iid}: "
+                "Binance adapter does not implement it"
+            )
         if iid in self._funding_subscribed:
             try:
                 self.unsubscribe_funding_rates(iid)

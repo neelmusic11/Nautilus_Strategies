@@ -309,6 +309,10 @@ class ElliotV5HO_NT(
         self._order_log.log_denial(event, "DENIED", str(event.reason))
         super().on_order_denied(event)
 
+    def on_order_cancel_rejected(self, event) -> None:
+        # Explicit shim for lifecycle_preflight; shared forwarder owns logging.
+        super().on_order_cancel_rejected(event)
+
     def __init__(self, config: ElliotV5HOConfig) -> None:
         super().__init__(config)
         self.cfg = config
@@ -808,7 +812,10 @@ class ElliotV5HO_NT(
     def _close_position(self, canon: str, bar: Bar, reason: str = "") -> None:
         raw     = _FM.get(canon, canon)
         inst_id = InstrumentId.from_str(f"{raw}USDT-PERP.{self.cfg.venue}")
-        positions = self.cache.positions_open(instrument_id=inst_id)
+        positions = self.cache.positions_open(
+            strategy_id=self.id,
+            instrument_id=inst_id,
+        )
         if not positions:
             self._positions.pop(canon, None); self._peak.pop(canon, None)
             self._entry_ts.pop(canon, None)

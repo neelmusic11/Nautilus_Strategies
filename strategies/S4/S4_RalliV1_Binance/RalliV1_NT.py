@@ -217,6 +217,10 @@ class RalliV1_NTStrategy(
     def _today_baseline_equity(self):
         return self._daily_kill._today_baseline_equity
 
+    def on_order_cancel_rejected(self, event) -> None:
+        # Explicit shim for lifecycle_preflight; shared forwarder owns logging.
+        super().on_order_cancel_rejected(event)
+
     def __init__(self, config: RalliV1_NTConfig) -> None:
         super().__init__(config)
         self.cfg = config

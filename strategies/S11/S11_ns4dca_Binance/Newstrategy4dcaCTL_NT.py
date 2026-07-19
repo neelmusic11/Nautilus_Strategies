@@ -431,6 +431,10 @@ class Newstrategy4dcaCTL_NTStrategy(
     # rejected (terminal) + denied (customized across the fleet) — stay here as
     # the same thin shims so their per-event log line is preserved (parity hazard
     # H1). self._order_log is constructed in on_start.
+    def on_order_cancel_rejected(self, event) -> None:
+        # Explicit shim for lifecycle_preflight; shared forwarder owns logging.
+        super().on_order_cancel_rejected(event)
+
     def on_order_denied(self, event) -> None:
         self._order_log.log_denial(event, "DENIED", str(event.reason))
         super().on_order_denied(event)

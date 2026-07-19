@@ -102,7 +102,9 @@ def test_atv11_on_load_restores_symbol_metadata_without_legacy_open_positions():
         _PERSISTED_KEYS=module.AdaptiveTrendV11_NTStrategy._PERSISTED_KEYS,
     )
     strategy._metadata_class = lambda: module._S6EntryMetadata
-    strategy._load_metadata_state = module.PositionMetadataMixin._load_metadata_state.__get__(
+    strategy._pos_meta = module.PositionMetadataService(strategy, module._S6EntryMetadata)
+    strategy._position_metadata = strategy._pos_meta._position_metadata
+    strategy._load_metadata_state = module.PositionMetadataForwarder._load_metadata_state.__get__(
         strategy,
         type(strategy),
     )

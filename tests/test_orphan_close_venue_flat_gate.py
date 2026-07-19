@@ -77,6 +77,7 @@ def _capture_stub(bridge, now_ns: list[int], row: dict):
     stub = SimpleNamespace(
         _native_position_reports={},
         _venue_flat_confirmed_ns={},
+        _venue_present_confirmed_ns={},
         clock=_clock(now_ns),
     )
     stub._position_status_report_to_row = lambda report: row

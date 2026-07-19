@@ -258,6 +258,10 @@ class ElliotV5HO_30m_NTStrategy(
         self._order_log.log_denial(event, "DENIED", str(event.reason))
         super().on_order_denied(event)
 
+    def on_order_cancel_rejected(self, event) -> None:
+        # Explicit shim for lifecycle_preflight; shared forwarder owns logging.
+        super().on_order_cancel_rejected(event)
+
     def __init__(self, config: ElliotV5HO_30m_NTConfig) -> None:
         super().__init__(config)
         self.cfg = config

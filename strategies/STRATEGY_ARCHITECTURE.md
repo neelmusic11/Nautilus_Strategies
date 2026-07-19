@@ -518,6 +518,23 @@ def _utc_today_start_ns(now_utc: Optional[datetime] = None) -> int:
 
 **Operational implication**: a strategy that's running on a degraded PG (e.g., during failover) keeps making correct daily-kill decisions via cache, then resumes durable PG-based decisions when PG recovers. The warning log on PG exception is the operator's signal that durability is currently degraded.
 
+#### 3.2.6 Operator PnL display contract
+
+For operator-facing PnL, `live_trades` is canonical:
+
+| Row type | Truth source | Display rule |
+|---|---|---|
+| Closed / reconciled closed | `live_trades.pnl_usdt` written from NT `PositionClosed.realized_pnl` or bridge reconciliation | Count in realized PnL only when `pnl_usdt IS NOT NULL`. |
+| Cache-cleanup closed rows | `status='cache_says_closed'` without `exit_price` / `pnl_usdt` | Unknown/unverified close, never zero. Count separately until reconciled. |
+| Open rows | `current_price` + `upnl_usdt` maintained by `NUIBridgeActor` mark-price updates | Count in open uPnL only when a live mark and uPnL are present. |
+
+`NUIBridgeActor._seed_mark_price_subscriptions()` must combine cache-open
+positions and PG-open `live_trades` rows. The PG scan is supplemental, not a
+fallback only used when the cache is empty; otherwise a strategy with one cached
+position can leave other PG-open symbols unpriced after restart. NUI and
+Telegram must show missing open marks as `unknown`/unpriced and include quality
+counts instead of coercing missing PnL to `0.00`.
+
 ---
 
 ### 3.3 `boot_checks.py` (Phase 1.4)

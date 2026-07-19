@@ -1150,10 +1150,12 @@ class NUIBridgeActor(Actor):
         except Exception as exc:
             self.log.warning(f"[NUIBridge] Cache positions_open() failed: {exc}")
 
-        # Fallback: if NT cache has no positions, query live_trades for instruments
-        # that still have open rows. This handles the common case where positions
-        # opened in previous sessions can't be reconciled (fills outside lookback).
-        if not seen_iids and self._pg_available:
+        # Supplemental PG scan: query live_trades for instruments that still have
+        # open rows, even when NT cache already returned some positions. A mixed
+        # cache+PG state can otherwise leave PG-open rows with no bridge mark
+        # subscriptions, which makes NUI/Telegram render unknown uPnL as zero.
+        supplemental_pg_subs = 0
+        if self._pg_available:
             try:
                 normalizer = _import_normalize_symbol()
 
@@ -1196,6 +1198,7 @@ class NUIBridgeActor(Actor):
                 # Try to find best matching instruments in the cache.
                 # Prefer USDT/USDT-PERP over cross-quote spot pairs.
                 instruments = list(self.cache.instruments())
+                unmatched_pg_symbols = 0
                 for sym in pg_symbols:
                     sym_norm = _norm_symbol(str(sym))
                     candidates: list[tuple] = []
@@ -1204,19 +1207,26 @@ class NUIBridgeActor(Actor):
                         if _norm_symbol(iid_str) == sym_norm:
                             candidates.append((instrument.id, iid_str))
                     if not candidates:
+                        unmatched_pg_symbols += 1
                         continue
                     candidates.sort(key=lambda item: _iid_score(item[1]), reverse=True)
                     iid = candidates[0][0]
                     if iid not in seen_iids:
                         self._subscribe_instrument_data(iid)
                         seen_iids.add(iid)
-                if pg_symbols and not seen_iids:
+                        supplemental_pg_subs += 1
+                if unmatched_pg_symbols:
                     self.log.warning(
-                        f"[NUIBridge] live_trades has {len(pg_symbols)} open symbols "
+                        f"[NUIBridge] live_trades has {unmatched_pg_symbols}/{len(pg_symbols)} open symbols "
                         f"but no matching instruments in cache"
                     )
+                if supplemental_pg_subs:
+                    self.log.info(
+                        f"[NUIBridge] Added {supplemental_pg_subs} supplemental "
+                        f"PG-open mark price subscriptions"
+                    )
             except Exception as exc:
-                self.log.warning(f"[NUIBridge] PG fallback for seed subs failed: {exc}")
+                self.log.warning(f"[NUIBridge] PG supplemental seed subs failed: {exc}")
 
         # Startup repair (WS-2 Stage 3d): one-shot Cache→PG projection so the
         # dashboard sees the correct positions immediately, without waiting for

@@ -2777,6 +2777,7 @@ class NUIBridgeActor(Actor):
 
             # 3. Project NT Cache → PG (THE PRIMARY ACTION).
             summary = self._project_cache_to_pg()
+            summary["venue_pnl_synced"] = self._sync_venue_position_details_to_pg()
             self._recon_initial_done = True
             self._pg_notify("RECONCILIATION_STATUS", {
                 "strategy_id": self._strategy_id,
@@ -3436,6 +3437,99 @@ class NUIBridgeActor(Actor):
                 NUIBridgeActor._update_live_trade_from_native_row(self, row)
             except Exception as exc:
                 self.log.warning(f"[NUIBridge] cached native position replay failed: {exc}")
+
+    def _sync_venue_mark_upnl_from_row(self, row: Mapping[str, Any]) -> int:
+        """Persist Binance mark/uPnL only when DB basis already matches venue.
+
+        Binance futures `positionRisk` exposes aggregate account uPnL. That is
+        safe for a strategy row only after reconciliation has already converged
+        the row's aggregate qty and weighted entry to the same venue aggregate.
+        If a future shared-symbol case has only a partial strategy position, the
+        qty/entry guard below skips the update instead of assigning full account
+        uPnL to that strategy.
+        """
+        if not self._pg_available:
+            return 0
+
+        mark_price_raw = row.get("mark_price")
+        upnl_raw = row.get("unrealized_pnl")
+        if mark_price_raw is None or upnl_raw is None:
+            return 0
+
+        direction = str(row.get("direction") or "").lower()
+        if direction == "flat":
+            return 0
+        pos_dir = -1 if direction == "short" else 1
+        logical_symbol = str(row.get("logical_symbol") or "").upper()
+        if not logical_symbol:
+            return 0
+
+        try:
+            qty = Decimal(str(row.get("quantity") or "0"))
+            entry_price = Decimal(str(row.get("entry_price") or "0"))
+            mark_price = Decimal(str(mark_price_raw))
+            unrealized_pnl = Decimal(str(upnl_raw))
+        except Exception:
+            return 0
+        if qty <= 0:
+            return 0
+
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE live_trades
+                    SET current_price = %(mark_price)s,
+                        current_price_num = %(mark_price)s,
+                        upnl_usdt = %(unrealized_pnl)s,
+                        upnl_usdt_num = %(unrealized_pnl)s,
+                        last_price_ts = now()
+                    WHERE strategy_id = %(strategy_id)s
+                      AND symbol = %(symbol)s
+                      AND pos_dir = %(pos_dir)s
+                      AND status = 'open'
+                      AND ABS(COALESCE(qty_num, qty, 0)::numeric - %(qty)s) <= 0.00000001
+                      AND (
+                          %(entry_price)s <= 0
+                          OR ABS(COALESCE(entry_price_num, entry_price, 0)::numeric - %(entry_price)s) <= 0.00000001
+                      )
+                    """,
+                    {
+                        "strategy_id": self._strategy_id,
+                        "symbol": logical_symbol,
+                        "pos_dir": pos_dir,
+                        "qty": qty,
+                        "entry_price": entry_price,
+                        "mark_price": mark_price,
+                        "unrealized_pnl": unrealized_pnl,
+                    },
+                )
+                return int(cur.rowcount or 0)
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] venue mark/uPnL sync failed: {exc}")
+            self._reconnect_pg()
+            return 0
+
+    def _sync_venue_position_details_to_pg(self) -> int:
+        if not self._pg_available:
+            return 0
+
+        fetch_position_details = _import_fetch_position_details()
+        if fetch_position_details is None:
+            return 0
+
+        venue_positions = fetch_position_details(
+            base_url=getattr(self.config, "binance_base_url", "") or None,
+            account_type=getattr(self.config, "account_type", "futures"),
+        )
+        if venue_positions is None:
+            return 0
+
+        synced = 0
+        for row in venue_positions:
+            if isinstance(row, Mapping):
+                synced += self._sync_venue_mark_upnl_from_row(row)
+        return synced
 
     def _project_cache_to_pg(self) -> dict[str, int]:
         """Project NT Cache positions to PG `live_trades` (write-through).
@@ -4187,6 +4281,7 @@ class NUIBridgeActor(Actor):
             return
         try:
             self._project_cache_to_pg()
+            self._sync_venue_position_details_to_pg()
         except Exception as exc:
             self.log.warning(f"[NUIBridge] startup cache projection failed: {exc}")
 

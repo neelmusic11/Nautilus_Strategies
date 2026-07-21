@@ -739,6 +739,56 @@ def test_native_row_updates_exchange_mark_and_upnl_truth():
     assert params["unrealized_pnl"] == Decimal("0.12014767")
 
 
+def test_venue_mark_upnl_sync_requires_matching_qty_and_entry_basis():
+    bridge = _load_bridge()
+
+    class _Cursor:
+        def __init__(self):
+            self.calls = []
+            self.rowcount = 1
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params):
+            self.calls.append((sql, params))
+            self.rowcount = 1
+
+    cursor = _Cursor()
+    stub = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=SimpleNamespace(cursor=lambda: cursor),
+        _strategy_id="s3_machete_v8b_binance_nt",
+        _reconnect_pg=lambda: None,
+        log=SimpleNamespace(info=lambda *args, **kwargs: None, warning=lambda *args, **kwargs: None),
+    )
+    row = {
+        "logical_symbol": "ETH",
+        "direction": "long",
+        "quantity": Decimal("0.021"),
+        "entry_price": Decimal("1917.21"),
+        "mark_price": Decimal("1923.41"),
+        "unrealized_pnl": Decimal("0.1302"),
+    }
+
+    synced = bridge.NUIBridgeActor._sync_venue_mark_upnl_from_row(stub, row)
+
+    assert synced == 1
+    sql, params = cursor.calls[0]
+    sql_l = sql.lower()
+    assert "upnl_usdt = %(unrealized_pnl)s" in sql_l
+    assert "abs(coalesce(qty_num, qty, 0)::numeric - %(qty)s)" in sql_l
+    assert "abs(coalesce(entry_price_num, entry_price, 0)::numeric - %(entry_price)s)" in sql_l
+    assert params["symbol"] == "ETH"
+    assert params["qty"] == Decimal("0.021")
+    assert params["entry_price"] == Decimal("1917.21")
+    assert params["mark_price"] == Decimal("1923.41")
+    assert params["unrealized_pnl"] == Decimal("0.1302")
+
+
 def test_bridge_projects_recovered_managed_positions_into_pg_from_cache():
     bridge = _load_bridge()
 

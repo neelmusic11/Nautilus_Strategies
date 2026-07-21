@@ -1658,6 +1658,79 @@ def test_qty_drift_uses_cache_qty_synced_not_cache_verified():
     assert _cache_verified_updates(cursor) == [], "drift row must not be cache_verified"
 
 
+def test_qty_drift_syncs_cache_average_entry_price():
+    """Additive fills change both aggregate qty and weighted entry. Projection
+    must sync both from NT cache so uPnL math does not use the first-fill entry."""
+    bridge = _load_bridge()
+    xec_pos = SimpleNamespace(
+        id="S5-E5HO30-1000XECUSDT-PERP-2-LONG",
+        instrument_id=SimpleNamespace(
+            value="1000XECUSDT-PERP.BINANCE",
+            symbol=SimpleNamespace(value="1000XECUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("10628"),
+        avg_px_open=Decimal("0.007623436573483474"),
+        strategy_id="ElliotV5HO30M_NTStrategy-000",
+    )
+    pg_xec = {
+        "id": 203, "strategy_id": "ns4dca_ctl_binance_nt", "symbol": "XEC",
+        "pos_dir": 1, "qty": "5377", "entry_price": "0.007984", "status": "open",
+        "nt_position_id": "S5-E5HO30-1000XECUSDT-PERP-2-LONG",
+    }
+    stub, cursor = _make_projection_stub(bridge, [xec_pos], [pg_xec])
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    synced = [c for c in cursor.calls
+              if "update live_trades" in c[0].lower()
+              and "cache_qty_synced" in c[0].lower()]
+    assert len(synced) == 1, f"expected aggregate sync UPDATE, got {synced}"
+    sql, params = synced[0]
+    sql_l = sql.lower()
+    assert "entry_price = case" in sql_l, sql
+    assert "entry_price_num = case" in sql_l, sql
+    assert params[:6] == (
+        10628.0,
+        10628.0,
+        0.007623436573483474,
+        0.007623436573483474,
+        0.007623436573483474,
+        0.007623436573483474,
+    )
+
+
+def test_entry_drift_without_qty_drift_syncs_cache_average_entry_price():
+    """Same qty can still have stale entry after recovery/backfill. Treat entry
+    drift as an aggregate-position sync, not as a clean verified match."""
+    bridge = _load_bridge()
+    aave_pos = SimpleNamespace(
+        id="AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        instrument_id=SimpleNamespace(
+            value="AAVEUSDT.BINANCE",
+            symbol=SimpleNamespace(value="AAVEUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("2.956"),
+        avg_px_open=Decimal("94.25"),
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-000",
+    )
+    pg_aave = {
+        "id": 100, "strategy_id": "ns4dca_ctl_binance_nt", "symbol": "AAVE",
+        "pos_dir": 1, "qty": "2.956", "entry_price": "93.4", "status": "open",
+        "nt_position_id": "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+    }
+    stub, cursor = _make_projection_stub(bridge, [aave_pos], [pg_aave])
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    synced = [c for c in cursor.calls
+              if "update live_trades" in c[0].lower()
+              and "cache_qty_synced" in c[0].lower()]
+    assert len(synced) == 1, f"expected entry drift UPDATE, got {synced}"
+    assert _cache_verified_updates(cursor) == [], "entry-drift row must not be cache_verified"
+
+
 def test_cache_verified_stamp_is_precedence_guarded():
     """T3 (structural): the clean-match UPDATE must never downgrade a higher-
     authority venue stamp. Assert the emitted SQL uses the shared allowlist

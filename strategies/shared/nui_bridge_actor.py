@@ -3414,7 +3414,8 @@ class NUIBridgeActor(Actor):
           • cache.positions_open(strategy_id=NT-internal) → list[Position]
           • PG live_trades open rows for self._strategy_id → list[dict]
           • For each cache position absent from PG:   INSERT (recon_status='cache_projected')
-          • For each cache position with qty drift:    UPDATE qty (recon_status='cache_qty_synced')
+          • For each cache position with aggregate
+            qty/entry drift:                          UPDATE qty/entry (recon_status='cache_qty_synced')
           • For each PG-open row absent from cache:    UPDATE status='closed'
                                                        (recon_status='cache_says_closed')
 
@@ -3668,7 +3669,7 @@ class NUIBridgeActor(Actor):
             self._prepare_reconciliation_open_rows(self._strategy_id)
 
             with self._pg_conn.cursor() as cur:
-                # 4a. Cache → PG: INSERT new, UPDATE qty drift
+                # 4a. Cache → PG: INSERT new, UPDATE aggregate position drift
                 for key, payload in cache_index.items():
                     logical, direction = key
                     if key not in pg_index:
@@ -3738,7 +3739,7 @@ class NUIBridgeActor(Actor):
                                     f"{qty} via ON CONFLICT DO UPDATE"
                                 )
                     else:
-                        # UPDATE qty if drift > tolerance.
+                        # UPDATE aggregate qty/entry if drift > tolerance.
                         # pg_index[key] is a list (CodeRabbit fix for duplicate
                         # (symbol, direction) rows). Take the first; duplicates
                         # are handled by the orphan-close pass below.
@@ -3746,7 +3747,19 @@ class NUIBridgeActor(Actor):
                         try:
                             pg_qty = abs(Decimal(str(pg_row.get("qty") or "0")))
                             cache_qty = payload["qty"]
-                            if (pg_qty - cache_qty).copy_abs() > Decimal("0.00000001"):
+                            pg_entry_raw = (
+                                pg_row.get("entry_price")
+                                if "entry_price" in pg_row
+                                else payload.get("entry_price")
+                            )
+                            pg_entry = Decimal(str(pg_entry_raw or "0"))
+                            cache_entry = Decimal(str(payload.get("entry_price") or "0"))
+                            qty_drift = (pg_qty - cache_qty).copy_abs() > Decimal("0.00000001")
+                            entry_drift = (
+                                cache_entry > 0
+                                and (pg_entry - cache_entry).copy_abs() > Decimal("0.00000001")
+                            )
+                            if qty_drift or entry_drift:
                                 # NULLIF('') prevents an empty-string cache
                                 # payload from clobbering an existing
                                 # nt_position_id (and from inserting '' as a
@@ -3755,7 +3768,16 @@ class NUIBridgeActor(Actor):
                                 cur.execute(
                                     """
                                     UPDATE live_trades
-                                    SET qty = %s, qty_num = %s,
+                                    SET qty = %s,
+                                        qty_num = %s,
+                                        entry_price = CASE
+                                            WHEN %s > 0 THEN %s
+                                            ELSE entry_price
+                                        END,
+                                        entry_price_num = CASE
+                                            WHEN %s > 0 THEN %s
+                                            ELSE entry_price_num
+                                        END,
                                         recon_status = 'cache_qty_synced',
                                         recon_ts = now(),
                                         nt_position_id = COALESCE(NULLIF(nt_position_id, ''), NULLIF(%s, ''))
@@ -3763,6 +3785,8 @@ class NUIBridgeActor(Actor):
                                     """,
                                     (
                                         float(cache_qty), float(cache_qty),
+                                        float(cache_entry), float(cache_entry),
+                                        float(cache_entry), float(cache_entry),
                                         payload["nt_position_id"],
                                         pg_row.get("id"),
                                     ),

@@ -199,9 +199,14 @@ def _make_bridge(cache_positions, pg_open_rows, *, observed: bool):
         _strategy_id="s8",
         _pg_lock=threading.Lock(),
         _pg_conn=conn,
+        _reconnect_pg=lambda: None,
         _has_observed_populated_cache=observed,
         _prepare_reconciliation_open_rows=lambda sid: None,   # dedupe no-op
         _fetch_pg_open_trades=lambda sid: list(pg_open_rows),
+        _resolve_instrument_id_for_symbol=lambda symbol: f"{symbol}USDT-PERP.BINANCE",
+        _venue_confirmed_flat_recent=lambda iid: True,
+        _venue_present_confirmed_recent=lambda iid, direction: False,
+        _request_venue_position_report=lambda iid: None,
         # cold-start time-escape inputs (only consulted when admit-set is empty)
         clock=SimpleNamespace(timestamp_ns=lambda: 10_000_000_000),
         _actor_start_ns=0,

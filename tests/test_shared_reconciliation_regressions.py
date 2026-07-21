@@ -684,6 +684,61 @@ def test_bridge_position_report_does_not_claim_unhinted_external_position():
     assert all("insert into live_trades" not in sql.lower() for sql, _ in cursor.calls)
 
 
+def test_native_row_updates_exchange_mark_and_upnl_truth():
+    bridge = _load_bridge()
+
+    class _Cursor:
+        def __init__(self):
+            self.calls = []
+            self.rowcount = 1
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params):
+            self.calls.append((sql, params))
+            self.rowcount = 1
+
+    cursor = _Cursor()
+    stub = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=SimpleNamespace(cursor=lambda: cursor),
+        _strategy_id="s3_machete_v8b_binance_nt",
+        _reconnect_pg=lambda: None,
+        log=SimpleNamespace(info=lambda *args, **kwargs: None, warning=lambda *args, **kwargs: None),
+    )
+    row = {
+        "instrument_id": "ETHUSDT-PERP.BINANCE",
+        "venue_symbol": "ETHUSDT",
+        "logical_symbol": "ETH",
+        "direction": "long",
+        "position_side": "long",
+        "quantity": Decimal("0.021"),
+        "signed_quantity": Decimal("0.021"),
+        "entry_price": Decimal("1917.21"),
+        "mark_price": Decimal("1922.93131783"),
+        "unrealized_pnl": Decimal("0.12014767"),
+        "account_type": "futures",
+        "ts_event_ns": 123,
+    }
+
+    bridge.NUIBridgeActor._update_live_trade_from_native_row(
+        stub,
+        row,
+        nt_position_id="S3-MACHETE-ETHUSDT-PERP-1-LONG",
+    )
+
+    assert len(cursor.calls) == 1
+    sql, params = cursor.calls[0]
+    assert "current_price = coalesce(%(mark_price)s, current_price)" in sql.lower()
+    assert "upnl_usdt = coalesce(%(unrealized_pnl)s, upnl_usdt)" in sql.lower()
+    assert params["mark_price"] == Decimal("1922.93131783")
+    assert params["unrealized_pnl"] == Decimal("0.12014767")
+
+
 def test_bridge_projects_recovered_managed_positions_into_pg_from_cache():
     bridge = _load_bridge()
 

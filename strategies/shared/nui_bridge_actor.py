@@ -3259,9 +3259,19 @@ class NUIBridgeActor(Actor):
         pos_dir = -1 if direction == "short" else 1
         side = "sell" if pos_dir < 0 else "buy"
         logical_symbol = str(row["logical_symbol"] or "").upper()
+
+        def _optional_decimal(value: Any) -> Decimal | None:
+            if value is None or value == "":
+                return None
+            return Decimal(str(value))
+
+        mark_price = _optional_decimal(row.get("mark_price"))
+        unrealized_pnl = _optional_decimal(row.get("unrealized_pnl"))
         params = {
             "qty": float(Decimal(str(row["quantity"]))),
             "entry_price": Decimal(str(row["entry_price"])),
+            "mark_price": mark_price,
+            "unrealized_pnl": unrealized_pnl,
             "direction": direction,
             "side": side,
             "pos_dir": pos_dir,
@@ -3279,6 +3289,15 @@ class NUIBridgeActor(Actor):
                             qty_num = %(qty)s,
                             entry_price = %(entry_price)s,
                             entry_price_num = %(entry_price)s,
+                            current_price = COALESCE(%(mark_price)s, current_price),
+                            current_price_num = COALESCE(%(mark_price)s, current_price_num),
+                            upnl_usdt = COALESCE(%(unrealized_pnl)s, upnl_usdt),
+                            upnl_usdt_num = COALESCE(%(unrealized_pnl)s, upnl_usdt_num),
+                            last_price_ts = CASE
+                                WHEN %(mark_price)s IS NOT NULL OR %(unrealized_pnl)s IS NOT NULL
+                                THEN now()
+                                ELSE last_price_ts
+                            END,
                             direction = %(direction)s,
                             side = %(side)s,
                             pos_dir = %(pos_dir)s,
@@ -3316,6 +3335,15 @@ class NUIBridgeActor(Actor):
                         qty_num = %(qty)s,
                         entry_price = %(entry_price)s,
                         entry_price_num = %(entry_price)s,
+                        current_price = COALESCE(%(mark_price)s, current_price),
+                        current_price_num = COALESCE(%(mark_price)s, current_price_num),
+                        upnl_usdt = COALESCE(%(unrealized_pnl)s, upnl_usdt),
+                        upnl_usdt_num = COALESCE(%(unrealized_pnl)s, upnl_usdt_num),
+                        last_price_ts = CASE
+                            WHEN %(mark_price)s IS NOT NULL OR %(unrealized_pnl)s IS NOT NULL
+                            THEN now()
+                            ELSE last_price_ts
+                        END,
                         direction = %(direction)s,
                         side = %(side)s,
                         pos_dir = %(pos_dir)s,
@@ -3361,10 +3389,13 @@ class NUIBridgeActor(Actor):
                     INSERT INTO live_trades
                         (strategy_id, symbol, venue, side, pos_dir,
                          entry_price, entry_price_num, qty, qty_num, status, recon_status, recon_ts,
-                         entry_ts, reason, nt_position_id, direction)
+                         entry_ts, reason, nt_position_id, direction,
+                         current_price, current_price_num, upnl_usdt, upnl_usdt_num, last_price_ts)
                     VALUES (%s, %s, 'BINANCE', %s, %s,
                             %s, %s, %s, %s, 'open', %s, now(),
-                            now(), 'Position recorded from venue reconciliation', %s, %s)
+                            now(), 'Position recorded from venue reconciliation', %s, %s,
+                            %s, %s, %s, %s,
+                            CASE WHEN %s IS NOT NULL OR %s IS NOT NULL THEN now() ELSE NULL END)
                     ON CONFLICT (strategy_id, symbol, pos_dir)
                         WHERE status = 'open'
                     DO NOTHING
@@ -3381,6 +3412,12 @@ class NUIBridgeActor(Actor):
                         recon_status,
                         reclaimed_nt_position_id,
                         direction,
+                        mark_price,
+                        mark_price,
+                        unrealized_pnl,
+                        unrealized_pnl,
+                        mark_price,
+                        unrealized_pnl,
                     ),
                 )
                 if cur.rowcount:

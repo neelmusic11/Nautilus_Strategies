@@ -55,6 +55,7 @@ from strategies.shared.nui_pg_wiring import (
     init_nui_and_pg,
     register_force_exit_callback,
 )
+from strategies.shared.pnl_heartbeat import get_strategy_open_upnl_from_pg
 
 # B-007 (S5, 4th fleet deletion): S5 no longer inherits the 4 shared mixins.
 # All four CARRIED BEHAVIOR in S5 (unlike S6/S1V1C/S11 where SLGate + DailyKill
@@ -563,7 +564,7 @@ class ElliotV5HO_30m_NTStrategy(
         try:
             self._nui_client.poll(
                 equity=get_strategy_equity(self),
-                open_pnl=0.0,
+                open_pnl=get_strategy_open_upnl_from_pg(self),
                 open_positions=self._count_open_positions(),
                 drawdown_pct=0.0,
             )

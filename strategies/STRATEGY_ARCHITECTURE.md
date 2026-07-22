@@ -535,6 +535,7 @@ For operator-facing PnL, `live_trades` is canonical:
 | Cache-cleanup closed rows | `status='cache_says_closed'` without `exit_price` / `pnl_usdt` | Unknown/unverified close, never zero. Count separately until reconciled. |
 | Broker-absent closed rows | Signed Binance position snapshot reports no nonzero venue position for the row's symbol/direction | Close the row as `venue_absent_closed`, zero open uPnL, and leave realized PnL unknown unless an event/log/trade-history writer supplies it. |
 | Open rows | `current_price` + `upnl_usdt` maintained by `NUIBridgeActor` mark-price updates | Count in open uPnL only when a live mark and uPnL are present. |
+| Heartbeat graph uPnL | `strategies.shared.pnl_heartbeat.get_strategy_open_upnl_from_pg()` sums `live_trades` open rows | `equity_snapshots.open_pnl` must match the same strategy-owned open uPnL source used by NUI tables and Telegram. |
 
 If strategy logs show `OrderFilled` / `PositionClosed` but `order_events` is
 stale, the bridge did not receive/project the NT event stream. Check the bridge
@@ -547,6 +548,13 @@ Price refresh writers must update both the legacy float columns
 Telegram prefer the numeric mirrors, so a mark-price fallback that only updates
 the float fields can leave the operator display stale even while strategy logs
 show live marks.
+
+Strategy heartbeats must not synthesize graph uPnL from a local variable or a
+literal zero. The canonical heartbeat call is
+`open_pnl=get_strategy_open_upnl_from_pg(self)`, which reads
+`COALESCE(upnl_usdt_num, upnl_usdt::numeric)` from PG open rows and explicitly
+rolls back the read-only transaction on the non-autocommit PgTradeWriter
+connection.
 
 Signed venue snapshots are authoritative only for absence. If Binance reports
 no nonzero position for `(symbol, direction)`, a PG-open row must not keep

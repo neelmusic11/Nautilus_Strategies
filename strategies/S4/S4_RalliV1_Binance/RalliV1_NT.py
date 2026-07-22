@@ -50,6 +50,7 @@ from strategies.shared.nui_pg_wiring import (
     init_nui_and_pg,
     register_force_exit_callback,
 )
+from strategies.shared.pnl_heartbeat import get_strategy_open_upnl_from_pg
 from strategies.shared.position_id import build_hedging_position_id
 from strategies.shared import recon_health
 from strategies.shared import health_state
@@ -786,7 +787,7 @@ class RalliV1_NTStrategy(
         try:
             self._nui_client.poll(
                 equity=get_strategy_equity(self),
-                open_pnl=0.0,
+                open_pnl=get_strategy_open_upnl_from_pg(self),
                 open_positions=self._count_open_positions(),
                 drawdown_pct=0.0,
             )

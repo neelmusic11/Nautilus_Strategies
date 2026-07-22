@@ -205,11 +205,13 @@ def on_start(self) -> None:
 
 def _nui_heartbeat(self, _) -> None:
     """Called by NT clock every heartbeat_interval_secs."""
+    from strategies.shared.pnl_heartbeat import get_strategy_open_upnl_from_pg
+
     try:
         _heartbeat()  # also touch the Docker health file between bars
         self._nui_client.poll(
             equity=self._equity if hasattr(self, "_equity") else 0.0,
-            open_pnl=self._open_pnl if hasattr(self, "_open_pnl") else 0.0,
+            open_pnl=get_strategy_open_upnl_from_pg(self),
             open_positions=len(self.cache.positions_open(strategy_id=self.id)),
             drawdown_pct=0.0,  # compute as appropriate
         )
@@ -359,6 +361,12 @@ Telegram prefer the numeric columns. Do not replace strategy-owned PnL with the
 Binance account income ledger on shared accounts: broker `REALIZED_PNL`,
 `COMMISSION`, and `FUNDING_FEE` remain separate reconciliation context because
 Binance calculates against the aggregate account-side position basis.
+
+Heartbeat graph state follows the same contract. `_nui_heartbeat` must report
+`open_pnl=get_strategy_open_upnl_from_pg(self)` so
+`equity_snapshots.open_pnl`, NUI open-position tables, and Telegram `/pnl` all
+read the same `live_trades` open-row uPnL aggregate. Do not pass a literal
+`0.0` except as the helper's fail-closed behavior during PG absence/errors.
 
 ---
 
@@ -585,10 +593,12 @@ def on_start(self) -> None:
 def _nui_heartbeat(self, _) -> None:
     """L3 schedules this via clock.set_timer. Wrap your equity/PnL state
     in client.poll() — see Step 4 §4.6.2 for the canonical shape."""
+    from strategies.shared.pnl_heartbeat import get_strategy_open_upnl_from_pg
+
     try:
         self._nui_client.poll(
             equity=self._equity if hasattr(self, "_equity") else 0.0,
-            open_pnl=self._open_pnl if hasattr(self, "_open_pnl") else 0.0,
+            open_pnl=get_strategy_open_upnl_from_pg(self),
             open_positions=len(self.cache.positions_open(strategy_id=self.id)),
             drawdown_pct=0.0,
         )

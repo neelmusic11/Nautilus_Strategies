@@ -52,6 +52,7 @@ from strategies.shared.boot_checks import assert_bnb_burn_disabled
 from strategies.shared.futures_risk import get_strategy_equity
 from strategies.shared.hard_floor_stop import SAFETY_ORDER_TAG  # I-1 safety-order tag
 from strategies.shared.nui_pg_wiring import init_nui_and_pg, register_force_exit_callback
+from strategies.shared.pnl_heartbeat import get_strategy_open_upnl_from_pg
 from strategies.shared.position_recovery import load_open_positions_from_pg
 
 # B-007 (S3, 5th fleet deletion): S3 no longer inherits the 4 shared mixins.
@@ -1480,7 +1481,7 @@ class MacheteV8b_NT(
         try:
             self._nui_client.poll(
                 equity=get_strategy_equity(self),
-                open_pnl=0.0,
+                open_pnl=get_strategy_open_upnl_from_pg(self),
                 open_positions=self._count_open_positions(),
                 drawdown_pct=0.0,
             )

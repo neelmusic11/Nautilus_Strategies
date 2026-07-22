@@ -1291,6 +1291,15 @@ Per [hard_floor_stop.py](shared/hard_floor_stop.py):
 - `cancel_hard_floor_stop(strategy, position_key)` — looks up the tracked order, cancels it.
 - L1 strategies don't call these directly; L2 fill_handlers manages submit on entry, cancel on exit.
 
+Broker open-order reconciliation is account-wide in NT-V3 Manager, not
+per-strategy. Strategies must make protective order ownership deterministic:
+use the runner-derived `order_id_tag`, preserve safety/protective tags on hard
+floor and force-exit orders, and keep `opening_order_id` / `closing_order_id`
+linked to `live_trades` whenever an entry or exit order is recorded. A strategy
+must never cancel every broker-visible conditional order for an instrument on
+startup; on the shared Binance futures account that order may protect a sibling
+strategy position.
+
 ### 6.4 `_sl_on_btc_bar` signature (2 args only)
 
 `SLGateMixin._sl_on_btc_bar(self, high: float, low: float) -> None` takes exactly

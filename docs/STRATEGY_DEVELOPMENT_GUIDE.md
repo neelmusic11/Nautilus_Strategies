@@ -351,6 +351,14 @@ def _should_block_entry(self) -> bool:
 
 `get_strategy_realized_pnl_today(strategy)` defaults `pg` to `strategy._pg` — no extra wiring needed if `on_start` followed Step 4.
 
+Operator PnL displays use `live_trades` as the strategy-level truth source. For
+open rows, mark-price refresh code must write both `current_price` /
+`upnl_usdt` and `current_price_num` / `upnl_usdt_num` together; NUI and
+Telegram prefer the numeric columns. Do not replace strategy-owned PnL with the
+Binance account income ledger on shared accounts: broker `REALIZED_PNL`,
+`COMMISSION`, and `FUNDING_FEE` remain separate reconciliation context because
+Binance calculates against the aggregate account-side position basis.
+
 ---
 
 ## Step 7 — Boot checks

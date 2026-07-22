@@ -528,6 +528,20 @@ For operator-facing PnL, `live_trades` is canonical:
 | Cache-cleanup closed rows | `status='cache_says_closed'` without `exit_price` / `pnl_usdt` | Unknown/unverified close, never zero. Count separately until reconciled. |
 | Open rows | `current_price` + `upnl_usdt` maintained by `NUIBridgeActor` mark-price updates | Count in open uPnL only when a live mark and uPnL are present. |
 
+Price refresh writers must update both the legacy float columns
+(`current_price`, `upnl_usdt`) and their numeric mirrors
+(`current_price_num`, `upnl_usdt_num`) in the same statement. NUI and
+Telegram prefer the numeric mirrors, so a mark-price fallback that only updates
+the float fields can leave the operator display stale even while strategy logs
+show live marks.
+
+Strategy rows intentionally report strategy-owned PnL from entry, exit, size,
+and live mark. Binance account income (`REALIZED_PNL`, `COMMISSION`,
+`FUNDING_FEE`) is the broker ledger and can differ on a shared account because
+Binance calculates against the aggregate account-side position basis. Fees and
+funding should be shown as broker-ledger context, not force-adjusted into
+per-strategy open rows.
+
 `NUIBridgeActor._seed_mark_price_subscriptions()` must combine cache-open
 positions and PG-open `live_trades` rows. The PG scan is supplemental, not a
 fallback only used when the cache is empty; otherwise a strategy with one cached

@@ -67,6 +67,57 @@ def test_unavailable_pg_reconnect_is_rate_limited(monkeypatch):
     assert bridge.reconnect_calls == 0
 
 
+class _Cursor:
+    rowcount = 1
+
+    def __init__(self, sink):
+        self._sink = sink
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def execute(self, sql, params):
+        self._sink.append((" ".join(sql.split()), params))
+
+
+class _Conn:
+    def __init__(self):
+        self.executed = []
+
+    def cursor(self):
+        return _Cursor(self.executed)
+
+
+def test_mark_price_fallback_updates_numeric_pnl_columns():
+    bridge = _bridge_stub()
+    bridge._pg_available = True
+    bridge._pg_conn = _Conn()
+    bridge._ensure_pg_available = lambda: True
+    bridge._pg_notify = lambda *args, **kwargs: None
+
+    bridge._persist_mark_price_to_pg(
+        "EIGENUSDT-PERP.BINANCE",
+        0.23475,
+        1_800_000_000_000_000_000,
+    )
+
+    assert len(bridge._pg_conn.executed) == 1
+    sql, params = bridge._pg_conn.executed[0]
+    assert "current_price_num = %s" in sql
+    assert "upnl_usdt_num = CASE" in sql
+    assert params[:6] == (
+        0.23475,
+        0.23475,
+        0.23475,
+        0.23475,
+        0.23475,
+        0.23475,
+    )
+
+
 def test_reconciliation_watchdog_runs_overdue_cycle_once(monkeypatch):
     bridge = NUIBridgeActor(NUIBridgeConfig(
         strategy_id="s8_elliotv5ho_5m_binance_nt",

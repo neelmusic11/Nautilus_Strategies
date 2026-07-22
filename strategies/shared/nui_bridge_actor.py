@@ -5413,6 +5413,7 @@ class NUIBridgeActor(Actor):
                     """
                     UPDATE live_trades
                     SET current_price = %s,
+                        current_price_num = %s,
                         upnl_usdt = CASE
                             WHEN entry_price > 0 AND COALESCE(qty, qty_num, 0) > 0 THEN
                                 CASE
@@ -5424,8 +5425,22 @@ class NUIBridgeActor(Actor):
                                     )
                                     THEN (%s - entry_price) * COALESCE(qty, qty_num)
                                     ELSE (entry_price - %s) * COALESCE(qty, qty_num)
-                                END
+                            END
                             ELSE upnl_usdt
+                        END,
+                        upnl_usdt_num = CASE
+                            WHEN entry_price > 0 AND COALESCE(qty, qty_num, 0) > 0 THEN
+                                CASE
+                                    WHEN COALESCE(
+                                        (CASE WHEN pos_dir IS NULL THEN NULL ELSE pos_dir >= 1 END),
+                                        lower(direction) IN ('long', 'buy'),
+                                        lower(side) IN ('long', 'buy'),
+                                        TRUE
+                                    )
+                                    THEN (%s - entry_price) * COALESCE(qty, qty_num)
+                                    ELSE (entry_price - %s) * COALESCE(qty, qty_num)
+                                END
+                            ELSE upnl_usdt_num
                         END,
                         last_price_ts = now()
                     WHERE strategy_id = %s
@@ -5436,8 +5451,18 @@ class NUIBridgeActor(Actor):
                         OR UPPER(REGEXP_REPLACE(REGEXP_REPLACE(COALESCE(symbol, ''), '[^A-Za-z0-9]', '', 'g'), '(USDT|1000)', '', 'g')) = %s
                       )
                     """,
-                    (current_price, current_price, current_price,
-                     self._strategy_id, sym_root, sym_part.upper(), sym_root),
+                    (
+                        current_price,
+                        current_price,
+                        current_price,
+                        current_price,
+                        current_price,
+                        current_price,
+                        self._strategy_id,
+                        sym_root,
+                        sym_part.upper(),
+                        sym_root,
+                    ),
                 )
                 if cur.rowcount > 0:
                     # Also emit NOTIFY for SSE path

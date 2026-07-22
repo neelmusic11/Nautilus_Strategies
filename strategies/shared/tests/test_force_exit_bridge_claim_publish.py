@@ -136,6 +136,23 @@ def test_legacy_messagebus_heartbeat_monitor_is_disabled_by_default():
     assert NUIBridgeConfig().heartbeat_timeout_secs == 0
 
 
+def test_event_topics_prefer_configured_nt_strategy_id():
+    bridge = NUIBridgeActor(NUIBridgeConfig(
+        strategy_id="s3_machete_v8b_binance_nt",
+        nt_strategy_id="MacheteV8b_NT-S3",
+    ))
+
+    assert bridge._event_topics("events.order") == ["events.order.MacheteV8b_NT-S3"]
+    assert bridge._event_topics("events.position") == ["events.position.MacheteV8b_NT-S3"]
+
+
+def test_event_topics_fall_back_to_wildcard_without_nt_strategy_id():
+    bridge = NUIBridgeActor(NUIBridgeConfig(strategy_id="s3_machete_v8b_binance_nt"))
+
+    assert bridge._event_topics("events.order") == ["events.order.*"]
+    assert bridge._event_topics("events.position") == ["events.position.*"]
+
+
 def test_on_start_skips_heartbeat_subscription_when_disabled():
     body = _method_body("def on_start(")
     assert "if self._heartbeat_timeout_ns > 0:" in body

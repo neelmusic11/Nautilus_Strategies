@@ -99,6 +99,13 @@ Every claim here is cited to a `file:line` that was read at writing time. Sectio
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
+`NUIBridgeActor` subscribes to NT order/position events by exact NT
+`StrategyId` when the runner can derive it, for example
+`events.order.MacheteV8b_NT-S3` and `events.position.MacheteV8b_NT-S3`.
+Wildcard `events.order.*` / `events.position.*` is fallback-only. This exact
+topic contract is load-bearing for `order_events`, `live_trades` close
+writeback, and `cmd:<id>` force-exit projection.
+
 **Layer responsibilities:**
 
 | Layer | Owns | Reads strategy state via | Does NOT do |
@@ -527,6 +534,11 @@ For operator-facing PnL, `live_trades` is canonical:
 | Closed / reconciled closed | `live_trades.pnl_usdt` written from NT `PositionClosed.realized_pnl` or bridge reconciliation | Count in realized PnL only when `pnl_usdt IS NOT NULL`. |
 | Cache-cleanup closed rows | `status='cache_says_closed'` without `exit_price` / `pnl_usdt` | Unknown/unverified close, never zero. Count separately until reconciled. |
 | Open rows | `current_price` + `upnl_usdt` maintained by `NUIBridgeActor` mark-price updates | Count in open uPnL only when a live mark and uPnL are present. |
+
+If strategy logs show `OrderFilled` / `PositionClosed` but `order_events` is
+stale, the bridge did not receive/project the NT event stream. Check the bridge
+startup log for the derived `nt_strategy_id` and verify it matches the
+strategy-side event `strategy_id`.
 
 Price refresh writers must update both the legacy float columns
 (`current_price`, `upnl_usdt`) and their numeric mirrors

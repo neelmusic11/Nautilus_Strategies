@@ -999,6 +999,21 @@ def _derive_order_id_tag(cfg: dict) -> str:
     )
 
 
+def _derive_nt_strategy_id(strategy_path: str, strategy_config: dict[str, Any]) -> str:
+    """Return the NT StrategyId used in event topics.
+
+    NT publishes order/position events on ``events.*.<StrategyId>`` where the
+    id is ``<component_id>-<order_id_tag>``. For this fleet the component id is
+    the strategy class name unless ``strategy.strategy_id`` is explicitly set.
+    """
+    _module, _sep, class_name = str(strategy_path or "").partition(":")
+    component_id = str(strategy_config.get("strategy_id") or class_name).strip()
+    order_id_tag = str(strategy_config.get("order_id_tag") or "").strip()
+    if not component_id or not order_id_tag:
+        return ""
+    return f"{component_id}-{order_id_tag}"
+
+
 def _env_flag_enabled(name: str) -> bool:
     value = str(os.environ.get(name, "") or "").strip().lower()
     return value in {"1", "true", "yes", "on"}
@@ -2012,6 +2027,7 @@ def build_trading_node(
     # Only enabled when nui.strategy_id is configured (all production strategies).
     nui_bridge_strategy_id = str((cfg.get("nui", {}) or {}).get("strategy_id", "") or "")
     if nui_bridge_strategy_id:
+        nui_bridge_nt_strategy_id = _derive_nt_strategy_id(strategy_path, strategy_config_dict)
         # Thread the YAML's top-level account ('spot' or 'futures') into the
         # bridge so it can write config_account metadata at startup. Without
         # this, the SDK's _resolve_account_type auto-probes both Binance
@@ -2024,6 +2040,7 @@ def build_trading_node(
                 config_path="strategies.shared.nui_bridge_actor:NUIBridgeConfig",
                 config={
                     "strategy_id": nui_bridge_strategy_id,
+                    "nt_strategy_id": nui_bridge_nt_strategy_id,
                     "account_type": nui_bridge_account_type,
                 },
             )

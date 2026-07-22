@@ -500,6 +500,7 @@ class NUIBridgeConfig(ActorConfig, frozen=True, forbid_unknown_fields=True):
     """
 
     strategy_id: str = ""
+    nt_strategy_id: str = ""
     pg_dsn: str = ""
     notify_channel: str = "nautilus_events"
     order_event_batch_ms: int = 0
@@ -625,6 +626,7 @@ class NUIBridgeActor(Actor):
     def __init__(self, config: NUIBridgeConfig) -> None:
         super().__init__(config)
         self._strategy_id = config.strategy_id
+        self._configured_nt_strategy_id = str(config.nt_strategy_id or "").strip()
         self._notify_channel = config.notify_channel
         self._pg_conn = None
         self._pg_available = False
@@ -777,6 +779,11 @@ class NUIBridgeActor(Actor):
             return False
         return True
 
+    def _event_topics(self, prefix: str) -> list[str]:
+        if self._configured_nt_strategy_id:
+            return [f"{prefix}.{self._configured_nt_strategy_id}"]
+        return [f"{prefix}.*"]
+
     def on_start(self) -> None:
         """Subscribe to all event topics on the MessageBus."""
         self._connect_pg()
@@ -864,16 +871,14 @@ class NUIBridgeActor(Actor):
             except Exception as exc:
                 self.log.warning(f"[NUIBridge] Cache integrity check failed: {exc}")
 
-        # Order events: events.order.{strategy_id} — wildcard all strategies
-        self._msgbus.subscribe(
-            topic="events.order.*",
-            handler=self._on_order_event,
-        )
-        # Position events: events.position.{strategy_id}
-        self._msgbus.subscribe(
-            topic="events.position.*",
-            handler=self._on_position_event,
-        )
+        # Order/position events are published on exact NT StrategyId topics,
+        # e.g. events.order.MacheteV8b_NT-S3. Prefer exact local subscriptions
+        # when the runner provides the id; wildcard is only a backward-compatible
+        # fallback for older configs where the id is unavailable.
+        for topic in self._event_topics("events.order"):
+            self._msgbus.subscribe(topic=topic, handler=self._on_order_event)
+        for topic in self._event_topics("events.position"):
+            self._msgbus.subscribe(topic=topic, handler=self._on_position_event)
         # Account events: events.account.{account_id}
         self._msgbus.subscribe(
             topic="events.account.*",
@@ -1052,20 +1057,17 @@ class NUIBridgeActor(Actor):
 
         self.log.info(
             f"NUIBridgeActor started: strategy_id={self._strategy_id}, "
+            f"nt_strategy_id={self._configured_nt_strategy_id or 'wildcard'}, "
             f"pg={'connected' if self._pg_available else 'unavailable'}, "
             f"listen={'connected' if self._pg_listen_available else 'unavailable'}",
         )
 
     def on_stop(self) -> None:
         """Unsubscribe and close PG connection."""
-        self._msgbus.unsubscribe(
-            topic="events.order.*",
-            handler=self._on_order_event,
-        )
-        self._msgbus.unsubscribe(
-            topic="events.position.*",
-            handler=self._on_position_event,
-        )
+        for topic in self._event_topics("events.order"):
+            self._msgbus.unsubscribe(topic=topic, handler=self._on_order_event)
+        for topic in self._event_topics("events.position"):
+            self._msgbus.unsubscribe(topic=topic, handler=self._on_position_event)
         self._msgbus.unsubscribe(
             topic="events.account.*",
             handler=self._on_account_event,

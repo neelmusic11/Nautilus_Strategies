@@ -4229,6 +4229,42 @@ class NUIBridgeActor(Actor):
                 if cache_index:
                     self._has_observed_populated_cache = True
 
+                duplicate_closed_keys: set[tuple[str, str]] = set()
+                for key, pg_rows in pg_index.items():
+                    if key in cache_index:
+                        continue
+                    other_rank = other_open_ranks.get(key)
+                    if not other_rank:
+                        continue
+                    closed_duplicate_owner = False
+                    for pg_row in pg_rows:
+                        if _pg_open_rank_key(other_rank) <= _pg_open_rank_key(pg_row):
+                            continue
+                        cur.execute(
+                            """
+                            UPDATE live_trades
+                            SET status = 'closed',
+                                recon_status = 'cross_strategy_duplicate_owner',
+                                recon_ts = now(),
+                                exit_ts = now(),
+                                exit_ts_ns = (extract(epoch from now())*1000000000)::bigint,
+                                reason = 'Position closed in PG: newer sibling strategy owns the shared-account broker position'
+                            WHERE id = %s AND status = 'open'
+                            """,
+                            (pg_row.get("id"),),
+                        )
+                        if cur.rowcount > 0:
+                            summary["closed"] += 1
+                            closed_duplicate_owner = True
+                            self.log.warning(
+                                f"[NUIBridge] closed stale duplicate owner row: "
+                                f"{self._strategy_id} {key[0]} {key[1]} "
+                                f"row_id={pg_row.get('id')} newer_owner={other_rank.get('strategy_id')} "
+                                f"newer_row_id={other_rank.get('id')}"
+                            )
+                    if closed_duplicate_owner:
+                        duplicate_closed_keys.add(key)
+
                 if (
                     not cache_index
                     and pg_open
@@ -4334,6 +4370,8 @@ class NUIBridgeActor(Actor):
                         self._pg_conn.commit() if hasattr(self._pg_conn, "commit") else None
                         return summary
                 for key, pg_rows in pg_index.items():
+                    if key in duplicate_closed_keys:
+                        continue
                     if key in cache_index:
                         continue
                     # Durable orphan-close venue-flat gate (2026-07-02): a PG row is

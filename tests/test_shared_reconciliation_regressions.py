@@ -1495,6 +1495,52 @@ def test_project_cache_to_pg_closes_stale_duplicate_owner_before_venue_present()
     assert venue_present_stamps == []
 
 
+def test_project_cache_to_pg_closes_duplicate_owner_during_cold_start_guard():
+    """Duplicate-owner proof is stronger than cache-readiness cold-start deferral."""
+    bridge = _load_bridge()
+    pg_trump_s8 = {
+        "id": 268,
+        "strategy_id": "s8_elliotv5ho_5m_binance_nt",
+        "symbol": "TRUMP",
+        "pos_dir": 1,
+        "qty": "24.96",
+        "entry_price": "1.604873798076923",
+        "status": "open",
+        "nt_position_id": "S8-ELLIOT-TRUMPUSDT-PERP-1-LONG",
+        "entry_ts": "2026-07-21 04:35:00+00",
+    }
+    newer_s5_owner = {
+        ("TRUMP", "long"): {
+            "id": 328,
+            "strategy_id": "s5_elliotv5ho_30m_binance_nt",
+            "symbol": "TRUMP",
+            "pos_dir": 1,
+            "rank_ts": "2026-07-22 16:40:00+00",
+        },
+    }
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[],
+        pg_open_rows=[pg_trump_s8],
+        has_observed_populated_cache=False,
+        venue_confirmed_flat=False,
+        venue_present_confirmed=True,
+        other_strategy_open_ranks=newer_s5_owner,
+    )
+    stub._strategy_id = "s8_elliotv5ho_5m_binance_nt"
+    stub._actor_start_ns = 1234567890
+    stub._heartbeat_grace_ns = 300_000_000_000
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    duplicate_closes = [
+        c for c in cursor.calls
+        if "cross_strategy_duplicate_owner" in c[0].lower()
+    ]
+    assert len(duplicate_closes) == 1, cursor.calls
+    assert duplicate_closes[0][1] == (268,)
+
+
 def test_project_cache_to_pg_does_not_re_insert_when_cache_flat_pg_closed():
     """Regression for 2026-04-30 re-latch bug: cache says flat (empty), and PG
     has a `reconciled_closed` row from a prior cycle. Bridge must NOT re-INSERT

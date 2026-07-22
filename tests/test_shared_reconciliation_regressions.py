@@ -789,6 +789,108 @@ def test_venue_mark_upnl_sync_requires_matching_qty_and_entry_basis():
     assert params["unrealized_pnl"] == Decimal("0.1302")
 
 
+def test_venue_absent_snapshot_closes_broker_flat_pg_rows():
+    bridge = _load_bridge()
+
+    class _Cursor:
+        def __init__(self):
+            self.calls = []
+            self.rowcount = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params):
+            self.calls.append((sql, params))
+            self.rowcount = 1 if "UPDATE live_trades" in sql else 0
+
+        def fetchall(self):
+            return [
+                {"id": 1, "symbol": "ETH", "pos_dir": 1},
+                {"id": 2, "symbol": "SOL", "pos_dir": 1},
+            ]
+
+    cursor = _Cursor()
+    conn = SimpleNamespace(
+        autocommit=True,
+        cursor=lambda: cursor,
+        commit=lambda: None,
+        rollback=lambda: None,
+    )
+    stub = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=conn,
+        _strategy_id="s3_machete_v8b_binance_nt",
+        _pg_lock=threading.Lock(),
+        _reconnect_pg=lambda: None,
+        log=SimpleNamespace(info=lambda *args, **kwargs: None, warning=lambda *args, **kwargs: None),
+    )
+
+    closed = bridge.NUIBridgeActor._close_pg_rows_absent_from_venue_snapshot(
+        stub,
+        [{"logical_symbol": "ETH", "direction": "long", "quantity": "0.021"}],
+        snapshot_ts_ns=1_780_000_000_000_000_000,
+    )
+
+    assert closed == 1
+    updates = [call for call in cursor.calls if "UPDATE live_trades" in call[0]]
+    assert len(updates) == 1
+    sql, params = updates[0]
+    assert "venue_absent_closed" in sql
+    assert "upnl_usdt = 0" in sql
+    assert params == (2,)
+
+
+def test_venue_absent_snapshot_keeps_account_present_rows_open():
+    bridge = _load_bridge()
+
+    class _Cursor:
+        def __init__(self):
+            self.calls = []
+            self.rowcount = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params):
+            self.calls.append((sql, params))
+            self.rowcount = 1 if "UPDATE live_trades" in sql else 0
+
+        def fetchall(self):
+            return [{"id": 1, "symbol": "ETHUSDT", "pos_dir": 1}]
+
+    cursor = _Cursor()
+    conn = SimpleNamespace(
+        autocommit=True,
+        cursor=lambda: cursor,
+        commit=lambda: None,
+        rollback=lambda: None,
+    )
+    stub = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=conn,
+        _strategy_id="s3_machete_v8b_binance_nt",
+        _pg_lock=threading.Lock(),
+        _reconnect_pg=lambda: None,
+        log=SimpleNamespace(info=lambda *args, **kwargs: None, warning=lambda *args, **kwargs: None),
+    )
+
+    closed = bridge.NUIBridgeActor._close_pg_rows_absent_from_venue_snapshot(
+        stub,
+        [{"venue_symbol": "ETHUSDT", "direction": "long", "quantity": "0.021"}],
+        snapshot_ts_ns=1_780_000_000_000_000_000,
+    )
+
+    assert closed == 0
+    assert not any("UPDATE live_trades" in call[0] for call in cursor.calls)
+
+
 def test_bridge_projects_recovered_managed_positions_into_pg_from_cache():
     bridge = _load_bridge()
 

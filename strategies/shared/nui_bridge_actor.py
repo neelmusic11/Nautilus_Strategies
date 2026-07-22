@@ -3512,6 +3512,146 @@ class NUIBridgeActor(Actor):
             self._reconnect_pg()
             return 0
 
+    def _venue_position_open_keys(
+        self,
+        venue_positions: list[dict[str, Any]],
+    ) -> set[tuple[str, str]]:
+        """Return account-wide nonzero venue position keys from a signed snapshot."""
+        normalizer = _import_normalize_symbol()
+
+        def _norm(value: Any) -> str:
+            raw = str(value or "").upper().strip()
+            if normalizer is not None:
+                try:
+                    raw = str(normalizer(raw) or raw).upper().strip()
+                except Exception:
+                    pass
+            if "." in raw:
+                raw = raw.split(".", 1)[0]
+            if "-" in raw:
+                raw = raw.split("-", 1)[0]
+            if raw.endswith("USDT"):
+                raw = raw[:-4]
+            return raw
+
+        keys: set[tuple[str, str]] = set()
+        for row in venue_positions:
+            if not isinstance(row, Mapping):
+                continue
+            try:
+                qty = Decimal(str(row.get("quantity") or "0"))
+            except Exception:
+                continue
+            if qty <= 0:
+                continue
+            direction = str(row.get("direction") or "").lower()
+            if direction not in {"long", "short"}:
+                side = str(row.get("position_side") or "").lower()
+                direction = "short" if "short" in side or "sell" in side else "long"
+            logical_symbol = _norm(
+                row.get("logical_symbol")
+                or row.get("venue_symbol")
+                or row.get("symbol")
+            )
+            if logical_symbol:
+                keys.add((logical_symbol, direction))
+        return keys
+
+    def _close_pg_rows_absent_from_venue_snapshot(
+        self,
+        venue_positions: list[dict[str, Any]],
+        *,
+        snapshot_ts_ns: int,
+    ) -> int:
+        """Close PG-open rows when signed broker truth has no matching position.
+
+        This is deliberately account-wide and absence-only: if Binance reports no
+        nonzero position for the row's symbol/direction, the row cannot have live
+        broker uPnL. If Binance does report a position, ownership may be shared or
+        ambiguous, so this method leaves the row untouched.
+        """
+        if not self._pg_available:
+            return 0
+
+        open_keys = NUIBridgeActor._venue_position_open_keys(self, venue_positions)
+        snapshot_epoch = float(snapshot_ts_ns) / 1_000_000_000
+        closed = 0
+        lock = getattr(self, "_pg_lock", None)
+        if lock is not None:
+            lock.acquire()
+        old_autocommit = getattr(self._pg_conn, "autocommit", True)
+        try:
+            if old_autocommit:
+                try:
+                    self._pg_conn.rollback()
+                except Exception:
+                    pass
+                self._pg_conn.autocommit = False
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, symbol, pos_dir
+                    FROM live_trades
+                    WHERE strategy_id = %s
+                      AND status = 'open'
+                      AND created_ts <= to_timestamp(%s)
+                    ORDER BY id
+                    """,
+                    (self._strategy_id, snapshot_epoch),
+                )
+                rows = list(cur.fetchall() or [])
+                for row in rows:
+                    row_get = row.get if hasattr(row, "get") else None
+                    row_id = row_get("id") if row_get else row[0]
+                    symbol = str((row_get("symbol") if row_get else row[1]) or "").upper().strip()
+                    if "." in symbol:
+                        symbol = symbol.split(".", 1)[0]
+                    if "-" in symbol:
+                        symbol = symbol.split("-", 1)[0]
+                    if symbol.endswith("USDT"):
+                        symbol = symbol[:-4]
+                    pos_dir = int((row_get("pos_dir") if row_get else row[2]) or 1)
+                    direction = "long" if pos_dir >= 1 else "short"
+                    if not symbol or (symbol, direction) in open_keys:
+                        continue
+                    cur.execute(
+                        """
+                        UPDATE live_trades
+                        SET status = 'closed',
+                            recon_status = 'venue_absent_closed',
+                            recon_ts = now(),
+                            exit_ts = COALESCE(exit_ts, now()),
+                            exit_ts_ns = COALESCE(
+                                exit_ts_ns,
+                                (extract(epoch from now())*1000000000)::bigint
+                            ),
+                            upnl_usdt = 0,
+                            upnl_usdt_num = 0,
+                            reason = 'Position closed: signed broker snapshot reports no open venue position'
+                        WHERE id = %s
+                          AND status = 'open'
+                        """,
+                        (row_id,),
+                    )
+                    closed += int(cur.rowcount or 0)
+            self._pg_conn.commit() if hasattr(self._pg_conn, "commit") else None
+            return closed
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] venue-absent close failed: {exc}")
+            try:
+                self._pg_conn.rollback() if hasattr(self._pg_conn, "rollback") else None
+            except Exception:
+                pass
+            self._reconnect_pg()
+            return 0
+        finally:
+            try:
+                self._pg_conn.autocommit = old_autocommit
+            except Exception:
+                pass
+            if lock is not None:
+                lock.release()
+
     def _sync_venue_position_details_to_pg(self) -> int:
         if not self._pg_available:
             return 0
@@ -3520,6 +3660,7 @@ class NUIBridgeActor(Actor):
         if fetch_position_details is None:
             return 0
 
+        snapshot_ts_ns = self.clock.timestamp_ns()
         venue_positions = fetch_position_details(
             base_url=getattr(self.config, "binance_base_url", "") or None,
             account_type=getattr(self.config, "account_type", "futures"),
@@ -3531,6 +3672,15 @@ class NUIBridgeActor(Actor):
         for row in venue_positions:
             if isinstance(row, Mapping):
                 synced += self._sync_venue_mark_upnl_from_row(row)
+        closed = self._close_pg_rows_absent_from_venue_snapshot(
+            venue_positions,
+            snapshot_ts_ns=snapshot_ts_ns,
+        )
+        if closed:
+            self.log.info(
+                f"[NUIBridge] closed {closed} broker-absent PG open row(s) "
+                f"from signed venue snapshot for {self._strategy_id}"
+            )
         return synced
 
     def _project_cache_to_pg(self) -> dict[str, int]:

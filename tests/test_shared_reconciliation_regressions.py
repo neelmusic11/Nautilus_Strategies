@@ -1324,6 +1324,9 @@ class _ProjectionCursor:
         self._fetch_pg_open = []
         return rows
 
+    def fetchone(self):
+        return (True,) if self.rowcount else None
+
 
 def _make_projection_stub(
     bridge,
@@ -1332,6 +1335,7 @@ def _make_projection_stub(
     has_observed_populated_cache=True,
     venue_confirmed_flat=True,
     venue_present_confirmed=False,
+    other_strategy_open_ranks=None,
 ):
     """Stub a NUIBridgeActor for `_project_cache_to_pg`-style tests.
 
@@ -1357,6 +1361,7 @@ def _make_projection_stub(
         _strategy_id="ns4dca_ctl_binance_nt",
         _last_seen_nt_strategy_id="Newstrategy4dcaCTL_NTStrategy-000",
         _fetch_pg_open_trades=lambda strategy_id: list(pg_open_rows),
+        _fetch_other_strategy_open_trade_ranks=lambda strategy_id: dict(other_strategy_open_ranks or {}),
         # _project_cache_to_pg now calls the dedupe pre-pass INSIDE its
         # transaction (CodeRabbit, 116716861255 review): the production
         # path re-raises on failure to abort the projection. Stub it as a
@@ -1410,6 +1415,84 @@ def test_project_cache_to_pg_inserts_when_cache_has_position_pg_empty():
     assert len(inserts) == 1, f"expected 1 INSERT, got {len(inserts)}: {cursor.calls}"
     sql, params = inserts[0]
     assert "AAVE" in repr(params), f"INSERT params should contain symbol AAVE: {params}"
+
+
+def test_project_cache_to_pg_skips_foreign_opening_order_cache_position():
+    """S8 must not project an NT cache position built from an S5 client order."""
+    bridge = _load_bridge()
+    trump = SimpleNamespace(
+        id="S8-ELLIOT-TRUMPUSDT-PERP-1-LONG",
+        instrument_id=SimpleNamespace(
+            value="TRUMPUSDT-PERP.BINANCE",
+            symbol=SimpleNamespace(value="TRUMPUSDT"),
+        ),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("24.96"),
+        avg_px_open=Decimal("1.604873798076923"),
+        strategy_id="ElliotV5HO_NT-S8",
+        opening_order_id="O-20260722-164000-NT-S5-191",
+    )
+    stub, cursor = _make_projection_stub(
+        bridge,
+        [trump],
+        pg_open_rows=[],
+    )
+    stub._strategy_id = "s8_elliotv5ho_5m_binance_nt"
+    stub._last_seen_nt_strategy_id = "ElliotV5HO_NT-S8"
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    inserts = [c for c in cursor.calls if "insert into live_trades" in c[0].lower()]
+    assert inserts == [], f"foreign S5-owned TRUMP cache position must not project: {inserts}"
+
+
+def test_project_cache_to_pg_closes_stale_duplicate_owner_before_venue_present():
+    """Older S8 TRUMP row must close in PG when newer S5 row owns the broker position."""
+    bridge = _load_bridge()
+    pg_trump_s8 = {
+        "id": 268,
+        "strategy_id": "s8_elliotv5ho_5m_binance_nt",
+        "symbol": "TRUMP",
+        "pos_dir": 1,
+        "qty": "24.96",
+        "entry_price": "1.604873798076923",
+        "status": "open",
+        "nt_position_id": "S8-ELLIOT-TRUMPUSDT-PERP-1-LONG",
+        "entry_ts": "2026-07-21 04:35:00+00",
+    }
+    newer_s5_owner = {
+        ("TRUMP", "long"): {
+            "id": 328,
+            "strategy_id": "s5_elliotv5ho_30m_binance_nt",
+            "symbol": "TRUMP",
+            "pos_dir": 1,
+            "rank_ts": "2026-07-22 16:40:00+00",
+        },
+    }
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[],
+        pg_open_rows=[pg_trump_s8],
+        venue_confirmed_flat=False,
+        venue_present_confirmed=True,
+        other_strategy_open_ranks=newer_s5_owner,
+    )
+    stub._strategy_id = "s8_elliotv5ho_5m_binance_nt"
+    stub._has_observed_populated_cache = True
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    duplicate_closes = [
+        c for c in cursor.calls
+        if "cross_strategy_duplicate_owner" in c[0].lower()
+    ]
+    venue_present_stamps = [
+        c for c in cursor.calls
+        if "venue_present" in c[0].lower()
+    ]
+    assert len(duplicate_closes) == 1, cursor.calls
+    assert duplicate_closes[0][1] == (268,)
+    assert venue_present_stamps == []
 
 
 def test_project_cache_to_pg_does_not_re_insert_when_cache_flat_pg_closed():

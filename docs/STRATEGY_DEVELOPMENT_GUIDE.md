@@ -361,6 +361,11 @@ Telegram prefer the numeric columns. Do not replace strategy-owned PnL with the
 Binance account income ledger on shared accounts: broker `REALIZED_PNL`,
 `COMMISSION`, and `FUNDING_FEE` remain separate reconciliation context because
 Binance calculates against the aggregate account-side position basis.
+If two strategies show open rows for the same symbol/direction on the same
+shared account, only the newest open row owns the current broker aggregate.
+The bridge closes older peer rows in PG as `cross_strategy_duplicate_owner`
+without sending a broker close order; this prevents strategy-wise and net PnL
+from double-counting one Binance position.
 
 Heartbeat graph state follows the same contract. `_nui_heartbeat` must report
 `open_pnl=get_strategy_open_upnl_from_pg(self)` so

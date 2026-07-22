@@ -534,6 +534,7 @@ For operator-facing PnL, `live_trades` is canonical:
 | Closed / reconciled closed | `live_trades.pnl_usdt` written from NT `PositionClosed.realized_pnl` or bridge reconciliation | Count in realized PnL only when `pnl_usdt IS NOT NULL`. |
 | Cache-cleanup closed rows | `status='cache_says_closed'` without `exit_price` / `pnl_usdt` | Unknown/unverified close, never zero. Count separately until reconciled. |
 | Broker-absent closed rows | Signed Binance position snapshot reports no nonzero venue position for the row's symbol/direction | Close the row as `venue_absent_closed`, zero open uPnL, and leave realized PnL unknown unless an event/log/trade-history writer supplies it. |
+| Cross-strategy duplicate owner | Another strategy has a newer open row for the same shared-account symbol/direction | Close the older row in PG as `cross_strategy_duplicate_owner`; do not submit a broker close order. This prevents NUI, graphs, and Telegram from double-counting one Binance aggregate position. |
 | Open rows | `current_price` + `upnl_usdt` maintained by `NUIBridgeActor` mark-price updates | Count in open uPnL only when a live mark and uPnL are present. |
 | Heartbeat graph uPnL | `strategies.shared.pnl_heartbeat.get_strategy_open_upnl_from_pg()` sums `live_trades` open rows | `equity_snapshots.open_pnl` must match the same strategy-owned open uPnL source used by NUI tables and Telegram. |
 
@@ -561,6 +562,10 @@ no nonzero position for `(symbol, direction)`, a PG-open row must not keep
 receiving mark-price uPnL because the broker has no open exposure. If Binance
 does report a position, ownership may still be ambiguous on a shared account,
 so the bridge must not infer per-strategy ownership from that aggregate alone.
+When two strategy rows claim the same symbol/direction on the same account, the
+newer open row is the owner of the current broker aggregate; older peer rows are
+closed in PG as `cross_strategy_duplicate_owner` before `venue_present` can keep
+them alive. This is an accounting correction only, not a trade command.
 
 Strategy rows intentionally report strategy-owned PnL from entry, exit, size,
 and live mark. Binance account income (`REALIZED_PNL`, `COMMISSION`,

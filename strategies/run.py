@@ -869,6 +869,13 @@ def _pg_claim_symbols_for_strategy(strategy_id: str) -> list[str]:
     physically exists right now and the managed nt_position_id encodes
     NT-core's own ownership decision).
 
+    Shared-account duplicate-owner guard: if another strategy has a newer
+    open row for the same ``(symbol, pos_dir)``, this strategy must not seed an
+    ``external_order_claims`` instrument from the older row. Binance futures
+    exposes one aggregate account position per symbol/direction, so claiming
+    from the older row can replay a sibling strategy's client orders and
+    double-count open uPnL.
+
     Best-effort: returns [] on any failure (missing DSN, table absent,
     connection error). Callers must be resilient to an empty result.
     """
@@ -888,6 +895,23 @@ def _pg_claim_symbols_for_strategy(strategy_id: str) -> list[str]:
                 WHERE strategy_id = %s
                   AND COALESCE(nt_position_id, '') <> ''
                   AND COALESCE(nt_position_id, '') NOT LIKE '%%-EXTERNAL'
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM live_trades AS newer_owner
+                    WHERE newer_owner.strategy_id <> live_trades.strategy_id
+                      AND newer_owner.symbol = live_trades.symbol
+                      AND COALESCE(newer_owner.pos_dir, 1) = COALESCE(live_trades.pos_dir, 1)
+                      AND newer_owner.status = 'open'
+                      AND (
+                        COALESCE(newer_owner.entry_ts, newer_owner.created_ts, 'epoch'::timestamptz)
+                          > COALESCE(live_trades.entry_ts, live_trades.created_ts, 'epoch'::timestamptz)
+                        OR (
+                          COALESCE(newer_owner.entry_ts, newer_owner.created_ts, 'epoch'::timestamptz)
+                            = COALESCE(live_trades.entry_ts, live_trades.created_ts, 'epoch'::timestamptz)
+                          AND newer_owner.id > live_trades.id
+                        )
+                      )
+                  )
                   AND (
                     -- Currently-open managed position: format is sufficient proof.
                     -- NT-core's PositionId construction (f"{instrument_id}-{strategy_id}")

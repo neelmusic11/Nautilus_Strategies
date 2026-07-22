@@ -286,6 +286,9 @@ def test_pg_claim_symbols_query_structure(monkeypatch):
     assert "strategy_id = %s" in sql_l
     assert "not like '%%-external'" in sql_l
     assert "coalesce(nt_position_id, '') <> ''" in sql_l
+    assert "not exists" in sql_l
+    assert "newer_owner.strategy_id <> live_trades.strategy_id" in sql_l
+    assert "newer_owner.status = 'open'" in sql_l
 
     # Open-row branch: format-only proof (no audit-trail EXISTS for status='open')
     assert "(status = 'open' and qty is not null and qty > 0)" in sql_l

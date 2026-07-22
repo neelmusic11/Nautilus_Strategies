@@ -1676,7 +1676,13 @@ class NUIBridgeActor(Actor):
                 try:
                     with self._pg_conn.cursor() as cur:
                         cur.execute(
-                            "UPDATE live_trades SET opening_order_id = %s WHERE nt_position_id = %s AND status = 'open' AND opening_order_id IS NULL",
+                            """
+                            UPDATE live_trades
+                            SET opening_order_id = %s
+                            WHERE nt_position_id = %s
+                              AND status = 'open'
+                              AND COALESCE(opening_order_id, '') = ''
+                            """,
                             (str(event.opening_order_id), str(event.position_id)),
                         )
                 except Exception as exc:
@@ -2476,7 +2482,9 @@ class NUIBridgeActor(Actor):
                 cur.execute(
                     """
                     SELECT id, strategy_id, symbol, side, pos_dir, entry_price,
-                           qty, status, nt_position_id, recon_status
+                           qty, status, nt_position_id, recon_status,
+                           opening_order_id, trade_id, venue_order_id,
+                           entry_ts, created_ts
                     FROM live_trades
                     WHERE strategy_id = %s AND status = 'open'
                     """,
@@ -2488,6 +2496,47 @@ class NUIBridgeActor(Actor):
             self.log.exception("[NUIBridge] fetch PG open trades failed: %s", exc)
             self._reconnect_pg()
             return []
+
+    def _fetch_other_strategy_open_trade_ranks(self, strategy_id: str) -> dict[tuple[str, str], dict[str, Any]]:
+        """Return newest open owner per (symbol, direction) outside this strategy.
+
+        On one shared Binance futures account, a venue position is account-level.
+        If two strategies have open PG rows for the same symbol/direction, only
+        the newest row can represent the current broker aggregate; older peer
+        rows must not keep a second strategy PnL allocation alive.
+        """
+        if not self._pg_available:
+            return {}
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT DISTINCT ON (symbol, COALESCE(pos_dir, 1))
+                           symbol, COALESCE(pos_dir, 1) AS pos_dir, id,
+                           strategy_id,
+                           COALESCE(entry_ts, created_ts, 'epoch'::timestamptz) AS rank_ts
+                    FROM live_trades
+                    WHERE strategy_id <> %s
+                      AND status = 'open'
+                    ORDER BY symbol, COALESCE(pos_dir, 1),
+                             COALESCE(entry_ts, created_ts, 'epoch'::timestamptz) DESC,
+                             id DESC
+                    """,
+                    (strategy_id,),
+                )
+                cols = [desc[0] for desc in cur.description]
+                out: dict[tuple[str, str], dict[str, Any]] = {}
+                for row in cur.fetchall():
+                    payload = dict(zip(cols, row))
+                    symbol = str(payload.get("symbol") or "").upper()
+                    direction = "long" if int(payload.get("pos_dir") or 1) >= 1 else "short"
+                    if symbol:
+                        out[(symbol, direction)] = payload
+                return out
+        except Exception as exc:
+            self.log.exception("[NUIBridge] fetch other strategy open ranks failed: %s", exc)
+            self._reconnect_pg()
+            return {}
 
     def _prepare_reconciliation_open_rows(self, strategy_id: str) -> None:
         """Normalize + deduplicate open live_trades rows before reconciliation.
@@ -3764,6 +3813,11 @@ class NUIBridgeActor(Actor):
         except Exception as exc:
             self.log.warning(f"[NUIBridge] fetch PG open trades failed: {exc}")
             return summary
+        try:
+            other_open_ranks = dict(self._fetch_other_strategy_open_trade_ranks(self._strategy_id))
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] fetch other strategy open ranks failed: {exc}")
+            other_open_ranks = {}
 
         # 3. Build (logical_symbol, direction) keys for both sides.
         normalizer = _import_normalize_symbol()
@@ -3804,6 +3858,7 @@ class NUIBridgeActor(Actor):
                 "nt_position_id": str(getattr(pos, "id", "") or ""),
                 "instrument_id": str(iid_value or ""),
                 "venue_symbol": str(sym_value or ""),
+                "opening_order_id": str(getattr(pos, "opening_order_id", "") or ""),
             }
 
         # WS-2.1 audit (2026-05-01): the canonical ownership-marker set
@@ -3839,6 +3894,10 @@ class NUIBridgeActor(Actor):
                 return False
             upper = pos_id.upper()
             return any(token in upper for token in _STRATEGY_PREFIX_TOKENS)
+
+        def _pg_open_rank_key(row: Mapping[str, Any]) -> tuple[str, int]:
+            rank_ts = row.get("rank_ts") or row.get("entry_ts") or row.get("created_ts") or ""
+            return (str(rank_ts), int(row.get("id") or 0))
 
         # Build PG-side key set EARLY so the cache filter (rule b) can consult
         # log truth. Key shape `(symbol_upper, direction)` matches the
@@ -3897,6 +3956,18 @@ class NUIBridgeActor(Actor):
                 # AT_V11→S1_VD DOGE-PERP leak). This is the bridge-layer
                 # enforcement of the log-truth principle.
                 nt_pos_id = str(payload.get("nt_position_id") or "")
+                opening_order_id = str(payload.get("opening_order_id") or "")
+                if opening_order_id and NUIBridgeActor._is_foreign_tagged_client_order(
+                    self,
+                    opening_order_id,
+                ):
+                    self.log.warning(
+                        f"[NUIBridge] log-truth skip foreign cache position: "
+                        f"nt_position_id={nt_pos_id!r} logical={logical} "
+                        f"dir={direction}; opening_order_id={opening_order_id!r} "
+                        f"belongs to a sibling strategy"
+                    )
+                    continue
                 log_truth_key = (logical.upper(), direction)
                 rule_a_pass = _has_strategy_prefix(nt_pos_id)
                 rule_b_pass = log_truth_key in pg_open_keys
@@ -4027,6 +4098,15 @@ class NUIBridgeActor(Actor):
                         # (symbol, direction) rows). Take the first; duplicates
                         # are handled by the orphan-close pass below.
                         pg_row = pg_index[key][0]
+                        other_rank = other_open_ranks.get(key)
+                        if other_rank and _pg_open_rank_key(other_rank) > _pg_open_rank_key(pg_row):
+                            self.log.warning(
+                                f"[NUIBridge] skip cache sync for stale duplicate owner: "
+                                f"{self._strategy_id} {logical} {direction} row_id={pg_row.get('id')} "
+                                f"newer_owner={other_rank.get('strategy_id')} "
+                                f"newer_row_id={other_rank.get('id')}"
+                            )
+                            continue
                         try:
                             pg_qty = abs(Decimal(str(pg_row.get("qty") or "0")))
                             cache_qty = payload["qty"]
@@ -4273,6 +4353,36 @@ class NUIBridgeActor(Actor):
                         )
                         continue
                     orphan_dir = str(key[1] or "").lower()
+                    other_rank = other_open_ranks.get(key)
+                    if other_rank:
+                        closed_duplicate_owner = False
+                        for pg_row in pg_rows:
+                            if _pg_open_rank_key(other_rank) <= _pg_open_rank_key(pg_row):
+                                continue
+                            cur.execute(
+                                """
+                                UPDATE live_trades
+                                SET status = 'closed',
+                                    recon_status = 'cross_strategy_duplicate_owner',
+                                    recon_ts = now(),
+                                    exit_ts = now(),
+                                    exit_ts_ns = (extract(epoch from now())*1000000000)::bigint,
+                                    reason = 'Position closed in PG: newer sibling strategy owns the shared-account broker position'
+                                WHERE id = %s AND status = 'open'
+                                """,
+                                (pg_row.get("id"),),
+                            )
+                            if cur.rowcount > 0:
+                                summary["closed"] += 1
+                                closed_duplicate_owner = True
+                                self.log.warning(
+                                    f"[NUIBridge] closed stale duplicate owner row: "
+                                    f"{self._strategy_id} {orphan_symbol} {orphan_dir} "
+                                    f"row_id={pg_row.get('id')} newer_owner={other_rank.get('strategy_id')} "
+                                    f"newer_row_id={other_rank.get('id')}"
+                                )
+                        if closed_duplicate_owner:
+                            continue
                     # Option A (Layer 2 venue-truth): BEFORE the flat gate, check whether
                     # the venue was RECENTLY observed HOLDING this (instrument, direction).
                     # If so, the PG row is venue-backed — invisible to the strategy-filtered

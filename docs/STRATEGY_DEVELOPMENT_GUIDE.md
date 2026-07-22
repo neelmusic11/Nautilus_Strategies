@@ -206,6 +206,7 @@ def on_start(self) -> None:
 def _nui_heartbeat(self, _) -> None:
     """Called by NT clock every heartbeat_interval_secs."""
     try:
+        _heartbeat()  # also touch the Docker health file between bars
         self._nui_client.poll(
             equity=self._equity if hasattr(self, "_equity") else 0.0,
             open_pnl=self._open_pnl if hasattr(self, "_open_pnl") else 0.0,
@@ -750,6 +751,9 @@ services:
 - `NAUTILUS_UI_STRATEGY_ID` env, `cfg.nui_strategy_id`, and `labels.nautilus.strategy_id` must all match — health-monitor and dashboard routing depend on it.
 - `labels.nautilus.monitor: "true"` is required for [health-monitor](../../NT-V3/ops/health-monitor/) auto-discovery.
 - Healthcheck TTL = `bar_period_seconds × 2` per the OPS_GATE_CHECKLIST item 6.
+- Live strategies must touch the health file in `on_start`, `on_bar`, and
+  `_nui_heartbeat`; this lets Docker health become healthy during startup or
+  quiet/no-bar windows without weakening the healthcheck TTL.
 
 ---
 

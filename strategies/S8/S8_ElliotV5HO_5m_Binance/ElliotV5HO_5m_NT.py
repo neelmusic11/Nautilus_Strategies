@@ -105,6 +105,13 @@ log = logging.getLogger(__name__)
 _HEALTH_FILE = _Path("/tmp/elliotv5ho_5m_health")
 
 
+def _heartbeat() -> None:
+    try:
+        _HEALTH_FILE.write_text(str(_time.time()))
+    except OSError:
+        pass
+
+
 @dataclass
 class _EntryMeta:
     canon: str
@@ -372,6 +379,7 @@ class ElliotV5HO_NT(
 
     def on_start(self) -> None:
         super().on_start()
+        _heartbeat()
         # B-007: OrderLogService — re-assign with the real strategy id now that
         # self.id is valid (was OrderLifecycleMixin._init_order_lifecycle, which
         # set self._olm_strategy_id = str(self.id)). The __init__ seed with id=""
@@ -436,7 +444,7 @@ class ElliotV5HO_NT(
             self._signal_queue.clear()
 
     def on_bar(self, bar: Bar) -> None:
-        _HEALTH_FILE.write_text(str(_time.time()))
+        _heartbeat()
         # F-A14 (Item 1): anchor funding-rate lookups to this bar's timestamp.
         self._sl_current_bar_ts_ns = bar.ts_event
         # N-12: capture equity once per bar so reset + blocks_entry see the
@@ -761,6 +769,7 @@ class ElliotV5HO_NT(
             return len(self._positions)
 
     def _nui_heartbeat(self, _) -> None:
+        _heartbeat()
         try:
             self._nui_client.poll(
                 equity=get_strategy_equity(self),

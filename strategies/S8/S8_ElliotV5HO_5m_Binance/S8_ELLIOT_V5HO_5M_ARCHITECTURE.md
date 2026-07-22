@@ -80,7 +80,9 @@ Entry is the classic 5m EWO dip-buy: price below EMA buy offset with EWO/RSI thr
 - `get_strategy_equity` is used for sizing/equity state.
 - NUI/PG wiring registers force-exit and heartbeat.
 - `PositionMetadataMixin` tracks per-position entry metadata across fills.
-- Docker health checks `/tmp/elliotv5ho_5m_health` under 600 seconds.
+- Docker health checks `/tmp/elliotv5ho_5m_health` under 600 seconds. The
+  file is touched during `on_start`, every `on_bar`, and each NUI heartbeat so
+  the container does not depend on the first 5m bar before reporting healthy.
 
 ## Complete Module Inventory
 
@@ -425,5 +427,6 @@ SIGNAL FLOW EXTENSION - DATA AND ORDER FEEDBACK
 
 - Current supported cadence: 5m strategy bars plus mark-price updates for UPNL.
 - Runtime sources: Binance live futures bars/marks, SQLite cold-start preload, PG dynamic universe discovery, Redis MessageBus, PG/NUI reporting.
-- Consumer required cadence: 5m strategy loop plus 3 minute NUI heartbeat.
+- Consumer required cadence: 5m strategy loop plus 3 minute NUI heartbeat. The
+  Docker health file is written by both paths and once at startup.
 - Known boundary gaps from evidence: no DB freshness query was run.

@@ -6789,13 +6789,17 @@ class NUIBridgeActor(Actor):
         reconciliation loop. Without this the row stayed ``status='open'`` after a
         successful close (a force_exit could complete + the venue go flat while
         the dashboard still showed the position open, until recon eventually
-        caught up). The ``WHERE ... AND status='open'`` guard makes it idempotent
-        and restart-safe: a duplicate/replayed PositionClosed, or a recon that
-        already closed the row, is a no-op. The recon loop remains the BACKSTOP
-        for closes whose event was missed (e.g. across a restart). ``qty`` is left
-        as the entry size (mirrors the recon close representation — preserves the
-        historical trade size; closed rows are excluded from open queries by
-        ``status``, not ``qty``).
+        caught up).
+
+        The final PositionClosed event must also be able to repair a row that a
+        strategy-side writer closed first with preliminary or partial-fill PnL.
+        Duplicate/replayed PositionClosed events remain idempotent because the
+        write targets only the latest matching live_trades row for this
+        nt_position_id and writes the same authoritative close values again.
+        Historical duplicates with the same nt_position_id are not touched.
+        ``qty`` is left as the entry size (mirrors the recon close
+        representation — preserves the historical trade size; closed rows are
+        excluded from open queries by ``status``, not ``qty``).
         """
         if not self._pg_available:
             return
@@ -6859,19 +6863,26 @@ class NUIBridgeActor(Actor):
                         pnl_usdt_num     = %(pnl_usdt)s,  -- T-P2-03: pnl_usdt_num companion
                         fee_usdt         = %(fee_usdt)s,
                         fee_usdt_num     = %(fee_usdt)s,  -- T-P2-03: fee_usdt_num companion
-                        -- 3G-C: authoritative event-driven close writeback. COALESCE
-                        -- so a value an earlier recon already set is never clobbered
-                        -- (idempotent / restart-safe alongside the status guard).
+                        -- 3G-C: authoritative event-driven close writeback.
+                        -- PositionClosed can arrive after a strategy-side writer
+                        -- has already marked the row closed with preliminary PnL,
+                        -- so event values repair existing close fields when present.
                         status           = 'closed',
-                        exit_price       = COALESCE(exit_price, %(exit_price)s),
-                        exit_price_num   = COALESCE(exit_price_num, %(exit_price)s),  -- T-P2-03: exit_price_num companion
-                        exit_ts          = COALESCE(exit_ts, to_timestamp(%(exit_ts_epoch)s)),
-                        exit_ts_ns       = COALESCE(exit_ts_ns, %(exit_ts_ns)s),
+                        exit_price       = COALESCE(%(exit_price)s, exit_price),
+                        exit_price_num   = COALESCE(%(exit_price)s, exit_price_num),  -- T-P2-03: exit_price_num companion
+                        exit_ts          = COALESCE(to_timestamp(%(exit_ts_epoch)s), exit_ts),
+                        exit_ts_ns       = COALESCE(%(exit_ts_ns)s, exit_ts_ns),
                         recon_status     = COALESCE(recon_status, 'event_closed'),
                         recon_ts         = COALESCE(recon_ts, now()),
                         reason           = COALESCE(reason, 'Position closed')
-                    WHERE nt_position_id = %(nt_position_id)s
-                      AND status = 'open'
+                    WHERE id = (
+                        SELECT id
+                          FROM live_trades
+                         WHERE nt_position_id = %(nt_position_id)s
+                           AND status IN ('open', 'closed')
+                         ORDER BY (status = 'open') DESC, id DESC
+                         LIMIT 1
+                    )
                     RETURNING reason
                     """,
                     {

@@ -98,20 +98,22 @@ def test_writeback_sets_status_closed():
 
 def test_writeback_sets_exit_price_exit_ts_idempotently():
     _b, sql, params, _r = _run()
-    assert "exit_price = COALESCE(exit_price, %(exit_price)s)" in sql
-    assert "exit_ts = COALESCE(exit_ts, to_timestamp(%(exit_ts_epoch)s))" in sql
-    assert "exit_ts_ns = COALESCE(exit_ts_ns, %(exit_ts_ns)s)" in sql
+    assert "exit_price = COALESCE(%(exit_price)s, exit_price)" in sql
+    assert "exit_ts = COALESCE(to_timestamp(%(exit_ts_epoch)s), exit_ts)" in sql
+    assert "exit_ts_ns = COALESCE(%(exit_ts_ns)s, exit_ts_ns)" in sql
     assert params["exit_price"] == 0.0631
     assert params["exit_ts_ns"] == 1781970000000000000
     assert params["exit_ts_epoch"] == 1781970000000000000 / 1e9
     assert params["nt_position_id"] == "S8-ELLIOT-LAUSDT-PERP-1-LONG"
 
 
-def test_writeback_guarded_by_status_open():
-    """Idempotent / restart-safe: only an OPEN row is touched — a duplicate or
-    replayed PositionClosed, or a recon that already closed it, is a no-op."""
+def test_writeback_targets_latest_open_or_closed_row():
+    """Final PositionClosed can repair a row already closed by an earlier
+    writer, but must not update historical duplicates with the same position id."""
     _b, sql, _p, _r = _run()
-    assert "WHERE nt_position_id = %(nt_position_id)s AND status = 'open'" in sql
+    assert "WHERE id = ( SELECT id FROM live_trades" in sql
+    assert "WHERE nt_position_id = %(nt_position_id)s AND status IN ('open', 'closed')" in sql
+    assert "ORDER BY (status = 'open') DESC, id DESC LIMIT 1" in sql
 
 
 def test_writeback_still_writes_pnl_and_close_detail():

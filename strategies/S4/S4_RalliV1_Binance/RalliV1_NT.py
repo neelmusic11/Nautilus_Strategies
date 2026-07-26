@@ -1379,6 +1379,10 @@ class RalliV1_NTStrategy(
         if self._count_open_positions() >= self.cfg.max_open_trades:
             return
 
+        if self._entries_paused():
+            log.debug("[SL-08] %s entry skip — entries paused by operator", canon)
+            return
+
         tag = evaluate_entry(
             close=c,
             ema_buy=inds["ema_buy_5m"].value,
@@ -1401,6 +1405,10 @@ class RalliV1_NTStrategy(
             self._open_position(canon, st, entry_tag=tag, entry_price=c)
 
     # ── Gates (port-level, mirror SL-11 pattern) ─────────────────────────
+
+    def _entries_paused(self) -> bool:
+        nui_client = getattr(self, "_nui_client", None)
+        return bool(nui_client is not None and getattr(nui_client, "is_paused", False))
 
     def _g1_ok(self) -> bool:
         if self._btc_sma is None or not self._btc_sma_buf:

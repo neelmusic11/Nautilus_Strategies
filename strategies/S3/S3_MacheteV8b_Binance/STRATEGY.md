@@ -1,6 +1,6 @@
 # SL-05 MacheteV8b — Strategy Reference
 
-Last updated: 2026-07-17
+Last updated: 2026-07-26
 
 ---
 
@@ -58,6 +58,7 @@ SSL params (1h): length=10, ATR(14) Wilder.
 | G1 BTC SMA | `g1_enabled: false` — universally disabled by operator ruling 2026-07-11; code path remains but is inactive in YAML |
 | G9 volume | `min_daily_notional_usdt: 5_000_000` ($5M/day, ~185 symbols) — ON |
 | G7 signal sort | `g7_volume_sort: true` — signals sorted by `close × volume` desc per bar |
+| Operator pause | NUI pause blocks new entries and drops stale G7 queued entry signals; G7 also revalidates current 1h/gate state before order submission. Exits and protective order management continue while paused. See `TICKET_2026_07_26_PAUSE_G7_ENTRY_GUARD.md`. |
 | REG-V11 | `reg_v11_enabled: false` — disabled until BTC 365d 1h backfill + REG-V11 seeding are validated |
 | RC1 history | `rc1_enabled: false` — DEFERRED (instrument_listing_dates table not ready) |
 | Universe | `universe: []` — dynamic, PG-discovered via `shared/universe_discovery.py` |
@@ -94,5 +95,6 @@ the signed-off table into the deployment PR description.
 | 2026-05-18 | Dynamic Universe | G9($5M)/G1/G7/REG-V11 code wired; `universe:[]`→PG-discovered; `_sl_on_btc_bar` 4-arg bug fixed |
 | 2026-07-17 | Gate config audit | G1 documented as universally disabled; REG-V11 documented disabled in current YAML |
 | 2026-07-17 | Capacity drift fix | S3 remains long-only; no S3 short-side validation found. Live entry capacity now fails closed to the 10-long design by seeding open rows from PG and keeping rejected/pending exits counted until confirmed close. |
+| 2026-07-26 | Pause/G7 guard | NUI pause now blocks direct entry queueing and drops stale G7 queued signals before order submission; queued signals revalidate current 1h/gate state before opening. |
 | _TBD_ | T12 smoke | trade count vs SLBT W9 |
 | _TBD_ | Gate 3 | operator sign-off |

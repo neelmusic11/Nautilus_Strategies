@@ -1,5 +1,5 @@
 # SL-11 ElliotV5HO_30m — Strategy Reference
-_Last updated: 2026-07-17_
+_Last updated: 2026-07-26_
 
 ---
 
@@ -132,6 +132,7 @@ Budget: 600s wall-clock. Typical observed latency: TBD at T12 smoke.
 | Time exit | `cfg.time_exit_*` | 24 bars + profit <= -1% |
 | Daily PnL kill | `DailyPnLKillMixin` (C0.5) | `daily_kill_threshold = 0.08` (block entries on -8% intraday) |
 | Hard-floor stop | `cfg.hard_floor_pct` | 0.12 (synthetic; not yet wired in this port) |
+| Operator pause | NUI SDK | Blocks new entries before `evaluate_entry()`; exits and protective order management continue while paused. See `TICKET_2026_07_26_PAUSE_ENTRY_GUARD.md`. |
 | SLGate stack | `SLGateMixin` (G1/G2/S13/S14/G9/RC1/REG-V11) | all YAML-disabled; G1 is universally disabled and must not be re-enabled without a new backtest decision |
 
 ---

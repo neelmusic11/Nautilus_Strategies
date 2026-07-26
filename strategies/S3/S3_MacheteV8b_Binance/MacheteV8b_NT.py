@@ -1025,6 +1025,12 @@ class MacheteV8b_NT(
             entry_signal, self._has_open_or_pending(canon),
         )
 
+        if entry_signal and self._entries_paused():
+            log.debug("[SL-05] %s entry skip — entries paused by operator", canon)
+            st.prev_close = close
+            st.prev_open = open_
+            return
+
         # ── Entry ─────────────────────────────────────────────────────────────
         if entry_signal and not self._has_open_or_pending(canon):
             # NT cache sync (HEDGING guard — BUG-3 pattern)
@@ -1589,9 +1595,22 @@ class MacheteV8b_NT(
         avg_daily = (sum(list(st.vol_not)[-n:]) / n) * 96
         return avg_daily >= self.cfg.min_daily_notional_usdt
 
+    def _entries_paused(self) -> bool:
+        nui_client = getattr(self, "_nui_client", None)
+        return bool(nui_client is not None and getattr(nui_client, "is_paused", False))
+
     def _flush_signal_queue(self, current_ts_nanos: int) -> None:
         stale_keys = [ts for ts in self._signal_queue if ts < current_ts_nanos]
         if not stale_keys:
+            return
+        if self._entries_paused():
+            dropped = sum(len(self._signal_queue.get(ts, [])) for ts in stale_keys)
+            for ts in stale_keys:
+                self._signal_queue.pop(ts, None)
+            log.info(
+                "[SL-05] G7 flush: dropped %d queued signal(s) while entries paused",
+                dropped,
+            )
             return
         pending: list[dict] = []
         for ts in stale_keys:
@@ -1599,8 +1618,34 @@ class MacheteV8b_NT(
         pending.sort(key=lambda x: x["volume"], reverse=True)
         log.info("[SL-05] G7 flush: %d signals pending (sorted by USDT notional)", len(pending))
         for sig in pending:
+            if self._entries_paused():
+                log.info("[SL-05] G7 flush halted — entries paused by operator")
+                break
             sym = sig["sym"]
             if self._has_open_or_pending(sym):
+                continue
+            if not self._entry_filter_1h(sym):
+                log.info("[SL-05] G7 flush: dropped %s queued signal — 1h entry filter no longer passes", sym)
+                continue
+            if self._exit_signal_1h(sym):
+                log.info("[SL-05] G7 flush: dropped %s queued signal — 1h exit signal active", sym)
+                continue
+            if self.cfg.g1_enabled and not self._g1_ok():
+                log.info("[SL-05] G7 flush: dropped %s queued signal — G1 no longer passes", sym)
+                continue
+            st = self._s15.get(sym)
+            if st is not None and self.cfg.g9_enabled and not self._g9_ok_15m(st):
+                log.debug("[SL-05] G7 flush: dropped %s queued signal — G9 no longer passes", sym)
+                continue
+            if self._daily_pnl_kill_blocks_entry(current_equity=self._equity_snap):
+                log.debug("[SL-05] G7 flush halted — daily kill blocks new entries")
+                break
+            _blocked, _reason = self._sl_entry_blocked(sym)
+            if _blocked:
+                log.debug("[SL-05] G7 flush: dropped %s queued signal — %s BLOCK", sym, _reason)
+                continue
+            if not self._rc1_ok(sym, sig["bar"].ts_event):
+                log.debug("[SL-05] G7 flush: dropped %s queued signal — RC1 BLOCK", sym)
                 continue
             if self._effective_open_count() >= self.cfg.max_open_trades:
                 break

@@ -19,6 +19,7 @@ STRATEGIES = {
     "S3": ROOT / "strategies/S3/S3_MacheteV8b_Binance/MacheteV8b_NT.py",
     "S4": ROOT / "strategies/S4/S4_RalliV1_Binance/RalliV1_NT.py",
     "S5": ROOT / "strategies/S5/S5_ElliotV5HO_30m_Binance/ElliotV5HO_30m_NT.py",
+    "S11": ROOT / "strategies/S11/S11_ns4dca_Binance/Newstrategy4dcaCTL_NT.py",
 }
 
 
@@ -80,3 +81,14 @@ def test_s5_blocks_entries_when_operator_paused() -> None:
     assert "tag = evaluate_entry" in process_src
     assert "self._open_position" in process_src
     assert process_src.index("if self._entries_paused():") < process_src.index("tag = evaluate_entry")
+
+
+def test_s11_blocks_entries_when_operator_paused() -> None:
+    path = STRATEGIES["S11"]
+    source = _source(path)
+    entry_src = _method_source(path, "_check_entry")
+
+    assert "def _entries_paused" in source
+    assert "if self._entries_paused():" in entry_src
+    assert "self._open_position" in entry_src
+    assert entry_src.index("if self._entries_paused():") < entry_src.index("self._open_position")

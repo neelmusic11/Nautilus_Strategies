@@ -99,6 +99,12 @@ When multiple entries fire at the same timestamp and the cap is reached:
 
 **Bug fixed 2026-05-18:** `_sl_on_btc_bar` call — S11 does not call `_sl_on_btc_bar` (no `SLGateMixin` in MRO); this fix applied to S2/S3/S7/S8 only.
 
+**Bug fixed 2026-07-27:** operator pause semantics. S11 now checks the NUI
+pause flag at the top of `_check_entry` and returns before any entry sizing or
+order submission when paused. This is intentionally entry-only: `_check_exit`
+and managed sell/force-exit paths are not gated by pause, so protective exits
+continue to run while the strategy is paused for new entries.
+
 ---
 
 ## 4. Configuration

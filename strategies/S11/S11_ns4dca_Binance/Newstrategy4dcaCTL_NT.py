@@ -996,6 +996,10 @@ class Newstrategy4dcaCTL_NTStrategy(
 
     def _check_entry(self, sym: str) -> None:
         """Compute indicators and evaluate entry signals for one pair."""
+        if self._entries_paused():
+            self._nui_log("DEBUG", f"[ENTRY] {sym}: skip — entries paused by operator")
+            return
+
         if len(self._close_buffers.get(sym, [])) < WARMUP_BARS:
             return
 
@@ -1086,6 +1090,10 @@ class Newstrategy4dcaCTL_NTStrategy(
         # ── Execute entry ───────────────────────────────────────────────
         entry_price = float(ind5m["close"][-1])
         self._open_position(sym, entry_price, tag)
+
+    def _entries_paused(self) -> bool:
+        nui_client = getattr(self, "_nui_client", None)
+        return bool(nui_client is not None and getattr(nui_client, "is_paused", False))
 
     def _compute_1h_scalars_expanded(self, sym: str, n_5m: int) -> dict:
         """

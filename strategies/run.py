@@ -492,7 +492,27 @@ def build_exec_engine_config_values(
     #                reconciliation_lookback_mins: NonNegativeInt|None (live/config.py:200)
     values.setdefault("open_check_interval_secs", 10.0)
     values.setdefault("position_check_interval_secs", 30.0)
-    values.setdefault("reconciliation_lookback_mins", 120)
+    lookback_override = os.environ.get("NTV3_RECONCILIATION_LOOKBACK_MINS")
+    if lookback_override is not None:
+        normalized = str(lookback_override).strip().lower()
+        if normalized in {"", "none", "unset", "max", "maximum"}:
+            values.pop("reconciliation_lookback_mins", None)
+            log.info(
+                "[runner] reconciliation_lookback_mins unset via "
+                "NTV3_RECONCILIATION_LOOKBACK_MINS=%r for maximum venue history",
+                lookback_override,
+            )
+        else:
+            values["reconciliation_lookback_mins"] = int(normalized)
+            log.warning(
+                "[runner] finite reconciliation_lookback_mins=%s set via "
+                "NTV3_RECONCILIATION_LOOKBACK_MINS; this intentionally limits "
+                "startup recovery history",
+                values["reconciliation_lookback_mins"],
+            )
+    elif str(values.get("reconciliation_lookback_mins", "")).strip() in {"", "0", "None", "none"}:
+        values.pop("reconciliation_lookback_mins", None)
+        log.info("[runner] reconciliation_lookback_mins unset for maximum venue history")
 
     # Scope NT-core's continuous position-check loop to instruments this
     # strategy actually trades or holds. Without this, NT-core's Path B

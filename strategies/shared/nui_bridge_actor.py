@@ -291,6 +291,38 @@ def _decimal_str(value: Any, default: str = "0") -> str:
         return default
 
 
+def _money_value(value: Any, default: str | None = None) -> str | None:
+    if value is None:
+        return default
+    for attr in ("as_double", "as_decimal"):
+        method = getattr(value, attr, None)
+        if callable(method):
+            try:
+                return _decimal_str(method(), default or "0")
+            except Exception:
+                pass
+    raw = getattr(value, "value", value)
+    try:
+        return str(Decimal(str(raw)))
+    except (InvalidOperation, ValueError, TypeError):
+        text = str(value).split(" ", 1)[0]
+        try:
+            return str(Decimal(text))
+        except (InvalidOperation, ValueError, TypeError):
+            return default
+
+
+def _money_currency(value: Any, default: str = "USDT") -> str:
+    currency = getattr(value, "currency", None)
+    if currency:
+        return str(currency)
+    text = str(value or "")
+    parts = text.split()
+    if len(parts) >= 2 and parts[-1].isalpha():
+        return parts[-1].upper()
+    return default
+
+
 def _positive_decimal_str(*values: Any, default: str = "0") -> str:
     for value in values:
         try:
@@ -1710,6 +1742,11 @@ class NUIBridgeActor(Actor):
             # update) so the single TRADE_EXIT message can carry it — the
             # detail the retired PG-trigger path used to supply.
             _close_reason = self._update_live_trade_close_fields(event)
+            try:
+                self._insert_core_closed_position_ledger(self._core_closed_position_row(event))
+                self._pg_conn.commit() if hasattr(self._pg_conn, "commit") else None
+            except Exception as exc:
+                self.log.warning(f"[NUIBridge] core closed-position ledger write failed: {exc}")
             # Phase 15 M-CL3 3e: the POSITION path is the completion authority for
             # force_exit. A closed target position completes any force_exit command
             # all of whose target_position_ids are now flat (the just-closed pid is
@@ -1782,6 +1819,26 @@ class NUIBridgeActor(Actor):
             "account_id": str(event.account_id),
             "balances": balances,
         })
+        try:
+            for currency, balance in balances.items():
+                self._insert_core_account_snapshot({
+                    "strategy_id": self._strategy_id,
+                    "account_id": str(event.account_id),
+                    "venue": str(getattr(self.config, "venue", "binance")).upper(),
+                    "account_type": str(getattr(self.config, "account_type", "") or ""),
+                    "currency": currency,
+                    "balance_total": _decimal_str(balance.get("total")),
+                    "balance_free": _decimal_str(balance.get("free")),
+                    "balance_locked": _decimal_str(balance.get("locked")),
+                    "margin_init": None,
+                    "margin_maint": None,
+                    "equity": _decimal_str(balance.get("total")),
+                    "ts_event": int(getattr(event, "ts_event", 0) or 0),
+                })
+            if balances:
+                self._pg_conn.commit() if hasattr(self._pg_conn, "commit") else None
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] core account snapshot write failed: {exc}")
 
     def _purge_account_events(self, event) -> None:
         """Periodically purge accumulated account events to bound memory (AL-P2-ACCT-002)."""
@@ -2474,6 +2531,201 @@ class NUIBridgeActor(Actor):
                 continue
         return out
 
+    def _position_reference_price(self, pos: Any) -> Any | None:
+        try:
+            return getattr(pos, "last_px", None) or getattr(pos, "avg_px_open", None)
+        except Exception:
+            return None
+
+    def _snapshot_core_position_rows(self) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        try:
+            positions = self.cache.positions_open()
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] core position snapshot failed: {exc}")
+            return rows
+
+        for pos in positions:
+            if getattr(getattr(pos, "strategy_id", None), "is_external", lambda: False)():
+                continue
+            try:
+                price = self._position_reference_price(pos)
+                unrealized = pos.unrealized_pnl(price) if price is not None and hasattr(pos, "unrealized_pnl") else None
+                total = pos.total_pnl(price) if price is not None and hasattr(pos, "total_pnl") else None
+                notional = pos.notional_value(price) if price is not None and hasattr(pos, "notional_value") else None
+                rows.append({
+                    "strategy_id": str(getattr(pos, "strategy_id", self._strategy_id)),
+                    "account_id": str(getattr(pos, "account_id", "") or ""),
+                    "venue": str(getattr(getattr(pos, "instrument_id", None), "venue", "") or "BINANCE"),
+                    "instrument_id": str(pos.instrument_id),
+                    "nt_position_id": str(pos.id),
+                    "side": str(getattr(pos, "side", "")),
+                    "signed_qty": _decimal_str(pos.signed_decimal_qty()) if hasattr(pos, "signed_decimal_qty") else None,
+                    "quantity": _decimal_str(getattr(pos, "quantity", None)),
+                    "avg_px_open": _decimal_str(getattr(pos, "avg_px_open", None)),
+                    "avg_px_close": _money_value(getattr(pos, "avg_px_close", None)),
+                    "realized_pnl": _money_value(getattr(pos, "realized_pnl", None)),
+                    "unrealized_pnl": _money_value(unrealized),
+                    "total_pnl": _money_value(total),
+                    "notional_value": _money_value(notional),
+                    "pnl_currency": _money_currency(total or unrealized or getattr(pos, "realized_pnl", None), "USDT"),
+                    "price_source": "position_reference",
+                    "is_open": bool(pos.is_open()) if hasattr(pos, "is_open") else True,
+                    "ts_event": int(getattr(pos, "ts_last", 0) or 0),
+                    "ts_init": int(getattr(pos, "ts_init", 0) or 0),
+                })
+            except Exception as exc:
+                self.log.debug(f"[NUIBridge] core position row skipped for {pos}: {exc}")
+        return rows
+
+    def _insert_core_position_snapshot(self, row: dict[str, Any]) -> None:
+        if not self._pg_available:
+            return
+        with self._pg_conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO nt_core_position_snapshots (
+                    strategy_id, account_id, venue, instrument_id, nt_position_id,
+                    side, signed_qty, quantity, avg_px_open, avg_px_close,
+                    realized_pnl, unrealized_pnl, total_pnl, notional_value,
+                    pnl_currency, price_source, is_open, ts_event, ts_init
+                ) VALUES (
+                    %(strategy_id)s, %(account_id)s, %(venue)s, %(instrument_id)s,
+                    %(nt_position_id)s, %(side)s, %(signed_qty)s, %(quantity)s,
+                    %(avg_px_open)s, %(avg_px_close)s, %(realized_pnl)s,
+                    %(unrealized_pnl)s, %(total_pnl)s, %(notional_value)s,
+                    %(pnl_currency)s, %(price_source)s, %(is_open)s, %(ts_event)s,
+                    %(ts_init)s
+                )
+                """,
+                row,
+            )
+
+    def _insert_core_closed_position_ledger(self, row: dict[str, Any]) -> None:
+        if not self._pg_available:
+            return
+        with self._pg_conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO nt_core_closed_position_ledger (
+                    strategy_id, account_id, venue, instrument_id, nt_position_id,
+                    opening_order_id, closing_order_id, side, peak_qty, quantity,
+                    avg_px_open, avg_px_close, realized_pnl, realized_return,
+                    pnl_currency, commission_json, adjustments_json, ts_opened,
+                    ts_closed, ts_event, event_id, source
+                ) VALUES (
+                    %(strategy_id)s, %(account_id)s, %(venue)s, %(instrument_id)s,
+                    %(nt_position_id)s, %(opening_order_id)s, %(closing_order_id)s,
+                    %(side)s, %(peak_qty)s, %(quantity)s, %(avg_px_open)s,
+                    %(avg_px_close)s, %(realized_pnl)s, %(realized_return)s,
+                    %(pnl_currency)s, %(commission_json)s::jsonb,
+                    %(adjustments_json)s::jsonb, %(ts_opened)s, %(ts_closed)s,
+                    %(ts_event)s, %(event_id)s, 'nt_core_position_closed'
+                )
+                ON CONFLICT (strategy_id, nt_position_id, ts_event, source) DO NOTHING
+                """,
+                row,
+            )
+
+    def _core_closed_position_row(self, event: Any) -> dict[str, Any]:
+        return {
+            "strategy_id": self._strategy_id,
+            "account_id": str(getattr(event, "account_id", "") or ""),
+            "venue": str(getattr(getattr(event, "instrument_id", None), "venue", "") or "BINANCE"),
+            "instrument_id": str(getattr(event, "instrument_id", "")),
+            "nt_position_id": str(getattr(event, "position_id", "")),
+            "opening_order_id": str(getattr(event, "opening_order_id", "") or ""),
+            "closing_order_id": str(getattr(event, "closing_order_id", "") or ""),
+            "side": str(getattr(event, "entry", "") or ""),
+            "peak_qty": _decimal_str(getattr(event, "peak_qty", getattr(event, "quantity", None))),
+            "quantity": _decimal_str(getattr(event, "quantity", None)),
+            "avg_px_open": _decimal_str(getattr(event, "avg_px_open", None)),
+            "avg_px_close": _decimal_str(getattr(event, "avg_px_close", None)),
+            "realized_pnl": _money_value(getattr(event, "realized_pnl", None), "0"),
+            "realized_return": _decimal_str(getattr(event, "realized_return", None), "0"),
+            "pnl_currency": _money_currency(getattr(event, "realized_pnl", None), "USDT"),
+            "commission_json": json.dumps({}),
+            "adjustments_json": json.dumps({}),
+            "ts_opened": int(getattr(event, "ts_opened", 0) or 0),
+            "ts_closed": int(getattr(event, "ts_closed", getattr(event, "ts_event", 0)) or 0),
+            "ts_event": int(getattr(event, "ts_event", 0) or 0),
+            "event_id": str(getattr(event, "event_id", "") or ""),
+        }
+
+    def _insert_core_portfolio_snapshot(self, row: dict[str, Any]) -> None:
+        if not self._pg_available:
+            return
+        with self._pg_conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO nt_core_portfolio_snapshots (
+                    strategy_id, account_id, venue, currency, realized_pnl,
+                    unrealized_pnl, total_pnl, net_exposure, mark_value, equity,
+                    missing_price_count, stale, ts_calculated
+                ) VALUES (
+                    %(strategy_id)s, %(account_id)s, %(venue)s, %(currency)s,
+                    %(realized_pnl)s, %(unrealized_pnl)s, %(total_pnl)s,
+                    %(net_exposure)s, %(mark_value)s, %(equity)s,
+                    %(missing_price_count)s, %(stale)s, %(ts_calculated)s
+                )
+                """,
+                row,
+            )
+
+    def _publish_core_portfolio_snapshot(self) -> None:
+        portfolio = getattr(self, "portfolio", None)
+        if portfolio is None or not self._pg_available:
+            return
+        ts_now = self.clock.timestamp_ns()
+        try:
+            realized = self.portfolio.realized_pnls()
+            unrealized = self.portfolio.unrealized_pnls()
+            total = self.portfolio.total_pnls()
+            exposures = self.portfolio.net_exposures()
+        except Exception as exc:
+            self.log.warning(f"[NUIBridge] core portfolio snapshot failed: {exc}")
+            return
+        currencies = set(realized or {}) | set(unrealized or {}) | set(total or {}) | set(exposures or {})
+        missing = getattr(portfolio, "missing_price_instruments", None)
+        missing_count = len(missing() if callable(missing) else (missing or []))
+        for currency in currencies or {"USDT"}:
+            row = {
+                "strategy_id": self._strategy_id,
+                "account_id": "",
+                "venue": str(getattr(self.config, "venue", "binance")).upper(),
+                "currency": str(currency),
+                "realized_pnl": _money_value((realized or {}).get(currency), "0"),
+                "unrealized_pnl": _money_value((unrealized or {}).get(currency), "0"),
+                "total_pnl": _money_value((total or {}).get(currency), "0"),
+                "net_exposure": _money_value((exposures or {}).get(currency), "0"),
+                "mark_value": None,
+                "equity": None,
+                "missing_price_count": missing_count,
+                "stale": False,
+                "ts_calculated": ts_now,
+            }
+            self._insert_core_portfolio_snapshot(row)
+
+    def _insert_core_account_snapshot(self, row: dict[str, Any]) -> None:
+        if not self._pg_available:
+            return
+        with self._pg_conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO nt_core_account_snapshots (
+                    strategy_id, account_id, venue, account_type, currency,
+                    balance_total, balance_free, balance_locked, margin_init,
+                    margin_maint, equity, ts_event
+                ) VALUES (
+                    %(strategy_id)s, %(account_id)s, %(venue)s, %(account_type)s,
+                    %(currency)s, %(balance_total)s, %(balance_free)s,
+                    %(balance_locked)s, %(margin_init)s, %(margin_maint)s,
+                    %(equity)s, %(ts_event)s
+                )
+                """,
+                row,
+            )
+
     def _fetch_pg_open_trades(self, strategy_id: str) -> list[dict[str, Any]]:
         if not self._pg_available:
             return []
@@ -2828,6 +3080,16 @@ class NUIBridgeActor(Actor):
 
             # 3. Project NT Cache → PG (THE PRIMARY ACTION).
             summary = self._project_cache_to_pg()
+            core_position_snapshots = 0
+            try:
+                for row in self._snapshot_core_position_rows():
+                    self._insert_core_position_snapshot(row)
+                    core_position_snapshots += 1
+                self._publish_core_portfolio_snapshot()
+                self._pg_conn.commit() if hasattr(self._pg_conn, "commit") else None
+            except Exception as exc:
+                self.log.warning(f"[NUIBridge] core portfolio projection write failed: {exc}")
+            summary["core_position_snapshots"] = core_position_snapshots
             summary["venue_pnl_synced"] = self._sync_venue_position_details_to_pg()
             self._recon_initial_done = True
             self._pg_notify("RECONCILIATION_STATUS", {

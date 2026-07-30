@@ -53,15 +53,16 @@ def test_vendor_core_build_disables_reconciliation_defaults(monkeypatch):
 
 def test_local_core_build_keeps_reconciliation_defaults(monkeypatch):
     """Local build with empty universe and no PG claims: reconciliation
-    is on, lookback is set, but the continuous position-check is disabled
-    by the universal fallback (no managed instruments to scope to)."""
+    is on, lookback is unset for maximum venue history, but the continuous
+    position-check is disabled by the universal fallback (no managed
+    instruments to scope to)."""
     monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "local")
     runner = _load_runner()
 
     values = runner.build_exec_engine_config_values(_base_cfg(), dry_run=False, demo=True, testnet=False)
 
     assert values["reconciliation"] is True
-    assert values["reconciliation_lookback_mins"] == 120
+    assert "reconciliation_lookback_mins" not in values
     # Universal fallback: empty include-list → continuous loop off.
     assert values["position_check_interval_secs"] is None
 
@@ -74,8 +75,19 @@ def test_release_wheel_build_keeps_reconciliation_defaults(monkeypatch):
     values = runner.build_exec_engine_config_values(_base_cfg(), dry_run=False, demo=True, testnet=False)
 
     assert values["reconciliation"] is True
-    assert values["reconciliation_lookback_mins"] == 120
+    assert "reconciliation_lookback_mins" not in values
     assert values["position_check_interval_secs"] is None
+
+
+def test_finite_reconciliation_lookback_requires_explicit_env_override(monkeypatch):
+    monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "local")
+    monkeypatch.setenv("NTV3_RECONCILIATION_LOOKBACK_MINS", "120")
+    runner = _load_runner()
+
+    values = runner.build_exec_engine_config_values(_base_cfg(), dry_run=False, demo=True, testnet=False)
+
+    assert values["reconciliation"] is True
+    assert values["reconciliation_lookback_mins"] == 120
 
 
 def test_runtime_metadata_surfaces_core_build_checkpoint(monkeypatch):

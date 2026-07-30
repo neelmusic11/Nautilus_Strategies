@@ -1,5 +1,7 @@
 from pathlib import Path
 
+from strategies.shared.nui_bridge_actor import NUIBridgeActor
+
 
 ROOT = Path(__file__).resolve().parents[1]
 BRIDGE = ROOT / "strategies/shared/nui_bridge_actor.py"
@@ -25,10 +27,10 @@ def test_bridge_publishes_core_portfolio_and_account_snapshots():
     assert "def _publish_core_portfolio_snapshot" in src
     assert "def _insert_core_portfolio_snapshot" in src
     assert "nt_core_portfolio_snapshots" in src
-    assert "self.portfolio.realized_pnls(" in src
-    assert "self.portfolio.unrealized_pnls(" in src
-    assert "self.portfolio.total_pnls(" in src
-    assert "self.portfolio.net_exposures(" in src
+    assert '_portfolio_map("realized_pnls")' in src
+    assert '_portfolio_map("unrealized_pnls")' in src
+    assert '_portfolio_map("total_pnls")' in src
+    assert '_portfolio_map("net_exposures")' in src
     assert "nt_core_account_snapshots" in src
     assert "_insert_core_account_snapshot" in src
 
@@ -39,3 +41,64 @@ def test_runner_reconciliation_lookback_is_explicitly_audited():
     assert "reconciliation_lookback_mins" in src
     assert "NTV3_RECONCILIATION_LOOKBACK_MINS" in src
     assert "maximum venue history" in src
+
+
+def test_core_portfolio_snapshot_degrades_missing_price_aggregates():
+    class Clock:
+        def timestamp_ns(self):
+            return 123
+
+    class Config:
+        venue = "binance"
+
+    class Log:
+        def __init__(self):
+            self.messages = []
+
+        def warning(self, msg):
+            self.messages.append(msg)
+
+    class MoneyLike:
+        currency = "USDT"
+
+        def __init__(self, value):
+            self.value = value
+
+    class Portfolio:
+        def realized_pnls(self):
+            return {"USDT": MoneyLike("1.25")}
+
+        def unrealized_pnls(self):
+            raise TypeError("must be real number, not NoneType")
+
+        def total_pnls(self):
+            raise TypeError("must be real number, not NoneType")
+
+        def net_exposures(self):
+            return {}
+
+    class ActorLike:
+        _pg_available = True
+        _strategy_id = "ns4dca_ctl_binance_nt"
+        clock = Clock()
+        config = Config()
+        portfolio = Portfolio()
+
+        def __init__(self):
+            self.rows = []
+            self.log = Log()
+
+        def _insert_core_portfolio_snapshot(self, row):
+            self.rows.append(row)
+
+    actor = ActorLike()
+
+    NUIBridgeActor._publish_core_portfolio_snapshot(actor)
+
+    assert len(actor.rows) == 1
+    assert actor.rows[0]["currency"] == "USDT"
+    assert actor.rows[0]["realized_pnl"] == "1.25"
+    assert actor.rows[0]["unrealized_pnl"] == "0"
+    assert actor.rows[0]["total_pnl"] == "0"
+    assert actor.rows[0]["stale"] is True
+    assert any("unrealized_pnls" in msg for msg in actor.log.messages)

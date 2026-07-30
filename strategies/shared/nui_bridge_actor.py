@@ -2532,10 +2532,16 @@ class NUIBridgeActor(Actor):
         return out
 
     def _position_reference_price(self, pos: Any) -> Any | None:
-        try:
-            return getattr(pos, "last_px", None) or getattr(pos, "avg_px_open", None)
-        except Exception:
-            return None
+        for attr in ("last_px", "avg_px_open"):
+            try:
+                candidate = getattr(pos, attr, None)
+            except Exception:
+                continue
+            if candidate is None:
+                continue
+            if _money_value(candidate) is not None:
+                return candidate
+        return None
 
     def _snapshot_core_position_rows(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
@@ -2677,17 +2683,31 @@ class NUIBridgeActor(Actor):
         if portfolio is None or not self._pg_available:
             return
         ts_now = self.clock.timestamp_ns()
-        try:
-            realized = self.portfolio.realized_pnls()
-            unrealized = self.portfolio.unrealized_pnls()
-            total = self.portfolio.total_pnls()
-            exposures = self.portfolio.net_exposures()
-        except Exception as exc:
-            self.log.warning(f"[NUIBridge] core portfolio snapshot failed: {exc}")
-            return
+        stale = False
+
+        def _portfolio_map(method_name: str) -> dict:
+            nonlocal stale
+            method = getattr(portfolio, method_name, None)
+            if not callable(method):
+                return {}
+            try:
+                return method() or {}
+            except Exception as exc:
+                stale = True
+                self.log.warning(f"[NUIBridge] core portfolio {method_name} unavailable: {exc}")
+                return {}
+
+        realized = _portfolio_map("realized_pnls")
+        unrealized = _portfolio_map("unrealized_pnls")
+        total = _portfolio_map("total_pnls")
+        exposures = _portfolio_map("net_exposures")
         currencies = set(realized or {}) | set(unrealized or {}) | set(total or {}) | set(exposures or {})
+        missing_count = 0
         missing = getattr(portfolio, "missing_price_instruments", None)
-        missing_count = len(missing() if callable(missing) else (missing or []))
+        try:
+            missing_count = len(missing() if callable(missing) else (missing or []))
+        except Exception:
+            stale = True
         for currency in currencies or {"USDT"}:
             row = {
                 "strategy_id": self._strategy_id,
@@ -2701,7 +2721,7 @@ class NUIBridgeActor(Actor):
                 "mark_value": None,
                 "equity": None,
                 "missing_price_count": missing_count,
-                "stale": False,
+                "stale": stale,
                 "ts_calculated": ts_now,
             }
             self._insert_core_portfolio_snapshot(row)

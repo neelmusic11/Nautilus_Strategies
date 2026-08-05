@@ -496,7 +496,9 @@ class ElliotV5HO_NT(
 
         raw     = _FM.get(canon, canon)
         inst_id = InstrumentId.from_str(f"{raw}USDT-PERP.{self.cfg.venue}")
-        nt_has_pos = bool(self.cache.positions_open(instrument_id=inst_id))
+        nt_has_pos = bool(
+            self.cache.positions_open(strategy_id=self.id, instrument_id=inst_id)
+        )
 
         # ── Trailing stop update ──────────────────────────────────────────────
         if canon in self._positions:
@@ -787,7 +789,7 @@ class ElliotV5HO_NT(
     def _open_position(self, canon: str, bar: Bar) -> None:
         raw     = _FM.get(canon, canon)
         inst_id = InstrumentId.from_str(f"{raw}USDT-PERP.{self.cfg.venue}")
-        if self.cache.positions_open(instrument_id=inst_id):
+        if self.cache.positions_open(strategy_id=self.id, instrument_id=inst_id):
             self._positions[canon] = float(bar.close)
             # FIX (audit S8R-1/S8R-2): adopted position — seed ROI clock from the
             # venue ts_opened, overwriting any stale value (see _adopted_entry_ts).

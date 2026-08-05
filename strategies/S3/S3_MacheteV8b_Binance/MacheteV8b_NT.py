@@ -1036,7 +1036,9 @@ class MacheteV8b_NT(
             # NT cache sync (HEDGING guard — BUG-3 pattern)
             raw = _FM.get(canon, canon)
             inst_id = InstrumentId.from_str(f"{raw}USDT-PERP.{self.cfg.venue}")
-            nt_has_pos = bool(self.cache.positions_open(instrument_id=inst_id))
+            nt_has_pos = bool(
+                self.cache.positions_open(strategy_id=self.id, instrument_id=inst_id)
+            )
             if nt_has_pos:
                 self._positions[canon] = close
 
@@ -1365,7 +1367,9 @@ class MacheteV8b_NT(
         raw = _FM.get(canon, canon)
         try:
             inst_id = InstrumentId.from_str(f"{raw}USDT-PERP.{self.cfg.venue}")
-            return bool(self.cache.positions_open(instrument_id=inst_id))
+            return bool(
+                self.cache.positions_open(strategy_id=self.id, instrument_id=inst_id)
+            )
         except Exception:
             return False
 
@@ -1508,7 +1512,7 @@ class MacheteV8b_NT(
             return
 
         # Guard: NT cache check (HEDGING accumulation — BUG-3 pattern)
-        if self.cache.positions_open(instrument_id=inst_id):
+        if self.cache.positions_open(strategy_id=self.id, instrument_id=inst_id):
             self._positions[canon] = float(bar.close)
             return
 

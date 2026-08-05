@@ -40,6 +40,77 @@ def _base_cfg():
     }
 
 
+def _cfg_with_risk_engine(risk_engine: dict):
+    cfg = _base_cfg()
+    cfg["nt"]["risk_engine"] = dict(risk_engine)
+    return cfg
+
+
+def _full_risk_engine_contract():
+    return {
+        "bypass": False,
+        "max_order_submit_rate": "30/00:00:01",
+        "max_order_modify_rate": "30/00:00:01",
+        "max_notional_per_order": {"BNBUSDT-PERP.BINANCE": 600},
+        "max_order_submit_safety_rate": "50/00:00:01",
+        "throttle_exempt_reduce_only": False,
+        "safety_backlog_warning_threshold": 50,
+        "safety_backlog_critical_threshold": 100,
+        "safety_backlog_max_threshold": 250,
+        "safety_backlog_block_non_safety_at_max": True,
+    }
+
+
+@pytest.mark.parametrize(
+    "missing_key",
+    [
+        "max_order_submit_safety_rate",
+        "throttle_exempt_reduce_only",
+        "safety_backlog_warning_threshold",
+        "safety_backlog_critical_threshold",
+        "safety_backlog_max_threshold",
+        "safety_backlog_block_non_safety_at_max",
+    ],
+)
+def test_live_mode_requires_explicit_safety_lane_and_backlog_risk_keys(missing_key):
+    runner = _load_runner()
+    risk_engine = _full_risk_engine_contract()
+    risk_engine.pop(missing_key)
+
+    with pytest.raises(ValueError, match=missing_key):
+        runner.build_nt_platform_contract(
+            _cfg_with_risk_engine(risk_engine),
+            dry_run=False,
+            demo=False,
+            testnet=False,
+        )
+
+
+@pytest.mark.parametrize("mode_kwargs", [{"demo": True, "testnet": False}, {"demo": False, "testnet": True}])
+def test_demo_or_testnet_mode_allows_intentional_safety_lane_defaults(mode_kwargs):
+    runner = _load_runner()
+    risk_engine = _full_risk_engine_contract()
+    risk_engine.pop("max_order_submit_safety_rate")
+    risk_engine.pop("throttle_exempt_reduce_only")
+    risk_engine.pop("safety_backlog_warning_threshold")
+    risk_engine.pop("safety_backlog_critical_threshold")
+    risk_engine.pop("safety_backlog_max_threshold")
+    risk_engine.pop("safety_backlog_block_non_safety_at_max")
+
+    contract = runner.build_nt_platform_contract(
+        _cfg_with_risk_engine(risk_engine),
+        dry_run=False,
+        **mode_kwargs,
+    )
+
+    assert "max_order_submit_safety_rate" not in contract["risk_engine"]
+    assert "throttle_exempt_reduce_only" not in contract["risk_engine"]
+    assert "safety_backlog_warning_threshold" not in contract["risk_engine"]
+    assert "safety_backlog_critical_threshold" not in contract["risk_engine"]
+    assert "safety_backlog_max_threshold" not in contract["risk_engine"]
+    assert "safety_backlog_block_non_safety_at_max" not in contract["risk_engine"]
+
+
 def test_vendor_core_build_disables_reconciliation_defaults(monkeypatch):
     monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "vendor")
     runner = _load_runner()
@@ -167,6 +238,109 @@ def test_native_stop_manage_stop_requires_operator_opt_in(monkeypatch):
     values = runner._build_strategy_config_dict(cfg, dry_run=False, demo=True, testnet=False)
 
     assert values["manage_stop"] is True
+
+
+def test_logging_config_values_support_full_nt_logging_contract(monkeypatch):
+    monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "local")
+    runner = _load_runner()
+
+    values = runner._build_logging_config_values({
+        "logging": {
+            "log_level": "info",
+            "log_level_file": "debug",
+            "log_file_format": "json",
+            "log_directory": "/app/logs/nautilus",
+            "log_file_name": "s8-core",
+            "log_file_max_size": 104857600,
+            "log_file_max_backup_count": 10,
+            "clear_log_file": False,
+            "log_colors": False,
+            "log_components_only": False,
+            "print_config": True,
+            "use_tracing": True,
+            "use_pyo3": True,
+            "log_component_levels": {
+                "RiskEngine": "debug",
+                "DataEngine": "warn",
+            },
+        },
+    })
+
+    assert values == {
+        "log_level": "INFO",
+        "log_level_file": "DEBUG",
+        "log_file_format": "json",
+        "log_directory": "/app/logs/nautilus",
+        "log_file_name": "s8-core",
+        "log_file_max_size": 104857600,
+        "log_file_max_backup_count": 10,
+        "clear_log_file": False,
+        "log_colors": False,
+        "log_components_only": False,
+        "print_config": True,
+        "use_tracing": True,
+        "use_pyo3": True,
+        "log_component_levels": {
+            "RiskEngine": "DEBUG",
+            "DataEngine": "WARNING",
+        },
+    }
+
+
+def test_logging_config_values_preserve_legacy_nt_log_keys(monkeypatch):
+    monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "local")
+    runner = _load_runner()
+
+    values = runner._build_logging_config_values({
+        "log_level": "warning",
+        "log_component_levels": {
+            "RiskEngine": "info",
+        },
+    })
+
+    assert values == {
+        "log_level": "WARNING",
+        "log_component_levels": {
+            "RiskEngine": "INFO",
+        },
+    }
+
+
+def test_logging_config_values_reject_bypass_logging_in_runner(monkeypatch):
+    monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "local")
+    runner = _load_runner()
+
+    with pytest.raises(ValueError, match="bypass_logging"):
+        runner._build_logging_config_values({
+            "logging": {
+                "bypass_logging": True,
+            },
+        })
+
+
+def test_logging_config_values_reject_components_only_without_filters(monkeypatch):
+    monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "local")
+    runner = _load_runner()
+
+    with pytest.raises(ValueError, match="log_components_only"):
+        runner._build_logging_config_values({
+            "logging": {
+                "log_components_only": True,
+            },
+        })
+
+
+def test_logging_config_values_reject_unknown_logging_keys(monkeypatch):
+    monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "local")
+    runner = _load_runner()
+
+    with pytest.raises(ValueError, match="unsupported keys"):
+        runner._build_logging_config_values({
+            "logging": {
+                "log_level": "INFO",
+                "made_up": True,
+            },
+        })
 
 
 class _MockCursor:

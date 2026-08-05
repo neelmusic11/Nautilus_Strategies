@@ -12,6 +12,26 @@ account:       futures
 
 nt:
   oms_type: HEDGING
+  logging:
+    log_level: INFO
+    log_level_file: DEBUG
+    log_file_format: json
+    log_directory: /app/logs/nautilus
+    log_file_name: s8-elliotv5ho-5m
+    log_file_max_size: 104857600
+    log_file_max_backup_count: 10
+    clear_log_file: false
+    log_colors: false
+    log_components_only: false
+    print_config: false
+    use_tracing: false
+    use_pyo3: false
+    log_component_levels:
+      RiskEngine: INFO
+      ExecEngine: INFO
+      Portfolio: INFO
+      DataEngine: WARNING
+      NUIBridgeActor: INFO
   capabilities:
     - native_stop
     - native_trailing_stop
@@ -28,7 +48,15 @@ nt:
     position_check_lookback_mins: 14400
   risk_engine:
     bypass: false
-    max_order_submit_rate: "30/00:00:01"   # I-1c (2026-06-23): raised 5→30/s. 5/s dropped protective hard_floor stops + exits in bar-boundary bursts (SAHARA naked-position incident). Stopgap until I-1b never-drop safety lane. ~300/10s account ceiling: single-runaway watch-item, capped structurally by I-1b.
+    max_order_submit_rate: "30/00:00:01"   # Standard submit lane cap. Protective orders use the explicit I-1b safety lane below.
+    max_order_modify_rate: "30/00:00:01"
+    max_notional_per_order: {}             # Demo-mode placeholder; non-demo live mode rejects empty caps.
+    max_order_submit_safety_rate: "50/00:00:01"
+    throttle_exempt_reduce_only: false
+    safety_backlog_warning_threshold: 50
+    safety_backlog_critical_threshold: 100
+    safety_backlog_max_threshold: 250
+    safety_backlog_block_non_safety_at_max: true
   portfolio:
     use_mark_prices: true
   data_engine:

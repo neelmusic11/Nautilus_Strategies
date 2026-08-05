@@ -17,6 +17,7 @@ _data/
 # Runtime
 *.log
 logs/
+.worktrees/
 
 # Research results (large, local-only)
 research/strategy_league/catalogs/

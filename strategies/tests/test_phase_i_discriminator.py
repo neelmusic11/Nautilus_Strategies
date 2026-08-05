@@ -84,3 +84,31 @@ def test_safety_order_tag_contract_value():
                 ):
                     val = node.value.value
     assert val == "safety", f"NS SAFETY_ORDER_TAG={val!r} != 'safety'"
+
+
+def test_hard_floor_stop_branches_stamp_hard_floor_and_safety_tags():
+    import ast
+
+    hf = os.path.join(_HERE, "..", "shared", "hard_floor_stop.py")
+    tree = ast.parse(open(hf, encoding="utf-8").read(), filename=hf)
+    tagged_factories = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr not in {"stop_limit", "stop_market"}:
+            continue
+        for kw in node.keywords:
+            if kw.arg != "tags" or not isinstance(kw.value, ast.List):
+                continue
+            values = []
+            for elt in kw.value.elts:
+                if isinstance(elt, ast.Constant):
+                    values.append(elt.value)
+                elif isinstance(elt, ast.Name):
+                    values.append(elt.id)
+            if values == ["hard_floor", "SAFETY_ORDER_TAG"]:
+                tagged_factories.add(node.func.attr)
+
+    assert tagged_factories == {"stop_limit", "stop_market"}

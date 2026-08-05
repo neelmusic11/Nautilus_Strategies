@@ -220,18 +220,29 @@ _ALLOWED_RISK_ENGINE_KEYS = frozenset({
     "max_order_modify_rate",
     "max_notional_per_order",
     "throttle_exempt_reduce_only",      # Phase I (I-1b): reduce_only → safety lane (interim)
+    "safety_backlog_warning_threshold", # Phase I: safety lane backlog WARN threshold
+    "safety_backlog_critical_threshold",# Phase I: safety lane backlog CRITICAL threshold
+    "safety_backlog_max_threshold",     # Phase I: safety lane backlog escalation threshold
+    "safety_backlog_block_non_safety_at_max",
     "debug",
 })
 # G6 / K-05: keys that MUST be explicitly set in nt.risk_engine when running
 # in live mode. NT defaults (100/00:00:01 submit, 100/00:00:01 modify, empty
-# notional dict) are too permissive for real-capital deployment; the YAML
-# must force the operator to think about the envelope. See
+# notional dict, implicit safety lane defaults) are too permissive for
+# real-capital deployment; the YAML must force the operator to think about
+# both the standard and protective-order envelopes. See
 # Development/audits/week1_critical_path/phase3_solutions/PHASE3_HIGH_GROUPS.md §G6
 # and Obsidian vault KNOWN_ISSUES_FLAGGED.md K-05.
 _REQUIRED_LIVE_RISK_KEYS: tuple[str, ...] = (
     "max_order_submit_rate",
     "max_order_modify_rate",
     "max_notional_per_order",
+    "max_order_submit_safety_rate",
+    "throttle_exempt_reduce_only",
+    "safety_backlog_warning_threshold",
+    "safety_backlog_critical_threshold",
+    "safety_backlog_max_threshold",
+    "safety_backlog_block_non_safety_at_max",
 )
 # AL-P1-ADPT-001..002: BinanceExecClientConfig keys exposed via nt.adapter YAML.
 # These are adapter-level (not exec-engine-level) and passed through to the
@@ -258,6 +269,31 @@ _ALLOWED_MESSAGE_BUS_KEYS = frozenset({
     "streams_prefix",                      # MessageBusConfig: top-level stream prefix
     "types_filter",                        # MessageBusConfig: optional event-type allowlist
     "stream_per_topic",                    # MessageBusConfig: one stream per topic vs one shared
+})
+_ALLOWED_LOGGING_KEYS = frozenset({
+    "log_level",
+    "log_level_file",
+    "log_directory",
+    "log_file_name",
+    "log_file_format",
+    "log_file_max_size",
+    "log_file_max_backup_count",
+    "log_colors",
+    "log_component_levels",
+    "log_components_only",
+    "bypass_logging",
+    "print_config",
+    "use_tracing",
+    "use_pyo3",
+    "clear_log_file",
+})
+_NAUTILUS_LOG_LEVELS = frozenset({
+    "OFF",
+    "TRACE",
+    "DEBUG",
+    "INFO",
+    "WARNING",
+    "ERROR",
 })
 _SINGLE_ACCOUNT_OMS_TYPES = {
     "futures": "HEDGING",
@@ -296,6 +332,109 @@ def _validate_known_keys(section_name: str, values: dict[str, Any], allowed: fro
     unknown = sorted(set(values) - allowed)
     if unknown:
         raise ValueError(f"{section_name} contains unsupported keys: {', '.join(unknown)}")
+
+
+def _normalize_log_level(value: Any, *, field_name: str) -> str:
+    level = str(value).strip().upper()
+    if level == "WARN":
+        level = "WARNING"
+    if level not in _NAUTILUS_LOG_LEVELS:
+        raise ValueError(
+            f"{field_name} must be one of "
+            f"{', '.join(sorted(_NAUTILUS_LOG_LEVELS))}"
+        )
+    return level
+
+
+def _normalize_component_log_levels(raw: Any, *, field_name: str) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"{field_name} must be a mapping")
+
+    normalized: dict[str, str] = {}
+    for component, level in raw.items():
+        component_id = str(component).strip()
+        if not component_id:
+            raise ValueError(f"{field_name} contains an empty component ID")
+        normalized[component_id] = _normalize_log_level(
+            level,
+            field_name=f"{field_name}.{component_id}",
+        )
+    return normalized
+
+
+def _build_logging_config_values(nt_cfg: dict) -> dict[str, Any]:
+    """Build kwargs for Nautilus ``LoggingConfig`` from ``nt.logging``.
+
+    Supports legacy ``nt.log_level`` and ``nt.log_component_levels`` while
+    exposing the full safe core logging surface under ``nt.logging``.
+    """
+    raw_logging = nt_cfg.get("logging") or {}
+    if raw_logging and not isinstance(raw_logging, dict):
+        raise ValueError("nt.logging must be a mapping")
+    _validate_known_keys("nt.logging", raw_logging, _ALLOWED_LOGGING_KEYS)
+
+    if bool(raw_logging.get("bypass_logging", False)):
+        raise ValueError("nt.logging.bypass_logging is forbidden for NT-V3 live runners")
+
+    values: dict[str, Any] = {
+        "log_level": _normalize_log_level(
+            raw_logging.get("log_level", nt_cfg.get("log_level", "INFO")),
+            field_name="nt.logging.log_level",
+        ),
+    }
+
+    if raw_logging.get("log_level_file") is not None:
+        values["log_level_file"] = _normalize_log_level(
+            raw_logging["log_level_file"],
+            field_name="nt.logging.log_level_file",
+        )
+
+    legacy_component_levels = _normalize_component_log_levels(
+        nt_cfg.get("log_component_levels"),
+        field_name="nt.log_component_levels",
+    )
+    logging_component_levels = _normalize_component_log_levels(
+        raw_logging.get("log_component_levels"),
+        field_name="nt.logging.log_component_levels",
+    )
+    component_levels = {
+        **legacy_component_levels,
+        **logging_component_levels,
+    }
+    if component_levels:
+        values["log_component_levels"] = component_levels
+
+    passthrough_keys = (
+        "log_directory",
+        "log_file_name",
+        "log_file_max_size",
+        "log_file_max_backup_count",
+        "log_colors",
+        "log_components_only",
+        "print_config",
+        "use_tracing",
+        "use_pyo3",
+        "clear_log_file",
+    )
+    for key in passthrough_keys:
+        if key in raw_logging:
+            values[key] = raw_logging[key]
+
+    if raw_logging.get("log_file_format") is not None:
+        log_file_format = str(raw_logging["log_file_format"]).strip().lower()
+        if log_file_format != "json":
+            raise ValueError("nt.logging.log_file_format must be 'json' when set")
+        values["log_file_format"] = log_file_format
+
+    if values.get("log_components_only") and not values.get("log_component_levels"):
+        raise ValueError(
+            "nt.logging.log_components_only requires at least one component in "
+            "nt.logging.log_component_levels or nt.log_component_levels"
+        )
+
+    return values
 
 
 # ── Subscription Lifecycle Contract (NTI-031/036, UPL-1) ──────────────────────
@@ -389,9 +528,9 @@ def build_nt_platform_contract(
         raise ValueError("nt.risk_engine.bypass must remain false in Phase 1")
 
     # G6 / K-05: fail-fast config assertion — in live mode (not dry-run, not
-    # demo, not testnet) the YAML must explicitly specify all three rate/
-    # notional limit keys. Absence is treated as accepting NT's permissive
-    # defaults, which is not acceptable for real-capital deployment.
+    # demo, not testnet) the YAML must explicitly specify all rate/notional
+    # limit keys. Absence is treated as accepting NT's permissive defaults,
+    # which is not acceptable for real-capital deployment.
     if not dry_run and not demo and not testnet:
         missing_risk_keys = [k for k in _REQUIRED_LIVE_RISK_KEYS if k not in raw_risk_engine]
         if missing_risk_keys:
@@ -1311,6 +1450,18 @@ def build_nui_runtime_metadata(
     metadata["risk_throttle_exempt_reduce_only"] = nt_contract["risk_engine"].get(
         "throttle_exempt_reduce_only", False
     )
+    metadata["risk_safety_backlog_warning_threshold"] = nt_contract["risk_engine"].get(
+        "safety_backlog_warning_threshold", 50
+    )
+    metadata["risk_safety_backlog_critical_threshold"] = nt_contract["risk_engine"].get(
+        "safety_backlog_critical_threshold", 100
+    )
+    metadata["risk_safety_backlog_max_threshold"] = nt_contract["risk_engine"].get(
+        "safety_backlog_max_threshold", 250
+    )
+    metadata["risk_safety_backlog_block_non_safety_at_max"] = nt_contract["risk_engine"].get(
+        "safety_backlog_block_non_safety_at_max", True
+    )
     if "max_notional_per_order" in nt_contract["risk_engine"]:
         metadata["risk_max_notional_per_order"] = nt_contract["risk_engine"]["max_notional_per_order"]
     if nt_contract["venue_oms_types"]:
@@ -2050,7 +2201,7 @@ def build_trading_node(
     #   TradingNodeConfig.save_state:   system/config.py:123  bool = False
     #   TradingNodeConfig.load_state:   system/config.py:122  bool = False
     nt_cfg = cfg.get("nt", {})
-    log_level = str(nt_cfg.get("log_level", "INFO")).upper()
+    logging_values = _build_logging_config_values(nt_cfg)
 
     node_config_kwargs = dict(
         trader_id=trader_id,
@@ -2064,7 +2215,7 @@ def build_trading_node(
             )
         ],
         data_engine=_build_data_engine_config(nt_cfg),
-        logging=LoggingConfig(log_level=log_level),
+        logging=LoggingConfig(**logging_values),
     )
 
     # AL-P0-ARCH-001: NUIBridgeActor — event-driven bridge to PG + NOTIFY.
@@ -2150,25 +2301,16 @@ def build_trading_node(
         except ImportError:
             log.warning("[runner] StreamingConfig import failed — streaming disabled")
 
-    # AL-P2-ARCH-003: Per-component log levels from nt.log_component_levels YAML dict.
-    # E.g. nt.log_component_levels: { DataEngine: WARNING, RiskEngine: INFO }
-    raw_log_levels = nt_cfg.get("log_component_levels") or {}
-    if isinstance(raw_log_levels, dict) and raw_log_levels:
-        # Validate all values are valid log level strings
-        _valid_levels = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
-        validated = {}
-        for comp, level in raw_log_levels.items():
-            level_upper = str(level).upper()
-            if level_upper in _valid_levels:
-                validated[str(comp)] = level_upper
-            else:
-                log.warning(f"[runner] Invalid log level '{level}' for component '{comp}', skipping")
-        if validated:
-            node_config_kwargs["logging"] = LoggingConfig(
-                log_level=log_level,
-                log_component_levels=validated,
-            )
-            log.info(f"[runner] log_component_levels: {validated}")
+    if logging_values.get("log_component_levels"):
+        log.info(f"[runner] log_component_levels: {logging_values['log_component_levels']}")
+    if logging_values.get("log_level_file"):
+        log.info(
+            "[runner] Nautilus file logging: directory=%s file_name=%s format=%s level=%s",
+            logging_values.get("log_directory"),
+            logging_values.get("log_file_name"),
+            logging_values.get("log_file_format") or "text",
+            logging_values["log_level_file"],
+        )
 
     node_config = TradingNodeConfig(**node_config_kwargs)
 

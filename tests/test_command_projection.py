@@ -336,6 +336,44 @@ def test_projection_swallows_db_errors():
     ) is None
 
 
+def test_projection_logs_structured_order_projection_failure():
+    class _Boom:
+        def cursor(self):
+            raise RuntimeError("pg down")
+
+    class _Logger:
+        def __init__(self):
+            self.messages = []
+
+        def warning(self, message):
+            self.messages.append(message)
+
+    logger = _Logger()
+    proj = CommandProjection(conn_getter=lambda: _Boom(), logger=logger)
+
+    assert proj.project_order_event(
+        command_id=99,
+        client_order_id="O-1",
+        event_type="FILLED",
+        leaves_qty=0,
+        venue_order_id="V-1",
+    ) is None
+
+    assert logger.messages == [
+        (
+            "event=command_projection_failed "
+            "client_order_id=O-1 "
+            "command_id=99 "
+            "component=CommandProjection "
+            "error_code=PROJECTION_FAIL "
+            "error_description=\"pg down\" "
+            "event_type=FILLED "
+            "severity=WARNING "
+            "venue_order_id=V-1"
+        )
+    ]
+
+
 def test_projection_null_conn_is_noop():
     proj = CommandProjection(conn_getter=lambda: None)
     assert proj.project_order_event(
@@ -559,6 +597,36 @@ def test_position_swallows_db_errors():
             raise RuntimeError("pg down")
     proj = CommandProjection(conn_getter=lambda: _Boom())
     assert proj.project_position_event(nt_position_id="PID-A", event_type="PositionClosed") == []
+
+
+def test_projection_logs_structured_position_projection_failure():
+    class _Boom:
+        def cursor(self):
+            raise RuntimeError("pg down")
+
+    class _Logger:
+        def __init__(self):
+            self.messages = []
+
+        def warning(self, message):
+            self.messages.append(message)
+
+    logger = _Logger()
+    proj = CommandProjection(conn_getter=lambda: _Boom(), logger=logger)
+
+    assert proj.project_position_event(nt_position_id="PID-A", event_type="PositionClosed") == []
+
+    assert logger.messages == [
+        (
+            "event=command_position_projection_failed "
+            "component=CommandProjection "
+            "error_code=PROJECTION_FAIL "
+            "error_description=\"pg down\" "
+            "event_type=PositionClosed "
+            "position_id=PID-A "
+            "severity=WARNING"
+        )
+    ]
 
 
 def test_position_null_conn_is_noop():

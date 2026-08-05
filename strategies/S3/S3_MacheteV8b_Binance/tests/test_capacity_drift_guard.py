@@ -59,3 +59,17 @@ def test_pg_boot_seed_counts_existing_live_rows() -> None:
     assert "max(self._cache_open_count(), len(self._effective_open_symbols()))" in count_src
     assert "self._positions.pop(canon, None)" in refresh_src
     assert "self._cache_has_open_symbol(canon)" in refresh_src
+
+
+def test_nt_cache_position_checks_are_strategy_scoped() -> None:
+    process_src = _method_source("_process_15m")
+    cache_symbol_src = _method_source("_cache_has_open_symbol")
+    open_src = _method_source("_open_position")
+    close_src = _method_source("_close_position")
+
+    for src in (process_src, cache_symbol_src, open_src):
+        assert "positions_open(instrument_id=inst_id)" not in src
+        assert "strategy_id=self.id" in src
+        assert "instrument_id=inst_id" in src
+
+    assert "strategy_id=self.id" in close_src

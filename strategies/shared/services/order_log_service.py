@@ -1,10 +1,10 @@
 """OrderLogService — composed-service extraction of OrderLifecycleMixin.
 
-Faithful 1:1 extraction of the structured order-event logging in
+Structured order-event logging for strategies that migrated away from
 ``strategies/shared/order_lifecycle_mixin.py`` (RR-W1-002 / AL-P1-OEVT-001).
-The mixin's only behavior is: (a) emit a structured DEBUG line for each of the 12
-non-failure order events and a structured WARNING line for the 4 denial-class
-events, and (b) chain ``super().on_order_*`` so the NT base handler always runs.
+The service emits a DEBUG line for each non-failure order event and a WARNING
+line for denial-class events; the forwarder or strategy handler owns chaining
+``super().on_order_*`` so the NT base handler always runs.
 
 In the composed-service form the strategy holds ``self._order_log =
 OrderLogService(strategy_id=str(self.id))`` and its order-event handlers call
@@ -13,16 +13,15 @@ OrderLogService(strategy_id=str(self.id))`` and its order-event handlers call
 ``Strategy`` base, since the mixin is no longer in the MRO. Migrated strategies
 re-add thin overrides for the events they don't otherwise handle, so the DEBUG
 log for those events is preserved (parity hazard H1).
-
-The log lines are byte-identical to the mixin's so log-based observability and any
-log-scraping stay unchanged.
 """
 from __future__ import annotations
 
 import logging
 
+from strategies.shared.structured_logging import log_event
+
 log = logging.getLogger("strategies.shared.order_lifecycle_mixin")
-# NB: keep the mixin's logger name so emitted lines are byte-identical to v1.
+# NB: keep the mixin's logger name so existing logger routing still works.
 
 
 class OrderLogService:
@@ -35,26 +34,32 @@ class OrderLogService:
         self._olm_strategy_id: str = str(strategy_id)
 
     def log_event(self, event: object, event_type: str) -> None:
-        """DEBUG log for a non-failure order event (mirrors ``_olm_log``)."""
+        """DEBUG log for a non-failure order event."""
         sid = self._olm_strategy_id or str(getattr(event, "strategy_id", ""))
-        log.debug(
-            "[OrderLifecycle] %s | client_order_id=%s instrument_id=%s strategy_id=%s",
-            event_type,
-            str(getattr(event, "client_order_id", "")),
-            str(getattr(event, "instrument_id", "")),
-            sid,
+        log_event(
+            log,
+            "debug",
+            "order_lifecycle_event",
+            client_order_id=str(getattr(event, "client_order_id", "")),
+            instrument_id=str(getattr(event, "instrument_id", "")),
+            strategy_id=sid,
+            event_type=event_type,
+            component="OrderLifecycle",
         )
 
     def log_denial(self, event: object, event_type: str, reason: str) -> None:
-        """WARNING log for a denial-class order event (mirrors ``_olm_log_denial``)."""
+        """WARNING log for a denial-class order event."""
         sid = self._olm_strategy_id or str(getattr(event, "strategy_id", ""))
-        log.warning(
-            "[OrderLifecycle] %s | client_order_id=%s instrument_id=%s "
-            "strategy_id=%s error_code=%s reason=%r severity=WARNING",
-            event_type,
-            str(getattr(event, "client_order_id", "")),
-            str(getattr(event, "instrument_id", "")),
-            sid,
-            event_type,
-            reason,
+        log_event(
+            log,
+            "warning",
+            "order_lifecycle_denial",
+            client_order_id=str(getattr(event, "client_order_id", "")),
+            instrument_id=str(getattr(event, "instrument_id", "")),
+            strategy_id=sid,
+            event_type=event_type,
+            component="OrderLifecycle",
+            error_code=event_type,
+            reason=reason,
+            severity="WARNING",
         )

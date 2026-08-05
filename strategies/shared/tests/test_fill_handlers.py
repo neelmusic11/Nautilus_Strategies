@@ -204,7 +204,21 @@ def test_resolve_close_pnl_warns_on_divergence_above_05_percent(caplog):
 
     assert source == "nt_core"
     assert pnl == pytest.approx(0.50)
-    assert any("PnL divergence" in rec.message for rec in caplog.records)
+    assert [rec.getMessage() for rec in caplog.records] == [
+        (
+            "event=pnl_divergence "
+            f"client_order_id={fill.client_order_id.value} "
+            "component=FillHandler "
+            "error_code=PNL_DIVERGENCE "
+            f"instrument_id={fill.instrument_id} "
+            "nt_pnl=0.5 "
+            f"position_id={fill.position_id.value} "
+            "relative_divergence=0.5 "
+            "severity=WARNING "
+            "shadow_pnl=1.0 "
+            "threshold=0.005"
+        )
+    ]
 
 
 def test_resolve_close_pnl_short_direction_sign_correct():
@@ -545,11 +559,18 @@ def test_handle_entry_fill_cache_order_none_logs_error_and_returns_none(
     assert result is None
     assert record_open_recorder.calls == []
     assert hard_floor_recorder.submit_calls == []
-    assert any(
-        "handle_entry_fill: cache.order(" in r.message
-        and "returned None for an OrderFilled" in r.message
-        for r in caplog.records
-    )
+    assert [r.getMessage() for r in caplog.records] == [
+        (
+            "event=entry_fill_cache_order_missing "
+            f"client_order_id={fill.client_order_id.value} "
+            "component=FillHandler "
+            "error_code=CACHE_ORDER_MISSING "
+            "event_type=OrderFilled "
+            f"instrument_id={fill.instrument_id} "
+            f"position_id={fill.position_id.value} "
+            "severity=ERROR"
+        )
+    ]
 
 
 def test_handle_entry_fill_commission_check_runs_on_intermediate_slice(
@@ -881,19 +902,36 @@ def test_handle_exit_fill_happy_path_cancels_floor_detaches_logs_close(
 # handle_rejection / handle_cancel_or_expire
 # -----------------------------------------------------------------------------
 
-def test_handle_rejection_clears_pending_and_notifies(notify_rejection_recorder):
+def test_handle_rejection_clears_pending_and_notifies(
+    notify_rejection_recorder, caplog
+):
     """OrderRejected: clear pending entry + exit, call notify_rejection."""
+    import logging
     event = make_order_rejected(reason="MARGIN_INSUFFICIENT")
     strategy = make_strategy_stub()
     coid = event.client_order_id.value
     strategy.register_pending_entry(coid, StubEntryMetadata())
     strategy.register_pending_exit(coid, "BTCUSDT")
 
-    fill_handlers.handle_rejection(strategy, event)
+    with caplog.at_level(logging.WARNING, logger="strategy_stub"):
+        fill_handlers.handle_rejection(strategy, event)
 
     # Pending dicts cleared
     assert strategy._pending_entry_ctx == {}
     assert strategy._pending_exit_ctx == {}
+    assert [rec.getMessage() for rec in caplog.records] == [
+        (
+            "event=order_rejection "
+            f"client_order_id={coid} "
+            "component=FillHandler "
+            "error_code=OrderRejected "
+            "event_type=OrderRejected "
+            f"instrument_id={event.instrument_id} "
+            "reason=MARGIN_INSUFFICIENT "
+            "severity=WARNING "
+            "strategy_id=test_strategy"
+        )
+    ]
     # notify_rejection called once with strategy_id from cfg
     assert len(notify_rejection_recorder.calls) == 1
     call = notify_rejection_recorder.calls[0]
@@ -914,19 +952,32 @@ def test_handle_rejection_handles_order_denied(notify_rejection_recorder):
 
 
 def test_handle_cancel_or_expire_clears_pending_without_notifying(
-    notify_rejection_recorder
+    notify_rejection_recorder, caplog
 ):
     """OrderCanceled / OrderExpired clear pending state but DO NOT call
     notify_rejection (cancel/expire are normal lifecycle, not failures)."""
+    import logging
     event = make_order_canceled()
     strategy = make_strategy_stub()
     strategy.register_pending_entry(event.client_order_id.value, StubEntryMetadata())
     strategy.register_pending_exit(event.client_order_id.value, "BTCUSDT")
 
-    fill_handlers.handle_cancel_or_expire(strategy, event)
+    with caplog.at_level(logging.INFO, logger="strategy_stub"):
+        fill_handlers.handle_cancel_or_expire(strategy, event)
 
     assert strategy._pending_entry_ctx == {}
     assert strategy._pending_exit_ctx == {}
+    assert [rec.getMessage() for rec in caplog.records] == [
+        (
+            "event=order_terminal_cleanup "
+            f"client_order_id={event.client_order_id.value} "
+            "component=FillHandler "
+            "event_type=OrderCanceled "
+            f"instrument_id={event.instrument_id} "
+            "severity=INFO "
+            "strategy_id=test_strategy"
+        )
+    ]
     assert notify_rejection_recorder.calls == []
 
 
@@ -1185,24 +1236,34 @@ class _EntryMetaWithCanon:
 
 
 def test_n13_rejection_clears_stuck_positions_canon_on_entry_rejection(
-    notify_rejection_recorder,
+    notify_rejection_recorder, caplog
 ):
     """N-13: an entry order that gets rejected must clear the strategy's
     ``_positions[canon]`` shadow tracker. Otherwise the entry-gate condition
     ``if canon not in self._positions`` blocks all future signals for that
     symbol until either operator force-exit or a phantom hard-stop triggers
     (which can take days, or never)."""
+    import logging
     event = make_order_rejected(reason="MARGIN_INSUFFICIENT")
     strategy = make_strategy_stub()
     strategy._positions = {"BTC": 50_000.00, "ETH": 3_000.00}  # noqa: SLF001
     coid = event.client_order_id.value
     strategy.register_pending_entry(coid, _EntryMetaWithCanon(canon="BTC"))
 
-    fill_handlers.handle_rejection(strategy, event)
+    with caplog.at_level(logging.INFO, logger="strategy_stub"):
+        fill_handlers.handle_rejection(strategy, event)
 
     # BTC popped, ETH untouched, pending context cleared.
     assert strategy._positions == {"ETH": 3_000.00}
     assert strategy._pending_entry_ctx == {}
+    assert (
+        "event=rejected_entry_shadow_cleared "
+        "canon=BTC "
+        f"client_order_id={coid} "
+        "component=FillHandler "
+        "severity=INFO "
+        "strategy_id=test_strategy"
+    ) in [rec.getMessage() for rec in caplog.records]
 
 
 def test_n13_rejection_does_not_touch_positions_on_exit_rejection(
@@ -1372,14 +1433,16 @@ def test_p7e_inner_body_typeerror_does_not_double_invoke_hook(
         f"{call_count[0]}"
     )
     # Failure WARN still fires.
-    p7e_warns = [
-        rec for rec in caplog.records
-        if "[P7-E]" in rec.getMessage() and "TypeError" in rec.getMessage()
-    ]
-    assert p7e_warns, (
-        f"expected a hook-failure WARN; captured "
-        f"{[r.getMessage() for r in caplog.records]}"
-    )
+    assert (
+        "event=entry_failed_hook_exception "
+        f"client_order_id={coid} "
+        "component=FillHandler "
+        "error_code=STATE_RESTORATION_FAILED "
+        "error_description=\"simulated inner-body TypeError\" "
+        "exception_type=TypeError "
+        "reason=ANY "
+        "severity=WARNING"
+    ) in [rec.getMessage() for rec in caplog.records]
 
 
 def test_p7e_hook_failure_warn_dedupes_per_exception_class(
@@ -1489,28 +1552,30 @@ def test_p7e_hook_exception_caught_and_rest_of_cleanup_runs(
     # notify_rejection STILL fired (operator must see the rejection).
     assert len(notify_rejection_recorder.calls) == 1
     # Operator-visible WARN includes the hook's exception text.
-    p7e_warns = [
-        rec for rec in caplog.records
-        if "[P7-E]" in rec.getMessage()
-        and "simulated hook bug" in rec.getMessage()
-    ]
-    assert p7e_warns, (
-        f"expected a P7-E hook-failure WARN; captured "
-        f"{[rec.getMessage() for rec in caplog.records]}"
-    )
+    messages = [rec.getMessage() for rec in caplog.records]
+    assert (
+        "event=entry_failed_hook_exception "
+        f"client_order_id={coid} "
+        "component=FillHandler "
+        "error_code=STATE_RESTORATION_FAILED "
+        "error_description=\"simulated hook bug\" "
+        "exception_type=RuntimeError "
+        "reason=ANY "
+        "severity=WARNING"
+    ) in messages
     # R1-M3: a second WARN with the elevated `[P7-E STATE RESTORATION
     # FAILED]` marker fires so log monitoring can flag it. The event's
     # `reason` is frozen on NT-core dataclasses; the elevated WARN line
     # carries the marker instead.
-    elevated_warns = [
-        rec for rec in caplog.records
-        if "[P7-E STATE RESTORATION FAILED]" in rec.getMessage()
-    ]
-    assert elevated_warns, (
-        f"R1-M3 contract: expected an elevated WARN with "
-        f"`[P7-E STATE RESTORATION FAILED]` marker; captured "
-        f"{[rec.getMessage() for rec in caplog.records]}"
-    )
+    assert (
+        "event=entry_state_restoration_failed "
+        f"client_order_id={coid} "
+        "component=FillHandler "
+        "error_code=STATE_RESTORATION_FAILED "
+        "reason=ANY "
+        "severity=WARNING "
+        "strategy_id=test_strategy"
+    ) in messages
 
 
 def test_p7e_hook_invoked_on_cancel(notify_rejection_recorder):
@@ -1564,20 +1629,35 @@ def test_p7e_hook_invoked_on_expire(notify_rejection_recorder):
 # -----------------------------------------------------------------------------
 
 def test_handle_exit_fill_no_metadata_returns_none_no_metadata_source(
-    hard_floor_recorder
+    hard_floor_recorder, caplog
 ):
     """Lens C CRITICAL-1: detach_metadata returns None (post-restart or
     out-of-band exit) -> (None, 'no_metadata') without crashing or PG write."""
+    import logging
     fill, _ = make_close_fill_with_position(side=PositionSide.LONG, post_fill_qty=0.0)
     cache = make_cache_stub()  # empty
     strategy = make_strategy_stub(cache=cache)
     # Deliberately no attach_metadata.
 
-    pnl, source = fill_handlers.handle_exit_fill(strategy, fill)
+    with caplog.at_level(logging.WARNING, logger="strategy_stub"):
+        pnl, source = fill_handlers.handle_exit_fill(strategy, fill)
 
     assert pnl is None
     assert source == "no_metadata"
     assert strategy._pg.log_trade_close_calls == []
+    assert [rec.getMessage() for rec in caplog.records] == [
+        (
+            "event=exit_fill_metadata_missing "
+            f"client_order_id={fill.client_order_id.value} "
+            "component=FillHandler "
+            "error_code=METADATA_MISSING "
+            "event_type=OrderFilled "
+            f"instrument_id={fill.instrument_id} "
+            f"position_id={fill.position_id.value} "
+            "severity=WARNING "
+            "strategy_id=test_strategy"
+        )
+    ]
 
 
 def test_handle_exit_fill_pg_none_skips_log_trade_close_no_crash(

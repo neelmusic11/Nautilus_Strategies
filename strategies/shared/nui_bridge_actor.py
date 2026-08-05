@@ -63,6 +63,7 @@ from nautilus_trader.model.events.position import (
     PositionClosed,
     PositionOpened,
 )
+from strategies.shared.structured_logging import log_event
 
 _ORDER_TAG_BY_NUI_STRATEGY_ID = {
     "at_v11_ho_binance_nt": "AT",
@@ -1860,7 +1861,16 @@ class NUIBridgeActor(Actor):
         """Handle kill switch and other signals (AL-P1-SAFE-002)."""
         signal_name = type(signal).__name__
         if "kill_switch" in signal_name.lower():
-            self.log.warning(f"KILL SWITCH activated — flattening all positions | strategy_id={self._strategy_id} error_code=KILL_SWITCH component=NUIBridgeActor severity=WARNING")
+            log_event(
+                self.log,
+                "warning",
+                "kill_switch_activated",
+                strategy_id=self._strategy_id,
+                component="NUIBridgeActor",
+                error_code="KILL_SWITCH",
+                severity="WARNING",
+                reason=str(getattr(signal, "reason", "manual")),
+            )
             self._pg_notify("KILL_SWITCH", {
                 "strategy_id": self._strategy_id,
                 "reason": str(getattr(signal, "reason", "manual")),
@@ -6696,6 +6706,8 @@ class NUIBridgeActor(Actor):
     def _subscribe_instrument_data(self, instrument_id) -> None:
         """Subscribe to supported mark price, quote/trade, funding, and status streams."""
         iid = instrument_id
+        account_type = str(getattr(self.config, "account_type", "futures") or "futures").lower()
+        supports_futures_index_data = _BINANCE_INDEX_PRICE_AVAILABLE and account_type != "spot"
         if iid not in self._mark_subscribed:
             try:
                 self.subscribe_mark_prices(iid)
@@ -6704,7 +6716,7 @@ class NUIBridgeActor(Actor):
                 self.log.debug(f"[NUIBridge] mark price subscribe skipped for {iid}: {exc}")
             # AL-P3-DATA-006: also subscribe to raw BinanceFuturesMarkPriceUpdate which
             # carries .index alongside .mark — on_data() extracts it for basis display.
-            if _BINANCE_INDEX_PRICE_AVAILABLE:
+            if supports_futures_index_data:
                 try:
                     self.subscribe_data(
                         _DataType(_BinanceFuturesMarkPriceUpdate, metadata={"instrument_id": iid}),
@@ -6744,6 +6756,8 @@ class NUIBridgeActor(Actor):
                 return  # still have an open position — keep subscribed
 
         iid = instrument_id
+        account_type = str(getattr(self.config, "account_type", "futures") or "futures").lower()
+        supports_futures_index_data = _BINANCE_INDEX_PRICE_AVAILABLE and account_type != "spot"
         if iid in self._mark_subscribed:
             # Binance futures mark-price unsubscribe is not implemented in the
             # current NT adapter. Keep the subscription tracked so later opens
@@ -6769,10 +6783,10 @@ class NUIBridgeActor(Actor):
         try:
             self.unsubscribe_trade_ticks(iid)
         except Exception:
-            pass
+                pass
         self._trade_last_notify_ns.pop(str(iid), None)
         # AL-P3-DATA-006: unsubscribe index price custom data
-        if _BINANCE_INDEX_PRICE_AVAILABLE:
+        if supports_futures_index_data:
             try:
                 self.unsubscribe_data(
                     _DataType(_BinanceFuturesMarkPriceUpdate, metadata={"instrument_id": iid}),

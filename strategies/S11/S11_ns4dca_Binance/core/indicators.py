@@ -688,9 +688,16 @@ def vwap_rolling_bands(
 def cmf(high: Array, low: Array, close: Array, volume: Array, period: int = 20) -> Array:
     """Chaikin Money Flow."""
     hl = high - low
-    mfv = np.where(hl != 0,
-                   ((close - low) - (high - close)) / hl * volume,
-                   0.0)
+    numerator = (close - low) - (high - close)
+    valid = np.isfinite(numerator) & np.isfinite(hl) & (hl != 0)
+    ratio = np.divide(
+        numerator,
+        hl,
+        out=np.zeros_like(close, dtype=np.float64),
+        where=valid,
+    )
+    mfv = ratio * volume
+    mfv = np.where(np.isfinite(mfv), mfv, 0.0)
     n   = len(close)
     out = np.zeros(n)
     for i in range(n):

@@ -37,6 +37,8 @@ from __future__ import annotations
 import json
 from typing import Callable, Optional
 
+from strategies.shared.structured_logging import log_event
+
 # ── Canonical lifecycle vocabulary (mirror of init 48 CHECK + commands.py) ──────
 # rank = how far the command has advanced. Higher wins; terminals share the top
 # rank so the FIRST terminal projected sticks (no terminal→terminal overwrite).
@@ -366,10 +368,18 @@ class CommandProjection:
                         f"component=CommandProjection severity=ERROR"
                     )
                 else:
-                    self._log.warning(
-                        f"[CommandProjection] project failed for cmd={command_id} "
-                        f"event={event_type}: {exc} | error_code=PROJECTION_FAIL "
-                        f"component=CommandProjection severity=WARNING"
+                    log_event(
+                        self._log,
+                        "warning",
+                        "command_projection_failed",
+                        command_id=command_id,
+                        client_order_id=client_order_id,
+                        venue_order_id=venue_order_id,
+                        event_type=event_type,
+                        component="CommandProjection",
+                        error_code="PROJECTION_FAIL",
+                        error_description=str(exc),
+                        severity="WARNING",
                     )
             return None
 
@@ -470,10 +480,16 @@ class CommandProjection:
                         f"| error_code=PROJECTION_SCHEMA_FAULT component=CommandProjection severity=ERROR"
                     )
                 else:
-                    self._log.warning(
-                        f"[CommandProjection] position projection failed for "
-                        f"position={nt_position_id} event={event_type}: {exc} "
-                        f"| error_code=PROJECTION_FAIL component=CommandProjection severity=WARNING"
+                    log_event(
+                        self._log,
+                        "warning",
+                        "command_position_projection_failed",
+                        position_id=nt_position_id,
+                        event_type=event_type,
+                        component="CommandProjection",
+                        error_code="PROJECTION_FAIL",
+                        error_description=str(exc),
+                        severity="WARNING",
                     )
             return []
 

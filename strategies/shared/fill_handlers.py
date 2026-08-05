@@ -54,11 +54,30 @@ from strategies.shared.entry_finalize import (
     finalize_partial_on_terminal,
 )
 from strategies.shared.hard_floor_stop import cancel_hard_floor_stop
+from strategies.shared.structured_logging import log_event
 from strategies.shared.trade_logging import record_open
 
 
 # Tolerance for §4.3 hybrid PnL divergence warning (NT-core vs arithmetic shadow).
 _PNL_DIVERGENCE_WARN_THRESHOLD = 0.005  # 0.5%
+
+
+def _log_value(value) -> Optional[str]:
+    if value is None:
+        return None
+    raw = getattr(value, "value", None)
+    if raw is not None:
+        return str(raw)
+    return str(value)
+
+
+def _log_strategy_id(strategy) -> Optional[str]:
+    cfg = getattr(strategy, "config", None) or getattr(strategy, "cfg", None)
+    configured = getattr(cfg, "nui_strategy_id", None) if cfg is not None else None
+    if configured:
+        return str(configured)
+    sid = getattr(strategy, "id", None)
+    return _log_value(sid)
 
 
 def _resolve_close_pnl(strategy, event: OrderFilled, meta) -> Tuple[float, str]:
@@ -128,10 +147,20 @@ def _resolve_close_pnl(strategy, event: OrderFilled, meta) -> Tuple[float, str]:
     if nt_pnl is not None and shadow_pnl is not None:
         rel_div = abs(nt_pnl - shadow_pnl) / max(abs(nt_pnl), abs(shadow_pnl), 1e-9)
         if rel_div > _PNL_DIVERGENCE_WARN_THRESHOLD:
-            strategy.log.warning(
-                f"PnL divergence > {_PNL_DIVERGENCE_WARN_THRESHOLD:.1%}: "
-                f"nt={nt_pnl:.4f} shadow={shadow_pnl:.4f} "
-                f"(rel={rel_div:.2%}, pos={event.position_id.value})"
+            log_event(
+                strategy.log,
+                "warning",
+                "pnl_divergence",
+                client_order_id=_log_value(event.client_order_id),
+                instrument_id=_log_value(event.instrument_id),
+                position_id=_log_value(event.position_id),
+                component="FillHandler",
+                error_code="PNL_DIVERGENCE",
+                nt_pnl=nt_pnl,
+                shadow_pnl=shadow_pnl,
+                relative_divergence=rel_div,
+                threshold=_PNL_DIVERGENCE_WARN_THRESHOLD,
+                severity="WARNING",
             )
 
     pnl_usdt = nt_pnl if nt_pnl is not None else (shadow_pnl or 0.0)
@@ -193,11 +222,17 @@ def handle_entry_fill(strategy, event: OrderFilled) -> Optional[int]:
 
     order = strategy.cache.order(event.client_order_id)
     if order is None:
-        strategy.log.error(
-            f"[P7-K] handle_entry_fill: cache.order({event.client_order_id.value}) "
-            f"returned None for an OrderFilled event. NT-core should always have "
-            f"the order present when emitting OrderFilled. Cannot determine final-"
-            f"slice status; skipping finalize to avoid double-INSERT / double-stop."
+        log_event(
+            strategy.log,
+            "error",
+            "entry_fill_cache_order_missing",
+            client_order_id=_log_value(event.client_order_id),
+            instrument_id=_log_value(event.instrument_id),
+            position_id=_log_value(event.position_id),
+            event_type=type(event).__name__,
+            component="FillHandler",
+            error_code="CACHE_ORDER_MISSING",
+            severity="ERROR",
         )
         return None
 
@@ -242,9 +277,18 @@ def handle_exit_fill(
     pid_value = event.position_id.value
     meta = strategy.detach_metadata(pid_value)
     if meta is None:
-        strategy.log.warning(
-            f"handle_exit_fill: no metadata for position_id={pid_value}; "
-            f"PnL resolution skipped (post-restart or out-of-band exit)"
+        log_event(
+            strategy.log,
+            "warning",
+            "exit_fill_metadata_missing",
+            client_order_id=_log_value(event.client_order_id),
+            instrument_id=_log_value(event.instrument_id),
+            position_id=pid_value,
+            strategy_id=_log_strategy_id(strategy),
+            event_type=type(event).__name__,
+            component="FillHandler",
+            error_code="METADATA_MISSING",
+            severity="WARNING",
         )
         return None, "no_metadata"
 
@@ -337,9 +381,15 @@ def _cleanup_rejected_entry_position(strategy, coid: str) -> None:
     entry_ts = getattr(strategy, "_entry_ts", None)
     if isinstance(entry_ts, dict):
         entry_ts.pop(canon, None)
-    strategy.log.info(
-        f"[N-13] cleared stuck _positions[{canon}] after rejected/canceled "
-        f"entry client_order_id={coid}"
+    log_event(
+        strategy.log,
+        "info",
+        "rejected_entry_shadow_cleared",
+        client_order_id=coid,
+        strategy_id=_log_strategy_id(strategy),
+        canon=canon,
+        component="FillHandler",
+        severity="INFO",
     )
 
 
@@ -404,11 +454,17 @@ def _invoke_entry_failed_hook(strategy, coid: str, reason: str) -> bool:
         if dedup_set is not None:
             dedup_set.add(exc_class)
         if first_seen:
-            strategy.log.warning(
-                f"[P7-E] _on_entry_rejected({coid}, reason={reason!r}) "
-                f"raised {exc_class}: {exc}; STATE RESTORATION FAILED — "
-                f"operator intervention may be required (further "
-                f"{exc_class} occurrences suppressed)"
+            log_event(
+                strategy.log,
+                "warning",
+                "entry_failed_hook_exception",
+                client_order_id=coid,
+                reason=reason,
+                component="FillHandler",
+                error_code="STATE_RESTORATION_FAILED",
+                error_description=str(exc),
+                exception_type=exc_class,
+                severity="WARNING",
             )
         return False
 
@@ -483,8 +539,19 @@ def handle_rejection(strategy, event: Union[OrderRejected, OrderDenied]) -> None
     """
     coid = event.client_order_id.value
     reason = getattr(event, "reason", "unknown")
-    strategy.log.warning(
-        f"[{type(event).__name__.upper()}] {coid} reason={reason}"
+    event_type_name = type(event).__name__
+    log_event(
+        strategy.log,
+        "warning",
+        "order_rejection",
+        client_order_id=coid,
+        instrument_id=_log_value(event.instrument_id),
+        strategy_id=_log_strategy_id(strategy),
+        event_type=event_type_name,
+        component="FillHandler",
+        error_code=event_type_name,
+        reason=str(reason),
+        severity="WARNING",
     )
 
     if _try_finalize_partial_entry(strategy, event):
@@ -508,11 +575,16 @@ def handle_rejection(strategy, event: Union[OrderRejected, OrderDenied]) -> None
     # field; getattr default guards against operator misconfig.
     nui_strategy_id = getattr(strategy.config, "nui_strategy_id", "unknown")
     if not hook_ok:
-        strategy.log.warning(
-            f"[P7-E STATE RESTORATION FAILED] {coid} reason={reason!r} "
-            f"strategy={nui_strategy_id} — manual reset "
-            f"of strategy state may be required; next-bar entry signal "
-            f"may be blocked on this symbol"
+        log_event(
+            strategy.log,
+            "warning",
+            "entry_state_restoration_failed",
+            client_order_id=coid,
+            strategy_id=nui_strategy_id,
+            component="FillHandler",
+            error_code="STATE_RESTORATION_FAILED",
+            reason=str(reason),
+            severity="WARNING",
         )
 
     # Lazy import — mirrors S6 ATV11 pattern. Import error here is fatal at
@@ -546,14 +618,24 @@ def handle_cancel_or_expire(
         leave ``st.entry_price`` populated without a fill).
     """
     coid = event.client_order_id.value
-    strategy.log.info(f"[{type(event).__name__.upper()}] {coid}")
+    event_type_name = type(event).__name__
+    log_event(
+        strategy.log,
+        "info",
+        "order_terminal_cleanup",
+        client_order_id=coid,
+        instrument_id=_log_value(event.instrument_id),
+        strategy_id=_log_strategy_id(strategy),
+        event_type=event_type_name,
+        component="FillHandler",
+        severity="INFO",
+    )
 
     if _try_finalize_partial_entry(strategy, event):
         strategy.clear_pending_order(coid)
         return
 
     _cleanup_rejected_entry_position(strategy, coid)
-    event_type_name = type(event).__name__
     hook_ok = _invoke_entry_failed_hook(strategy, coid, event_type_name)
     strategy.clear_pending_order(coid)
 
@@ -564,10 +646,14 @@ def handle_cancel_or_expire(
         nui_strategy_id = getattr(
             strategy.config, "nui_strategy_id", "unknown",
         )
-        strategy.log.warning(
-            f"[P7-E STATE RESTORATION FAILED] {coid} "
-            f"event={event_type_name} "
-            f"strategy={nui_strategy_id} — manual reset "
-            f"of strategy state may be required; next-bar entry signal "
-            f"may be blocked on this symbol"
+        log_event(
+            strategy.log,
+            "warning",
+            "entry_state_restoration_failed",
+            client_order_id=coid,
+            strategy_id=nui_strategy_id,
+            event_type=event_type_name,
+            component="FillHandler",
+            error_code="STATE_RESTORATION_FAILED",
+            severity="WARNING",
         )

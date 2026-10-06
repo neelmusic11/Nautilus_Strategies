@@ -180,7 +180,26 @@ def reconcile(
     qty_tolerance: Decimal = Decimal("0.00000001"),
     price_tolerance: Decimal = Decimal("0.00000001"),
 ) -> list[ReconciliationAction]:
-    """Classify Binance/PG/NT position state into reconciliation actions."""
+    """Classify Binance/PG/NT position state into reconciliation actions.
+
+    A venue snapshot has no strategy identity.  It may confirm absence only for
+    an already-owned journal row, so malformed ownership is a hard invariant
+    failure rather than an opportunity to infer a match from symbol, direction,
+    price, or time proximity.
+    """
+    position_ids: set[tuple[str, str]] = set()
+    for pg_row in pg_open_trades:
+        owner = str(pg_row.get("strategy_id") or "").strip()
+        position_id = str(pg_row.get("nt_position_id") or "").strip()
+        if owner != str(strategy_id):
+            raise ValueError("strategy_id invariant failed for reconciliation row")
+        if not position_id:
+            raise ValueError("nt_position_id invariant failed for reconciliation row")
+        identity = (owner, position_id)
+        if identity in position_ids:
+            raise ValueError("duplicate nt_position_id invariant failed for reconciliation row")
+        position_ids.add(identity)
+
     actions: list[ReconciliationAction] = []
     binance_by_key = {_key(row): row for row in binance_positions}
     pg_by_key = {_key(row): row for row in pg_open_trades}

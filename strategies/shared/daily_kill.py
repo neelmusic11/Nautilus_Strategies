@@ -105,10 +105,41 @@ def _query_pg_realized_pnl_since(pg, strategy_id: str, since_ts_ns: int) -> floa
         with pg._conn.cursor() as cur:
             cur.execute(
                 """
-                -- T-P2-03: aggregate the NUMERIC companion so this second daily-kill
-                -- decision path matches the relay kill-switch (exact NUMERIC halt sum);
-                -- COALESCE(pnl_usdt_num, pnl_usdt::numeric) self-guards un-backfilled rows.
-                SELECT COALESCE(SUM(COALESCE(pnl_usdt_num, pnl_usdt::numeric)), 0)
+                -- Use the same verified realized-PnL function as NUI capital
+                -- reporting so daily kill does not drift on derivable rows.
+                SELECT
+                  COALESCE(SUM(verified_realized_pnl(
+                    'USDT',
+                    pnl_currency,
+                    pnl_usdt_num,
+                    pnl_usdt,
+                    entry_price_num,
+                    entry_price,
+                    exit_price_num,
+                    exit_price,
+                    qty_num,
+                    qty,
+                    fee_usdt_num,
+                    fee_usdt,
+                    direction,
+                    pos_dir
+                  )), 0) AS realized_pnl,
+                  COUNT(*) FILTER (WHERE verified_realized_pnl(
+                    'USDT',
+                    pnl_currency,
+                    pnl_usdt_num,
+                    pnl_usdt,
+                    entry_price_num,
+                    entry_price,
+                    exit_price_num,
+                    exit_price,
+                    qty_num,
+                    qty,
+                    fee_usdt_num,
+                    fee_usdt,
+                    direction,
+                    pos_dir
+                  ) IS NULL) AS unknown_pnl_rows
                 FROM live_trades
                 WHERE strategy_id = %s
                   AND status IN ('closed', 'reconciled_closed')
@@ -118,6 +149,9 @@ def _query_pg_realized_pnl_since(pg, strategy_id: str, since_ts_ns: int) -> floa
                 (strategy_id, since_ts_ns),
             )
             row = cur.fetchone()
+            unknown_rows = int(row[1] or 0) if row and len(row) > 1 else 0
+            if unknown_rows > 0:
+                return float("-inf")
             return float(row[0]) if row and row[0] is not None else 0.0
     finally:
         # Release the implicit read-only tx whether the query succeeded
@@ -182,8 +216,22 @@ def get_strategy_realized_pnl_today(
         try:
             return _query_pg_realized_pnl_since(pg, str(strategy.id), today_start_ns)
         except Exception as exc:
+            if _is_verified_pnl_function_missing(exc):
+                strategy.log.warning(
+                    f"daily_kill PG schema fault: {exc}; blocking cache fallback"
+                )
+                raise
             strategy.log.warning(
                 f"daily_kill PG primary failed: {exc}; falling back to cache"
             )
 
     return _sum_cache_realized_pnl_since(strategy, today_start_ns)
+
+
+def _is_verified_pnl_function_missing(exc: Exception) -> bool:
+    if getattr(exc, "pgcode", None) == "42883":
+        return True
+    message = str(exc).lower()
+    return "verified_realized_pnl" in message and (
+        "does not exist" in message or "undefinedfunction" in message
+    )

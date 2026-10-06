@@ -158,6 +158,31 @@ def test_get_strategy_realized_pnl_today_pg_exception_falls_back_to_cache_with_w
     assert any("PG primary failed" in rec.message for rec in caplog.records)
 
 
+def test_get_strategy_realized_pnl_today_missing_verified_function_does_not_use_cache(
+    monkeypatch,
+):
+    """Missing canonical DB function is a deployment fault, not a cache fallback."""
+    pg = _PgRecorder(connected=True)
+
+    class MissingFunctionError(Exception):
+        pgcode = "42883"
+
+    def fake_query_raises(pg_, strategy_id, since_ns):
+        raise MissingFunctionError("function verified_realized_pnl does not exist")
+
+    monkeypatch.setattr(daily_kill, "_query_pg_realized_pnl_since", fake_query_raises)
+    today_pos = make_position_stub(
+        side=PositionSide.LONG,
+        post_fill_qty=0.0,
+        realized_pnl_usdt=2.50,
+        ts_closed=_TODAY_NOON_NS,
+    )
+    strategy = make_strategy_stub(pg=pg, cache=make_cache_stub(closed=[today_pos]))
+
+    with pytest.raises(MissingFunctionError):
+        daily_kill.get_strategy_realized_pnl_today(strategy, pg=pg, now_utc=_FIXED_NOW)
+
+
 def test_get_strategy_realized_pnl_today_pg_disconnected_uses_cache_silently(
     monkeypatch, caplog
 ):
@@ -316,9 +341,8 @@ def test_query_sql_uses_canonical_column_and_status_names():
     status filter, without needing Testcontainers PG.
 
     Pins:
-      - column `pnl_usdt` (per postgres/init/11_trading_ops_schema.sql);
-        NOT `pnl_abs` (which is only a PgTradeWriter parameter name, not
-        a schema column).
+      - canonical `verified_realized_pnl(...)` DB function;
+        NOT local explicit-only `COALESCE(pnl_usdt_num, pnl_usdt::numeric)`.
       - status `IN ('closed', 'reconciled_closed')` per the canonical
         pattern at nui/manager/pg_trades.py:534 + nui/sdk/client.py:494.
         Omitting `reconciled_closed` silently misses bridge-healed PnL
@@ -329,15 +353,16 @@ def test_query_sql_uses_canonical_column_and_status_names():
     src = inspect.getsource(daily_kill._query_pg_realized_pnl_since)
     # Narrow to the SQL literal only — the docstring mentions pnl_abs as an
     # explanation, so a naive 'pnl_abs' not in src check would false-positive.
-    sql_start = src.find("SELECT COALESCE")
+    sql_start = src.find("SELECT")
     sql_end = src.find('""",', sql_start)
     assert sql_start >= 0 and sql_end > sql_start, "could not locate SQL literal"
     sql = src[sql_start:sql_end]
 
-    assert "SUM(pnl_usdt)" in sql, (
-        "must SUM(pnl_usdt) — the actual live_trades realized-PnL column "
-        "per postgres/init/11_trading_ops_schema.sql"
+    assert "verified_realized_pnl(" in sql, (
+        "must use the canonical DB function so daily kill matches NUI "
+        "verified realized PnL, including derivable rows"
     )
+    assert "COALESCE(pnl_usdt_num, pnl_usdt::numeric)" not in sql
     assert "SUM(pnl_abs)" not in sql, (
         "must NOT SUM(pnl_abs) — there is no pnl_abs column in the "
         "live_trades schema; pnl_abs is only a PgTradeWriter parameter name"
@@ -534,6 +559,17 @@ def test_query_pg_realized_pnl_releases_tx_on_success_path():
         "8.5d-idle-in-tx incident on fetch_log_truth_keys."
         % (conn.commit_calls, conn.rollback_calls)
     )
+
+
+def test_query_pg_realized_pnl_returns_negative_infinity_when_unknown_rows_exist():
+    """Unknown closed PnL must fail closed for daily-kill equity checks."""
+    pg = _FakePg(row=(0.0, 1))
+
+    result = daily_kill._query_pg_realized_pnl_since(
+        pg, "s5_elliotv5ho_30m_binance_nt", _TODAY_START_NS,
+    )
+
+    assert result == float("-inf")
 
 
 def test_query_pg_realized_pnl_releases_tx_on_exception_path():

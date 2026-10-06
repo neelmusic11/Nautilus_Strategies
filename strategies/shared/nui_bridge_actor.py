@@ -752,6 +752,7 @@ class NUIBridgeActor(Actor):
         self._native_position_reports: dict[tuple[str, str], dict[str, Any]] = {}
         self._native_position_reports_ts_ns: int = 0
         self._native_mass_status_ts_ns: int = 0
+        self._native_report_health: dict[str, Any] = {}
         self._recon_empty_snapshot_count: int = 0
         # Durable orphan-close (2026-07-02): per-instrument venue-truth confirmation.
         # `_venue_flat_confirmed_ns[instrument_id]` = ts_ns of the last EXPLICIT
@@ -963,6 +964,7 @@ class NUIBridgeActor(Actor):
             interval=timedelta(minutes=stats_interval),
             callback=self._calc_portfolio_stats,
         )
+        self._publish_rate_stats()
 
         # AL-P2-DATA-005: subscribe to custom signal data from strategies
         self._msgbus.subscribe(
@@ -1704,20 +1706,60 @@ class NUIBridgeActor(Actor):
                 "avg_px_open": str(_avg_px),
             })
             # AL-P3-SCHEMA-001: backfill opening_order_id on the live_trades row
-            # (row was inserted by PgTradeWriter at fill time; update by nt_position_id)
+            # (row was inserted by PgTradeWriter at fill time).  The durable
+            # owner is established at entry; a native position id may only be
+            # backfilled onto the one current row owned by this actor.  A venue
+            # snapshot must never supply that ownership association.
             if self._pg_available:
                 try:
-                    with self._pg_conn.cursor() as cur:
-                        cur.execute(
+                    nt_position_id = str(getattr(event, "position_id", "") or "").strip()
+                    if not nt_position_id:
+                        self._pg_notify("RECONCILIATION_ALERT", {
+                            "strategy_id": self._strategy_id,
+                            "action_type": "MISSING_NT_POSITION_ID",
+                            "severity": "WARN",
+                            "reason": "PositionOpened did not contain a usable position id",
+                        })
+                    else:
+                        with self._pg_conn.cursor() as cur:
+                            cur.execute(
                             """
-                            UPDATE live_trades
-                            SET opening_order_id = %s
-                            WHERE nt_position_id = %s
-                              AND status = 'open'
-                              AND COALESCE(opening_order_id, '') = ''
+                            WITH candidate AS (
+                                SELECT id
+                                FROM live_trades
+                                WHERE strategy_id = %(strategy_id)s
+                                  AND status = 'open'
+                                  AND COALESCE(nt_position_id, '') = ''
+                            ), matches AS (
+                                SELECT COUNT(*) AS match_count, MIN(id) AS id
+                                FROM candidate
+                            )
+                            UPDATE live_trades lt
+                            SET nt_position_id = %(nt_position_id)s,
+                                opening_order_id = COALESCE(
+                                    NULLIF(lt.opening_order_id, ''), %(opening_order_id)s
+                                ),
+                                recon_status = 'event_opened'
+                            FROM matches m
+                            WHERE lt.id = m.id
+                              AND m.match_count = 1
+                            RETURNING lt.id
                             """,
-                            (str(event.opening_order_id), str(event.position_id)),
-                        )
+                            {
+                                "strategy_id": self._strategy_id,
+                                "nt_position_id": nt_position_id,
+                                "opening_order_id": str(getattr(event, "opening_order_id", "") or ""),
+                            },
+                            )
+                            row = cur.fetchone()
+                            if row is None:
+                                self._pg_notify("RECONCILIATION_ALERT", {
+                                    "strategy_id": self._strategy_id,
+                                    "nt_position_id": nt_position_id,
+                                    "action_type": "POSITION_OPEN_PROJECTION_UNMATCHED",
+                                    "severity": "WARN",
+                                    "reason": "PositionOpened could not be linked to exactly one owned open journal row",
+                                })
                 except Exception as exc:
                     self.log.debug(f"[NUIBridge] opening_order_id backfill failed: {exc}")
             # AL-P1-DATA-001/002: subscribe to supported live data for this instrument
@@ -1742,12 +1784,21 @@ class NUIBridgeActor(Actor):
             # Returns the row's effective close `reason` (or None on a no-op
             # update) so the single TRADE_EXIT message can carry it — the
             # detail the retired PG-trigger path used to supply.
-            _close_reason = self._update_live_trade_close_fields(event)
+            close_projection = self._update_live_trade_close_fields(event)
             try:
                 self._insert_core_closed_position_ledger(self._core_closed_position_row(event))
                 self._pg_conn.commit() if hasattr(self._pg_conn, "commit") else None
             except Exception as exc:
                 self.log.warning(f"[NUIBridge] core closed-position ledger write failed: {exc}")
+            if close_projection.get("state") != "matched":
+                self._pg_notify("RECONCILIATION_ALERT", {
+                    "strategy_id": self._strategy_id,
+                    "nt_position_id": str(getattr(event, "position_id", "") or ""),
+                    "action_type": close_projection.get("signal", "close_projection_unmatched"),
+                    "severity": "WARN",
+                    "reason": close_projection.get("reason", "Close event has no exact journal projection"),
+                    "match_count": close_projection.get("match_count", 0),
+                })
             # Phase 15 M-CL3 3e: the POSITION path is the completion authority for
             # force_exit. A closed target position completes any force_exit command
             # all of whose target_position_ids are now flat (the just-closed pid is
@@ -1795,7 +1846,12 @@ class NUIBridgeActor(Actor):
                 # the generic "Position closed" fallback is omitted so it doesn't
                 # add a noise line to every exit (mirrors the old trigger, which
                 # omitted empty reasons).
-                "reason": _close_reason if _close_reason and _close_reason != "Position closed" else None,
+                "reason": (
+                    close_projection.get("reason")
+                    if close_projection.get("state") == "matched"
+                    and close_projection.get("reason") != "Position closed"
+                    else None
+                ),
                 "realized_pnl": str(event.realized_pnl) if event.realized_pnl else None,
                 "realized_return": event.realized_return,
                 "duration_ns": event.duration_ns,
@@ -2821,10 +2877,12 @@ class NUIBridgeActor(Actor):
             return {}
 
     def _prepare_reconciliation_open_rows(self, strategy_id: str) -> None:
-        """Normalize + deduplicate open live_trades rows before reconciliation.
+        """Fail closed on invalid open-journal ownership before reconciliation.
 
-        Keeps exactly one canonical open row per (symbol, pos_dir) to prevent
-        duplicate projections from stale reconciliation inserts.
+        This is deliberately read-only.  A reconciliation cycle must never
+        choose a winner or bulk-close journal rows by symbol/side: only the
+        strategy entry path may establish ownership, and only PositionClosed
+        may finalize economics.
         """
         if not self._pg_available:
             return
@@ -2832,59 +2890,28 @@ class NUIBridgeActor(Actor):
             with self._pg_conn.cursor() as cur:
                 cur.execute(
                     """
-                    UPDATE live_trades
-                       SET direction = CASE
-                               WHEN COALESCE(pos_dir, 1) >= 1 THEN 'long'
-                               ELSE 'short'
-                           END,
-                           side = CASE
-                               WHEN COALESCE(pos_dir, 1) >= 1 THEN 'buy'
-                               ELSE 'sell'
-                           END
-                     WHERE strategy_id = %s
-                       AND status = 'open'
-                       AND (COALESCE(direction, '') = '' OR COALESCE(side, '') = '')
+                    SELECT COALESCE(nt_position_id, '') AS nt_position_id,
+                           COUNT(*) AS match_count
+                    FROM live_trades
+                    WHERE strategy_id = %s
+                      AND status = 'open'
+                    GROUP BY nt_position_id
+                    HAVING COUNT(*) <> 1
+                        OR COALESCE(nt_position_id, '') = ''
                     """,
                     (strategy_id,),
                 )
-
-                cur.execute(
-                    """
-                    WITH ranked AS (
-                        SELECT id,
-                               ROW_NUMBER() OVER (
-                                   PARTITION BY symbol, COALESCE(pos_dir, 1)
-                                   ORDER BY
-                                     CASE WHEN COALESCE(entry_price, 0) > 0 THEN 1 ELSE 0 END DESC,
-                                     CASE WHEN upnl_usdt IS NOT NULL THEN 1 ELSE 0 END DESC,
-                                     COALESCE(last_price_ts, recon_ts, entry_ts, created_ts) DESC,
-                                     id DESC
-                               ) AS rn
-                        FROM live_trades
-                        WHERE strategy_id = %s
-                          AND status = 'open'
-                    )
-                    UPDATE live_trades lt
-                       SET status = 'reconciled_closed',
-                           recon_status = 'reconciled_duplicate',
-                           recon_ts = now(),
-                           exit_ts = COALESCE(exit_ts, now()),
-                           reason = COALESCE(reason, 'reconciled_duplicate')
-                      FROM ranked r
-                     WHERE lt.id = r.id
-                       AND r.rn > 1
-                       AND lt.status = 'open'
-                    """,
-                    (strategy_id,),
-                )
+                invalid_rows = list(cur.fetchall() or [])
+                if invalid_rows:
+                    self._pg_notify("RECONCILIATION_ALERT", {
+                        "strategy_id": strategy_id,
+                        "action_type": "RECONCILIATION_IDENTITY_INVARIANT_FAILED",
+                        "severity": "ERROR",
+                        "reason": "Open journal contains missing or duplicate nt_position_id values",
+                        "invalid_identity_count": len(invalid_rows),
+                    })
+                    raise ValueError("open live_trades identity invariant failed")
         except Exception as exc:
-            # CodeRabbit (cb2e1ee → round 5): callers in
-            # `_project_cache_to_pg` invoke this INSIDE a manual
-            # autocommit=False transaction and rely on the exception
-            # propagating to the outer try/except so the projection's
-            # INSERT/UPDATE/CLOSE loop never runs on top of a half-de-
-            # duped table. Log with traceback then re-raise — do NOT
-            # swallow.
             self.log.exception("[NUIBridge] prepare reconciliation rows failed: %s", exc)
             raise
 
@@ -3120,7 +3147,7 @@ class NUIBridgeActor(Actor):
             except Exception as exc:
                 self.log.warning(f"[NUIBridge] core portfolio projection write failed: {exc}")
             summary["core_position_snapshots"] = core_position_snapshots
-            summary["venue_pnl_synced"] = self._sync_venue_position_details_to_pg()
+            summary["venue_pnl_synced"] = self._sync_venue_position_details_to_pg(cycle_id=cycle_id)
             self._recon_initial_done = True
             self._pg_notify("RECONCILIATION_STATUS", {
                 "strategy_id": self._strategy_id,
@@ -3537,6 +3564,10 @@ class NUIBridgeActor(Actor):
         ts_ns = self.clock.timestamp_ns()
         self._native_mass_status_ts_ns = ts_ns
         self._native_position_reports_ts_ns = ts_ns
+        try:
+            self._native_report_health = dict(getattr(report, "report_health", {}) or {})
+        except Exception:
+            self._native_report_health = {}
 
         for position_reports in report.position_reports.values():
             for position_report in position_reports:
@@ -3597,6 +3628,19 @@ class NUIBridgeActor(Actor):
         if not self._pg_available:
             return
 
+        # A venue/native status report is allowed to refresh mark/quantity only
+        # after Nautilus has supplied the immutable position identity.  Venue
+        # symbol, side and timing are deliberately *not* an ownership key.
+        nt_position_id = str(nt_position_id or "").strip()
+        if not nt_position_id:
+            self._pg_notify("RECONCILIATION_ALERT", {
+                "strategy_id": self._strategy_id,
+                "action_type": "NATIVE_POSITION_REPORT_MISSING_ID",
+                "severity": "WARN",
+                "reason": "Native position report cannot be projected without nt_position_id",
+            })
+            return
+
         direction = str(row["direction"])
         if direction == "flat":
             return
@@ -3620,154 +3664,64 @@ class NUIBridgeActor(Actor):
             "side": side,
             "pos_dir": pos_dir,
             "strategy_id": self._strategy_id,
-            "symbol": logical_symbol,
+            "nt_position_id": nt_position_id,
         }
 
         try:
             with self._pg_conn.cursor() as cur:
-                if nt_position_id:
-                    cur.execute(
-                        """
-                        UPDATE live_trades
-                        SET qty = %(qty)s,
-                            qty_num = %(qty)s,
-                            entry_price = %(entry_price)s,
-                            entry_price_num = %(entry_price)s,
-                            current_price = COALESCE(%(mark_price)s, current_price),
-                            current_price_num = COALESCE(%(mark_price)s, current_price_num),
-                            upnl_usdt = COALESCE(%(unrealized_pnl)s, upnl_usdt),
-                            upnl_usdt_num = COALESCE(%(unrealized_pnl)s, upnl_usdt_num),
-                            last_price_ts = CASE
-                                WHEN %(mark_price)s IS NOT NULL OR %(unrealized_pnl)s IS NOT NULL
-                                THEN now()
-                                ELSE last_price_ts
-                            END,
-                            direction = %(direction)s,
-                            side = %(side)s,
-                            pos_dir = %(pos_dir)s,
-                            recon_status = 'confirmed',
-                            recon_ts = now()
-                        WHERE nt_position_id = %(nt_position_id)s
-                          AND status = 'open'
-                        """,
-                        {**params, "nt_position_id": nt_position_id},
-                    )
-                    if cur.rowcount:
-                        return
-
-                # Backfill nt_position_id when matching by (strategy, symbol,
-                # pos_dir): NULLIF('') coerces an empty incoming id back to
-                # NULL, then COALESCE keeps any existing non-empty value
-                # rather than overwriting a known-good ownership key with a
-                # missing one. See WS-2.1 audit finding (UPSERT was leaving
-                # nt_position_id untouched, causing operator-retry rows to
-                # never re-anchor against the venue PositionStatusReport).
                 cur.execute(
                     """
-                    WITH target AS (
+                    WITH candidate AS (
                         SELECT id
                         FROM live_trades
                         WHERE strategy_id = %(strategy_id)s
-                          AND symbol = %(symbol)s
-                          AND pos_dir = %(pos_dir)s
+                          AND nt_position_id = %(nt_position_id)s
                           AND status = 'open'
-                        ORDER BY COALESCE(recon_ts, last_price_ts, entry_ts, created_ts) DESC, id DESC
-                        LIMIT 1
-                    )
-                    UPDATE live_trades
+                    ), matches AS (
+                        SELECT COUNT(*) AS match_count, MIN(id) AS row_id
+                        FROM candidate
+                    ), updated AS (
+                    UPDATE live_trades lt
                     SET qty = %(qty)s,
                         qty_num = %(qty)s,
                         entry_price = %(entry_price)s,
                         entry_price_num = %(entry_price)s,
-                        current_price = COALESCE(%(mark_price)s, current_price),
-                        current_price_num = COALESCE(%(mark_price)s, current_price_num),
-                        upnl_usdt = COALESCE(%(unrealized_pnl)s, upnl_usdt),
-                        upnl_usdt_num = COALESCE(%(unrealized_pnl)s, upnl_usdt_num),
+                        current_price = COALESCE(%(mark_price)s, lt.current_price),
+                        current_price_num = COALESCE(%(mark_price)s, lt.current_price_num),
+                        upnl_usdt = COALESCE(%(unrealized_pnl)s, lt.upnl_usdt),
+                        upnl_usdt_num = COALESCE(%(unrealized_pnl)s, lt.upnl_usdt_num),
                         last_price_ts = CASE
                             WHEN %(mark_price)s IS NOT NULL OR %(unrealized_pnl)s IS NOT NULL
                             THEN now()
-                            ELSE last_price_ts
+                            ELSE lt.last_price_ts
                         END,
                         direction = %(direction)s,
                         side = %(side)s,
                         pos_dir = %(pos_dir)s,
-                        nt_position_id = COALESCE(NULLIF(nt_position_id, ''), NULLIF(%(nt_position_id)s, '')),
                         recon_status = 'confirmed',
                         recon_ts = now()
-                    WHERE id IN (SELECT id FROM target)
-                    """,
-                    {**params, "nt_position_id": nt_position_id},
-                )
-                if cur.rowcount:
-                    return
-
-                hint_row = self._fetch_recent_reconciled_closures(self._strategy_id).get(
-                    (logical_symbol, direction),
-                    {},
-                )
-                if not hint_row:
-                    return
-
-                entry_price = params["entry_price"]
-                if entry_price <= 0:
-                    try:
-                        entry_price = Decimal(str(hint_row.get("entry_price") or "0"))
-                    except Exception:
-                        entry_price = Decimal("0")
-                reclaimed_nt_position_id = nt_position_id or str(hint_row.get("nt_position_id") or "")
-                recon_status = "reconciliation_inserted" if entry_price > 0 else "incomplete_basis"
-                # SLBT §6.1 Phase 2.5: ON CONFLICT DO NOTHING replaces the
-                # SELECT-wrapped WHERE NOT EXISTS guard. The new unique
-                # partial index uniq_live_trades_open
-                # (postgres/init/36_live_trades_unique_open.sql) makes the
-                # uniqueness check atomic at the SQL level. DO NOTHING
-                # preserves the existing semantic: a non-zero rowcount
-                # signals "newly reclaimed" (log the info line); a zero
-                # rowcount signals "row already exists, no action needed"
-                # (silent skip). Eliminates the IntegrityError that
-                # WHERE NOT EXISTS could raise under race (caught at
-                # outer except below as a warning + reconnect, losing
-                # the operation noisily).
-                cur.execute(
-                    """
-                    INSERT INTO live_trades
-                        (strategy_id, symbol, venue, side, pos_dir,
-                         entry_price, entry_price_num, qty, qty_num, status, recon_status, recon_ts,
-                         entry_ts, reason, nt_position_id, direction,
-                         current_price, current_price_num, upnl_usdt, upnl_usdt_num, last_price_ts)
-                    VALUES (%s, %s, 'BINANCE', %s, %s,
-                            %s, %s, %s, %s, 'open', %s, now(),
-                            now(), 'Position recorded from venue reconciliation', %s, %s,
-                            %s, %s, %s, %s,
-                            CASE WHEN %s IS NOT NULL OR %s IS NOT NULL THEN now() ELSE NULL END)
-                    ON CONFLICT (strategy_id, symbol, pos_dir)
-                        WHERE status = 'open'
-                    DO NOTHING
-                    """,
-                    (
-                        self._strategy_id,
-                        logical_symbol,
-                        side,
-                        pos_dir,
-                        entry_price,
-                        entry_price,
-                        params["qty"],
-                        params["qty"],
-                        recon_status,
-                        reclaimed_nt_position_id,
-                        direction,
-                        mark_price,
-                        mark_price,
-                        unrealized_pnl,
-                        unrealized_pnl,
-                        mark_price,
-                        unrealized_pnl,
-                    ),
-                )
-                if cur.rowcount:
-                    self.log.info(
-                        f"[NUIBridge] reclaimed managed {logical_symbol} position from native report",
+                    FROM matches m
+                    WHERE lt.id = m.row_id
+                      AND m.match_count = 1
+                    RETURNING lt.id
                     )
+                    SELECT m.match_count, u.id
+                    FROM matches m
+                    LEFT JOIN updated u ON TRUE
+                    """,
+                    params,
+                )
+                result = cur.fetchone() or (0, None)
+            match_count = int(result[0] or 0)
+            if match_count != 1:
+                self._pg_notify("RECONCILIATION_ALERT", {
+                    "strategy_id": self._strategy_id,
+                    "nt_position_id": nt_position_id,
+                    "action_type": "NATIVE_POSITION_PROJECTION_UNMATCHED",
+                    "severity": "ERROR" if match_count > 1 else "WARN",
+                    "reason": "Native position report requires exactly one owned live_trades row",
+                    "match_count": match_count,
+                })
         except Exception as exc:
             self.log.warning(f"[NUIBridge] native position report PG update failed: {exc}")
             self._reconnect_pg()
@@ -3904,7 +3858,7 @@ class NUIBridgeActor(Actor):
         *,
         snapshot_ts_ns: int,
     ) -> int:
-        """Close PG-open rows when signed broker truth has no matching position.
+        """Mark owned PG-open rows venue-absent without inventing economics.
 
         This is deliberately account-wide and absence-only: if Binance reports no
         nonzero position for the row's symbol/direction, the row cannot have live
@@ -3931,7 +3885,7 @@ class NUIBridgeActor(Actor):
             with self._pg_conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT id, symbol, pos_dir
+                    SELECT id, strategy_id, nt_position_id, symbol, pos_dir
                     FROM live_trades
                     WHERE strategy_id = %s
                       AND status = 'open'
@@ -3941,38 +3895,70 @@ class NUIBridgeActor(Actor):
                     (self._strategy_id, snapshot_epoch),
                 )
                 rows = list(cur.fetchall() or [])
+                # Venue absence is only confirmation for one already-owned
+                # journal row.  A duplicate immutable identity is an
+                # invariant breach, not permission to transition both rows.
+                identity_counts: dict[str, int] = {}
+                for candidate in rows:
+                    candidate_get = candidate.get if hasattr(candidate, "get") else None
+                    candidate_pid = str(
+                        (candidate_get("nt_position_id") if candidate_get else candidate[2]) or ""
+                    ).strip()
+                    if candidate_pid:
+                        identity_counts[candidate_pid] = identity_counts.get(candidate_pid, 0) + 1
                 for row in rows:
                     row_get = row.get if hasattr(row, "get") else None
                     row_id = row_get("id") if row_get else row[0]
-                    symbol = str((row_get("symbol") if row_get else row[1]) or "").upper().strip()
+                    row_strategy_id = str((row_get("strategy_id") if row_get else row[1]) or "")
+                    nt_position_id = str((row_get("nt_position_id") if row_get else row[2]) or "").strip()
+                    symbol = str((row_get("symbol") if row_get else row[3]) or "").upper().strip()
                     if "." in symbol:
                         symbol = symbol.split(".", 1)[0]
                     if "-" in symbol:
                         symbol = symbol.split("-", 1)[0]
                     if symbol.endswith("USDT"):
                         symbol = symbol[:-4]
-                    pos_dir = int((row_get("pos_dir") if row_get else row[2]) or 1)
+                    pos_dir = int((row_get("pos_dir") if row_get else row[4]) or 1)
                     direction = "long" if pos_dir >= 1 else "short"
                     if not symbol or (symbol, direction) in open_keys:
+                        continue
+                    if row_strategy_id != self._strategy_id or not nt_position_id:
+                        self._pg_notify("RECONCILIATION_ALERT", {
+                            "strategy_id": self._strategy_id,
+                            "nt_position_id": nt_position_id or None,
+                            "action_type": "VENUE_ABSENCE_IDENTITY_INVALID",
+                            "severity": "WARN",
+                            "reason": "Venue absence cannot reconcile a row without immutable owner and NT position id",
+                        })
+                        continue
+                    if identity_counts.get(nt_position_id, 0) != 1:
+                        self._pg_notify("RECONCILIATION_ALERT", {
+                            "strategy_id": self._strategy_id,
+                            "nt_position_id": nt_position_id,
+                            "action_type": "VENUE_ABSENCE_IDENTITY_AMBIGUOUS",
+                            "severity": "ERROR",
+                            "reason": "Venue absence found duplicate (strategy_id, nt_position_id) journal rows",
+                            "match_count": identity_counts.get(nt_position_id, 0),
+                        })
                         continue
                     cur.execute(
                         """
                         UPDATE live_trades
-                        SET status = 'closed',
-                            recon_status = 'venue_absent_closed',
+                        SET status = 'reconciled_closed',
+                            recon_status = 'venue_absent_pending_pnl',
                             recon_ts = now(),
                             exit_ts = COALESCE(exit_ts, now()),
                             exit_ts_ns = COALESCE(
                                 exit_ts_ns,
                                 (extract(epoch from now())*1000000000)::bigint
                             ),
-                            upnl_usdt = 0,
-                            upnl_usdt_num = 0,
-                            reason = 'Position closed: signed broker snapshot reports no open venue position'
+                            reason = 'Venue absence reconciled; awaiting native PositionClosed economics'
                         WHERE id = %s
+                          AND strategy_id = %s
+                          AND nt_position_id = %s
                           AND status = 'open'
                         """,
-                        (row_id,),
+                        (row_id, self._strategy_id, nt_position_id),
                     )
                     closed += int(cur.rowcount or 0)
             self._pg_conn.commit() if hasattr(self._pg_conn, "commit") else None
@@ -3993,7 +3979,7 @@ class NUIBridgeActor(Actor):
             if lock is not None:
                 lock.release()
 
-    def _sync_venue_position_details_to_pg(self) -> int:
+    def _sync_venue_position_details_to_pg(self, cycle_id: str | None = None) -> int:
         if not self._pg_available:
             return 0
 
@@ -4019,9 +4005,19 @@ class NUIBridgeActor(Actor):
         )
         if closed:
             self.log.info(
-                f"[NUIBridge] closed {closed} broker-absent PG open row(s) "
+                f"[NUIBridge] marked {closed} broker-absent PG row(s) pending native PnL "
                 f"from signed venue snapshot for {self._strategy_id}"
             )
+            # `open -> reconciled_closed` deliberately does not fire the
+            # TRADE_EXIT trigger: no final P&L exists.  The existing
+            # reconciliation channel refreshes exposure and P&L-quality cards
+            # without falsely refreshing the realized graph.
+            self._pg_notify("RECONCILIATION_STATUS", {
+                "strategy_id": self._strategy_id,
+                "cycle_id": cycle_id or "venue-absence",
+                "status": "ok",
+                "venue_absent_pending_pnl_count": closed,
+            })
         return synced
 
     def _project_cache_to_pg(self) -> dict[str, int]:
@@ -4191,24 +4187,23 @@ class NUIBridgeActor(Actor):
             rank_ts = row.get("rank_ts") or row.get("entry_ts") or row.get("created_ts") or ""
             return (str(rank_ts), int(row.get("id") or 0))
 
-        # Build PG-side key set EARLY so the cache filter (rule b) can consult
-        # log truth. Key shape `(symbol_upper, direction)` matches the
-        # `(logical, direction)` shape used by cache_index (both upper, USDT-
-        # stripped via _norm and via PG's already-logical `symbol` column).
-        # pg_index is dict-of-list so duplicate (symbol, direction) PG rows
-        # (e.g. orphans not yet closed) are all preserved for the orphan-close
-        # pass below. INSERT/UPDATE branches use the first row defensively.
+        # Cache observations are not ownership evidence.  They can refresh
+        # only an already-journalled exact `(strategy_id, nt_position_id)`
+        # identity; symbol and direction remain display/venue attributes.
+        # Keep the symbol index solely to locate the exact row efficiently.
         pg_index: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        pg_open_keys: set[tuple[str, str]] = set()
+        pg_open_ids: set[str] = set()
         for row in pg_open:
             try:
                 symbol = str(row.get("symbol") or "").upper().strip()
                 pos_dir = int(row.get("pos_dir") or 1)
                 direction = "long" if pos_dir >= 1 else "short"
+                nt_position_id = str(row.get("nt_position_id") or "").strip()
                 if not symbol:
                     continue
                 pg_index.setdefault((symbol, direction), []).append(row)
-                pg_open_keys.add((symbol, direction))
+                if nt_position_id:
+                    pg_open_ids.add(nt_position_id)
             except Exception as exc:
                 self.log.warning(f"[NUIBridge] pg row key build failed: {exc}")
 
@@ -4227,26 +4222,6 @@ class NUIBridgeActor(Actor):
                 # become live_trades rows. See _STABLECOIN_LOGICAL_SYMBOLS.
                 if logical.upper() in _STABLECOIN_LOGICAL_SYMBOLS:
                     continue
-                # WS-2.1 (2026-05-01) — log-truth filter. Replaces the
-                # NETTING-default-only skip from commit 9b03c6d. See
-                # docs/RECONCILIATION_ARCHITECTURE.md §13 and the migration
-                # plan in docs/LOG_TRUTH_MIGRATION_PLAN.md (Stage 2).
-                #
-                # Project this cache position to PG IFF:
-                #   (a) nt_position_id carries a known strategy prefix —
-                #       i.e. THIS strategy opened the position, so the cache
-                #       entry is authoritative even if the log hasn't caught
-                #       up yet (just-opened race window).
-                #     OR
-                #   (b) (logical, direction) is already in PG live_trades for
-                #       this strategy — i.e. the log says this is ours, so a
-                #       NETTING-default cache id is a legitimate post-restart
-                #       venue rediscovery (AT-V11 fresh-boot scenario).
-                #
-                # Otherwise SKIP: NETTING-default id with no log entry is the
-                # signature of cross-strategy phantom adoption (the 2026-05-01
-                # AT_V11→S1_VD DOGE-PERP leak). This is the bridge-layer
-                # enforcement of the log-truth principle.
                 nt_pos_id = str(payload.get("nt_position_id") or "")
                 opening_order_id = str(payload.get("opening_order_id") or "")
                 if opening_order_id and NUIBridgeActor._is_foreign_tagged_client_order(
@@ -4260,17 +4235,23 @@ class NUIBridgeActor(Actor):
                         f"belongs to a sibling strategy"
                     )
                     continue
-                log_truth_key = (logical.upper(), direction)
-                rule_a_pass = _has_strategy_prefix(nt_pos_id)
-                rule_b_pass = log_truth_key in pg_open_keys
-                if not (rule_a_pass or rule_b_pass):
+                # Do not infer strategy ownership from a prefix, Binance
+                # symbol/side, or timing.  New rows are created only by the
+                # strategy journal writer; reconciliation may confirm exactly
+                # one existing journal identity.
+                if not nt_pos_id or nt_pos_id not in pg_open_ids:
                     self.log.warning(
-                        f"[NUIBridge] log-truth skip foreign cache position: "
+                        f"[NUIBridge] CACHE_POSITION_UNOWNED: "
                         f"nt_position_id={nt_pos_id!r} logical={logical} "
-                        f"dir={direction}; no strategy-prefix (rule a) and "
-                        f"no matching open log row (rule b) — likely cross-"
-                        f"strategy phantom from shared venue account",
+                        f"dir={direction}; no exact owned journal identity",
                     )
+                    self._pg_notify("RECONCILIATION_ALERT", {
+                        "strategy_id": self._strategy_id,
+                        "nt_position_id": nt_pos_id or None,
+                        "action_type": "CACHE_POSITION_UNOWNED",
+                        "severity": "WARN",
+                        "reason": "Cache position has no exact owned live_trades identity",
+                    })
                     continue
                 cache_index[(logical, direction)] = payload
             except Exception as exc:
@@ -4319,77 +4300,38 @@ class NUIBridgeActor(Actor):
                 for key, payload in cache_index.items():
                     logical, direction = key
                     if key not in pg_index:
-                        # INSERT new managed position from Cache truth
-                        side = "buy" if direction == "long" else "sell"
-                        pos_dir = 1 if direction == "long" else -1
-                        qty = float(payload["qty"])
-                        entry_price = payload["entry_price"]
-                        # SLBT §6.1 NEW-1: ON CONFLICT path closes the
-                        # TOCTOU race between this INSERT (cache snapshot)
-                        # and pg_trade_writer.py:218 (strategy-fill INSERT
-                        # advisory-locked only on nt_position_id). The unique
-                        # partial index uniq_live_trades_open
-                        # (postgres/init/36_live_trades_unique_open.sql)
-                        # makes the second INSERT atomically fall through
-                        # to UPDATE — qty syncs to the cache snapshot
-                        # (truth via NT cache) and recon_status records
-                        # the race-recovery for audit. RETURNING xmax=0
-                        # distinguishes a true INSERT (xmax=0) from a
-                        # conflict-driven UPDATE (xmax!=0) so the summary
-                        # counter is accurate. Don't overwrite entry_price:
-                        # the existing row's entry_price came from the
-                        # actual fill event (PgTradeWriter), which is more
-                        # authoritative than the cache projection.
-                        cur.execute(
-                            """
-                            INSERT INTO live_trades
-                                (strategy_id, symbol, venue, side, pos_dir,
-                                 entry_price, entry_price_num, qty, qty_num,
-                                 status, recon_status, recon_ts,
-                                 entry_ts, reason, nt_position_id, direction)
-                            VALUES (%s, %s, 'BINANCE', %s, %s,
-                                    %s, %s, %s, %s,
-                                    'open', 'cache_projected', now(),
-                                    now(), 'Position recorded from live engine state',
-                                    %s, %s)
-                            ON CONFLICT (strategy_id, symbol, pos_dir)
-                                WHERE status = 'open'
-                            DO UPDATE SET
-                                qty          = EXCLUDED.qty,
-                                qty_num      = EXCLUDED.qty_num,
-                                recon_status = 'cache_projected_recovered',
-                                recon_ts     = now(),
-                                nt_position_id = COALESCE(
-                                    NULLIF(live_trades.nt_position_id, ''),
-                                    NULLIF(EXCLUDED.nt_position_id, '')
-                                )
-                            RETURNING (xmax = 0) AS was_insert
-                            """,
-                            (
-                                self._strategy_id, logical, side, pos_dir,
-                                entry_price, entry_price, qty, qty,
-                                payload["nt_position_id"], direction,
-                            ),
-                        )
-                        row = cur.fetchone()
-                        if row is not None:
-                            if row[0]:  # xmax=0 → true INSERT
-                                summary["inserted"] += 1
-                            else:       # xmax!=0 → conflict, DO UPDATE ran
-                                summary["race_recovered"] += 1
-                                self.log.warning(
-                                    f"[NUIBridge] race recovered: "
-                                    f"{self._strategy_id} {logical} "
-                                    f"({direction}) cache INSERT conflicted "
-                                    f"with PgTradeWriter — qty synced to "
-                                    f"{qty} via ON CONFLICT DO UPDATE"
-                                )
+                        # The exact id existed in the pre-read but is absent
+                        # from this symbol/direction bucket.  Treat that as a
+                        # projection-health failure: never create/reclaim a
+                        # strategy journal row from cache attributes.
+                        self._pg_notify("RECONCILIATION_ALERT", {
+                            "strategy_id": self._strategy_id,
+                            "nt_position_id": payload.get("nt_position_id"),
+                            "action_type": "CACHE_POSITION_PROJECTION_UNMATCHED",
+                            "severity": "ERROR",
+                            "reason": "Exact owned cache identity does not match its journal symbol/direction",
+                        })
+                        continue
                     else:
-                        # UPDATE aggregate qty/entry if drift > tolerance.
-                        # pg_index[key] is a list (CodeRabbit fix for duplicate
-                        # (symbol, direction) rows). Take the first; duplicates
-                        # are handled by the orphan-close pass below.
-                        pg_row = pg_index[key][0]
+                        # Even within one symbol/side bucket, write only the
+                        # exact position id.  Multiple/no rows are visible
+                        # invariant failures, never a "first row" choice.
+                        matching_rows = [
+                            row for row in pg_index[key]
+                            if str(row.get("nt_position_id") or "").strip()
+                            == str(payload.get("nt_position_id") or "").strip()
+                        ]
+                        if len(matching_rows) != 1:
+                            self._pg_notify("RECONCILIATION_ALERT", {
+                                "strategy_id": self._strategy_id,
+                                "nt_position_id": payload.get("nt_position_id"),
+                                "action_type": "CACHE_POSITION_PROJECTION_UNMATCHED",
+                                "severity": "ERROR" if len(matching_rows) > 1 else "WARN",
+                                "reason": "Cache position requires exactly one owned journal row",
+                                "match_count": len(matching_rows),
+                            })
+                            continue
+                        pg_row = matching_rows[0]
                         other_rank = other_open_ranks.get(key)
                         if other_rank and _pg_open_rank_key(other_rank) > _pg_open_rank_key(pg_row):
                             self.log.warning(
@@ -4528,33 +4470,19 @@ class NUIBridgeActor(Actor):
                     other_rank = other_open_ranks.get(key)
                     if not other_rank:
                         continue
-                    closed_duplicate_owner = False
+                    duplicate_owner_seen = False
                     for pg_row in pg_rows:
                         if _pg_open_rank_key(other_rank) <= _pg_open_rank_key(pg_row):
                             continue
-                        cur.execute(
-                            """
-                            UPDATE live_trades
-                            SET status = 'closed',
-                                recon_status = 'cross_strategy_duplicate_owner',
-                                recon_ts = now(),
-                                exit_ts = now(),
-                                exit_ts_ns = (extract(epoch from now())*1000000000)::bigint,
-                                reason = 'Position closed in PG: newer sibling strategy owns the shared-account broker position'
-                            WHERE id = %s AND status = 'open'
-                            """,
-                            (pg_row.get("id"),),
-                        )
-                        if cur.rowcount > 0:
-                            summary["closed"] += 1
-                            closed_duplicate_owner = True
-                            self.log.warning(
-                                f"[NUIBridge] closed stale duplicate owner row: "
-                                f"{self._strategy_id} {key[0]} {key[1]} "
-                                f"row_id={pg_row.get('id')} newer_owner={other_rank.get('strategy_id')} "
-                                f"newer_row_id={other_rank.get('id')}"
-                            )
-                    if closed_duplicate_owner:
+                        duplicate_owner_seen = True
+                        self._pg_notify("RECONCILIATION_ALERT", {
+                            "strategy_id": self._strategy_id,
+                            "nt_position_id": pg_row.get("nt_position_id"),
+                            "action_type": "CACHE_DUPLICATE_OWNER_AMBIGUOUS",
+                            "severity": "ERROR",
+                            "reason": "Shared-account ownership conflict left unchanged pending exact native close",
+                        })
+                    if duplicate_owner_seen:
                         duplicate_closed_keys.add(key)
 
                 if (
@@ -4685,33 +4613,19 @@ class NUIBridgeActor(Actor):
                     orphan_dir = str(key[1] or "").lower()
                     other_rank = other_open_ranks.get(key)
                     if other_rank:
-                        closed_duplicate_owner = False
+                        duplicate_owner_seen = False
                         for pg_row in pg_rows:
                             if _pg_open_rank_key(other_rank) <= _pg_open_rank_key(pg_row):
                                 continue
-                            cur.execute(
-                                """
-                                UPDATE live_trades
-                                SET status = 'closed',
-                                    recon_status = 'cross_strategy_duplicate_owner',
-                                    recon_ts = now(),
-                                    exit_ts = now(),
-                                    exit_ts_ns = (extract(epoch from now())*1000000000)::bigint,
-                                    reason = 'Position closed in PG: newer sibling strategy owns the shared-account broker position'
-                                WHERE id = %s AND status = 'open'
-                                """,
-                                (pg_row.get("id"),),
-                            )
-                            if cur.rowcount > 0:
-                                summary["closed"] += 1
-                                closed_duplicate_owner = True
-                                self.log.warning(
-                                    f"[NUIBridge] closed stale duplicate owner row: "
-                                    f"{self._strategy_id} {orphan_symbol} {orphan_dir} "
-                                    f"row_id={pg_row.get('id')} newer_owner={other_rank.get('strategy_id')} "
-                                    f"newer_row_id={other_rank.get('id')}"
-                                )
-                        if closed_duplicate_owner:
+                            duplicate_owner_seen = True
+                            self._pg_notify("RECONCILIATION_ALERT", {
+                                "strategy_id": self._strategy_id,
+                                "nt_position_id": pg_row.get("nt_position_id"),
+                                "action_type": "CACHE_DUPLICATE_OWNER_AMBIGUOUS",
+                                "severity": "ERROR",
+                                "reason": "Shared-account ownership conflict left unchanged pending exact native close",
+                            })
+                        if duplicate_owner_seen:
                             continue
                     # Option A (Layer 2 venue-truth): BEFORE the flat gate, check whether
                     # the venue was RECENTLY observed HOLDING this (instrument, direction).
@@ -4744,63 +4658,19 @@ class NUIBridgeActor(Actor):
                             f"per-instrument position report; will retry next cycle)"
                         )
                         continue
-                    # Iterate every PG row matching this (symbol, direction)
-                    # so duplicate orphans (CodeRabbit fix) all get closed,
-                    # not just the first one.
+                    # The explicit venue-flat observation is handed to
+                    # `_close_pg_rows_absent_from_venue_snapshot`, which
+                    # validates exact identity and records a pending-economic
+                    # reconciliation state.  Cache projection must not write
+                    # any terminal lifecycle transition itself.
                     for pg_row in pg_rows:
-                        pg_nt_pos_id = str(pg_row.get("nt_position_id") or "")
-                        pg_symbol = str(pg_row.get("symbol") or "").upper().strip()
-                        is_cross_strategy_orphan = False
-                        if pg_nt_pos_id:
-                            # NETTING-default: `<INSTRUMENT_ID_VALUE>-<SIDE>`.
-                            # We don't know the full instrument_id here (only the
-                            # logical symbol from the PG row), so accept any
-                            # `<NON_PREFIXED>-LONG` / `-SHORT` whose head matches
-                            # the symbol string; conservative match avoids false
-                            # positives on legitimately-prefixed PositionIds.
-                            # Strategy-owned ids are recognised via the same
-                            # _STRATEGY_PREFIX_TOKENS set used by the cache
-                            # log-truth filter above, ensuring both sides agree
-                            # on what "strategy-owned" means.
-                            upper_id = pg_nt_pos_id.upper()
-                            if (
-                                (upper_id.endswith("-LONG") or upper_id.endswith("-SHORT"))
-                                and pg_symbol
-                                and pg_symbol in upper_id
-                                and not _has_strategy_prefix(pg_nt_pos_id)
-                            ):
-                                is_cross_strategy_orphan = True
-
-                        if is_cross_strategy_orphan:
-                            cur.execute(
-                                """
-                                UPDATE live_trades
-                                SET status = 'closed',
-                                    recon_status = 'cross_strategy_orphan',
-                                    recon_ts = now(),
-                                    exit_ts = now(),
-                                    exit_ts_ns = (extract(epoch from now())*1000000000)::bigint,
-                                    reason = 'Position closed: belonged to a different strategy on the same shared venue account'
-                                WHERE id = %s AND status = 'open'
-                                """,
-                                (pg_row.get("id"),),
-                            )
-                        else:
-                            cur.execute(
-                                """
-                                UPDATE live_trades
-                                SET status = 'closed',
-                                    recon_status = 'cache_says_closed',
-                                    recon_ts = now(),
-                                    exit_ts = now(),
-                                    exit_ts_ns = (extract(epoch from now())*1000000000)::bigint,
-                                    reason = 'Position closed: live engine no longer holds it'
-                                WHERE id = %s AND status = 'open'
-                                """,
-                                (pg_row.get("id"),),
-                            )
-                        if cur.rowcount > 0:
-                            summary["closed"] += 1
+                        self._pg_notify("RECONCILIATION_ALERT", {
+                            "strategy_id": self._strategy_id,
+                            "nt_position_id": pg_row.get("nt_position_id"),
+                            "action_type": "CACHE_FLAT_AWAITING_VENUE_SNAPSHOT",
+                            "severity": "INFO",
+                            "reason": "Cache is flat; terminal projection deferred to exact venue reconciliation",
+                        })
 
             self._pg_conn.commit() if hasattr(self._pg_conn, "commit") else None
         except Exception as exc:
@@ -5017,22 +4887,22 @@ class NUIBridgeActor(Actor):
                         or _has_value(entry_tag)
                     ):
                         continue
-                    cur.execute(
-                        """
-                        UPDATE live_trades
-                        SET status = 'reconciled_closed',
-                            recon_status = 'ownership_pruned',
-                            recon_ts = now(),
-                            exit_ts = COALESCE(exit_ts, now()),
-                            reason = 'ownership_pruned'
-                        WHERE id = %s
-                          AND status = 'open'
-                        """,
-                        (row_id,),
-                    )
-                    pruned += cur.rowcount
+                    self._pg_notify("RECONCILIATION_ALERT", {
+                        "strategy_id": self._strategy_id,
+                        "nt_position_id": str(nt_position_id or "") or None,
+                        "action_type": "OWNERSHIP_UNPROVEN",
+                        "severity": "ERROR",
+                        "reason": (
+                            "Open journal row lacks immutable ownership proof; "
+                            "left unchanged for operator repair"
+                        ),
+                        "row_id": row_id,
+                    })
+                    pruned += 1
                 if pruned:
-                    self.log.info(f"[NUIBridge] pruned {pruned} unproven managed PG rows")
+                    self.log.warning(
+                        f"[NUIBridge] surfaced {pruned} unproven managed PG row(s) without mutation"
+                    )
         except Exception as exc:
             self.log.warning(f"[NUIBridge] unproven managed PG prune failed: {exc}")
             self._reconnect_pg()
@@ -5157,6 +5027,17 @@ class NUIBridgeActor(Actor):
                                 state_changes += cur.rowcount
                         continue
 
+                    if action.action_type == "MISSED_INSERTED":
+                        # A venue observation is not authority to manufacture
+                        # a strategy journal row.  Keep the discrepancy visible
+                        # for repair by the strategy-owned entry path.
+                        action.action_type = "RECONCILIATION_INSERT_BLOCKED"
+                        action.severity = "ERROR"
+                        action.reason = (
+                            "Venue position has no exact strategy-owned journal row; "
+                            "reconciliation insert blocked"
+                        )
+
                     if self._should_suppress_reconciliation_log(cur, action):
                         continue
 
@@ -5164,17 +5045,40 @@ class NUIBridgeActor(Actor):
                     if action.action_type == "GHOST_CLOSED" and action.pg_state.get("id"):
                         cur.execute(
                             """
-                            UPDATE live_trades
+                            WITH candidate AS (
+                                SELECT id
+                                FROM live_trades
+                                WHERE strategy_id = %(strategy_id)s
+                                  AND nt_position_id = %(nt_position_id)s
+                                  AND status = 'open'
+                            ), matches AS (
+                                SELECT COUNT(*) AS match_count, MIN(id) AS id
+                                FROM candidate
+                            )
+                            UPDATE live_trades lt
                             SET status = 'reconciled_closed',
-                                recon_status = 'reconciled_closed',
+                                recon_status = 'venue_absent_pending_pnl',
                                 recon_ts = now(),
                                 exit_ts = COALESCE(exit_ts, now()),
-                                reason = COALESCE(reason, 'Position closed: venue reports it was never opened (ghost position cleared)')
-                            WHERE id = %s AND status = 'open'
+                                reason = COALESCE(reason, 'Venue absence reconciled; awaiting native PositionClosed economics')
+                            FROM matches m
+                            WHERE lt.id = m.id
+                              AND m.match_count = 1
                             """,
-                            (action.pg_state["id"],),
+                            {
+                                "strategy_id": self._strategy_id,
+                                "nt_position_id": nt_position_id,
+                            },
                         )
-                        state_changes += cur.rowcount
+                        if cur.rowcount == 1:
+                            state_changes += 1
+                        else:
+                            action.action_type = "VENUE_ABSENCE_IDENTITY_UNMATCHED"
+                            action.severity = "ERROR"
+                            action.reason = (
+                                "Venue absence requires exactly one owned "
+                                "(strategy_id, nt_position_id) journal row"
+                            )
                         alerts.append(action)
                     elif action.action_type == "QTY_CORRECTED" and action.pg_state.get("id"):
                         qty = action.expected_update.get("qty")
@@ -5208,73 +5112,7 @@ class NUIBridgeActor(Actor):
                         )
                         state_changes += cur.rowcount
                         alerts.append(action)
-                    elif action.action_type == "MISSED_INSERTED":
-                        qty = _decimal_str(action.binance_state.get("quantity"))
-                        entry_price = _positive_decimal_str(
-                            action.binance_state.get("entry_price"),
-                            action.pg_state.get("entry_price"),
-                        )
-                        try:
-                            recon_status = (
-                                "incomplete_basis"
-                                if Decimal(str(entry_price or "0")) <= 0
-                                else "reconciliation_inserted"
-                            )
-                        except Exception:
-                            recon_status = "reconciliation_inserted"
-                        pos_dir = 1 if action.direction == "long" else -1
-                        side = "buy" if action.direction == "long" else "sell"
-                        # SLBT §6.1 Phase 2.5: ON CONFLICT DO UPDATE
-                        # consolidates the prior SELECT-WHERE-NOT-EXISTS
-                        # INSERT + fallback UPDATE pattern into one
-                        # atomic statement. The new unique partial index
-                        # uniq_live_trades_open
-                        # (postgres/init/36_live_trades_unique_open.sql)
-                        # makes the conflict check race-free. If rolling
-                        # back the index migration, revert this commit
-                        # FIRST per the rollback file's operational note.
-                        #
-                        # Semantic preserved:
-                        #   • no existing open row → INSERT new
-                        #     reconciliation row.
-                        #   • existing open row → backfill
-                        #     nt_position_id (only if NULL) and
-                        #     recon_status (only if NULL). Matches the
-                        #     old UPDATE's `COALESCE(nt_position_id, %s)`
-                        #     idempotency. This is the prior fallback
-                        #     UPDATE inlined.
-                        cur.execute(
-                            """
-                            INSERT INTO live_trades
-                                (strategy_id, symbol, venue, side, pos_dir,
-                                 entry_price, entry_price_num, qty, qty_num, status, recon_status, recon_ts,
-                                 entry_ts, reason, nt_position_id, direction)
-                            VALUES (%s, %s, 'BINANCE', %s, %s,
-                                    %s, %s, %s, %s, 'open', %s, now(),
-                                    now(), 'Position recorded from venue reconciliation', %s, %s)
-                            ON CONFLICT (strategy_id, symbol, pos_dir)
-                                WHERE status = 'open'
-                            DO UPDATE SET
-                                nt_position_id = COALESCE(
-                                    live_trades.nt_position_id,
-                                    EXCLUDED.nt_position_id
-                                ),
-                                recon_status = COALESCE(
-                                    live_trades.recon_status,
-                                    'reconciliation_inserted'
-                                ),
-                                recon_ts = now()
-                            """,
-                            (
-                                self._strategy_id,
-                                _to_logical(action.symbol),
-                                side, pos_dir,
-                                entry_price, entry_price, qty, qty,
-                                recon_status,
-                                nt_position_id, action.direction,
-                            ),
-                        )
-                        state_changes += cur.rowcount
+                    elif action.action_type == "RECONCILIATION_INSERT_BLOCKED":
                         alerts.append(action)
                     elif action.severity == "P0":
                         alerts.append(action)
@@ -5575,6 +5413,9 @@ class NUIBridgeActor(Actor):
 
     def _insert_reconciliation_log(self, cur, cycle_id: str, action: Any) -> None:
         row = action.to_log_row(cycle_id)
+        if self._native_report_health:
+            nt_state = row["nt_state"] if isinstance(row.get("nt_state"), dict) else {}
+            row["nt_state"] = {**nt_state, "report_health": self._native_report_health}
         cur.execute(
             """
             INSERT INTO reconciliation_log
@@ -7066,12 +6907,14 @@ class NUIBridgeActor(Actor):
             self.log.warning(f"[NUIBridge] update live_trade failed: {exc}")
             self._reconnect_pg()
 
-    def _update_live_trade_close_fields(self, event) -> str | None:
+    def _update_live_trade_close_fields(self, event) -> dict[str, Any]:
         """UPDATE live_trades with position detail fields on close (AL-P2-POS-001).
 
-        Returns the row's effective close ``reason`` (``RETURNING reason``) so
-        the TRADE_EXIT notification can carry it, or ``None`` when PG is
-        unavailable or the UPDATE was a no-op (row already closed by recon).
+        Returns an explicit projection outcome.  Final close economics are
+        written only when exactly one row matches the immutable
+        ``(strategy_id, nt_position_id)`` pair.  Zero/duplicate matches are a
+        visible projection-health fault and leave ``live_trades`` untouched;
+        the caller still persists core-ledger evidence for that event.
 
         Extracts peak_qty, duration_ns, avg_px_close, realized_return from the
         PositionClosed event. Commissions come from the Position object in cache.
@@ -7089,16 +6932,25 @@ class NUIBridgeActor(Actor):
 
         The final PositionClosed event must also be able to repair a row that a
         strategy-side writer closed first with preliminary or partial-fill PnL.
-        Duplicate/replayed PositionClosed events remain idempotent because the
-        write targets only the latest matching live_trades row for this
-        nt_position_id and writes the same authoritative close values again.
-        Historical duplicates with the same nt_position_id are not touched.
+        Duplicate/replayed PositionClosed events remain idempotent.  Historical
+        duplicate position IDs are deliberately not "resolved" by selecting a
+        latest row: that would silently write another strategy's evidence into
+        an arbitrary journal record.
         ``qty`` is left as the entry size (mirrors the recon close
         representation — preserves the historical trade size; closed rows are
         excluded from open queries by ``status``, not ``qty``).
         """
         if not self._pg_available:
-            return
+            return {"state": "unavailable", "signal": "close_projection_unavailable", "reason": "PostgreSQL unavailable", "match_count": 0}
+
+        nt_position_id = str(getattr(event, "position_id", "") or "").strip()
+        if not nt_position_id:
+            return {
+                "state": "unmatched",
+                "signal": "close_projection_unmatched",
+                "reason": "PositionClosed did not contain a usable position id",
+                "match_count": 0,
+            }
 
         # Build commissions JSONB from Position cache (Position.commissions() → list[Money])
         commissions_json = None
@@ -7147,42 +6999,56 @@ class NUIBridgeActor(Actor):
                 closing_oid = str(event.closing_order_id) if event.closing_order_id else None
                 cur.execute(
                     """
-                    UPDATE live_trades
-                    SET peak_qty         = %(peak_qty)s,
-                        duration_ns      = %(duration_ns)s,
-                        avg_px_close     = %(avg_px_close)s,
-                        realized_return  = %(realized_return)s,
-                        commissions      = %(commissions)s::jsonb,
-                        pnl_currency     = %(pnl_currency)s,
-                        closing_order_id = %(closing_order_id)s,
-                        pnl_usdt         = %(pnl_usdt)s,
-                        pnl_usdt_num     = %(pnl_usdt)s,  -- T-P2-03: pnl_usdt_num companion
-                        fee_usdt         = %(fee_usdt)s,
-                        fee_usdt_num     = %(fee_usdt)s,  -- T-P2-03: fee_usdt_num companion
-                        -- 3G-C: authoritative event-driven close writeback.
-                        -- PositionClosed can arrive after a strategy-side writer
-                        -- has already marked the row closed with preliminary PnL,
-                        -- so event values repair existing close fields when present.
-                        status           = 'closed',
-                        exit_price       = COALESCE(%(exit_price)s, exit_price),
-                        exit_price_num   = COALESCE(%(exit_price)s, exit_price_num),  -- T-P2-03: exit_price_num companion
-                        exit_ts          = COALESCE(to_timestamp(%(exit_ts_epoch)s), exit_ts),
-                        exit_ts_ns       = COALESCE(%(exit_ts_ns)s, exit_ts_ns),
-                        recon_status     = COALESCE(recon_status, 'event_closed'),
-                        recon_ts         = COALESCE(recon_ts, now()),
-                        reason           = COALESCE(reason, 'Position closed')
-                    WHERE id = (
+                    WITH candidate AS (
                         SELECT id
-                          FROM live_trades
-                         WHERE nt_position_id = %(nt_position_id)s
-                           AND status IN ('open', 'closed')
-                         ORDER BY (status = 'open') DESC, id DESC
-                         LIMIT 1
+                        FROM live_trades
+                        WHERE strategy_id = %(strategy_id)s
+                          AND nt_position_id = %(nt_position_id)s
+                          AND status IN ('open', 'closed', 'reconciled_closed')
+                    ), matches AS (
+                        SELECT COUNT(*) AS match_count, MIN(id) AS id
+                        FROM candidate
+                    ), updated AS (
+                        UPDATE live_trades lt
+                        SET peak_qty         = COALESCE(%(peak_qty)s, lt.peak_qty),
+                            duration_ns      = COALESCE(%(duration_ns)s, lt.duration_ns),
+                            avg_px_close     = COALESCE(%(avg_px_close)s, lt.avg_px_close),
+                            realized_return  = COALESCE(%(realized_return)s, lt.realized_return),
+                            commissions      = COALESCE(%(commissions)s::jsonb, lt.commissions),
+                            pnl_currency     = COALESCE(%(pnl_currency)s, lt.pnl_currency),
+                            closing_order_id = COALESCE(%(closing_order_id)s, lt.closing_order_id),
+                            pnl_usdt         = COALESCE(%(pnl_usdt)s, lt.pnl_usdt),
+                            pnl_usdt_num     = COALESCE(%(pnl_usdt)s, lt.pnl_usdt_num),
+                            fee_usdt         = COALESCE(%(fee_usdt)s, lt.fee_usdt),
+                            fee_usdt_num     = COALESCE(%(fee_usdt)s, lt.fee_usdt_num),
+                            status           = 'closed',
+                            exit_price       = COALESCE(%(exit_price)s, lt.exit_price),
+                            exit_price_num   = COALESCE(%(exit_price)s, lt.exit_price_num),
+                            exit_ts          = COALESCE(to_timestamp(%(exit_ts_epoch)s), lt.exit_ts),
+                            exit_ts_ns       = COALESCE(%(exit_ts_ns)s, lt.exit_ts_ns),
+                            recon_status     = CASE
+                                WHEN lt.recon_status = 'venue_absent_pending_pnl'
+                                    THEN 'event_closed_after_venue_absence'
+                                ELSE 'event_closed'
+                            END,
+                            recon_ts         = now(),
+                            reason           = CASE
+                                WHEN lt.recon_status = 'venue_absent_pending_pnl'
+                                    THEN 'Position closed by Nautilus core after venue-absence reconciliation'
+                                ELSE COALESCE(lt.reason, 'Position closed')
+                            END
+                        FROM matches m
+                        WHERE lt.id = m.id
+                          AND m.match_count = 1
+                        RETURNING lt.id, lt.reason, lt.recon_status
                     )
-                    RETURNING reason
+                    SELECT m.match_count, u.id, u.reason, u.recon_status
+                    FROM matches m
+                    LEFT JOIN updated u ON TRUE
                     """,
                     {
-                        "nt_position_id": str(event.position_id),
+                        "strategy_id": self._strategy_id,
+                        "nt_position_id": nt_position_id,
                         "peak_qty": float(event.peak_qty),
                         "duration_ns": event.duration_ns,
                         "avg_px_close": event.avg_px_close,
@@ -7197,15 +7063,45 @@ class NUIBridgeActor(Actor):
                         "exit_ts_ns": exit_ts_ns_val,
                     },
                 )
-                # RETURNING is empty when the WHERE (status='open') matched no
-                # row — i.e. recon already closed it. In that no-op case there
-                # is no reason to surface; the caller omits the reason line.
-                _row = cur.fetchone()
-                return _row[0] if _row else None
+                row = cur.fetchone()
+                if not row:
+                    return {
+                        "state": "unmatched",
+                        "signal": "close_projection_unmatched",
+                        "reason": "Close projection returned no candidate result",
+                        "match_count": 0,
+                    }
+                match_count = int(row[0] if not hasattr(row, "get") else row.get("match_count") or 0)
+                row_id = row[1] if not hasattr(row, "get") else row.get("id")
+                reason = row[2] if not hasattr(row, "get") else row.get("reason")
+                recon_status = row[3] if not hasattr(row, "get") else row.get("recon_status")
+                if match_count == 1 and row_id is not None:
+                    return {
+                        "state": "matched",
+                        "row_id": row_id,
+                        "reason": reason,
+                        "recon_status": recon_status,
+                        "match_count": 1,
+                    }
+                return {
+                    "state": "ambiguous" if match_count > 1 else "unmatched",
+                    "signal": "close_projection_ambiguous" if match_count > 1 else "close_projection_unmatched",
+                    "reason": (
+                        "Multiple journal rows match the close identity"
+                        if match_count > 1
+                        else "No journal row matches the close identity"
+                    ),
+                    "match_count": match_count,
+                }
         except Exception as exc:
             self.log.warning(f"[NUIBridge] update live_trade close fields failed: {exc}")
             self._reconnect_pg()
-            return None
+            return {
+                "state": "error",
+                "signal": "close_projection_error",
+                "reason": f"Close journal projection failed: {type(exc).__name__}",
+                "match_count": 0,
+            }
 
     def _insert_component_state(self, row: dict[str, Any]) -> None:
         """INSERT a component state transition (AL-P2-ARCH-002).

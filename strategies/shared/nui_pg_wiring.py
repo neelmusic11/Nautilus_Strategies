@@ -79,6 +79,22 @@ DEFAULT_VENUE = "BINANCE"
 DEFAULT_ACCOUNT_TYPE = "futures"  # SLBT ports are HEDGING futures
 
 
+def _resolve_single_runtime_account_id(strategy: Any) -> str:
+    """Return the sole exact core AccountId, otherwise disable retry context."""
+    try:
+        accounts = list(strategy.cache.accounts())
+    except Exception:
+        return ""
+    account_ids = {
+        str(account.id).strip()
+        for account in accounts
+        if getattr(account, "id", None) is not None and str(account.id).strip()
+    }
+    if len(account_ids) != 1:
+        return ""
+    return next(iter(account_ids))
+
+
 def _resolve_nui_mode(cfg: Any) -> str:
     """N-21: resolve the NUI display mode string honoring runtime env over
     cfg-level static state.
@@ -394,6 +410,12 @@ def init_nui_and_pg(strategy) -> None:
         venue=DEFAULT_VENUE,
         initial_equity=cfg.initial_equity,
         account_type=DEFAULT_ACCOUNT_TYPE,
+        runtime_account_id=_resolve_single_runtime_account_id(strategy),
+        runtime_declared_position_mode=str(
+            getattr(cfg, "oms_type", "") or "",
+        ).strip().upper(),
+        runtime_position_mode_source="runner_config",
+        runtime_nt_strategy_id=str(strategy.id),
     )
 
     # 3) force_exit is NO LONGER wired on the SDK-daemon command-callback path

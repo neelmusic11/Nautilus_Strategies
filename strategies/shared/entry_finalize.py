@@ -195,6 +195,21 @@ def _resolve_hard_floor_pct(cfg) -> float:
         return 0.0
 
 
+def _declared_position_mode(cfg) -> Optional[str]:
+    """Normalize the runner-threaded NT OMS mode without inferring it.
+
+    The value is a declaration from the effective strategy configuration,
+    not venue-verified evidence.  Fresh core readiness is the only path that
+    may later promote it to verified repair evidence.
+    """
+    raw = getattr(cfg, "oms_type", None)
+    value = getattr(raw, "name", raw)
+    if type(value) is not str:
+        return None
+    normalized = value.strip().upper()
+    return normalized if normalized in {"HEDGING", "NETTING"} else None
+
+
 def finalize_entry(
     strategy,
     *,
@@ -364,6 +379,12 @@ def finalize_entry(
         weight=getattr(meta, "weight", 0.0),
         dry_run=bool(getattr(cfg, "dry_run", False)),
         nt_position_id=pid_value,
+        opening_order_id=event.client_order_id.value,
+        account_id=str(event.account_id) if event.account_id is not None else None,
+        declared_position_mode=_declared_position_mode(cfg),
+        position_mode_source="runner_config",
+        instrument_id=str(event.instrument_id),
+        nt_strategy_id=str(strategy.id),
         venue_order_id=event.venue_order_id.value if event.venue_order_id else None,
         trade_id=event.trade_id.value if event.trade_id else None,
     )
@@ -512,6 +533,12 @@ def finalize_partial_on_terminal(
         weight=getattr(meta, "weight", 0.0),
         dry_run=bool(getattr(cfg, "dry_run", False)),
         nt_position_id=pid_value,
+        opening_order_id=order.client_order_id.value,
+        account_id=str(event.account_id) if event.account_id is not None else None,
+        declared_position_mode=_declared_position_mode(cfg),
+        position_mode_source="runner_config",
+        instrument_id=str(order.instrument_id),
+        nt_strategy_id=str(strategy.id),
         venue_order_id=event.venue_order_id.value if getattr(event, "venue_order_id", None) else None,
         trade_id=None,
     )

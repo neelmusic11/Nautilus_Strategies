@@ -2370,7 +2370,17 @@ class AdaptiveTrendV11_NTStrategy(
                     f"[NT] ENTRY FILLED: {sym} {direction} "
                     f"qty={qty_cum:.4f} @ {avg_px:.2f} weight={weight:.4f}"
                 )
-                self._nui_report_open(sym, meta)
+                self._nui_report_open(
+                    sym,
+                    meta,
+                    nt_position_id=pid_str or None,
+                    opening_order_id=event.client_order_id.value,
+                    account_id=str(event.account_id) if event.account_id is not None else None,
+                    declared_position_mode=str(getattr(self.config, "oms_type", "") or "").upper() or None,
+                    position_mode_source="runner_config",
+                    instrument_id=str(event.instrument_id),
+                    nt_strategy_id=str(self.id),
+                )
                 if self._nui_client:
                     try:
                         regime = self._current_plan.regime_state if self._current_plan else "?"
@@ -3226,7 +3236,6 @@ class AdaptiveTrendV11_NTStrategy(
                 f"qty={float(qty):.4f} @ ~{entry_price:.2f} "
                 f"weight={weight:.4f} stop={initial_stop:.2f} pid={pid}"
             )
-            self._nui_report_open(sym, pos)
             _pg_nt_pid = str(pid) if self._cfg.pg_nt_position_id_enabled else None
             record_open(
                 self._pg,
@@ -4088,10 +4097,6 @@ class AdaptiveTrendV11_NTStrategy(
             self._entered_this_month.add(sym)
             recovered += 1
 
-            if self._nui_client:
-                _report_obj = pos if self._cfg.dry_run else meta
-                self._nui_report_open(sym, _report_obj)
-
             log.info(
                 f"[NT] RECOVERED OPEN POSITION: {sym} {direction} "
                 f"qty={qty:.4f} entry={entry_price:.4f} stop={stop_level:.4f} "
@@ -4144,6 +4149,20 @@ class AdaptiveTrendV11_NTStrategy(
 
         try:
             self._nui_sdk = sdk
+            try:
+                runtime_account_ids = {
+                    str(account.id).strip()
+                    for account in self.cache.accounts()
+                    if getattr(account, "id", None) is not None
+                    and str(account.id).strip()
+                }
+            except Exception:
+                runtime_account_ids = set()
+            runtime_account_id = (
+                next(iter(runtime_account_ids))
+                if len(runtime_account_ids) == 1
+                else ""
+            )
             # NautilusUIClient is a dataclass — strategy_id and display_name are required
             self._nui_client = sdk.NautilusUIClient(
                 strategy_id    = self._cfg.nui_strategy_id,
@@ -4161,6 +4180,13 @@ class AdaptiveTrendV11_NTStrategy(
                 # in the NUI Total-Equity tile. S11/S1V1C/S1V12 already pass it;
                 # S6 was the lone holdout.
                 initial_equity = float(self._cfg.initial_equity),
+                account_type = "futures",
+                runtime_account_id = runtime_account_id,
+                runtime_declared_position_mode = str(
+                    getattr(self.config, "oms_type", "") or "",
+                ).strip().upper(),
+                runtime_position_mode_source = "runner_config",
+                runtime_nt_strategy_id = str(self.id),
             )
 
             # actor=self auto-wires SDK default handlers for force_exit,
@@ -4454,7 +4480,19 @@ class AdaptiveTrendV11_NTStrategy(
         log.info(f"[CMD] force_exit submitted=1 tradeid={raw_tid}")
         return 1
 
-    def _nui_report_open(self, sym: str, pos) -> None:
+    def _nui_report_open(
+        self,
+        sym: str,
+        pos,
+        *,
+        nt_position_id: str | None = None,
+        opening_order_id: str | None = None,
+        account_id: str | None = None,
+        declared_position_mode: str | None = None,
+        position_mode_source: str | None = None,
+        instrument_id: str | None = None,
+        nt_strategy_id: str | None = None,
+    ) -> None:
         if self._nui_client is None:
             return
         try:
@@ -4462,6 +4500,13 @@ class AdaptiveTrendV11_NTStrategy(
                 symbol=sym,
                 direction=pos.direction,
                 entry_price=pos.entry_price,
+                nt_position_id=nt_position_id,
+                opening_order_id=opening_order_id,
+                account_id=account_id,
+                declared_position_mode=declared_position_mode,
+                position_mode_source=position_mode_source,
+                instrument_id=instrument_id,
+                nt_strategy_id=nt_strategy_id,
             )
         except Exception:
             pass

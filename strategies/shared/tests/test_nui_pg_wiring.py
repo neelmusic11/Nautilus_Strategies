@@ -121,9 +121,10 @@ class _FakeCache:
     add_order does when a position_id is supplied — present for spot too, even
     though spot has no Position object)."""
 
-    def __init__(self, *, orders=(), order_positions=None):
+    def __init__(self, *, orders=(), order_positions=None, accounts=()):
         self._orders = list(orders)
         self._order_positions = dict(order_positions or {})
+        self._accounts = list(accounts)
 
     def orders_open(self, *, instrument_id=None, strategy_id=None, **_kw):
         out = [o for o in self._orders if o.is_open]
@@ -134,6 +135,9 @@ class _FakeCache:
     def position_id(self, client_order_id):
         return self._order_positions.get(client_order_id)
 
+    def accounts(self):
+        return list(self._accounts)
+
 
 def _make_strategy_for_wiring(
     *,
@@ -143,6 +147,7 @@ def _make_strategy_for_wiring(
     dry_run=False,
     initial_equity=1000.0,
     heartbeat_interval_secs=None,
+    account_ids=("BINANCE-FUTURES-master",),
 ):
     """Build a minimal strategy stub exposing the .cfg, .clock, .log,
     and the no-op _nui_heartbeat method the wiring helper looks for."""
@@ -156,6 +161,7 @@ def _make_strategy_for_wiring(
         dry_run=dry_run,
         initial_equity=initial_equity,
         heartbeat_interval_secs=heartbeat_interval_secs,
+        oms_type="HEDGING",
     )
     s.clock = _ClockStub()
     s.msgbus = _MsgbusStub()
@@ -163,7 +169,9 @@ def _make_strategy_for_wiring(
     s._nui_heartbeat_calls = 0
     # Phase 15 3G-D protective-order cancel needs strategy.id + cache + cancel_order.
     s.id = "TEST-STRATEGY"
-    s.cache = _FakeCache()
+    s.cache = _FakeCache(
+        accounts=[types.SimpleNamespace(id=value) for value in account_ids],
+    )
     s.cancelled_orders = []
     s.cancel_order = lambda order: s.cancelled_orders.append(order)
 
@@ -226,6 +234,22 @@ def test_init_nui_and_pg_creates_nui_client_with_cfg_values(
     assert kw["venue"] == "BINANCE"
     assert kw["initial_equity"] == 5000.0
     assert kw["account_type"] == "futures"  # SLBT-port default
+    assert kw["runtime_account_id"] == "BINANCE-FUTURES-master"
+    assert kw["runtime_declared_position_mode"] == "HEDGING"
+    assert kw["runtime_position_mode_source"] == "runner_config"
+    assert kw["runtime_nt_strategy_id"] == "TEST-STRATEGY"
+
+
+def test_init_nui_and_pg_disables_retry_identity_context_for_ambiguous_accounts(
+    patched_sdk,
+):
+    s = _make_strategy_for_wiring(
+        account_ids=("BINANCE-SPOT-master", "BINANCE-FUTURES-master"),
+    )
+
+    nui_pg_wiring.init_nui_and_pg(s)
+
+    assert s._nui_client.init_kwargs["runtime_account_id"] == ""
 
 
 def test_init_nui_and_pg_dry_run_mode_propagates(patched_sdk, monkeypatch):

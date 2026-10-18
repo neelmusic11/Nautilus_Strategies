@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import builtins
 import importlib.util
+import inspect
 import logging
 from pathlib import Path
 
@@ -38,6 +40,322 @@ def _base_cfg():
             "risk_engine": {},
         },
     }
+
+
+def _binance_futures_exec_client_config():
+    from nautilus_trader.adapters.binance.common.enums import BinanceAccountType
+    from nautilus_trader.adapters.binance.config import BinanceExecClientConfig
+
+    return BinanceExecClientConfig(
+        api_key="test-key",
+        api_secret="test-secret",
+        account_type=BinanceAccountType.USDT_FUTURES,
+    )
+
+
+def _readiness_decision(runner, **overrides):
+    values = {
+        "nui_strategy_id": "at_v11_ho_binance_nt",
+        "dry_run": False,
+        "account": "futures",
+        "exec_clients": {"BINANCE": _binance_futures_exec_client_config()},
+        "strategy_config": {
+            "use_uuid_client_order_ids": False,
+            "use_hyphens_in_client_order_ids": True,
+        },
+        "core_v1_available": True,
+    }
+    values.update(overrides)
+    return runner._resolve_position_readiness_decision(**values)
+
+
+def test_position_readiness_decision_enables_only_approved_binance_futures_route():
+    runner = _load_runner()
+
+    decision = _readiness_decision(runner)
+
+    assert decision.enabled is True
+    assert decision.client_id == "BINANCE"
+    assert decision.contract_version == 1
+    assert decision.disabled_reason is None
+
+
+def test_position_readiness_decision_tracks_imported_core_v1_capability():
+    runner = _load_runner()
+
+    decision = runner._resolve_position_readiness_decision(
+        nui_strategy_id="at_v11_ho_binance_nt",
+        dry_run=False,
+        account="futures",
+        exec_clients={"BINANCE": _binance_futures_exec_client_config()},
+        strategy_config={},
+    )
+
+    assert decision.enabled is runner._position_readiness_v1_available()
+
+
+@pytest.mark.parametrize(
+    "missing_name",
+    [
+        "PositionReadinessHealth",
+        "PositionReadinessOutcome",
+        "PositionReportProvenance",
+    ],
+)
+def test_position_readiness_v1_capability_requires_complete_bridge_contract(
+    monkeypatch,
+    missing_name,
+):
+    runner = _load_runner()
+    real_import = builtins.__import__
+
+    def import_without_one_readiness_symbol(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "nautilus_trader.execution.reports" and missing_name in fromlist:
+            raise ImportError(f"missing {missing_name}")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", import_without_one_readiness_symbol)
+
+    assert runner._position_readiness_v1_available() is False
+
+
+@pytest.mark.parametrize(
+    ("overrides", "reason"),
+    [
+        ({"nui_strategy_id": ""}, "no_nui_actor"),
+        ({"dry_run": True, "exec_clients": {}}, "dry_run"),
+        ({"core_v1_available": False}, "core_v1_unavailable"),
+        ({"exec_clients": {}}, "ambiguous_execution_clients"),
+        (
+            {"exec_clients": {"BINANCE_SPOT": object(), "BINANCE_FUTURES": object()}},
+            "ambiguous_execution_clients",
+        ),
+        ({"account": "spot"}, "unsupported_adapter_capability"),
+        ({"account": "dual"}, "unsupported_adapter_capability"),
+        ({"account": "futures", "exec_clients": {"BYBIT": object()}}, "unsupported_adapter_capability"),
+        (
+            {"strategy_config": {"use_uuid_client_order_ids": True}},
+            "unsupported_order_id_format",
+        ),
+        (
+            {"strategy_config": {"use_hyphens_in_client_order_ids": False}},
+            "unsupported_order_id_format",
+        ),
+    ],
+)
+def test_position_readiness_decision_disables_unsupported_routes_without_blocking(overrides, reason):
+    runner = _load_runner()
+
+    decision = _readiness_decision(runner, **overrides)
+
+    assert decision.enabled is False
+    assert decision.client_id is None
+    assert decision.contract_version is None
+    assert decision.disabled_reason == reason
+
+
+def test_s1_custom_id_strategy_cannot_be_enabled_by_format_flags_alone():
+    runner = _load_runner()
+
+    decision = _readiness_decision(
+        runner,
+        nui_strategy_id="s1_vd_binance_nt",
+        strategy_config={
+            "use_uuid_client_order_ids": False,
+            "use_hyphens_in_client_order_ids": True,
+        },
+    )
+
+    assert decision.enabled is False
+    assert decision.disabled_reason == "unsupported_strategy_capability"
+
+
+def test_runner_wires_structured_position_readiness_decision_into_bridge_config():
+    runner = _load_runner()
+    source = inspect.getsource(runner.build_trading_node)
+
+    assert '"position_readiness_client_id"' in source
+    assert "_resolve_position_readiness_decision(" in source
+    assert "position_readiness_decision.client_id or \"\"" in source
+
+
+def test_executor_dsn_file_resolves_only_for_enabled_readiness_and_nui(tmp_path, monkeypatch):
+    runner = _load_runner()
+    secret = tmp_path / "executor-dsn"
+    secret.write_text("must never be read", encoding="utf-8")
+    monkeypatch.setenv("IDENTITY_REPAIR_EXECUTOR_DSN_FILE", str(secret))
+
+    assert runner._resolve_identity_repair_executor_dsn_file(
+        position_readiness_decision=_readiness_decision(runner),
+        nui_strategy_id="at_v11_ho_binance_nt",
+    ) == str(secret)
+
+
+@pytest.mark.parametrize("candidate", ["", "relative/path", "missing", "directory"])
+def test_executor_dsn_file_invalid_source_disables_nonblockingly(tmp_path, monkeypatch, candidate):
+    runner = _load_runner()
+    if candidate == "directory":
+        path = tmp_path / candidate
+        path.mkdir()
+        candidate = str(path)
+    elif candidate == "missing":
+        candidate = str(tmp_path / candidate)
+    monkeypatch.setenv("IDENTITY_REPAIR_EXECUTOR_DSN_FILE", candidate)
+
+    assert runner._resolve_identity_repair_executor_dsn_file(
+        position_readiness_decision=_readiness_decision(runner),
+        nui_strategy_id="at_v11_ho_binance_nt",
+    ) == ""
+
+
+def test_executor_dsn_file_rejects_symlink(tmp_path, monkeypatch):
+    runner = _load_runner()
+    target = tmp_path / "target"
+    target.write_text("secret", encoding="utf-8")
+    link = tmp_path / "link"
+    link.symlink_to(target)
+    monkeypatch.setenv("IDENTITY_REPAIR_EXECUTOR_DSN_FILE", str(link))
+
+    assert runner._resolve_identity_repair_executor_dsn_file(
+        position_readiness_decision=_readiness_decision(runner),
+        nui_strategy_id="at_v11_ho_binance_nt",
+    ) == ""
+
+
+def test_executor_dsn_file_does_not_inspect_source_when_readiness_disabled_or_nui_absent(tmp_path, monkeypatch):
+    runner = _load_runner()
+    secret = tmp_path / "executor-dsn"
+    secret.write_text("secret", encoding="utf-8")
+    monkeypatch.setenv("IDENTITY_REPAIR_EXECUTOR_DSN_FILE", str(secret))
+    original_is_file = Path.is_file
+    inspected = []
+
+    def tracking_is_file(path):
+        inspected.append(str(path))
+        return original_is_file(path)
+
+    monkeypatch.setattr(Path, "is_file", tracking_is_file)
+    disabled = _readiness_decision(runner, core_v1_available=False)
+    assert runner._resolve_identity_repair_executor_dsn_file(
+        position_readiness_decision=disabled,
+        nui_strategy_id="at_v11_ho_binance_nt",
+    ) == ""
+    assert runner._resolve_identity_repair_executor_dsn_file(
+        position_readiness_decision=_readiness_decision(runner),
+        nui_strategy_id="",
+    ) == ""
+    assert inspected == []
+
+
+def test_runner_wires_only_dsn_file_path_into_bridge_config():
+    runner = _load_runner()
+    source = inspect.getsource(runner.build_trading_node)
+    assert "identity_repair_executor_dsn_file" in source
+    assert "IDENTITY_REPAIR_EXECUTOR_DSN_FILE" not in source
+    assert "read_text" not in source
+
+
+def test_runner_wires_same_effective_order_tag_into_bridge_config():
+    runner = _load_runner()
+    source = inspect.getsource(runner.build_trading_node)
+
+    assert '"order_id_tag": strategy_config_dict["order_id_tag"]' in source
+
+
+def test_runner_wires_same_declared_oms_mode_into_bridge_config():
+    runner = _load_runner()
+    source = inspect.getsource(runner.build_trading_node)
+
+    assert '"oms_type": nt_contract["strategy_oms_type"] or ""' in source
+
+
+def test_post_build_identity_validation_uses_actual_core_registries():
+    runner = _load_runner()
+    validate = getattr(runner, "_validate_built_node_identity", None)
+    assert validate is not None
+
+    node = type("Node", (), {})()
+    node.kernel = type("Kernel", (), {})()
+    node.kernel.trader = type(
+        "Trader",
+        (),
+        {"strategy_ids": lambda self: ["Strategy-QA7"]},
+    )()
+    node.kernel.exec_engine = type(
+        "ExecEngine",
+        (),
+        {"registered_clients": ["BINANCE"]},
+    )()
+
+    validate(
+        node,
+        expected_nt_strategy_id="Strategy-QA7",
+        position_readiness_decision=_readiness_decision(runner),
+    )
+
+
+def test_post_build_identity_validation_does_not_block_disabled_multi_client_node():
+    runner = _load_runner()
+    node = type("Node", (), {})()
+    node.kernel = type("Kernel", (), {})()
+    node.kernel.trader = type(
+        "Trader",
+        (),
+        {"strategy_ids": lambda self: ["Strategy-QA7"]},
+    )()
+    node.kernel.exec_engine = type(
+        "ExecEngine",
+        (),
+        {"registered_clients": ["BINANCE_SPOT", "BINANCE_FUTURES"]},
+    )()
+    decision = _readiness_decision(
+        runner,
+        account="dual",
+        exec_clients={"BINANCE_SPOT": object(), "BINANCE_FUTURES": object()},
+    )
+
+    runner._validate_built_node_identity(
+        node,
+        expected_nt_strategy_id="Strategy-QA7",
+        position_readiness_decision=decision,
+    )
+
+
+@pytest.mark.parametrize(
+    ("strategy_ids", "client_ids", "match"),
+    [
+        ([], ["BINANCE"], "exactly one runtime strategy"),
+        (["Strategy-QA7", "Other-S1"], ["BINANCE"], "exactly one runtime strategy"),
+        (["Other-S1"], ["BINANCE"], "runtime StrategyId mismatch"),
+        (["Strategy-QA7"], [], "exactly one execution client"),
+        (["Strategy-QA7"], ["BINANCE", "OTHER"], "exactly one execution client"),
+        (["Strategy-QA7"], ["OTHER"], "execution ClientId mismatch"),
+    ],
+)
+def test_post_build_identity_validation_fails_closed(strategy_ids, client_ids, match):
+    runner = _load_runner()
+    validate = getattr(runner, "_validate_built_node_identity", None)
+    assert validate is not None
+
+    node = type("Node", (), {})()
+    node.kernel = type("Kernel", (), {})()
+    node.kernel.trader = type(
+        "Trader",
+        (),
+        {"strategy_ids": lambda self: strategy_ids},
+    )()
+    node.kernel.exec_engine = type(
+        "ExecEngine",
+        (),
+        {"registered_clients": client_ids},
+    )()
+
+    with pytest.raises(RuntimeError, match=match):
+        validate(
+            node,
+            expected_nt_strategy_id="Strategy-QA7",
+            position_readiness_decision=_readiness_decision(runner),
+        )
 
 
 def _cfg_with_risk_engine(risk_engine: dict):
@@ -204,6 +522,19 @@ def test_strategy_config_dict_preserves_valid_explicit_order_id_tag(monkeypatch)
     values = runner._build_strategy_config_dict(cfg, dry_run=False, demo=True, testnet=False)
 
     assert values["order_id_tag"] == "QA7"
+
+
+def test_strategy_config_dict_preserves_custom_client_order_id_format(monkeypatch):
+    monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "local")
+    runner = _load_runner()
+    cfg = _base_cfg()
+    cfg["strategy"]["use_uuid_client_order_ids"] = True
+    cfg["strategy"]["use_hyphens_in_client_order_ids"] = False
+
+    values = runner._build_strategy_config_dict(cfg, dry_run=False, demo=True, testnet=False)
+
+    assert values["use_uuid_client_order_ids"] is True
+    assert values["use_hyphens_in_client_order_ids"] is False
 
 
 def test_strategy_config_dict_rejects_binance_unsafe_order_id_tag(monkeypatch):

@@ -57,6 +57,10 @@ class _Pnl:
 
 class _Event:
     position_id = "S8-ELLIOT-LAUSDT-PERP-1-LONG"
+    strategy_id = "ElliotV5HO_NT-S8"
+    instrument_id = "LAUSDT-PERP.BINANCE"
+    account_id = "BINANCE-001"
+    opening_order_id = "O-20260620-091500-NT-S8-20"
     peak_qty = 553.7
     duration_ns = 12345
     avg_px_close = 0.0631
@@ -72,6 +76,8 @@ class _Bridge:
 
     def __init__(self, fetch_result=("stop",)):
         self._pg_conn = _Conn(fetch_result)
+        self._strategy_id = "s8_elliotv5ho_5m_binance_nt"
+        self.config = type("Cfg", (), {"oms_type": "HEDGING"})()
         self.log = _Log()
         self.cache = _Cache()
         self._reconnects = 0
@@ -107,13 +113,43 @@ def test_writeback_sets_exit_price_exit_ts_idempotently():
     assert params["nt_position_id"] == "S8-ELLIOT-LAUSDT-PERP-1-LONG"
 
 
-def test_writeback_targets_latest_open_or_closed_row():
-    """Final PositionClosed can repair a row already closed by an earlier
-    writer, but must not update historical duplicates with the same position id."""
-    _b, sql, _p, _r = _run()
-    assert "WHERE id = ( SELECT id FROM live_trades" in sql
-    assert "WHERE nt_position_id = %(nt_position_id)s AND status IN ('open', 'closed')" in sql
-    assert "ORDER BY (status = 'open') DESC, id DESC LIMIT 1" in sql
+def test_writeback_targets_only_the_exact_runtime_route():
+    """A PositionId is never global across strategies/accounts/brokers."""
+    _b, sql, params, _r = _run()
+    assert "WITH exact_target AS" in sql
+    assert "HAVING count(*) = 1" in sql
+    assert "WHERE id IN (SELECT id FROM exact_target)" in sql
+    for predicate in (
+        "strategy_id = %(manager_strategy_id)s",
+        "nt_strategy_id = %(nt_strategy_id)s",
+        "venue = %(venue)s",
+        "account_id = %(account_id)s",
+        "declared_position_mode = %(position_mode)s",
+        "position_mode_source = 'runner_config'",
+        "instrument_id = %(instrument_id)s",
+        "nt_position_id = %(nt_position_id)s",
+        "NULLIF(BTRIM(opening_order_id), '') IS NOT NULL",
+        "opening_order_id = %(opening_order_id)s",
+    ):
+        assert predicate in sql
+    assert params["manager_strategy_id"] == "s8_elliotv5ho_5m_binance_nt"
+    assert params["nt_strategy_id"] == "ElliotV5HO_NT-S8"
+    assert params["venue"] == "BINANCE"
+    assert params["account_id"] == "BINANCE-001"
+    assert params["position_mode"] == "HEDGING"
+    assert params["instrument_id"] == "LAUSDT-PERP.BINANCE"
+    assert params["opening_order_id"] == "O-20260620-091500-NT-S8-20"
+
+
+def test_writeback_without_opening_order_is_quarantined():
+    class _E(_Event):
+        opening_order_id = None
+
+    bridge = _Bridge()
+    reason = NUIBridgeActor._update_live_trade_close_fields(bridge, _E())
+
+    assert bridge._pg_conn.executed == []
+    assert reason is None
 
 
 def test_writeback_still_writes_pnl_and_close_detail():

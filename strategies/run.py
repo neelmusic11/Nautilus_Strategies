@@ -61,6 +61,7 @@ import time
 from collections import deque
 from pathlib import Path
 from typing import Any
+from typing import NamedTuple
 
 import yaml
 from strategies.shared.symbol_normalization import (
@@ -303,6 +304,26 @@ _DUAL_ACCOUNT_OMS_TYPES = {
     "BINANCE_SPOT": "NETTING",
     "BINANCE_FUTURES": "HEDGING",
 }
+# Readiness is admitted only for strategy implementations whose order-ID path
+# has been audited to use the standard core generator. Configuration flags are
+# necessary but not sufficient because a custom strategy can mint IDs itself.
+_POSITION_READINESS_V1_APPROVED_NUI_STRATEGIES = frozenset({
+    "at_v11_ho_binance_nt",
+    "ns4dca_ctl_binance_nt",
+    "s3_machete_v8b_binance_nt",
+    "s4_ralli_v1_binance_nt",
+    "s5_elliotv5ho_30m_binance_nt",
+    "s8_elliotv5ho_5m_binance_nt",
+})
+
+
+class _PositionReadinessDecision(NamedTuple):
+    """Immutable runner decision for the public readiness-v1 route."""
+
+    enabled: bool
+    client_id: str | None
+    contract_version: int | None
+    disabled_reason: str | None
 
 
 def _resolve_mode_str(dry_run: bool, demo: bool, testnet: bool) -> str:
@@ -1882,6 +1903,165 @@ def _build_exec_clients(
     return clients
 
 
+def _position_readiness_v1_available() -> bool:
+    """Return whether the imported core exposes the complete public v1 boundary."""
+    try:
+        from nautilus_trader.execution.messages import GeneratePositionReadiness
+        from nautilus_trader.execution.reports import PositionReadinessEnvelope
+        from nautilus_trader.execution.reports import PositionReadinessHealth
+        from nautilus_trader.execution.reports import PositionReadinessOutcome
+        from nautilus_trader.execution.reports import PositionReadinessRequest
+        from nautilus_trader.execution.reports import PositionReportProvenance
+        from nautilus_trader.live.execution_engine import LiveExecutionEngine
+    except (AttributeError, ImportError):
+        return False
+
+    return (
+        GeneratePositionReadiness is not None
+        and PositionReadinessEnvelope is not None
+        and PositionReadinessHealth is not None
+        and PositionReadinessOutcome is not None
+        and PositionReadinessRequest is not None
+        and PositionReportProvenance is not None
+        and callable(getattr(LiveExecutionEngine, "generate_position_readiness", None))
+    )
+
+
+def _is_approved_binance_futures_readiness_client(config: object) -> bool:
+    """Return whether config is the sole Phase 1 adapter capability."""
+    try:
+        from nautilus_trader.adapters.binance.common.enums import BinanceAccountType
+        from nautilus_trader.adapters.binance.config import BinanceExecClientConfig
+    except ImportError:
+        return False
+
+    return (
+        type(config) is BinanceExecClientConfig
+        and config.account_type is BinanceAccountType.USDT_FUTURES
+    )
+
+
+def _disabled_position_readiness(reason: str) -> _PositionReadinessDecision:
+    return _PositionReadinessDecision(False, None, None, reason)
+
+
+def _resolve_position_readiness_decision(
+    *,
+    nui_strategy_id: str,
+    dry_run: bool,
+    account: str,
+    exec_clients: dict,
+    strategy_config: dict[str, Any],
+    core_v1_available: bool | None = None,
+) -> _PositionReadinessDecision:
+    """Resolve the exact, code-approved readiness route without inference."""
+    if type(nui_strategy_id) is not str or not nui_strategy_id.strip():
+        return _disabled_position_readiness("no_nui_actor")
+    if dry_run:
+        return _disabled_position_readiness("dry_run")
+
+    available = _position_readiness_v1_available() if core_v1_available is None else core_v1_available
+    if available is not True:
+        return _disabled_position_readiness("core_v1_unavailable")
+    if (
+        strategy_config.get("use_uuid_client_order_ids", False) is not False
+        or strategy_config.get("use_hyphens_in_client_order_ids", True) is not True
+    ):
+        return _disabled_position_readiness("unsupported_order_id_format")
+    if nui_strategy_id.strip() not in _POSITION_READINESS_V1_APPROVED_NUI_STRATEGIES:
+        return _disabled_position_readiness("unsupported_strategy_capability")
+    if type(exec_clients) is not dict or len(exec_clients) != 1:
+        return _disabled_position_readiness("ambiguous_execution_clients")
+
+    raw_client_id, client_config = next(iter(exec_clients.items()))
+    if (
+        account != "futures"
+        or type(raw_client_id) is not str
+        or raw_client_id != "BINANCE"
+        or not _is_approved_binance_futures_readiness_client(client_config)
+    ):
+        return _disabled_position_readiness("unsupported_adapter_capability")
+
+    return _PositionReadinessDecision(True, "BINANCE", 1, None)
+
+
+_IDENTITY_REPAIR_EXECUTOR_DSN_FILE_ENV = "IDENTITY_REPAIR_EXECUTOR_DSN_FILE"
+_IDENTITY_REPAIR_EXECUTOR_DSN_FILE_FALLBACK = "/run/secrets/pg_identity_repair_executor_dsn"
+
+
+def _resolve_identity_repair_executor_dsn_file(
+    *,
+    position_readiness_decision: _PositionReadinessDecision,
+    nui_strategy_id: str,
+) -> str:
+    """Return only the path of a dedicated executor secret, never its value.
+
+    This is deliberately a capability input, not a secret loader.  The
+    executor transport owns opening the file at a later integration boundary.
+    Disabled readiness and absent NUI actors must not even inspect candidates.
+    """
+    if not position_readiness_decision.enabled or not nui_strategy_id.strip():
+        return ""
+
+    candidates = []
+    explicit = os.environ.get(_IDENTITY_REPAIR_EXECUTOR_DSN_FILE_ENV, "")
+    if explicit.strip():
+        candidates.append(explicit.strip())
+    candidates.append(_IDENTITY_REPAIR_EXECUTOR_DSN_FILE_FALLBACK)
+
+    for candidate in candidates:
+        path = Path(candidate)
+        if not path.is_absolute() or path.is_symlink() or not path.is_file():
+            continue
+        try:
+            mode = path.stat().st_mode
+        except OSError:
+            continue
+        if mode & 0o444 == 0:
+            continue
+        return str(path)
+    return ""
+
+
+def _validate_built_node_identity(
+    node,
+    *,
+    expected_nt_strategy_id: str,
+    position_readiness_decision: _PositionReadinessDecision,
+) -> None:
+    """Fail closed when built core identity differs from the routed identity."""
+    actual_strategy_ids = [str(value) for value in node.kernel.trader.strategy_ids()]
+    if len(actual_strategy_ids) != 1:
+        raise RuntimeError(
+            "Identity readiness requires exactly one runtime strategy; "
+            f"found {actual_strategy_ids!r}",
+        )
+    if actual_strategy_ids[0] != expected_nt_strategy_id:
+        raise RuntimeError(
+            "Identity readiness runtime StrategyId mismatch: "
+            f"expected {expected_nt_strategy_id!r}, found {actual_strategy_ids[0]!r}",
+        )
+
+    if not position_readiness_decision.enabled:
+        return
+
+    registered = node.kernel.exec_engine.registered_clients
+    if callable(registered):
+        registered = registered()
+    actual_client_ids = [str(value) for value in registered]
+    if len(actual_client_ids) != 1:
+        raise RuntimeError(
+            "Identity readiness requires exactly one execution client; "
+            f"found {actual_client_ids!r}",
+        )
+    if actual_client_ids[0] != position_readiness_decision.client_id:
+        raise RuntimeError(
+            "Identity readiness execution ClientId mismatch: "
+            f"expected {position_readiness_decision.client_id!r}, "
+            f"found {actual_client_ids[0]!r}",
+        )
+
+
 # ---------------------------------------------------------------------------
 # A4.T6 — RX-6 in-container supervisor wrapper
 # ---------------------------------------------------------------------------
@@ -2220,9 +2400,31 @@ def build_trading_node(
 
     # AL-P0-ARCH-001: NUIBridgeActor — event-driven bridge to PG + NOTIFY.
     # Only enabled when nui.strategy_id is configured (all production strategies).
+    runtime_nt_strategy_id = _derive_nt_strategy_id(strategy_path, strategy_config_dict)
     nui_bridge_strategy_id = str((cfg.get("nui", {}) or {}).get("strategy_id", "") or "")
+    position_readiness_decision = _resolve_position_readiness_decision(
+        nui_strategy_id=nui_bridge_strategy_id,
+        dry_run=dry_run,
+        account=account,
+        exec_clients=exec_clients,
+        strategy_config=strategy_config_dict,
+    )
+    if position_readiness_decision.enabled:
+        log.info(
+            "[identity-readiness] enabled client_id=%s contract_version=%s",
+            position_readiness_decision.client_id,
+            position_readiness_decision.contract_version,
+        )
+    else:
+        log.info(
+            "[identity-readiness] disabled reason=%s",
+            position_readiness_decision.disabled_reason,
+        )
     if nui_bridge_strategy_id:
-        nui_bridge_nt_strategy_id = _derive_nt_strategy_id(strategy_path, strategy_config_dict)
+        identity_repair_executor_dsn_file = _resolve_identity_repair_executor_dsn_file(
+            position_readiness_decision=position_readiness_decision,
+            nui_strategy_id=nui_bridge_strategy_id,
+        )
         # Thread the YAML's top-level account ('spot' or 'futures') into the
         # bridge so it can write config_account metadata at startup. Without
         # this, the SDK's _resolve_account_type auto-probes both Binance
@@ -2235,8 +2437,12 @@ def build_trading_node(
                 config_path="strategies.shared.nui_bridge_actor:NUIBridgeConfig",
                 config={
                     "strategy_id": nui_bridge_strategy_id,
-                    "nt_strategy_id": nui_bridge_nt_strategy_id,
+                    "nt_strategy_id": runtime_nt_strategy_id,
+                    "order_id_tag": strategy_config_dict["order_id_tag"],
                     "account_type": nui_bridge_account_type,
+                    "oms_type": nt_contract["strategy_oms_type"] or "",
+                    "position_readiness_client_id": position_readiness_decision.client_id or "",
+                    "identity_repair_executor_dsn_file": identity_repair_executor_dsn_file,
                 },
             )
         ]
@@ -2321,6 +2527,8 @@ def build_trading_node(
     )
 
     node = TradingNode(config=node_config)
+    node._ntv3_expected_nt_strategy_id = runtime_nt_strategy_id
+    node._ntv3_position_readiness_decision = position_readiness_decision
     for venue_key in data_clients:
         node.add_data_client_factory(venue_key, BinanceLiveDataClientFactory)
     if not dry_run:
@@ -2781,6 +2989,11 @@ def main() -> None:
 
     try:
         node.build()
+        _validate_built_node_identity(
+            node,
+            expected_nt_strategy_id=node._ntv3_expected_nt_strategy_id,
+            position_readiness_decision=node._ntv3_position_readiness_decision,
+        )
         # Item 51-A: bind shared circuit-breaker helpers to the live NT
         # RiskEngine and seed risk_trading_state metadata so the Health
         # page's risk envelopes table populates immediately. Restored from

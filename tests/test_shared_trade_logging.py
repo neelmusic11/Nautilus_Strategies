@@ -104,6 +104,50 @@ def test_nt_position_id_forwarded_when_provided() -> None:
     assert pg.calls[0]["nt_position_id"] == "ATV11-BTC-42-LONG"
 
 
+def test_complete_identity_tuple_forwarded_intact() -> None:
+    pg = _RecordingPg()
+    record_open(
+        pg,
+        symbol="BTC",
+        direction="long",
+        entry_price=50_000.0,
+        qty=0.1,
+        entry_time_ns=1_700_000_000_000_000_000,
+        strategy_version="1.0.0",
+        dry_run=False,
+        nt_position_id="ATV11-BTC-42-LONG",
+        opening_order_id="AT-20261012-000042",
+        account_id="BINANCE-001",
+        declared_position_mode="HEDGING",
+        position_mode_source="runner_config",
+        instrument_id="BTCUSDT-PERP.BINANCE",
+        nt_strategy_id="AdaptiveTrendV11_NTStrategy-AT",
+    )
+
+    assert pg.calls[0] == {
+        "symbol": "BTC",
+        "direction": "long",
+        "entry_price": 50_000.0,
+        "qty": 0.1,
+        "entry_time_ns": 1_700_000_000_000_000_000,
+        "strategy_version": "1.0.0",
+        "month_key": "",
+        "theta": 0.0,
+        "alpha": 0.0,
+        "l_val": 0.0,
+        "is_sharpe": 0.0,
+        "weight": 0.0,
+        "dry_run": False,
+        "nt_position_id": "ATV11-BTC-42-LONG",
+        "opening_order_id": "AT-20261012-000042",
+        "account_id": "BINANCE-001",
+        "declared_position_mode": "HEDGING",
+        "position_mode_source": "runner_config",
+        "instrument_id": "BTCUSDT-PERP.BINANCE",
+        "nt_strategy_id": "AdaptiveTrendV11_NTStrategy-AT",
+    }
+
+
 def test_rich_metadata_forwarded_intact() -> None:
     pg = _RecordingPg()
     record_open(

@@ -2206,8 +2206,8 @@ class Newstrategy4dcaCTL_NTStrategy(
         """Backfill missing open-row fields (entry_price/direction/upnl_usdt)."""
         if self._cfg.dry_run or self._pg is None or not self._pg.connected:
             return
-        rows: list[tuple[str, str, str, float, float, float | None]] = []
-        updates: list[tuple[str, float, float, str, str]] = []
+        rows: list[dict[str, object]] = []
+        updates: list[dict[str, object]] = []
         try:
             for pos in self.cache.positions_open(strategy_id=self.id):
                 pid = str(getattr(pos, "id", "") or "")
@@ -2216,7 +2216,6 @@ class Newstrategy4dcaCTL_NTStrategy(
                 sym = self._sym_from_instrument_id(pos.instrument_id)
                 if not sym:
                     continue
-                direction = "long"
                 entry_price = float(getattr(pos, "avg_px_open", 0.0) or 0.0)
                 qty_obj = getattr(pos, "quantity", None)
                 qty = float(qty_obj.as_double()) if hasattr(qty_obj, "as_double") else float(qty_obj or 0.0)
@@ -2231,9 +2230,39 @@ class Newstrategy4dcaCTL_NTStrategy(
                     except Exception:
                         mark_px = None
                         upnl_val = None
-                rows.append((pid, sym, direction, entry_price, qty, upnl_val))
+                account_id = str(getattr(pos, "account_id", "") or "")
+                position_mode = str(
+                    getattr(self.config, "oms_type", "") or "",
+                ).strip().upper()
+                instrument_id = str(pos.instrument_id)
+                nt_strategy_id = str(getattr(pos, "strategy_id", "") or "")
+                opening_order_id = str(
+                    getattr(pos, "opening_order_id", "") or "",
+                ).strip()
+                rows.append({
+                    "nt_position_id": pid,
+                    "entry_price": entry_price,
+                    "qty": qty,
+                    "upnl_usdt": upnl_val,
+                    "account_id": account_id,
+                    "declared_position_mode": position_mode,
+                    "position_mode_source": "runner_config",
+                    "instrument_id": instrument_id,
+                    "nt_strategy_id": nt_strategy_id,
+                    "opening_order_id": opening_order_id,
+                })
                 if mark_px is not None and np.isfinite(mark_px) and mark_px > 0.0 and upnl_val is not None:
-                    updates.append((pid, mark_px, upnl_val, sym, direction))
+                    updates.append({
+                        "nt_position_id": pid,
+                        "current_price": mark_px,
+                        "upnl_usdt": upnl_val,
+                        "account_id": account_id,
+                        "declared_position_mode": position_mode,
+                        "position_mode_source": "runner_config",
+                        "instrument_id": instrument_id,
+                        "nt_strategy_id": nt_strategy_id,
+                        "opening_order_id": opening_order_id,
+                    })
         except Exception:
             return
 

@@ -14,10 +14,12 @@ avoids Docker/PG dependencies. The claim being tested is an NT-core property.
 """
 from __future__ import annotations
 
+import inspect
+from types import SimpleNamespace
+
 from nautilus_trader.common.component import MessageBus
 from nautilus_trader.model.identifiers import TraderId
 from nautilus_trader.test_kit.stubs.component import TestComponentStubs
-from nautilus_trader.test_kit.stubs.identifiers import TestIdStubs
 
 
 def _make_bus(trader_id: str) -> MessageBus:
@@ -63,6 +65,19 @@ def test_same_msgbus_delivers_to_own_handler():
     )
 
 
+def test_bridge_uses_one_execution_report_wildcard_subscription():
+    """Core's ``*`` wildcard spans dots, so a nested wildcard would double-deliver."""
+    from strategies.shared.nui_bridge_actor import NUIBridgeActor
+
+    start_source = inspect.getsource(NUIBridgeActor.on_start)
+    stop_source = inspect.getsource(NUIBridgeActor.on_stop)
+
+    assert 'topic="reports.execution.*.*"' not in start_source
+    assert 'topic="reports.execution.*.*"' not in stop_source
+    assert start_source.count('topic="reports.execution.*"') == 1
+    assert stop_source.count('topic="reports.execution.*"') == 1
+
+
 # ── NEW-3c: wildcard isolation — two buses, same wildcard topic ───────────────
 
 def test_wildcard_subscription_does_not_cross_bus_boundary():
@@ -82,3 +97,70 @@ def test_wildcard_subscription_does_not_cross_bus_boundary():
     # Each bus only sees its own events.
     assert a_events == [("A", "event_from_a")], f"unexpected: {a_events}"
     assert b_events == [("B", "event_from_b")], f"unexpected: {b_events}"
+
+
+def test_bridge_position_topics_deliver_local_and_external_events_only():
+    """The exact local subscription must not make EXTERNAL events unreachable."""
+    from strategies.shared import nui_bridge_actor as bridge_module
+
+    bus = _make_bus("TRADER-IDENTITY-ROUTING")
+    received: list[str] = []
+    stub = SimpleNamespace(_configured_nt_strategy_id="Strategy-S8")
+
+    for topic in bridge_module.NUIBridgeActor._event_topics(stub, "events.position"):
+        bus.subscribe(topic=topic, handler=received.append)
+
+    bus.publish(topic="events.position.EXTERNAL", msg="external")
+    bus.publish(topic="events.position.Strategy-S8", msg="local")
+    bus.publish(topic="events.position.Strategy-OTHER", msg="foreign")
+
+    assert received == ["external", "local"]
+
+
+def test_bridge_imports_and_readiness_fails_closed_when_public_contracts_are_unavailable():
+    from strategies.shared import nui_bridge_actor as bridge_module
+
+    try:
+        from nautilus_trader.execution.messages import GeneratePositionReadiness  # noqa: F401
+        from nautilus_trader.execution.reports import PositionReadinessEnvelope  # noqa: F401
+        from nautilus_trader.execution.reports import PositionReadinessHealth  # noqa: F401
+        from nautilus_trader.execution.reports import PositionReadinessOutcome  # noqa: F401
+        from nautilus_trader.execution.reports import PositionReadinessRequest  # noqa: F401
+        from nautilus_trader.execution.reports import PositionReportProvenance  # noqa: F401
+    except ImportError:
+        assert bridge_module._POSITION_READINESS_AVAILABLE is False
+        calls = []
+        stub = SimpleNamespace(
+            _msgbus=SimpleNamespace(
+                subscribe=lambda **kwargs: calls.append(("subscribe", kwargs)),
+                send=lambda endpoint, msg: calls.append(("send", endpoint, msg)),
+            ),
+        )
+
+        bridge_module.NUIBridgeActor._subscribe_position_readiness(stub)
+        assert (
+            bridge_module.NUIBridgeActor._request_position_readiness_for_external_event(
+                stub,
+                object(),
+            )
+            is False
+        )
+        assert calls == []
+    else:
+        assert bridge_module._POSITION_READINESS_AVAILABLE is True
+
+
+def test_position_event_handler_never_backfills_journal_identity_directly():
+    from strategies.shared import nui_bridge_actor as bridge_module
+
+    source = inspect.getsource(bridge_module.NUIBridgeActor._on_position_event)
+    assert "SET opening_order_id" not in source
+    assert "SET nt_position_id" not in source
+
+
+def test_bridge_never_assigns_cache_position_identity_during_projection_or_reconciliation():
+    from strategies.shared import nui_bridge_actor as bridge_module
+
+    source = inspect.getsource(bridge_module.NUIBridgeActor)
+    assert "SET nt_position_id" not in source
+    assert "nt_position_id = COALESCE" not in source

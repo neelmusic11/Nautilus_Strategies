@@ -448,7 +448,7 @@ class _PosFakeCursor:
     def execute(self, sql, params=None):
         self._conn.calls.append((sql, params))
         s = " ".join(sql.strip().upper().split())
-        if "FROM NUI_COMMANDS" in s and "ANY(TARGET_POSITION_IDS)" in s:
+        if "FROM NUI_COMMANDS" in s and "TARGET_POSITION_IDS" in s:
             self._mode = "commands_targeting"
         elif "FROM LIVE_TRADES" in s and "STATUS IN ('CLOSED', 'RECONCILED_CLOSED')" in s:
             # proven-flat probe: returns the OTHER target pids with a
@@ -460,8 +460,12 @@ class _PosFakeCursor:
 
     def fetchall(self):
         if self._mode == "proven_flat":
-            asked = list(self._params[0]) if self._params else []
-            return [(pid,) for pid in asked if pid in self._conn.flat_pids]
+            asked = list(self._params["other_position_ids"]) if self._params else []
+            return [
+                (pid, *self._conn.proof_counts.get(pid, (1, 1)))
+                for pid in asked
+                if pid in self._conn.flat_pids or pid in self._conn.proof_counts
+            ]
         return list(self._conn.commands)
 
     def fetchone(self):
@@ -469,16 +473,31 @@ class _PosFakeCursor:
 
 
 class _PosFakeConn:
-    def __init__(self, commands, flat_pids=()):
+    def __init__(self, commands, flat_pids=(), proof_counts=None):
         # commands: list of (id, strategy_id, lifecycle_state, status, targets)
         # flat_pids: pids PROVEN flat (live_trades status closed/reconciled_closed).
         # A pid that is open / closed_orphan / has-no-row is simply ABSENT here.
+        # proof_counts: pid -> (all rows sharing the manager/PID, rows satisfying
+        # the complete exact-scope terminal predicate). This models collisions
+        # across accounts/instruments without relying on a database fixture.
         self.commands = commands
         self.flat_pids = set(flat_pids)
+        self.proof_counts = dict(proof_counts or {})
         self.calls = []
 
     def cursor(self):
         return _PosFakeCursor(self)
+
+
+_POSITION_ROUTE = {
+    "manager_strategy_id": "S11_ns4dca",
+    "nt_strategy_id": "Newstrategy4dcaCTL_NTStrategy-N4",
+    "venue": "BINANCE",
+    "account_id": "BINANCE-SPOT-master",
+    "position_mode": "NETTING",
+    "instrument_id": "ETHUSDT.BINANCE",
+    "opening_order_id": "O-20261016-120000-NT-N4-1",
+}
 
 
 def test_position_single_target_completes():
@@ -489,7 +508,11 @@ def test_position_single_target_completes():
     )
     proj = CommandProjection(conn_getter=lambda: conn)
     done = proj.project_position_event(
-        nt_position_id="PID-A", event_type="PositionClosed", ts=123.0)
+        nt_position_id="PID-A",
+        event_type="PositionClosed",
+        ts=123.0,
+        **_POSITION_ROUTE,
+    )
     assert done == [99]
     kinds = _kinds(conn)
     assert kinds.count("UPDATE") == 1 and kinds.count("AUDIT") == 1
@@ -497,6 +520,33 @@ def test_position_single_target_completes():
     assert update_params["lifecycle"] == "completed"
     assert update_params["status"] == "done"
     assert update_params["completed_at"] == 123.0  # event ts threads into completed_at
+    targeting_sql, targeting_params = next(
+        (sql, params)
+        for sql, params in conn.calls
+        if "FROM nui_commands" in sql
+    )
+    assert "c.strategy_id = %(manager_strategy_id)s" in targeting_sql
+    assert "lt.nt_strategy_id = %(nt_strategy_id)s" in targeting_sql
+    assert "lt.venue = %(venue)s" in targeting_sql
+    assert "lt.account_id = %(account_id)s" in targeting_sql
+    assert "lt.declared_position_mode = %(position_mode)s" in targeting_sql
+    assert "lt.instrument_id = %(instrument_id)s" in targeting_sql
+    assert "NULLIF(BTRIM(lt.opening_order_id), '') IS NOT NULL" in targeting_sql
+    assert "lt.opening_order_id = %(opening_order_id)s" in targeting_sql
+    assert targeting_params["account_id"] == "BINANCE-SPOT-master"
+
+
+def test_position_complete_event_without_exact_route_is_noop():
+    conn = _PosFakeConn(
+        commands=[(99, "S11_ns4dca", "submitted_to_exchange", "processing", ["PID-A"])],
+    )
+    proj = CommandProjection(conn_getter=lambda: conn)
+
+    assert proj.project_position_event(
+        nt_position_id="PID-A",
+        event_type="PositionClosed",
+    ) == []
+    assert conn.calls == []
 
 
 def test_position_other_target_still_open_no_complete():
@@ -507,7 +557,9 @@ def test_position_other_target_still_open_no_complete():
         flat_pids=(),  # PID-B NOT proven flat (open/orphan/missing are indistinguishable here)
     )
     proj = CommandProjection(conn_getter=lambda: conn)
-    done = proj.project_position_event(nt_position_id="PID-A", event_type="PositionClosed")
+    done = proj.project_position_event(
+        nt_position_id="PID-A", event_type="PositionClosed", **_POSITION_ROUTE,
+    )
     assert done == []
     assert "UPDATE" not in _kinds(conn) and "AUDIT" not in _kinds(conn)
 
@@ -520,8 +572,26 @@ def test_position_multi_target_completes_when_all_proven_flat():
         flat_pids={"PID-A"},  # the earlier-closed target is venue-confirmed flat
     )
     proj = CommandProjection(conn_getter=lambda: conn)
-    done = proj.project_position_event(nt_position_id="PID-B", event_type="PositionClosed")
+    done = proj.project_position_event(
+        nt_position_id="PID-B", event_type="PositionClosed", **_POSITION_ROUTE,
+    )
     assert done == [99]
+
+
+def test_position_other_target_closed_plus_open_duplicate_does_not_complete():
+    """A terminal sibling is not proof when the adapter-scoped PID is also open
+    in another exact scope. Count all rows before applying the terminal predicate.
+    """
+    conn = _PosFakeConn(
+        commands=[(99, "S11_ns4dca", "submitted_to_exchange", "processing", ["PID-A", "PID-B"])],
+        proof_counts={"PID-B": (2, 1)},
+    )
+    proj = CommandProjection(conn_getter=lambda: conn)
+
+    assert proj.project_position_event(
+        nt_position_id="PID-A", event_type="PositionClosed", **_POSITION_ROUTE,
+    ) == []
+    assert "UPDATE" not in _kinds(conn) and "AUDIT" not in _kinds(conn)
 
 
 def test_position_orphan_or_missing_other_target_does_not_complete():
@@ -534,13 +604,17 @@ def test_position_orphan_or_missing_other_target_does_not_complete():
         flat_pids=set(),  # PID-ORPHAN is closed_orphan/missing → not proven flat
     )
     proj = CommandProjection(conn_getter=lambda: conn)
-    assert proj.project_position_event(nt_position_id="PID-A", event_type="PositionClosed") == []
+    assert proj.project_position_event(
+        nt_position_id="PID-A", event_type="PositionClosed", **_POSITION_ROUTE,
+    ) == []
 
 
 def test_position_non_closed_event_is_noop():
     conn = _PosFakeConn(commands=[(99, "S11_ns4dca", "claimed", "processing", ["PID-A"])])
     proj = CommandProjection(conn_getter=lambda: conn)
-    assert proj.project_position_event(nt_position_id="PID-A", event_type="PositionChanged") == []
+    assert proj.project_position_event(
+        nt_position_id="PID-A", event_type="PositionChanged", **_POSITION_ROUTE,
+    ) == []
     assert conn.calls == []  # returns before any query
 
 
@@ -557,7 +631,9 @@ def test_position_already_completed_not_readvanced():
         commands=[(99, "S11_ns4dca", "completed", "done", ["PID-A"])],
     )
     proj = CommandProjection(conn_getter=lambda: conn)
-    assert proj.project_position_event(nt_position_id="PID-A", event_type="PositionClosed") == []
+    assert proj.project_position_event(
+        nt_position_id="PID-A", event_type="PositionClosed", **_POSITION_ROUTE,
+    ) == []
     assert "AUDIT" not in _kinds(conn)
 
 
@@ -569,7 +645,9 @@ def test_position_soft_terminal_superseded_by_flat():
         commands=[(99, "S11_ns4dca", "cancelled", "failed", ["PID-A"])],
     )
     proj = CommandProjection(conn_getter=lambda: conn)
-    assert proj.project_position_event(nt_position_id="PID-A", event_type="PositionClosed") == [99]
+    assert proj.project_position_event(
+        nt_position_id="PID-A", event_type="PositionClosed", **_POSITION_ROUTE,
+    ) == [99]
 
 
 def test_position_legacy_terminal_not_resurrected():
@@ -579,16 +657,21 @@ def test_position_legacy_terminal_not_resurrected():
         commands=[(99, "S11_ns4dca", "claimed", "done", ["PID-A"])],
     )
     proj = CommandProjection(conn_getter=lambda: conn)
-    assert proj.project_position_event(nt_position_id="PID-A", event_type="PositionClosed") == []
+    assert proj.project_position_event(
+        nt_position_id="PID-A", event_type="PositionClosed", **_POSITION_ROUTE,
+    ) == []
     assert "UPDATE" not in _kinds(conn)
 
 
 def test_position_no_targeting_command_is_noop():
     conn = _PosFakeConn(commands=[])  # no force_exit targets this position
     proj = CommandProjection(conn_getter=lambda: conn)
-    assert proj.project_position_event(nt_position_id="PID-X", event_type="PositionClosed") == []
-    # one SELECT (commands_targeting) then nothing
-    assert _kinds(conn) == ["SELECT"]
+    assert proj.project_position_event(
+        nt_position_id="PID-X", event_type="PositionClosed", **_POSITION_ROUTE,
+    ) == []
+    # one scoped commands-targeting query, then nothing
+    assert len(conn.calls) == 1
+    assert "FROM nui_commands" in conn.calls[0][0]
 
 
 def test_position_swallows_db_errors():
@@ -596,7 +679,9 @@ def test_position_swallows_db_errors():
         def cursor(self):
             raise RuntimeError("pg down")
     proj = CommandProjection(conn_getter=lambda: _Boom())
-    assert proj.project_position_event(nt_position_id="PID-A", event_type="PositionClosed") == []
+    assert proj.project_position_event(
+        nt_position_id="PID-A", event_type="PositionClosed", **_POSITION_ROUTE,
+    ) == []
 
 
 def test_projection_logs_structured_position_projection_failure():
@@ -614,7 +699,9 @@ def test_projection_logs_structured_position_projection_failure():
     logger = _Logger()
     proj = CommandProjection(conn_getter=lambda: _Boom(), logger=logger)
 
-    assert proj.project_position_event(nt_position_id="PID-A", event_type="PositionClosed") == []
+    assert proj.project_position_event(
+        nt_position_id="PID-A", event_type="PositionClosed", **_POSITION_ROUTE,
+    ) == []
 
     assert logger.messages == [
         (
@@ -631,4 +718,6 @@ def test_projection_logs_structured_position_projection_failure():
 
 def test_position_null_conn_is_noop():
     proj = CommandProjection(conn_getter=lambda: None)
-    assert proj.project_position_event(nt_position_id="PID-A", event_type="PositionClosed") == []
+    assert proj.project_position_event(
+        nt_position_id="PID-A", event_type="PositionClosed", **_POSITION_ROUTE,
+    ) == []

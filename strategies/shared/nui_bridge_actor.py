@@ -223,6 +223,23 @@ class _IdentityRepairCommandProof:
 
 
 @dataclass(frozen=True)
+class _IdentityRepairVerificationPending:
+    """One separately leased post-commit readiness verification."""
+
+    command_id: int
+    lease_id: str
+    lease_expires_ts: float
+    verification_attempt: int
+    repair_id: int
+    candidate_version: int
+    actor: str
+    position_mode: str
+    position_side: str
+    identity_revision: int
+    readiness_pending: _PositionReadinessPending
+
+
+@dataclass(frozen=True)
 class _PositionReadinessObservationSeed:
     evidence: _PositionReadinessEvidence
     cache_direction: str
@@ -458,10 +475,15 @@ def _read_identity_repair_command_ids(dsn: str, strategy_id: str) -> list[int]:
                  WHERE c.strategy_id = %s
                    AND c.command = 'rebind_position_identity'
                    AND (
-                        (c.status = 'pending' AND c.lifecycle_state = 'queued')
+                        (
+                            c.status = 'pending'
+                            AND c.lifecycle_state = 'queued'
+                            AND c.retry_count < 5
+                        )
                         OR (
                             c.status = 'processing'
                             AND c.lifecycle_state = 'claimed'
+                            AND c.retry_count < 5
                             AND c.lease_expires_ts <= extract(epoch FROM clock_timestamp())
                         )
                    )
@@ -474,6 +496,131 @@ def _read_identity_repair_command_ids(dsn: str, strategy_id: str) -> list[int]:
         if (
             len(rows) != 1 or type(rows[0]) not in (tuple, list) or len(rows[0]) != 1
             or type(rows[0][0]) is not int or rows[0][0] <= 0
+        ):
+            return []
+        return [rows[0][0]]
+    except Exception:
+        try:
+            connection.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        connection.close()
+
+
+def _read_identity_repair_verification_command_ids(
+    dsn: str,
+    strategy_id: str,
+) -> list[int]:
+    """Discover one eligible durable verification command ID only."""
+    import psycopg2
+
+    connection = psycopg2.connect(
+        dsn, connect_timeout=1,
+        options="-c statement_timeout=2000 -c default_transaction_read_only=on",
+    )
+    try:
+        connection.autocommit = False
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT c.id
+                  FROM nui_commands c
+                 WHERE c.strategy_id = %s
+                   AND c.command = 'rebind_position_identity'
+                   AND c.status = 'done'
+                   AND c.lifecycle_state = 'completed'
+                   AND c.identity_repair_verification_attempts < 5
+                   AND c.identity_repair_verification_next_attempt_ts
+                        <= extract(epoch FROM clock_timestamp())
+                   AND (
+                        c.identity_repair_verification_state = 'pending'
+                        OR (
+                            c.identity_repair_verification_state = 'claimed'
+                            AND c.identity_repair_verification_lease_expires_ts
+                                <= extract(epoch FROM clock_timestamp())
+                        )
+                   )
+                 ORDER BY c.id
+                 LIMIT 1
+                """,
+                (strategy_id,),
+            )
+            rows = cursor.fetchall()
+        connection.rollback()
+        if (
+            len(rows) != 1
+            or type(rows[0]) not in (tuple, list)
+            or len(rows[0]) != 1
+            or type(rows[0][0]) is not int
+            or rows[0][0] <= 0
+        ):
+            return []
+        return [rows[0][0]]
+    except Exception:
+        try:
+            connection.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        connection.close()
+
+
+def _read_identity_repair_recovery_command_ids(
+    dsn: str,
+    strategy_id: str,
+) -> list[int]:
+    """Discover one executor-owned exhausted lease for durable recovery."""
+    import psycopg2
+
+    connection = psycopg2.connect(
+        dsn, connect_timeout=1,
+        options="-c statement_timeout=2000 -c default_transaction_read_only=on",
+    )
+    try:
+        connection.autocommit = False
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT c.id
+                  FROM nui_commands c
+                 WHERE c.strategy_id = %s
+                   AND c.command = 'rebind_position_identity'
+                   AND (
+                        (
+                            c.status = 'processing'
+                            AND c.lifecycle_state = 'claimed'
+                            AND c.identity_repair_verification_state IS NULL
+                            AND c.retry_count >= 5
+                            AND c.lease_expires_ts
+                                <= extract(epoch FROM clock_timestamp())
+                        )
+                        OR (
+                            c.status = 'done'
+                            AND c.lifecycle_state = 'completed'
+                            AND c.identity_repair_verification_state = 'claimed'
+                            AND c.identity_repair_verification_attempts >= 5
+                            AND c.identity_repair_verification_lease_expires_ts
+                                <= extract(epoch FROM clock_timestamp())
+                            AND c.identity_repair_verification_next_attempt_ts
+                                <= extract(epoch FROM clock_timestamp())
+                        )
+                   )
+                 ORDER BY c.id
+                 LIMIT 1
+                """,
+                (strategy_id,),
+            )
+            rows = cursor.fetchall()
+        connection.rollback()
+        if (
+            len(rows) != 1
+            or type(rows[0]) not in (tuple, list)
+            or len(rows[0]) != 1
+            or type(rows[0][0]) is not int
+            or rows[0][0] <= 0
         ):
             return []
         return [rows[0][0]]
@@ -1087,6 +1234,12 @@ class NUIBridgeActor(Actor):
         self._identity_repair_command_proofs: dict[int, _IdentityRepairCommandProof] = {}
         self._identity_repair_command_lock = threading.Lock()
         self._identity_repair_command_stopping = False
+        self._identity_repair_verification_pending: dict[
+            str,
+            _IdentityRepairVerificationPending,
+        ] = {}
+        self._identity_repair_verification_lock = threading.Lock()
+        self._identity_repair_verification_stopping = False
         self._identity_repair_observation_warnings: set[str] = set()
         self._identity_repair_observation_lock = threading.RLock()
         self._identity_repair_observation_lifecycle_lock = threading.Lock()
@@ -1436,8 +1589,13 @@ class NUIBridgeActor(Actor):
     def on_stop(self) -> None:
         """Unsubscribe and close PG connection."""
         self._identity_repair_command_stopping = True
+        self._identity_repair_verification_stopping = True
         try:
             self.clock.cancel_timer("nui_bridge_identity_repair_command_poll")
+        except Exception:
+            pass
+        try:
+            self.clock.cancel_timer("nui_bridge_identity_repair_verification_poll")
         except Exception:
             pass
         command_lock = getattr(self, "_identity_repair_command_lock", None)
@@ -1449,6 +1607,14 @@ class NUIBridgeActor(Actor):
                 pass
         getattr(self, "_identity_repair_command_pending", {}).clear()
         getattr(self, "_identity_repair_command_proofs", {}).clear()
+        verification_lock = getattr(self, "_identity_repair_verification_lock", None)
+        if verification_lock is not None:
+            try:
+                verification_lock.acquire()
+                verification_lock.release()
+            except Exception:
+                pass
+        getattr(self, "_identity_repair_verification_pending", {}).clear()
         with self._identity_repair_observation_lock:
             self._identity_repair_observation_stopping = True
         # A passive observation uses only fresh short-timeout connections, but
@@ -2016,6 +2182,15 @@ class NUIBridgeActor(Actor):
             interval=timedelta(seconds=10),
             callback=self._poll_identity_repair_commands,
         )
+        self._identity_repair_verification_stopping = False
+        self.clock.set_timer(
+            name="nui_bridge_identity_repair_verification_poll",
+            interval=timedelta(seconds=10),
+            callback=NUIBridgeActor._poll_identity_repair_verifications.__get__(
+                self,
+                NUIBridgeActor,
+            ),
+        )
 
     def _poll_identity_repair_commands(self, _event=None) -> bool:
         """Claim one dedicated repair command, then request one readiness envelope.
@@ -2027,6 +2202,18 @@ class NUIBridgeActor(Actor):
         if lock is None or not lock.acquire(blocking=False):
             return False
         try:
+            now_ns = self.clock.timestamp_ns()
+            if not NUIBridgeActor._is_nonnegative_readiness_int(now_ns):
+                return False
+            pending_registry = getattr(self, "_identity_repair_command_pending", None)
+            if type(pending_registry) is dict:
+                for request_id, pending in tuple(pending_registry.items()):
+                    if (
+                        type(pending) is _IdentityRepairCommandPending
+                        and now_ns > pending.readiness_pending.deadline_ns
+                        and pending_registry.get(request_id) is pending
+                    ):
+                        pending_registry.pop(request_id, None)
             transport = getattr(self, "_identity_repair_executor_transport", None)
             if (
                 getattr(self, "_identity_repair_command_stopping", False)
@@ -2034,8 +2221,32 @@ class NUIBridgeActor(Actor):
                 or not _POSITION_READINESS_AVAILABLE
                 or not str(getattr(self.config, "position_readiness_client_id", "") or "").strip()
                 or getattr(self, "_identity_repair_command_pending", None)
-                or len(getattr(self, "_identity_repair_command_proofs", {})) >= NUIBridgeActor._position_readiness_state_limit(self)
             ):
+                return False
+            proof_registry = getattr(self, "_identity_repair_command_proofs", None)
+            if type(proof_registry) is not dict:
+                return False
+            if proof_registry:
+                if len(proof_registry) != 1:
+                    return False
+                command_id, proof = next(iter(proof_registry.items()))
+                if (
+                    type(command_id) is not int
+                    or command_id <= 0
+                    or type(proof) is not _IdentityRepairCommandProof
+                    or proof.pending.command_id != command_id
+                ):
+                    return False
+                if proof.pending.lease_expires_ts > time.time():
+                    applied = NUIBridgeActor._apply_identity_repair_command_proof(
+                        self,
+                        proof,
+                    )
+                    if applied and proof_registry.get(command_id) is proof:
+                        proof_registry.pop(command_id, None)
+                    return applied
+                proof_registry.pop(command_id, None)
+            if len(proof_registry) >= NUIBridgeActor._position_readiness_state_limit(self):
                 return False
             dsn = NUIBridgeActor._identity_repair_read_dsn(self)
             if not dsn:
@@ -2044,11 +2255,6 @@ class NUIBridgeActor(Actor):
             if len(command_ids) != 1:
                 return False
             command_id = command_ids[0]
-            proof = self._identity_repair_command_proofs.get(command_id)
-            if type(proof) is _IdentityRepairCommandProof:
-                if proof.pending.lease_expires_ts > time.time():
-                    return False
-                self._identity_repair_command_proofs.pop(command_id, None)
             lease_id = str(uuid.uuid4())
             result = transport.claim_command(
                 command_id=command_id, lease_id=lease_id, lease_seconds=120,
@@ -2058,7 +2264,6 @@ class NUIBridgeActor(Actor):
             ):
                 return False
             expiry = result.lease_expires_ts
-            now_ns = self.clock.timestamp_ns()
             deadline_secs = max(1, min(int(getattr(self.config, "position_readiness_deadline_secs", 5) or 5), 60))
             deadline_ns = min(now_ns + deadline_secs * 1_000_000_000, int(expiry * 1_000_000_000))
             if deadline_ns <= now_ns:
@@ -2101,6 +2306,386 @@ class NUIBridgeActor(Actor):
             return False
         finally:
             lock.release()
+
+    def _poll_identity_repair_verifications(self, _event=None) -> bool:
+        """Claim one durable post-commit check and request fresh Core evidence."""
+        lock = getattr(self, "_identity_repair_verification_lock", None)
+        if lock is None or not lock.acquire(blocking=False):
+            return False
+        try:
+            now_ns = self.clock.timestamp_ns()
+            if not NUIBridgeActor._is_nonnegative_readiness_int(now_ns):
+                return False
+            pending_registry = getattr(
+                self,
+                "_identity_repair_verification_pending",
+                None,
+            )
+            if type(pending_registry) is dict:
+                for request_id, pending in tuple(pending_registry.items()):
+                    if (
+                        type(pending) is _IdentityRepairVerificationPending
+                        and now_ns > pending.readiness_pending.deadline_ns
+                        and pending_registry.get(request_id) is pending
+                    ):
+                        pending_registry.pop(request_id, None)
+            transport = getattr(self, "_identity_repair_executor_transport", None)
+            if (
+                getattr(self, "_identity_repair_verification_stopping", False)
+                or transport is None
+                or not getattr(transport, "enabled", False)
+                or not _POSITION_READINESS_AVAILABLE
+                or not str(
+                    getattr(self.config, "position_readiness_client_id", "") or "",
+                ).strip()
+                or getattr(self, "_identity_repair_verification_pending", None)
+            ):
+                return False
+            dsn = NUIBridgeActor._identity_repair_read_dsn(self)
+            if not dsn:
+                return False
+
+            recovery_ids = _read_identity_repair_recovery_command_ids(
+                dsn,
+                self._strategy_id,
+            )
+            if len(recovery_ids) == 1:
+                result = transport.recover_command(command_id=recovery_ids[0])
+                return type(result) is dict and result.get("command_id") == recovery_ids[0]
+
+            command_ids = _read_identity_repair_verification_command_ids(
+                dsn,
+                self._strategy_id,
+            )
+            if len(command_ids) != 1:
+                return False
+            command_id = command_ids[0]
+            lease_id = str(uuid.uuid4())
+            result = transport.claim_verification(
+                command_id=command_id,
+                lease_id=lease_id,
+                lease_seconds=120,
+            )
+            if not NUIBridgeActor._valid_identity_repair_verification_result(
+                self,
+                result,
+                command_id,
+                lease_id,
+            ):
+                return False
+
+            deadline_secs = max(
+                1,
+                min(
+                    int(
+                        getattr(
+                            self.config,
+                            "position_readiness_deadline_secs",
+                            5,
+                        )
+                        or 5,
+                    ),
+                    60,
+                ),
+            )
+            deadline_ns = min(
+                now_ns + deadline_secs * 1_000_000_000,
+                int(result.lease_expires_ts * 1_000_000_000),
+            )
+            if deadline_ns <= now_ns:
+                return False
+            request_id = str(uuid.uuid4())
+            if (
+                request_id in self._identity_repair_verification_pending
+                or request_id in getattr(self, "_identity_repair_command_pending", {})
+                or request_id in getattr(self, "_position_readiness_pending", {})
+            ):
+                return False
+            opening_order_id = ClientOrderId(result.opening_order_id)
+            order_id_tag = _extract_nt_client_order_tag(opening_order_id)
+            if order_id_tag != self._order_id_tag:
+                return False
+            readiness = _PositionReadinessPending(
+                request_id=request_id,
+                client_id=ClientId(result.client_id),
+                account_id=AccountId(result.account_id),
+                instrument_id=InstrumentId.from_str(result.instrument_id),
+                manager_strategy_id=self._strategy_id,
+                nt_strategy_id=result.nt_strategy_id,
+                order_id_tag=order_id_tag,
+                opening_client_order_id=result.opening_order_id,
+                cache_position_id=result.cache_position_id,
+                venue=result.venue,
+                requested_at_ns=now_ns,
+                deadline_ns=deadline_ns,
+            )
+            pending = _IdentityRepairVerificationPending(
+                command_id=result.command_id,
+                lease_id=result.lease_id,
+                lease_expires_ts=float(result.lease_expires_ts),
+                verification_attempt=result.verification_attempt,
+                repair_id=result.repair_id,
+                candidate_version=result.candidate_version,
+                actor=result.actor,
+                position_mode=result.position_mode,
+                position_side=result.position_side,
+                identity_revision=result.identity_revision,
+                readiness_pending=readiness,
+            )
+            self._identity_repair_verification_pending[request_id] = pending
+            try:
+                self._msgbus.send(
+                    endpoint="ExecEngine.generate_position_readiness",
+                    msg=GeneratePositionReadiness(
+                        client_id=readiness.client_id,
+                        account_id=readiness.account_id,
+                        instrument_id=readiness.instrument_id,
+                        request_id=request_id,
+                        command_id=UUID4(),
+                        ts_init=now_ns,
+                    ),
+                )
+            except Exception:
+                if self._identity_repair_verification_pending.get(request_id) is pending:
+                    self._identity_repair_verification_pending.pop(request_id, None)
+                return False
+            return True
+        except Exception:
+            return False
+        finally:
+            lock.release()
+
+    def _valid_identity_repair_verification_result(
+        self,
+        result: object,
+        command_id: int,
+        lease_id: str,
+    ) -> bool:
+        """Validate the executor-owned verification claim's complete route."""
+        try:
+            if (
+                type(command_id) is not int
+                or command_id <= 0
+                or type(lease_id) is not str
+                or not lease_id
+            ):
+                return False
+            for name in (
+                "command_id",
+                "verification_attempt",
+                "repair_id",
+                "candidate_version",
+                "identity_revision",
+            ):
+                value = getattr(result, name, None)
+                if type(value) is not int or value <= 0:
+                    return False
+            if result.verification_attempt > 5:
+                return False
+            for name in (
+                "lease_id",
+                "actor",
+                "manager_strategy_id",
+                "nt_strategy_id",
+                "venue",
+                "client_id",
+                "account_id",
+                "position_mode",
+                "position_side",
+                "instrument_id",
+                "cache_position_id",
+                "opening_order_id",
+            ):
+                value = getattr(result, name, None)
+                if type(value) is not str or not value.strip():
+                    return False
+            expiry = getattr(result, "lease_expires_ts", None)
+            if (
+                type(expiry) not in (int, float)
+                or isinstance(expiry, bool)
+                or not math.isfinite(expiry)
+                or expiry <= time.time()
+                or result.command_id != command_id
+                or result.lease_id != lease_id
+                or result.manager_strategy_id != self._strategy_id
+                or result.nt_strategy_id != self._configured_nt_strategy_id
+                or result.client_id
+                != str(
+                    getattr(self.config, "position_readiness_client_id", "") or "",
+                ).strip()
+                or result.position_mode not in {"HEDGING", "NETTING"}
+                or result.position_side not in {"LONG", "SHORT"}
+            ):
+                return False
+            client_id = ClientId(result.client_id)
+            account_id = AccountId(result.account_id)
+            instrument_id = InstrumentId.from_str(result.instrument_id)
+            PositionId(result.cache_position_id)
+            opening_order_id = ClientOrderId(result.opening_order_id)
+            return (
+                str(client_id) == result.client_id
+                and str(account_id) == result.account_id
+                and str(instrument_id) == result.instrument_id
+                and str(instrument_id.venue) == result.venue
+                and _extract_nt_client_order_tag(opening_order_id) == self._order_id_tag
+            )
+        except Exception:
+            return False
+
+    def _build_identity_repair_apply_fields(
+        self,
+        proof: _IdentityRepairCommandProof,
+    ) -> dict[str, object] | None:
+        """Rebuild the canonical Task-14 proof without persisting it."""
+        try:
+            if type(proof) is not _IdentityRepairCommandProof:
+                return None
+            command = proof.pending
+            evidence = proof.evidence
+            if (
+                type(command) is not _IdentityRepairCommandPending
+                or type(evidence) is not _PositionReadinessEvidence
+                or command.lease_expires_ts <= time.time()
+            ):
+                return None
+            seed = NUIBridgeActor._prepare_position_readiness_observation(self, evidence)
+            if type(seed) is not _PositionReadinessObservationSeed:
+                return None
+            dsn = NUIBridgeActor._identity_repair_read_dsn(self)
+            if not dsn:
+                return None
+            rows = _read_identity_repair_journal_rows(
+                dsn,
+                (
+                    evidence.pending.manager_strategy_id,
+                    evidence.pending.nt_strategy_id,
+                    evidence.pending.venue,
+                    str(evidence.pending.account_id),
+                    evidence.position_mode,
+                    str(evidence.pending.instrument_id),
+                    evidence.pending.opening_client_order_id,
+                ),
+            )
+            if type(rows) is not list or len(rows) != 1:
+                return None
+            (
+                journal_trade_id,
+                journal_position_id,
+                journal_mode,
+                journal_mode_source,
+                journal_opening_order_id,
+                journal_venue_order_id,
+                journal_direction,
+                journal_quantity,
+                journal_entry_price,
+                journal_identity_revision,
+            ) = rows[0]
+            if (
+                type(journal_trade_id) is not int
+                or journal_trade_id <= 0
+                or type(journal_identity_revision) is not int
+                or journal_identity_revision <= 0
+                or type(journal_position_id) is not str
+                or not journal_position_id.strip()
+                or journal_position_id == evidence.pending.cache_position_id
+                or str(journal_mode or "").strip().upper() != evidence.position_mode
+                or journal_mode_source != "runner_config"
+                or journal_opening_order_id != evidence.pending.opening_client_order_id
+                or str(journal_direction or "").strip().upper() != seed.cache_direction
+            ):
+                return None
+            observation_sdk = _import_identity_repair_observation_sdk()
+            if observation_sdk is None:
+                return None
+            request_type, _record = observation_sdk
+            observation = request_type(
+                manager_strategy_id=evidence.pending.manager_strategy_id,
+                nt_strategy_id=evidence.pending.nt_strategy_id,
+                venue=evidence.pending.venue,
+                account_id=str(evidence.pending.account_id),
+                position_mode=evidence.position_mode,
+                readiness_client_id=str(evidence.pending.client_id),
+                cache_position_id=evidence.pending.cache_position_id,
+                cache_opening_client_order_id=evidence.pending.opening_client_order_id,
+                reported_position_id=evidence.reported_position_id,
+                cache_instrument_id=str(evidence.pending.instrument_id),
+                cache_direction=seed.cache_direction,
+                cache_quantity=seed.cache_quantity,
+                reported_quantity=evidence.quantity,
+                reported_position_side=evidence.position_side,
+                cache_entry_price=seed.cache_entry_price,
+                reported_entry_price=str(Decimal(str(evidence.reported_entry_price))),
+                outcome=evidence.outcome,
+                health=evidence.health,
+                provenance=evidence.provenance,
+                request_id=evidence.pending.request_id,
+                request_generation=evidence.request_generation,
+                mode_source_generation=evidence.mode_source_generation,
+                mode_source_timestamp_ns=evidence.mode_source_timestamp_ns,
+                requested_at_ns=evidence.pending.requested_at_ns,
+                reported_observed_at_ns=evidence.report_observed_at_ns,
+                completed_at_ns=evidence.completed_at_ns,
+                readiness_evidence_received_at_ns=evidence.received_at_ns,
+                deadline_ns=evidence.pending.deadline_ns,
+                freshness_ns=evidence.freshness_ns,
+                journal_trade_id=journal_trade_id,
+                journal_cache_position_id=journal_position_id,
+                journal_declared_position_mode=str(journal_mode),
+                journal_position_mode_source=journal_mode_source,
+                journal_opening_client_order_id=journal_opening_order_id,
+                journal_opening_venue_order_id=(
+                    None if journal_venue_order_id is None else str(journal_venue_order_id)
+                ),
+                journal_direction=str(journal_direction).upper(),
+                journal_quantity=str(Decimal(str(journal_quantity))),
+                journal_entry_price=str(Decimal(str(journal_entry_price))),
+                journal_identity_revision=journal_identity_revision,
+            )
+            payload = observation.to_database_payload()
+            return {
+                "repair_id": command.repair_id,
+                "expected_candidate_version": command.candidate_version,
+                "expected_evidence_snapshot_hash": observation.evidence_snapshot_hash,
+                "expected_candidate_fingerprint": observation.candidate_fingerprint,
+                "expected_journal_identity_revision": journal_identity_revision,
+                "expected_current_cache_position_id": journal_position_id,
+                "proposed_cache_position_id": evidence.pending.cache_position_id,
+                "actor": command.actor,
+                "command_id": command.command_id,
+                "command_lease_id": command.lease_id,
+                "readiness_receipt": payload["readiness_receipt"],
+            }
+        except Exception:
+            return None
+
+    def _apply_identity_repair_command_proof(
+        self,
+        proof: _IdentityRepairCommandProof,
+    ) -> bool:
+        """Invoke only the Core SDK/database-owned compare-and-swap."""
+        try:
+            fields = NUIBridgeActor._build_identity_repair_apply_fields(self, proof)
+            if type(fields) is not dict:
+                return False
+            transport = getattr(self, "_identity_repair_executor_transport", None)
+            if transport is None or not getattr(transport, "enabled", False):
+                return False
+            result = transport.execute_apply(**fields)
+            return (
+                type(result) is dict
+                and result.get("repair_id") == fields["repair_id"]
+                and result.get("candidate_version") == fields["expected_candidate_version"]
+                and result.get("evidence_snapshot_hash")
+                    == fields["expected_evidence_snapshot_hash"]
+                and result.get("previous_cache_position_id")
+                    == fields["expected_current_cache_position_id"]
+                and result.get("cache_position_id") == fields["proposed_cache_position_id"]
+                and result.get("identity_revision")
+                    == fields["expected_journal_identity_revision"] + 1
+                and result.get("lifecycle_state") == "pending_verification"
+            )
+        except Exception:
+            return False
 
     def _valid_identity_repair_command_result(self, result: object, command_id: int, lease_id: str) -> bool:
         """Fail closed unless the privileged claim pins the full local readiness scope."""
@@ -2348,6 +2933,32 @@ class NUIBridgeActor(Actor):
         except Exception:
             received_at_ns = None
 
+        # Durable post-commit verification is correlated before every other
+        # readiness lane and can only call the database-owned finalizer.
+        try:
+            verification_pending = (
+                NUIBridgeActor._correlate_identity_repair_verification_envelope(
+                    self,
+                    envelope,
+                )
+            )
+            if verification_pending is not None:
+                request = envelope.request
+                consumed = self._identity_repair_verification_pending.pop(
+                    request.request_id,
+                    None,
+                )
+                if consumed is not verification_pending:
+                    return False
+                return NUIBridgeActor._finalize_identity_repair_verification_envelope(
+                    self,
+                    envelope,
+                    verification_pending,
+                    received_at_ns,
+                )
+        except Exception:
+            return False
+
         # Command proof correlation is deliberately first and isolated from the
         # passive Task-15 registry: a command terminal can never create a passive
         # observation or a passive evidence watermark.
@@ -2504,6 +3115,285 @@ class NUIBridgeActor(Actor):
         ):
             return None
         return pending
+
+    def _correlate_identity_repair_verification_envelope(self, envelope):
+        """Return exact verification correlation without consuming its lease."""
+        if not _POSITION_READINESS_AVAILABLE or type(envelope) is not PositionReadinessEnvelope:
+            return None
+        request = getattr(envelope, "request", None)
+        if (
+            type(request) is not PositionReadinessRequest
+            or type(envelope.contract_version) is not int
+            or envelope.contract_version != 1
+            or type(request.contract_version) is not int
+            or request.contract_version != 1
+            or type(request.request_id) is not str
+            or not request.request_id
+            or type(request.client_id) is not ClientId
+            or type(request.account_id) is not AccountId
+            or type(request.instrument_id) is not InstrumentId
+        ):
+            return None
+        registry = getattr(self, "_identity_repair_verification_pending", None)
+        if type(registry) is not dict:
+            return None
+        pending = registry.get(request.request_id)
+        if type(pending) is not _IdentityRepairVerificationPending:
+            return None
+        readiness = pending.readiness_pending
+        if (
+            request.request_id != readiness.request_id
+            or request.client_id != readiness.client_id
+            or request.account_id != readiness.account_id
+            or request.instrument_id != readiness.instrument_id
+        ):
+            return None
+        return pending
+
+    def _finalize_identity_repair_verification_envelope(
+        self,
+        envelope,
+        pending: _IdentityRepairVerificationPending,
+        received_at_ns: object,
+    ) -> bool:
+        """Classify one exact Core terminal and call only its durable finalizer."""
+        try:
+            if (
+                type(pending) is not _IdentityRepairVerificationPending
+                or type(envelope) is not PositionReadinessEnvelope
+                or not NUIBridgeActor._is_nonnegative_readiness_int(received_at_ns)
+                or received_at_ns > pending.readiness_pending.deadline_ns
+                or pending.lease_expires_ts <= time.time()
+            ):
+                return False
+            request = envelope.request
+            freshness_ns = max(
+                1,
+                min(
+                    int(
+                        getattr(
+                            self.config,
+                            "position_readiness_freshness_secs",
+                            5,
+                        )
+                        or 5,
+                    ),
+                    60,
+                ),
+            ) * 1_000_000_000
+            outcome_value = (
+                envelope.outcome.value
+                if type(envelope.outcome) is PositionReadinessOutcome
+                else "MALFORMED"
+            )
+            health_value = (
+                envelope.health.value
+                if type(envelope.health) is PositionReadinessHealth
+                else "MALFORMED"
+            )
+            reported_position_mode = (
+                envelope.position_mode.strip().upper()
+                if type(envelope.position_mode) is str
+                and envelope.position_mode.strip()
+                else "MALFORMED"
+            )
+            provenance = []
+            if type(envelope.report_provenance) is tuple:
+                provenance = [
+                    value.value
+                    if type(value) is PositionReportProvenance
+                    else "MALFORMED"
+                    for value in envelope.report_provenance
+                ]
+
+            same_side_ids: list[str] = []
+            raw_reports: list[dict[str, object]] = []
+            structurally_valid = (
+                NUIBridgeActor._is_positive_readiness_int(request.generation)
+                and NUIBridgeActor._is_positive_readiness_int(
+                    envelope.mode_source_generation,
+                )
+                and NUIBridgeActor._is_nonnegative_readiness_int(
+                    envelope.mode_source_timestamp_ns,
+                )
+                and NUIBridgeActor._is_nonnegative_readiness_int(
+                    envelope.completed_at_ns,
+                )
+                and envelope.mode_source_timestamp_ns <= envelope.completed_at_ns
+                and pending.readiness_pending.requested_at_ns <= envelope.completed_at_ns
+                and envelope.completed_at_ns <= received_at_ns
+                and received_at_ns - envelope.completed_at_ns <= freshness_ns
+                and received_at_ns - envelope.mode_source_timestamp_ns
+                <= freshness_ns
+                and type(envelope.position_mode) is str
+                and envelope.position_mode.strip().upper() == pending.position_mode
+                and envelope.outcome is PositionReadinessOutcome.COMPLETE
+                and envelope.health is PositionReadinessHealth.HEALTHY
+                and type(envelope.raw_reports) is tuple
+                and type(envelope.report_provenance) is tuple
+                and bool(envelope.raw_reports)
+                and len(envelope.raw_reports) == len(envelope.report_provenance)
+                and all(
+                    item is PositionReportProvenance.NATIVE
+                    for item in envelope.report_provenance
+                )
+                and envelope.is_native_identity_proof
+            )
+            if structurally_valid:
+                seen_ids: set[PositionId] = set()
+                for report in envelope.raw_reports:
+                    if (
+                        type(report) is not PositionStatusReport
+                        or type(report.account_id) is not AccountId
+                        or report.account_id != pending.readiness_pending.account_id
+                        or type(report.instrument_id) is not InstrumentId
+                        or report.instrument_id != pending.readiness_pending.instrument_id
+                        or type(report.venue_position_id) is not PositionId
+                        or report.venue_position_id in seen_ids
+                        or type(report.position_side) is not PositionSide
+                        or report.position_side
+                        not in (PositionSide.LONG, PositionSide.SHORT)
+                        or type(report.quantity) is not Quantity
+                        or report.quantity.as_decimal() <= Decimal(0)
+                        or not NUIBridgeActor._is_nonnegative_readiness_int(report.ts_last)
+                        or not NUIBridgeActor._is_nonnegative_readiness_int(report.ts_init)
+                        or envelope.mode_source_timestamp_ns > report.ts_last
+                        or report.ts_last > report.ts_init
+                        or report.ts_init > envelope.completed_at_ns
+                        or received_at_ns - report.ts_last > freshness_ns
+                    ):
+                        structurally_valid = False
+                        same_side_ids = []
+                        raw_reports = []
+                        break
+                    seen_ids.add(report.venue_position_id)
+                    raw_reports.append(
+                        {
+                            "account_id": str(report.account_id),
+                            "instrument_id": str(report.instrument_id),
+                            "position_side": report.position_side.name,
+                            "quantity": str(report.quantity),
+                            "venue_position_id": str(report.venue_position_id),
+                            "ts_last": report.ts_last,
+                            "ts_init": report.ts_init,
+                        },
+                    )
+                    if report.position_side.name == pending.position_side:
+                        same_side_ids.append(str(report.venue_position_id))
+
+            committed_position_id = pending.readiness_pending.cache_position_id
+            if structurally_valid and len(same_side_ids) == 1:
+                if same_side_ids[0] == committed_position_id:
+                    verification_outcome = "verified"
+                elif any(
+                    report["venue_position_id"] == committed_position_id
+                    for report in raw_reports
+                ):
+                    verification_outcome = "unproven"
+                else:
+                    verification_outcome = "failed"
+                error_detail = (
+                    "committed_identity_present_on_opposite_side"
+                    if verification_outcome == "unproven"
+                    else ""
+                )
+            else:
+                verification_outcome = "unproven"
+                error_detail = "identity_repair_verification_unproven"
+
+            sole_same_side = next(
+                (
+                    report
+                    for report in raw_reports
+                    if report["position_side"] == pending.position_side
+                ),
+                None,
+            ) if len(same_side_ids) == 1 else None
+
+            receipt = {
+                "request_id": request.request_id,
+                "client_id": str(request.client_id),
+                "account_id": str(request.account_id),
+                "instrument_id": str(request.instrument_id),
+                "manager_strategy_id": pending.readiness_pending.manager_strategy_id,
+                "nt_strategy_id": pending.readiness_pending.nt_strategy_id,
+                "venue": pending.readiness_pending.venue,
+                "opening_order_id": pending.readiness_pending.opening_client_order_id,
+                "position_mode": pending.position_mode,
+                "reported_position_mode": reported_position_mode,
+                "outcome": outcome_value,
+                "health": health_value,
+                "provenance": provenance,
+                "raw_reports": raw_reports,
+                "same_side_report_ids": same_side_ids,
+                "committed_position_id": committed_position_id,
+                "reported_position_id": (
+                    sole_same_side["venue_position_id"]
+                    if sole_same_side is not None
+                    else ""
+                ),
+                "position_side": pending.position_side,
+                "quantity": (
+                    sole_same_side["quantity"]
+                    if sole_same_side is not None
+                    else ""
+                ),
+                "request_generation": request.generation,
+                "mode_source_generation": envelope.mode_source_generation,
+                "mode_source_timestamp_ns": envelope.mode_source_timestamp_ns,
+                "report_observed_at_ns": (
+                    sole_same_side["ts_last"]
+                    if sole_same_side is not None
+                    else None
+                ),
+                "completed_at_ns": envelope.completed_at_ns,
+                "received_at_ns": received_at_ns,
+                "requested_at_ns": pending.readiness_pending.requested_at_ns,
+                "deadline_ns": pending.readiness_pending.deadline_ns,
+                "freshness_ns": freshness_ns,
+            }
+            transport = getattr(self, "_identity_repair_executor_transport", None)
+            if transport is None or not getattr(transport, "enabled", False):
+                return False
+            result = transport.finalize_verification(
+                command_id=pending.command_id,
+                lease_id=pending.lease_id,
+                verification_attempt=pending.verification_attempt,
+                outcome=verification_outcome,
+                readiness_receipt=receipt,
+                error_detail=error_detail,
+            )
+            if type(result) is not dict:
+                return False
+            expected_state = {
+                "verified": {"verified"},
+                "failed": {"failed"},
+                "unproven": {"pending", "manual_review_required"},
+            }[verification_outcome]
+            expected_lifecycle = {
+                "verified": {"operator_repaired", "auto_repaired"},
+                "failed": {"verification_failed"},
+                "unproven": {"pending_verification"},
+            }[verification_outcome]
+            return (
+                set(result)
+                == {
+                    "command_id",
+                    "repair_id",
+                    "candidate_version",
+                    "verification_state",
+                    "verification_attempts",
+                    "lifecycle_state",
+                }
+                and result["command_id"] == pending.command_id
+                and result["repair_id"] == pending.repair_id
+                and result["candidate_version"] == pending.candidate_version
+                and result["verification_attempts"] == pending.verification_attempt
+                and result["verification_state"] in expected_state
+                and result["lifecycle_state"] in expected_lifecycle
+            )
+        except Exception:
+            return False
 
     def _build_position_readiness_evidence(
         self,

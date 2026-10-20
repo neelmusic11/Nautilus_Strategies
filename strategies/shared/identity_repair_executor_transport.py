@@ -124,6 +124,18 @@ class IdentityRepairExecutorTransport:
                     getattr(sdk, "ClaimIdentityRepairCommandRequest", None), type
                 ),
                 callable(getattr(sdk, "claim_identity_repair_command", None)),
+                isinstance(
+                    getattr(sdk, "ClaimIdentityRepairVerificationRequest", None), type
+                ),
+                callable(getattr(sdk, "claim_identity_repair_verification", None)),
+                isinstance(
+                    getattr(sdk, "FinalizeIdentityRepairVerificationRequest", None), type
+                ),
+                callable(getattr(sdk, "finalize_identity_repair_verification", None)),
+                isinstance(
+                    getattr(sdk, "RecoverIdentityRepairCommandRequest", None), type
+                ),
+                callable(getattr(sdk, "recover_identity_repair_command", None)),
             )
         )
 
@@ -207,3 +219,66 @@ class IdentityRepairExecutorTransport:
             lease_seconds=lease_seconds,
         )
         return self.claim(request)
+
+    def execute_apply(self, **request_fields: Any) -> Any:
+        """Construct and execute the exact Core apply request."""
+        if not self.enabled:
+            raise IdentityRepairExecutorUnavailable(self.disabled_reason)
+        request = self._sdk.IdentityRepairApplyRequest(**request_fields)
+        return self.execute(request)
+
+    def claim_verification(
+        self,
+        *,
+        command_id: int,
+        lease_id: str,
+        lease_seconds: float | int,
+    ) -> Any:
+        if not self.enabled:
+            raise IdentityRepairExecutorUnavailable(self.disabled_reason)
+        request = self._sdk.ClaimIdentityRepairVerificationRequest(
+            command_id=command_id,
+            lease_id=lease_id,
+            lease_seconds=lease_seconds,
+        )
+        return self._call(
+            request,
+            "ClaimIdentityRepairVerificationRequest",
+            "claim_identity_repair_verification",
+        )
+
+    def finalize_verification(
+        self,
+        *,
+        command_id: int,
+        lease_id: str,
+        verification_attempt: int,
+        outcome: str,
+        readiness_receipt: dict[str, Any],
+        error_detail: str = "",
+    ) -> Any:
+        if not self.enabled:
+            raise IdentityRepairExecutorUnavailable(self.disabled_reason)
+        request = self._sdk.FinalizeIdentityRepairVerificationRequest(
+            command_id=command_id,
+            lease_id=lease_id,
+            verification_attempt=verification_attempt,
+            outcome=outcome,
+            readiness_receipt=readiness_receipt,
+            error_detail=error_detail,
+        )
+        return self._call(
+            request,
+            "FinalizeIdentityRepairVerificationRequest",
+            "finalize_identity_repair_verification",
+        )
+
+    def recover_command(self, *, command_id: int) -> Any:
+        if not self.enabled:
+            raise IdentityRepairExecutorUnavailable(self.disabled_reason)
+        request = self._sdk.RecoverIdentityRepairCommandRequest(command_id=command_id)
+        return self._call(
+            request,
+            "RecoverIdentityRepairCommandRequest",
+            "recover_identity_repair_command",
+        )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from dataclasses import replace
 from pathlib import Path
 import re
 from decimal import Decimal
@@ -35,6 +36,10 @@ class _Transport:
 
     def __init__(self):
         self.claims = []
+        self.applies = []
+        self.verification_claims = []
+        self.finalizations = []
+        self.recoveries = []
 
     def claim_command(self, **kwargs):
         self.claims.append(kwargs)
@@ -57,6 +62,65 @@ class _Transport:
             opening_order_id="O-20261010-040008-NT-S8-1",
         )
 
+    def execute_apply(self, **kwargs):
+        self.applies.append(kwargs)
+        return {
+            "repair_id": kwargs["repair_id"],
+            "journal_trade_id": 301,
+            "previous_cache_position_id": kwargs["expected_current_cache_position_id"],
+            "cache_position_id": kwargs["proposed_cache_position_id"],
+            "identity_revision": kwargs["expected_journal_identity_revision"] + 1,
+            "candidate_version": kwargs["expected_candidate_version"],
+            "evidence_snapshot_hash": kwargs["expected_evidence_snapshot_hash"],
+            "lifecycle_state": "pending_verification",
+        }
+
+    def claim_verification(self, **kwargs):
+        self.verification_claims.append(kwargs)
+        return SimpleNamespace(
+            command_id=kwargs["command_id"],
+            lease_id=kwargs["lease_id"],
+            lease_expires_ts=9_999_999_999.0,
+            verification_attempt=1,
+            repair_id=22,
+            candidate_version=3,
+            actor="executor",
+            manager_strategy_id="S8",
+            nt_strategy_id="Strategy-S8",
+            venue="BINANCE",
+            client_id="BINANCE",
+            account_id="BINANCE-001",
+            position_mode="HEDGING",
+            position_side="LONG",
+            instrument_id="ETHUSDT-PERP.BINANCE",
+            cache_position_id="ETHUSDT-PERP.BINANCE-LONG",
+            opening_order_id="O-20261010-040008-NT-S8-1",
+            identity_revision=8,
+        )
+
+    def finalize_verification(self, **kwargs):
+        self.finalizations.append(kwargs)
+        return {
+            "command_id": kwargs["command_id"],
+            "repair_id": 22,
+            "candidate_version": 3,
+            "verification_state": {
+                "verified": "verified",
+                "failed": "failed",
+                "unproven": "pending",
+            }[kwargs["outcome"]],
+            "verification_attempts": 1,
+            "lifecycle_state": {
+                "verified": "operator_repaired",
+                "failed": "verification_failed",
+                "unproven": "pending_verification",
+            }[kwargs["outcome"]],
+        }
+
+    def recover_command(self, **kwargs):
+        self.recoveries.append(kwargs)
+        return {"command_id": kwargs["command_id"]}
+
 
 def _actor():
     sent = []
@@ -68,6 +132,9 @@ def _actor():
         _identity_repair_command_stopping=False,
         _identity_repair_command_pending={},
         _identity_repair_command_proofs={},
+        _identity_repair_verification_lock=__import__("threading").Lock(),
+        _identity_repair_verification_pending={},
+        _identity_repair_verification_stopping=False,
         _identity_repair_executor_transport=_Transport(),
         _identity_repair_observation_lock=__import__("threading").RLock(),
         _identity_repair_observation_lifecycle_lock=__import__("threading").Lock(),
@@ -200,7 +267,9 @@ def test_command_id_query_uses_only_nui_commands_and_clock_expiry(monkeypatch):
     assert "SELECT c.id" in sql
     assert "extract(epoch FROM clock_timestamp())" in sql
     assert "SELECT" in sql and not re.search(r"\b(UPDATE|INSERT|DELETE)\b", sql)
-    assert "c.status = 'pending' AND c.lifecycle_state = 'queued'" in sql
+    assert "c.status = 'pending'" in sql
+    assert "c.lifecycle_state = 'queued'" in sql
+    assert "c.retry_count < 5" in sql
     assert "c.status = 'processing'" in sql
     assert "c.lifecycle_state = 'claimed'" in sql
     assert (
@@ -350,12 +419,405 @@ def test_expired_command_proof_is_replaced_without_any_post_claim_read(monkeypat
     actor, sent = _actor()
     monkeypatch.setattr(bridge, "_POSITION_READINESS_AVAILABLE", True)
     monkeypatch.setattr(bridge.NUIBridgeActor, "_identity_repair_read_dsn", lambda _: "dsn")
-    monkeypatch.setattr(bridge, "_read_identity_repair_command_ids", lambda *_: [1])
-    actor._identity_repair_command_proofs[1] = SimpleNamespace(
-        pending=SimpleNamespace(lease_expires_ts=0.0),
+    monkeypatch.setattr(bridge, "_read_identity_repair_command_ids", lambda *_: [11])
+    expired_pending = replace(_command_pending(), lease_expires_ts=0.0)
+    actor._identity_repair_command_proofs[11] = bridge._IdentityRepairCommandProof(
+        pending=expired_pending,
+        evidence=SimpleNamespace(),
     )
     assert bridge.NUIBridgeActor._poll_identity_repair_commands(actor) is True
     assert len(sent) == 1
+
+
+def test_live_command_proof_is_applied_before_any_reclaim_or_new_readiness(monkeypatch):
+    actor, sent = _actor()
+    proof = bridge._IdentityRepairCommandProof(
+        pending=replace(_command_pending(), lease_expires_ts=9_999_999_999.0),
+        evidence=SimpleNamespace(),
+    )
+    actor._identity_repair_command_proofs[proof.pending.command_id] = proof
+    applied = []
+    monkeypatch.setattr(
+        bridge.NUIBridgeActor,
+        "_apply_identity_repair_command_proof",
+        lambda self, value: applied.append(value) or True,
+    )
+    monkeypatch.setattr(bridge, "_POSITION_READINESS_AVAILABLE", True)
+    monkeypatch.setattr(bridge.NUIBridgeActor, "_identity_repair_read_dsn", lambda _: "dsn")
+    monkeypatch.setattr(
+        bridge,
+        "_read_identity_repair_command_ids",
+        lambda *_: pytest.fail("a live local proof must precede discovery"),
+    )
+
+    assert bridge.NUIBridgeActor._poll_identity_repair_commands(actor) is True
+    assert applied == [proof]
+    assert actor._identity_repair_command_proofs == {}
+    assert actor._identity_repair_executor_transport.claims == []
+    assert sent == []
+
+
+def test_apply_command_proof_accepts_only_exact_pending_verification_result(monkeypatch):
+    actor, _ = _actor()
+    pending = _command_pending()
+    proof = bridge._IdentityRepairCommandProof(
+        pending=pending,
+        evidence=SimpleNamespace(),
+    )
+    fields = {
+        "repair_id": 22,
+        "expected_candidate_version": 3,
+        "expected_evidence_snapshot_hash": "sha256:evidence",
+        "expected_candidate_fingerprint": "sha256:candidate",
+        "expected_journal_identity_revision": 7,
+        "expected_current_cache_position_id": "OLD-POSITION-ID",
+        "proposed_cache_position_id": "ETHUSDT-PERP.BINANCE-LONG",
+        "actor": "executor",
+        "command_id": 11,
+        "command_lease_id": "lease-1",
+        "readiness_receipt": {"request_id": "request-1"},
+    }
+    monkeypatch.setattr(
+        bridge.NUIBridgeActor,
+        "_build_identity_repair_apply_fields",
+        lambda self, value: fields if value is proof else None,
+    )
+
+    assert bridge.NUIBridgeActor._apply_identity_repair_command_proof(actor, proof)
+    assert actor._identity_repair_executor_transport.applies == [fields]
+
+    actor._identity_repair_executor_transport.execute_apply = lambda **_: {
+        **actor._identity_repair_executor_transport.applies[0],
+        "lifecycle_state": "operator_repaired",
+    }
+    assert not bridge.NUIBridgeActor._apply_identity_repair_command_proof(actor, proof)
+
+
+def test_verifier_claims_exact_id_then_sends_one_fresh_readiness(monkeypatch):
+    actor, sent = _actor()
+    monkeypatch.setattr(bridge, "_POSITION_READINESS_AVAILABLE", True)
+    monkeypatch.setattr(bridge.NUIBridgeActor, "_identity_repair_read_dsn", lambda _: "dsn")
+    monkeypatch.setattr(
+        bridge,
+        "_read_identity_repair_verification_command_ids",
+        lambda *_: [17],
+    )
+    monkeypatch.setattr(
+        bridge,
+        "_read_identity_repair_recovery_command_ids",
+        lambda *_: [],
+    )
+    real_uuid4 = bridge.uuid.uuid4
+    values = iter(("verify-lease", real_uuid4()))
+    monkeypatch.setattr(bridge.uuid, "uuid4", lambda: next(values))
+
+    assert bridge.NUIBridgeActor._poll_identity_repair_verifications(actor)
+    assert actor._identity_repair_executor_transport.verification_claims == [
+        {"command_id": 17, "lease_id": "verify-lease", "lease_seconds": 120},
+    ]
+    assert len(sent) == 1
+    assert sent[0]["endpoint"] == "ExecEngine.generate_position_readiness"
+    assert len(actor._identity_repair_verification_pending) == 1
+
+
+def _verification_pending():
+    readiness = bridge._PositionReadinessPending(
+        "verify-request",
+        ClientId("BINANCE"),
+        AccountId("BINANCE-001"),
+        InstrumentId.from_str("ETHUSDT-PERP.BINANCE"),
+        "S8",
+        "Strategy-S8",
+        "S8",
+        "O-20261010-040008-NT-S8-1",
+        "ETHUSDT-PERP.BINANCE-LONG",
+        "BINANCE",
+        NOW_NS - 1_000_000_000,
+        NOW_NS + 5_000_000_000,
+    )
+    return bridge._IdentityRepairVerificationPending(
+        command_id=17,
+        lease_id="verify-lease",
+        lease_expires_ts=9_999_999_999.0,
+        verification_attempt=1,
+        repair_id=22,
+        candidate_version=3,
+        actor="executor",
+        position_mode="HEDGING",
+        position_side="LONG",
+        identity_revision=8,
+        readiness_pending=readiness,
+    )
+
+
+def _verification_envelope(pending, position_ids):
+    request = PositionReadinessRequest(
+        pending.readiness_pending.client_id,
+        pending.readiness_pending.account_id,
+        pending.readiness_pending.instrument_id,
+        pending.readiness_pending.request_id,
+        1,
+    )
+    reports = tuple(
+        PositionStatusReport(
+            request.account_id,
+            request.instrument_id,
+            PositionSide.LONG,
+            Quantity.from_str("1"),
+            UUID4(),
+            NOW_NS,
+            NOW_NS,
+            PositionId(position_id),
+            Decimal("100"),
+        )
+        for position_id in position_ids
+    )
+    return PositionReadinessEnvelope(
+        request,
+        PositionReadinessOutcome.COMPLETE,
+        PositionReadinessHealth.HEALTHY,
+        "HEDGING",
+        NOW_NS,
+        1,
+        NOW_NS,
+        reports,
+        tuple(PositionReportProvenance.NATIVE for _ in reports),
+    )
+
+
+@pytest.mark.parametrize(
+    ("position_ids", "expected_outcome"),
+    (
+        (("ETHUSDT-PERP.BINANCE-LONG",), "verified"),
+        (("OTHER-POSITION-ID",), "failed"),
+        (("ETHUSDT-PERP.BINANCE-LONG", "OTHER-POSITION-ID"), "unproven"),
+    ),
+)
+def test_verifier_finalizes_unique_target_contradiction_or_ambiguity(
+    monkeypatch, position_ids, expected_outcome
+):
+    pending = _verification_pending()
+    actor, _ = _actor()
+    actor._identity_repair_verification_pending = {
+        pending.readiness_pending.request_id: pending,
+    }
+    monkeypatch.setattr(bridge, "_POSITION_READINESS_AVAILABLE", True)
+
+    assert bridge.NUIBridgeActor._on_position_readiness_envelope(
+        actor,
+        _verification_envelope(pending, position_ids),
+    )
+    assert not actor._identity_repair_verification_pending
+    call = actor._identity_repair_executor_transport.finalizations[-1]
+    assert call["outcome"] == expected_outcome
+    assert call["readiness_receipt"]["same_side_report_ids"] == list(position_ids)
+    receipt = call["readiness_receipt"]
+    assert receipt["manager_strategy_id"] == "S8"
+    assert receipt["nt_strategy_id"] == "Strategy-S8"
+    assert receipt["opening_order_id"] == "O-20261010-040008-NT-S8-1"
+    assert [row["venue_position_id"] for row in receipt["raw_reports"]] == list(
+        position_ids,
+    )
+
+
+def test_verifier_keeps_opposite_side_committed_identity_unproven(monkeypatch):
+    pending = _verification_pending()
+    actor, _ = _actor()
+    actor._identity_repair_verification_pending = {
+        pending.readiness_pending.request_id: pending,
+    }
+    monkeypatch.setattr(bridge, "_POSITION_READINESS_AVAILABLE", True)
+    request = PositionReadinessRequest(
+        pending.readiness_pending.client_id,
+        pending.readiness_pending.account_id,
+        pending.readiness_pending.instrument_id,
+        pending.readiness_pending.request_id,
+        1,
+    )
+    reports = (
+        PositionStatusReport(
+            request.account_id, request.instrument_id, PositionSide.LONG,
+            Quantity.from_str("1"), UUID4(), NOW_NS, NOW_NS,
+            PositionId("OTHER-POSITION-ID"), Decimal("100"),
+        ),
+        PositionStatusReport(
+            request.account_id, request.instrument_id, PositionSide.SHORT,
+            Quantity.from_str("1"), UUID4(), NOW_NS, NOW_NS,
+            PositionId("ETHUSDT-PERP.BINANCE-LONG"), Decimal("100"),
+        ),
+    )
+    envelope = PositionReadinessEnvelope(
+        request, PositionReadinessOutcome.COMPLETE,
+        PositionReadinessHealth.HEALTHY, "HEDGING", NOW_NS, 1, NOW_NS,
+        reports, (PositionReportProvenance.NATIVE, PositionReportProvenance.NATIVE),
+    )
+
+    assert bridge.NUIBridgeActor._on_position_readiness_envelope(actor, envelope)
+    call = actor._identity_repair_executor_transport.finalizations[-1]
+    assert call["outcome"] == "unproven"
+
+
+def test_verifier_normalizes_blank_degraded_mode_for_durable_unproven(monkeypatch):
+    pending = _verification_pending()
+    actor, _ = _actor()
+    actor._identity_repair_verification_pending = {
+        pending.readiness_pending.request_id: pending,
+    }
+    monkeypatch.setattr(bridge, "_POSITION_READINESS_AVAILABLE", True)
+    envelope = replace(
+        _verification_envelope(pending, ("ETHUSDT-PERP.BINANCE-LONG",)),
+        health=PositionReadinessHealth.DEGRADED,
+        position_mode="",
+    )
+
+    assert bridge.NUIBridgeActor._on_position_readiness_envelope(actor, envelope)
+    call = actor._identity_repair_executor_transport.finalizations[-1]
+    assert call["outcome"] == "unproven"
+    assert call["readiness_receipt"]["reported_position_mode"] == "MALFORMED"
+
+
+def test_verifier_finalizes_complete_empty_as_unproven(monkeypatch):
+    pending = _verification_pending()
+    actor, _ = _actor()
+    actor._identity_repair_verification_pending = {
+        pending.readiness_pending.request_id: pending,
+    }
+    monkeypatch.setattr(bridge, "_POSITION_READINESS_AVAILABLE", True)
+    request = PositionReadinessRequest(
+        pending.readiness_pending.client_id,
+        pending.readiness_pending.account_id,
+        pending.readiness_pending.instrument_id,
+        pending.readiness_pending.request_id,
+        1,
+    )
+    envelope = PositionReadinessEnvelope.complete_empty(
+        request=request,
+        position_mode="HEDGING",
+        mode_source_timestamp_ns=NOW_NS,
+        mode_source_generation=1,
+        completed_at_ns=NOW_NS,
+    )
+
+    assert bridge.NUIBridgeActor._on_position_readiness_envelope(actor, envelope)
+    call = actor._identity_repair_executor_transport.finalizations[-1]
+    assert call["outcome"] == "unproven"
+    assert call["readiness_receipt"]["outcome"] == "COMPLETE_EMPTY"
+    assert call["readiness_receipt"]["same_side_report_ids"] == []
+
+
+def test_verifier_rejects_stale_mode_metadata_as_unproven(monkeypatch):
+    pending = _verification_pending()
+    actor, _ = _actor()
+    actor._identity_repair_verification_pending = {
+        pending.readiness_pending.request_id: pending,
+    }
+    monkeypatch.setattr(bridge, "_POSITION_READINESS_AVAILABLE", True)
+    envelope = replace(
+        _verification_envelope(
+            pending,
+            ("ETHUSDT-PERP.BINANCE-LONG",),
+        ),
+        mode_source_timestamp_ns=1,
+    )
+
+    assert bridge.NUIBridgeActor._on_position_readiness_envelope(actor, envelope)
+    call = actor._identity_repair_executor_transport.finalizations[-1]
+    assert call["outcome"] == "unproven"
+    assert call["readiness_receipt"]["same_side_report_ids"] == []
+
+
+def test_verifier_wrong_scope_retains_pending_for_the_real_terminal(monkeypatch):
+    pending = _verification_pending()
+    actor, _ = _actor()
+    actor._identity_repair_verification_pending = {
+        pending.readiness_pending.request_id: pending,
+    }
+    monkeypatch.setattr(bridge, "_POSITION_READINESS_AVAILABLE", True)
+    wrong_request = PositionReadinessRequest(
+        pending.readiness_pending.client_id,
+        AccountId("BINANCE-OTHER"),
+        pending.readiness_pending.instrument_id,
+        pending.readiness_pending.request_id,
+        1,
+    )
+    wrong = PositionReadinessEnvelope.complete_empty(
+        request=wrong_request,
+        position_mode="HEDGING",
+        mode_source_timestamp_ns=NOW_NS,
+        mode_source_generation=1,
+        completed_at_ns=NOW_NS,
+    )
+
+    assert not bridge.NUIBridgeActor._on_position_readiness_envelope(actor, wrong)
+    assert actor._identity_repair_verification_pending == {
+        pending.readiness_pending.request_id: pending,
+    }
+    assert actor._identity_repair_executor_transport.finalizations == []
+
+
+def test_verifier_recovers_exhausted_exact_id_before_claiming(monkeypatch):
+    actor, sent = _actor()
+    monkeypatch.setattr(bridge, "_POSITION_READINESS_AVAILABLE", True)
+    monkeypatch.setattr(bridge.NUIBridgeActor, "_identity_repair_read_dsn", lambda _: "dsn")
+    monkeypatch.setattr(
+        bridge,
+        "_read_identity_repair_recovery_command_ids",
+        lambda *_: [19],
+    )
+    monkeypatch.setattr(
+        bridge,
+        "_read_identity_repair_verification_command_ids",
+        lambda *_: pytest.fail("recovery must precede claim discovery"),
+    )
+
+    assert bridge.NUIBridgeActor._poll_identity_repair_verifications(actor)
+    assert actor._identity_repair_executor_transport.recoveries == [{"command_id": 19}]
+    assert actor._identity_repair_executor_transport.verification_claims == []
+    assert sent == []
+
+
+def test_command_and_verification_pollers_reclaim_only_expired_local_reservations(
+    monkeypatch,
+):
+    actor, _ = _actor()
+    monkeypatch.setattr(bridge, "_POSITION_READINESS_AVAILABLE", True)
+    monkeypatch.setattr(bridge.NUIBridgeActor, "_identity_repair_read_dsn", lambda _: "dsn")
+    monkeypatch.setattr(bridge, "_read_identity_repair_command_ids", lambda *_: [])
+    monkeypatch.setattr(
+        bridge,
+        "_read_identity_repair_recovery_command_ids",
+        lambda *_: [],
+    )
+    monkeypatch.setattr(
+        bridge,
+        "_read_identity_repair_verification_command_ids",
+        lambda *_: [],
+    )
+    command = _command_pending()
+    expired_command = replace(
+        command,
+        readiness_pending=replace(
+            command.readiness_pending,
+            deadline_ns=NOW_NS - 1,
+        ),
+    )
+    verification = _verification_pending()
+    expired_verification = replace(
+        verification,
+        readiness_pending=replace(
+            verification.readiness_pending,
+            deadline_ns=NOW_NS - 1,
+        ),
+    )
+    actor._identity_repair_command_pending = {"expired-command": expired_command}
+    actor._identity_repair_verification_pending = {
+        "expired-verification": expired_verification,
+    }
+
+    assert not bridge.NUIBridgeActor._poll_identity_repair_commands(actor)
+    assert not bridge.NUIBridgeActor._poll_identity_repair_verifications(actor)
+    assert actor._identity_repair_command_pending == {}
+    assert actor._identity_repair_verification_pending == {}
 
 
 def test_on_stop_cancels_timer_drains_lock_and_clears_registries():
@@ -385,11 +847,14 @@ def test_on_stop_cancels_timer_drains_lock_and_clears_registries():
     actor.log.info = lambda *_: None
     actor._identity_repair_command_pending["r"] = object()
     actor._identity_repair_command_proofs[1] = object()
+    actor._identity_repair_verification_pending["v"] = object()
     bridge.NUIBridgeActor.on_stop(actor)
     assert calls[0] == "nui_bridge_identity_repair_command_poll"
+    assert "nui_bridge_identity_repair_verification_poll" in calls
     assert (
         not actor._identity_repair_command_pending
         and not actor._identity_repair_command_proofs
+        and not actor._identity_repair_verification_pending
     )
     assert actor._identity_repair_command_stopping
 
@@ -418,7 +883,7 @@ def test_source_boundary_forbids_execution_and_mutation_lanes():
         "DELETE ",
         ".execute(",
         "enqueue",
-        "apply_identity_repair",
+        ".apply_identity_repair(",
     ):
         assert token not in body
 

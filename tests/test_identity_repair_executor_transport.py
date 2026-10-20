@@ -33,12 +33,37 @@ class Conn:
         self.closed += 1
 
 
-def install(monkeypatch, *, apply=None, claim=None, connect=None):
+def install(
+    monkeypatch,
+    *,
+    apply=None,
+    claim=None,
+    claim_verification=None,
+    finalize_verification=None,
+    recover=None,
+    connect=None,
+):
+    def request_type(name):
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+        return type(name, (), {"__init__": __init__})
+
     sdk = types.SimpleNamespace(
-        IdentityRepairApplyRequest=type("Req", (), {}),
+        IdentityRepairApplyRequest=request_type("Req"),
         apply_identity_repair=apply or (lambda *_: {"ok": True}),
-        ClaimIdentityRepairCommandRequest=type("ClaimReq", (), {}),
+        ClaimIdentityRepairCommandRequest=request_type("ClaimReq"),
         claim_identity_repair_command=claim or (lambda *_: {"claimed": True}),
+        ClaimIdentityRepairVerificationRequest=request_type("VerifyClaimReq"),
+        claim_identity_repair_verification=(
+            claim_verification or (lambda *_: {"verification_claimed": True})
+        ),
+        FinalizeIdentityRepairVerificationRequest=request_type("VerifyFinalizeReq"),
+        finalize_identity_repair_verification=(
+            finalize_verification or (lambda *_: {"verification_finalized": True})
+        ),
+        RecoverIdentityRepairCommandRequest=request_type("RecoverReq"),
+        recover_identity_repair_command=recover or (lambda *_: {"recovered": True}),
     )
     monkeypatch.setitem(sys.modules, "sdk.identity_repair_executor", sdk)
     monkeypatch.setitem(
@@ -47,6 +72,35 @@ def install(monkeypatch, *, apply=None, claim=None, connect=None):
         types.SimpleNamespace(connect=connect or (lambda *_a, **_k: Conn())),
     )
     return sdk
+
+
+def test_task18_wrappers_construct_only_core_sdk_requests(monkeypatch):
+    calls = []
+    sdk = install(
+        monkeypatch,
+        claim_verification=lambda _conn, request: calls.append(("claim", request)) or "claimed",
+        finalize_verification=lambda _conn, request: calls.append(("finalize", request)) or "finalized",
+        recover=lambda _conn, request: calls.append(("recover", request)) or "recovered",
+    )
+    transport = IdentityRepairExecutorTransport("postgresql://u:p@h/db")
+
+    assert transport.claim_verification(
+        command_id=7, lease_id="verify", lease_seconds=30,
+    ) == "claimed"
+    assert transport.finalize_verification(
+        command_id=7,
+        lease_id="verify",
+        verification_attempt=2,
+        outcome="unproven",
+        readiness_receipt={"committed_position_id": "P", "same_side_report_ids": []},
+        error_detail="empty",
+    ) == "finalized"
+    assert transport.recover_command(command_id=7) == "recovered"
+    assert [kind for kind, _request in calls] == ["claim", "finalize", "recover"]
+    assert type(calls[0][1]) is sdk.ClaimIdentityRepairVerificationRequest
+    assert type(calls[1][1]) is sdk.FinalizeIdentityRepairVerificationRequest
+    assert calls[1][1].verification_attempt == 2
+    assert type(calls[2][1]) is sdk.RecoverIdentityRepairCommandRequest
 
 
 def test_absent_dsn_is_disabled_without_importing_or_connecting(monkeypatch):
@@ -102,12 +156,7 @@ def test_invalid_dsn_disables_without_importing_sdk_or_connecting(monkeypatch, d
     ],
 )
 def test_valid_url_dsn_requires_host_but_accepts_userinfo_and_ipv6(monkeypatch, dsn):
-    sdk = types.SimpleNamespace(
-        IdentityRepairApplyRequest=type("Req", (), {}),
-        apply_identity_repair=lambda *_a: None,
-        ClaimIdentityRepairCommandRequest=type("ClaimReq", (), {}),
-        claim_identity_repair_command=lambda *_a: None,
-    )
+    sdk = install(monkeypatch)
     monkeypatch.setattr(
         transport_module,
         "_import_module",
@@ -151,12 +200,7 @@ def test_keyword_dsn_rejects_unknown_duplicate_blank_or_malformed_fields(
     ],
 )
 def test_supported_keyword_dsn_constructs_without_connecting(monkeypatch, dsn):
-    sdk = types.SimpleNamespace(
-        IdentityRepairApplyRequest=type("Req", (), {}),
-        apply_identity_repair=lambda *_a: None,
-        ClaimIdentityRepairCommandRequest=type("ClaimReq", (), {}),
-        claim_identity_repair_command=lambda *_a: None,
-    )
+    sdk = install(monkeypatch)
     imports = []
     monkeypatch.setattr(
         transport_module,

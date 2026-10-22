@@ -2593,13 +2593,14 @@ def _format_ts(ts) -> str:
     return ts.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def run_dbv3_startup_gates(*, mode: str) -> None:
+def run_dbv3_startup_gates(*, mode: str, account: str) -> None:
     """Fail-closed DB gates for live execution.
 
     Blocks startup when:
       - PG is unreachable
       - Required tables are missing
-      - Marketdata freshness is outside the required windows
+      - Marketdata freshness for the configured account route is outside the
+        required windows
 
     Notes:
       - For --dry-run we still enforce gates (safe-by-default).
@@ -2640,32 +2641,39 @@ def run_dbv3_startup_gates(*, mode: str) -> None:
             if not exists:
                 issues.append(f"missing marketdata table: {table}")
 
-        max_6h = _pg_max_ts(
-            md_conn,
-            "SELECT MAX(ts) FROM candles WHERE venue=%s AND timeframe='6h'",
-            ("BINANCE",),
-        )
-        max_1h = _pg_max_ts(
-            md_conn,
-            "SELECT MAX(ts) FROM candles WHERE venue=%s AND timeframe='1h'",
-            ("BINANCE",),
-        )
-        max_5m = _pg_max_ts(
-            md_conn,
-            "SELECT MAX(ts) FROM candles_5m WHERE venue=%s",
-            ("BINANCE",),
-        )
+        needs_futures = account in {"futures", "dual"}
+        needs_spot = account in {"spot", "dual"}
+        max_6h = None
+        max_1h = None
+        max_5m = None
 
-        log.info("[DBV3] candles timeframe=6h max_ts=%s", _format_ts(max_6h))
-        log.info("[DBV3] candles timeframe=1h max_ts=%s", _format_ts(max_1h))
-        log.info("[DBV3] candles_5m max_ts=%s", _format_ts(max_5m))
+        if needs_futures:
+            max_6h = _pg_max_ts(
+                md_conn,
+                "SELECT MAX(ts) FROM candles WHERE venue=%s AND timeframe='6h'",
+                ("BINANCE",),
+            )
+            max_1h = _pg_max_ts(
+                md_conn,
+                "SELECT MAX(ts) FROM candles WHERE venue=%s AND timeframe='1h'",
+                ("BINANCE",),
+            )
+            log.info("[DBV3] candles timeframe=6h max_ts=%s", _format_ts(max_6h))
+            log.info("[DBV3] candles timeframe=1h max_ts=%s", _format_ts(max_1h))
+            if max_6h is None:
+                issues.append("no 6h candles present in PG (candles timeframe='6h')")
+            if max_1h is None:
+                issues.append("no 1h candles present in PG (candles timeframe='1h')")
 
-        if max_6h is None:
-            issues.append("no 6h candles present in PG (candles timeframe='6h')")
-        if max_1h is None:
-            issues.append("no 1h candles present in PG (candles timeframe='1h')")
-        if max_5m is None:
-            issues.append("no 5m candles present in PG (candles_5m)")
+        if needs_spot:
+            max_5m = _pg_max_ts(
+                md_conn,
+                "SELECT MAX(ts) FROM candles_5m WHERE venue=%s",
+                ("BINANCE",),
+            )
+            log.info("[DBV3] candles_5m max_ts=%s", _format_ts(max_5m))
+            if max_5m is None:
+                issues.append("no 5m candles present in PG (candles_5m)")
 
         # Freshness policy:
         #   - 6h: boundary-based with a 2h grace window.
@@ -2901,7 +2909,10 @@ def main() -> None:
 
     # ── DBV3 startup gates (fail-closed) ─────────────────────────────────
     # Blocks strategy start if PG is unreachable/stale or required tables are missing.
-    run_dbv3_startup_gates(mode=_resolve_mode_str(dry_run, demo, testnet))
+    run_dbv3_startup_gates(
+        mode=_resolve_mode_str(dry_run, demo, testnet),
+        account=account,
+    )
 
     # ── B.0 Phase 0 — trading_ops PG reachability (fail-closed) ──────────
     # Complements run_dbv3_startup_gates above: that gate validates the

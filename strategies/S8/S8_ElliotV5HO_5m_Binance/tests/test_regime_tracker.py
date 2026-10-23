@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
 from datetime import datetime, timedelta, timezone
+import time
 from types import MappingProxyType
 
 import numpy as np
@@ -246,6 +247,48 @@ def test_inverted_or_out_of_range_ohlc_are_invalid(column, value, detail):
     assert detail in snapshot.detail
 
 
+class _UnexpectedFloatError:
+    def __float__(self):
+        raise RuntimeError("unexpected conversion failure")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [10**10000, _UnexpectedFloatError()],
+    ids=["huge-int", "unexpected-error"],
+)
+def test_pathological_numeric_conversion_never_escapes_refresh(value):
+    frame = _frame()
+    frame["open"] = frame["open"].astype(object)
+    frame.at[20, "open"] = value
+
+    snapshot = _tracker(lambda dsn, cutoff: frame).refresh()
+
+    assert (snapshot.state, snapshot.target_leverage, snapshot.data_status) == (
+        "D",
+        1,
+        "invalid",
+    )
+    assert "invalid candle data" in snapshot.detail
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        [(EXPECTED, 1.0, 1.0, 1.0, 1.0)],
+        _frame().drop(columns="close"),
+    ],
+)
+def test_non_dataframe_and_missing_columns_are_invalid(data):
+    snapshot = _tracker(lambda dsn, cutoff: data).refresh()
+
+    assert (snapshot.state, snapshot.target_leverage, snapshot.data_status) == (
+        "D",
+        1,
+        "invalid",
+    )
+
+
 def test_one_interval_behind_during_grace_retains_last_healthy_snapshot():
     times = iter([BOUNDARY - timedelta(seconds=1), BOUNDARY + timedelta(seconds=30)])
     load_count = 0
@@ -340,6 +383,19 @@ def test_one_interval_behind_after_grace_is_stale():
     assert snapshot.source_open_ts == EXPECTED - INTERVAL
 
 
+def test_one_interval_behind_at_exact_grace_expiry_is_still_grace():
+    snapshot = _tracker(
+        lambda dsn, cutoff: _frame(latest=EXPECTED - INTERVAL),
+        now=BOUNDARY + timedelta(seconds=300),
+    ).refresh()
+
+    assert (snapshot.state, snapshot.target_leverage, snapshot.data_status) == (
+        "D",
+        1,
+        "grace",
+    )
+
+
 def test_more_than_one_interval_behind_is_immediately_stale_even_in_grace():
     snapshot = _tracker(
         lambda dsn, cutoff: _frame(latest=EXPECTED - 2 * INTERVAL)
@@ -418,10 +474,11 @@ class _FakeCursor:
 
 
 class _FakeConnection:
-    def __init__(self, cursor):
+    def __init__(self, cursor, *, close_error: Exception | None = None):
         self._cursor = cursor
         self.rollback_calls = 0
         self.closed = False
+        self.close_error = close_error
 
     def cursor(self):
         return self._cursor
@@ -431,6 +488,54 @@ class _FakeConnection:
 
     def close(self):
         self.closed = True
+        if self.close_error is not None:
+            raise self.close_error
+
+
+class _BlockingCursor(_FakeCursor):
+    """Simulate PostgreSQL enforcing the currently active statement timeout."""
+
+    def __init__(self, rows, *, set_delays, select_delay=0.0):
+        super().__init__(rows)
+        self.active_timeout_ms = 10_000
+        self.set_delays = iter(set_delays)
+        self.select_delay = select_delay
+        self.select_started = False
+
+    def _server_execute(self, delay):
+        timeout_s = self.active_timeout_ms / 1000
+        time.sleep(min(delay, timeout_s))
+        if delay > timeout_s:
+            raise TimeoutError("simulated PostgreSQL statement timeout")
+
+    def execute(self, query, params=None):
+        self.executions.append((query, params))
+        if query == "SET LOCAL statement_timeout = %s":
+            self._server_execute(next(self.set_delays))
+            self.active_timeout_ms = params[0]
+            return
+        self.select_started = True
+        self._server_execute(self.select_delay)
+
+
+def _blocking_db(*, set_delays, select_delay=0.0, connect_delay=0.0):
+    cursor = _BlockingCursor(
+        _db_rows(), set_delays=set_delays, select_delay=select_delay
+    )
+    connection = _FakeConnection(cursor)
+    connect_calls = []
+
+    def connect(dsn, **kwargs):
+        connect_calls.append((dsn, kwargs))
+        timeout_s = kwargs["connect_timeout"]
+        time.sleep(min(connect_delay, timeout_s))
+        if connect_delay > timeout_s:
+            raise TimeoutError("simulated PostgreSQL connect timeout")
+        options = kwargs.get("options", "-c statement_timeout=10000")
+        cursor.active_timeout_ms = int(options.rsplit("=", 1)[1])
+        return connection
+
+    return cursor, connection, connect_calls, connect
 
 
 def _db_rows(*, latest: datetime = EXPECTED):
@@ -455,17 +560,20 @@ def test_pg_loader_uses_canonical_query_ascending_result_and_remaining_deadline(
         "postgresql://marketdata",
         EXPECTED,
         connect=connect,
-        monotonic=_monotonic(10.0, 10.4, 10.45, 11.9),
+        monotonic=_monotonic(10.0, 10.4, 10.45, 10.5, 10.6, 11.9),
     )
 
-    assert connect_calls == [("postgresql://marketdata", {"connect_timeout": 1})]
-    timeout_sql, timeout_params = cursor.executions[0]
-    assert timeout_sql == "SET LOCAL statement_timeout = %s"
-    assert 1 <= timeout_params[0] <= 1500
-    # 0.40s connect + 0.05s SET + the server-enforced query budget leaves
-    # capacity inside the one absolute 2s deadline for cleanup.
-    assert 0.40 + 0.05 + timeout_params[0] / 1000 <= 2.0
-    query, params = cursor.executions[1]
+    assert len(connect_calls) == 1
+    assert connect_calls[0][0] == "postgresql://marketdata"
+    assert connect_calls[0][1]["connect_timeout"] == 1
+    assert connect_calls[0][1]["options"] == "-c statement_timeout=900"
+    first_set, first_params = cursor.executions[0]
+    assert first_set == "SET LOCAL statement_timeout = %s"
+    assert 1 <= first_params[0] <= 900
+    second_set, second_params = cursor.executions[1]
+    assert second_set == "SET LOCAL statement_timeout = %s"
+    assert 1 <= second_params[0] <= 1500
+    query, params = cursor.executions[2]
     compact = " ".join(query.split())
     assert "SELECT ts, open, high, low, close" in compact
     assert "FROM candles" in compact
@@ -479,10 +587,10 @@ def test_pg_loader_uses_canonical_query_ascending_result_and_remaining_deadline(
     # Canonical candles store bare base symbols (matching existing BTC
     # consumers in this repository), not instrument-style BTCUSDT identifiers.
     assert params == ("BINANCE", "BTC", "6h", EXPECTED)
-    assert len(cursor.executions) == 2
+    assert len(cursor.executions) == 3
     assert list(result.columns) == ["ts", "open", "high", "low", "close"]
     assert result.iloc[0]["ts"] < result.iloc[-1]["ts"] == EXPECTED
-    assert connection.rollback_calls == 1
+    assert connection.rollback_calls == 0
     assert connection.closed and cursor.closed
 
 
@@ -495,10 +603,10 @@ def test_pg_loader_rejects_row_later_than_cutoff_and_cleans_up():
             "dsn",
             EXPECTED,
             connect=lambda dsn, **kwargs: connection,
-            monotonic=_monotonic(0.0, 0.1, 0.15, 0.2),
+            monotonic=_monotonic(0.0, 0.1, 0.15, 0.16, 0.17, 0.2),
         )
 
-    assert connection.rollback_calls == 1
+    assert connection.rollback_calls == 0
     assert connection.closed and cursor.closed
 
 
@@ -511,13 +619,13 @@ def test_pg_loader_uses_one_absolute_deadline_across_connect_and_query():
             "dsn",
             EXPECTED,
             connect=lambda dsn, **kwargs: connection,
-            monotonic=_monotonic(20.0, 21.5, 21.55, 22.01),
+            monotonic=_monotonic(20.0, 21.5, 21.55, 21.6, 22.01),
         )
 
     assert cursor.executions[0][0] == "SET LOCAL statement_timeout = %s"
-    assert 1 <= cursor.executions[0][1][0] <= 400
-    assert "SELECT ts, open, high, low, close" in cursor.executions[1][0]
-    assert connection.rollback_calls == 1
+    assert 1 <= cursor.executions[0][1][0] <= 450
+    assert len(cursor.executions) == 1
+    assert connection.rollback_calls == 0
     assert connection.closed and cursor.closed
 
 
@@ -530,29 +638,27 @@ def test_pg_loader_treats_exact_deadline_as_exhausted():
             "dsn",
             EXPECTED,
             connect=lambda dsn, **kwargs: connection,
-            monotonic=_monotonic(20.0, 21.5, 21.55, 22.0),
+            monotonic=_monotonic(20.0, 21.5, 21.55, 21.6, 22.0),
         )
 
-    assert connection.rollback_calls == 1
+    assert connection.rollback_calls == 0
     assert connection.closed and cursor.closed
 
 
-def test_pg_loader_stops_before_select_when_set_exceeds_reserved_allowance():
+def test_pg_loader_allows_slow_setup_that_remains_inside_absolute_deadline():
     cursor = _FakeCursor(_db_rows())
     connection = _FakeConnection(cursor)
 
-    with pytest.raises(TimeoutError, match="2-second deadline"):
-        load_btc_6h_candles(
-            "dsn",
-            EXPECTED,
-            connect=lambda dsn, **kwargs: connection,
-            monotonic=_monotonic(10.0, 11.0, 11.11),
-        )
+    result = load_btc_6h_candles(
+        "dsn",
+        EXPECTED,
+        connect=lambda dsn, **kwargs: connection,
+        monotonic=_monotonic(10.0, 10.1, 10.6, 10.65, 10.7, 10.8),
+    )
 
-    assert len(cursor.executions) == 1
-    assert cursor.executions[0][0] == "SET LOCAL statement_timeout = %s"
-    assert 1 <= cursor.executions[0][1][0] <= 900
-    assert connection.rollback_calls == 1
+    assert len(result) == 500
+    assert len(cursor.executions) == 3
+    assert connection.rollback_calls == 0
     assert connection.closed and cursor.closed
 
 
@@ -569,11 +675,11 @@ def test_pg_loader_stops_when_connect_exhausts_deadline_and_cleans_up():
         )
 
     assert cursor.executions == []
-    assert connection.rollback_calls == 1
+    assert connection.rollback_calls == 0
     assert connection.closed
 
 
-def test_pg_loader_rolls_back_and_closes_after_query_error():
+def test_pg_loader_closes_without_rollback_after_query_error():
     cursor = _FakeCursor([], error=RuntimeError("query failed"))
     connection = _FakeConnection(cursor)
 
@@ -582,8 +688,69 @@ def test_pg_loader_rolls_back_and_closes_after_query_error():
             "dsn",
             EXPECTED,
             connect=lambda dsn, **kwargs: connection,
-            monotonic=_monotonic(0.0, 0.1, 0.15),
+            monotonic=_monotonic(0.0, 0.1, 0.15, 0.16),
         )
 
-    assert connection.rollback_calls == 1
+    assert connection.rollback_calls == 0
     assert connection.closed and cursor.closed
+
+
+def test_pg_loader_suppresses_close_exception():
+    cursor = _FakeCursor(_db_rows())
+    connection = _FakeConnection(cursor, close_error=RuntimeError("close failed"))
+
+    result = load_btc_6h_candles(
+        "dsn",
+        EXPECTED,
+        connect=lambda dsn, **kwargs: connection,
+        monotonic=_monotonic(0.0, 0.1, 0.15, 0.16, 0.17, 0.2),
+    )
+
+    assert len(result) == 500
+    assert connection.closed and cursor.closed
+    assert connection.rollback_calls == 0
+
+
+def test_pg_startup_timeout_bounds_blocking_first_set_in_wall_clock_time():
+    cursor, connection, connect_calls, connect = _blocking_db(set_delays=[1.2])
+
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="simulated PostgreSQL statement timeout"):
+        load_btc_6h_candles("dsn", EXPECTED, connect=connect)
+    elapsed = time.monotonic() - started
+
+    assert connect_calls[0][1]["options"] == "-c statement_timeout=900"
+    assert 0.85 <= elapsed < 1.1
+    assert not cursor.select_started
+    assert connection.closed
+
+
+def test_pg_slow_setup_inside_wall_clock_budget_proceeds_to_select():
+    cursor, connection, _, connect = _blocking_db(
+        set_delays=[0.2, 0.05], select_delay=0.05
+    )
+
+    started = time.monotonic()
+    result = load_btc_6h_candles("dsn", EXPECTED, connect=connect)
+    elapsed = time.monotonic() - started
+
+    assert len(result) == 500
+    assert elapsed < 1.0
+    assert cursor.select_started
+    assert connection.closed
+
+
+def test_pg_wall_clock_budget_pressure_aborts_before_unbounded_next_call():
+    cursor, connection, _, connect = _blocking_db(
+        set_delays=[0.8, 0.35], connect_delay=0.85
+    )
+
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="2-second deadline"):
+        load_btc_6h_candles("dsn", EXPECTED, connect=connect)
+    elapsed = time.monotonic() - started
+
+    assert 1.5 <= elapsed < 1.9
+    assert len(cursor.executions) == 1
+    assert not cursor.select_started
+    assert connection.closed

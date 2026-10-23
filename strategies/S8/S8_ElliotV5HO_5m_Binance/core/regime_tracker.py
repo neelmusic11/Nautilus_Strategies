@@ -24,7 +24,8 @@ UTC = timezone.utc
 BTC_INTERVAL = timedelta(hours=6)
 REQUIRED_CANDLES = 500
 LOAD_DEADLINE_S = 2.0
-LOAD_SETUP_CLEANUP_RESERVE_S = 0.1
+LOAD_STARTUP_STATEMENT_TIMEOUT_MS = 900
+LOAD_CLEANUP_RESERVE_S = 0.05
 
 REGIME_LEVERAGE = MappingProxyType({"A": 3, "B": 3, "C": 2, "D": 1})
 
@@ -84,13 +85,17 @@ def _cleanup_pg(connection: Any | None, cursor: Any | None) -> None:
             pass
     if connection is not None:
         try:
-            connection.rollback()
-        except Exception:
-            pass
-        try:
             connection.close()
         except Exception:
             pass
+
+
+def _deadline_timeout() -> TimeoutError:
+    return TimeoutError("BTC candle load exceeded its 2-second deadline")
+
+
+def _remaining_ms(deadline: float, now: float) -> int:
+    return int((deadline - now - LOAD_CLEANUP_RESERVE_S) * 1000)
 
 
 def load_btc_6h_candles(
@@ -113,20 +118,36 @@ def load_btc_6h_candles(
     connection = None
     cursor = None
     try:
-        connection = connect(dsn, connect_timeout=1)
-        setup_started = monotonic()
-        query_budget = deadline - setup_started - LOAD_SETUP_CLEANUP_RESERVE_S
-        statement_timeout_ms = int(query_budget * 1000)
-        if statement_timeout_ms <= 0:
-            raise TimeoutError("BTC candle load exceeded its 2-second deadline")
+        connection = connect(
+            dsn,
+            connect_timeout=1,
+            options=f"-c statement_timeout={LOAD_STARTUP_STATEMENT_TIMEOUT_MS}",
+        )
+        after_connect = monotonic()
+        first_timeout_ms = min(
+            LOAD_STARTUP_STATEMENT_TIMEOUT_MS,
+            _remaining_ms(deadline, after_connect),
+        )
+        if first_timeout_ms <= 0:
+            raise _deadline_timeout()
 
         cursor = connection.cursor()
-        cursor.execute("SET LOCAL statement_timeout = %s", (statement_timeout_ms,))
+        cursor.execute("SET LOCAL statement_timeout = %s", (first_timeout_ms,))
 
-        setup_finished = monotonic()
-        setup_elapsed = setup_finished - setup_started
-        if setup_elapsed > LOAD_SETUP_CLEANUP_RESERVE_S or setup_finished >= deadline:
-            raise TimeoutError("BTC candle load exceeded its 2-second deadline")
+        after_first_set = monotonic()
+        if after_first_set >= deadline:
+            raise _deadline_timeout()
+
+        # SET LOCAL below is bounded by first_timeout_ms.  Reserve that full
+        # worst-case duration, plus cleanup, before assigning the SELECT's own
+        # statement timeout so the layered calls cannot exceed the deadline.
+        query_timeout_ms = _remaining_ms(deadline, after_first_set) - first_timeout_ms
+        if query_timeout_ms <= 0:
+            raise _deadline_timeout()
+        cursor.execute("SET LOCAL statement_timeout = %s", (query_timeout_ms,))
+
+        if monotonic() >= deadline:
+            raise _deadline_timeout()
         cursor.execute(
             """
             SELECT ts, open, high, low, close
@@ -144,10 +165,12 @@ def load_btc_6h_candles(
             """,
             ("BINANCE", "BTC", "6h", cutoff),
         )
+        if monotonic() >= deadline:
+            raise _deadline_timeout()
         rows = cursor.fetchall()
 
         if monotonic() >= deadline:
-            raise TimeoutError("BTC candle load exceeded its 2-second deadline")
+            raise _deadline_timeout()
 
         for row in rows:
             if not row:
@@ -228,7 +251,7 @@ def _validated_frame(data: Any, *, expected: datetime) -> tuple[pd.DataFrame, da
         for raw_value in frame[column]:
             try:
                 value = float(raw_value)
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, OverflowError) as exc:
                 raise CandleDataError(
                     "OHLC values must be finite and strictly positive"
                 ) from exc
@@ -326,7 +349,7 @@ class S8RegimeTracker:
 
         try:
             frame, latest = _validated_frame(data, expected=expected)
-        except (CandleDataError, ValueError, TypeError) as exc:
+        except Exception as exc:
             snapshot = _invalid_snapshot(calculated_at, f"invalid candle data: {exc}")
             self._snapshot = snapshot
             return snapshot

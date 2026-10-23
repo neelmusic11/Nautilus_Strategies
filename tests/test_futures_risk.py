@@ -8,7 +8,9 @@ These tests lock in every branch of the contract documented in
 from __future__ import annotations
 
 from collections import deque
+from decimal import Decimal
 import sys
+import threading
 from pathlib import Path
 from urllib.parse import parse_qs
 
@@ -182,7 +184,10 @@ def test_margin_no_change_4046_is_success_then_leverage_is_confirmed() -> None:
 
 def test_margin_success_and_leverage_failure_returns_partial_result() -> None:
     session = _Session(
-        gets=[_ok([_config(leverage=1, margin_type="ISOLATED")])],
+        gets=[
+            _ok([_config(leverage=1, margin_type="ISOLATED")]),
+            _ok([_config(leverage=1, margin_type="CROSSED")]),
+        ],
         posts=[_ok({}), _Response(400, {"code": -4003, "msg": "rejected"})],
     )
 
@@ -190,8 +195,86 @@ def test_margin_success_and_leverage_failure_returns_partial_result() -> None:
 
     assert result.confirmed is False
     assert result.changed is True
-    assert result.observed == SymbolRiskConfig("BTCUSDT", 1, "ISOLATED")
+    assert result.observed == SymbolRiskConfig("BTCUSDT", 1, "CROSSED")
     assert "leverage" in (result.error or "").lower()
+
+
+def test_timed_out_post_recovers_authoritative_partial_state() -> None:
+    clock = _Clock()
+    session = _Session(
+        gets=[
+            _ok([_config(leverage=1, margin_type="ISOLATED")]),
+            _ok([_config(leverage=1, margin_type="CROSSED")]),
+        ],
+        posts=[requests.Timeout("outcome unknown")],
+    )
+
+    result = _client(session, clock=clock).ensure_symbol_config(
+        "BTCUSDT", 3, "CROSSED", deadline_monotonic=clock.now + 2.0,
+    )
+
+    assert result.confirmed is False
+    assert result.observed == SymbolRiskConfig("BTCUSDT", 1, "CROSSED")
+    assert result.changed is True
+    assert sum(call[0] == "GET" for call in session.calls) == 2
+
+
+def test_timed_out_post_without_read_budget_reports_unknown_state() -> None:
+    clock = _Clock()
+
+    def late_post(**kwargs: object) -> object:
+        clock.now += 1.0
+        return _ok({})
+
+    session = _Session(
+        gets=[_ok([_config(leverage=1, margin_type="ISOLATED")])],
+        posts=[late_post],
+    )
+
+    result = _client(session, clock=clock).ensure_symbol_config(
+        "BTCUSDT", 3, "CROSSED", deadline_monotonic=clock.now + 0.5,
+    )
+
+    assert result.confirmed is False
+    assert result.observed is None
+    assert result.changed is None
+    assert "timeout" in (result.error or "").lower()
+
+
+@pytest.mark.parametrize(
+    ("cancel_at", "expected_gets", "expected_observed"),
+    [
+        (4, 1, None),
+        (5, 2, SymbolRiskConfig("BTCUSDT", 1, "ISOLATED")),
+    ],
+)
+def test_partial_failure_recovery_checks_cancellation_around_final_read(
+    cancel_at: int,
+    expected_gets: int,
+    expected_observed: SymbolRiskConfig | None,
+) -> None:
+    session = _Session(
+        gets=[
+            _ok([_config(leverage=1, margin_type="ISOLATED")]),
+            _ok([_config(leverage=1, margin_type="ISOLATED")]),
+        ],
+        posts=[_Response(400, {"code": -4003, "msg": "rejected"})],
+    )
+    checks = 0
+
+    def should_continue() -> bool:
+        nonlocal checks
+        checks += 1
+        return checks != cancel_at
+
+    result = _client(session).ensure_symbol_config(
+        "BTCUSDT", 3, "CROSSED", should_continue=should_continue,
+    )
+
+    assert result.confirmed is False
+    assert result.observed == expected_observed
+    assert "cancel" in (result.error or "").lower()
+    assert sum(call[0] == "GET" for call in session.calls) == expected_gets
 
 
 def test_final_readback_disagreement_is_unconfirmed() -> None:
@@ -239,15 +322,16 @@ def test_cancellation_at_every_mutation_boundary_stops_later_work(
 
 def test_deadline_allocates_positive_phase_timeouts_within_total_budget() -> None:
     clock = _Clock()
-    seen: list[tuple[float, float]] = []
+    seen: list[object] = []
 
     def exhaust_budget(**kwargs: object) -> object:
         timeout = kwargs["timeout"]
-        assert isinstance(timeout, tuple)
-        connect, read = timeout
-        assert connect > 0 and read > 0
+        assert timeout.total > 0
+        assert timeout.connect_timeout > 0
+        assert timeout._read > 0
+        assert timeout.connect_timeout + timeout._read <= timeout.total
         seen.append(timeout)
-        clock.now += connect + read
+        clock.now += timeout.total
         raise requests.Timeout("transport timed out")
 
     session = _Session(gets=[exhaust_budget])
@@ -258,8 +342,27 @@ def test_deadline_allocates_positive_phase_timeouts_within_total_budget() -> Non
     assert result.confirmed is False
     assert "timeout" in (result.error or "").lower()
     assert len(seen) == 1
-    assert sum(seen[0]) <= 0.4
+    assert seen[0].total <= 0.4
     assert clock.now - 100.0 <= 0.4 + 1e-12
+
+
+def test_matching_response_arriving_after_deadline_is_never_confirmed() -> None:
+    clock = _Clock()
+
+    def late_match(**kwargs: object) -> object:
+        clock.now += 0.6
+        return _ok([_config()])
+
+    session = _Session(gets=[late_match])
+
+    result = _client(session, clock=clock).ensure_symbol_config(
+        "BTCUSDT", 3, "CROSSED", deadline_monotonic=clock.now + 0.5,
+    )
+
+    assert result.confirmed is False
+    assert result.observed is None
+    assert result.changed is False
+    assert "timeout" in (result.error or "").lower()
 
 
 def test_deadline_suppresses_retry_when_backoff_cannot_fit() -> None:
@@ -278,7 +381,7 @@ def test_deadline_suppresses_retry_when_backoff_cannot_fit() -> None:
 def test_errors_never_expose_credentials_or_signatures() -> None:
     leaked = "public-key private-secret signature=top-secret-signature"
     session = _Session(
-        gets=[_ok([_config(leverage=1)])],
+        gets=[_ok([_config(leverage=1)]), _ok([_config(leverage=1)])],
         posts=[_ok({}), _Response(400, {"code": -4003, "msg": leaked}, leaked)],
     )
 
@@ -288,6 +391,21 @@ def test_errors_never_expose_credentials_or_signatures() -> None:
     assert result.confirmed is False
     for secret in ("public-key", "private-secret", "top-secret-signature"):
         assert secret not in rendered
+
+
+def test_signature_redaction_removes_plain_and_encoded_sensitive_tails() -> None:
+    client = _client(_Session())
+    error = (
+        "one signature=abcSENSITIVEtail&x=1 "
+        "two signature%3DxyzOTHERsensitive value"
+    )
+
+    rendered = client._safe_error(error)
+
+    assert "SENSITIVE" not in rendered
+    assert "OTHERsensitive" not in rendered
+    assert "signature=[redacted]" in rendered
+    assert "signature%3D[redacted]" in rendered
 
 
 def test_legacy_post_errors_do_not_expose_response_secrets() -> None:
@@ -306,6 +424,7 @@ def test_legacy_post_errors_do_not_expose_response_secrets() -> None:
     "bad_config",
     [
         {"symbol": "BTCUSDT", "leverage": 3.5, "marginType": "CROSSED"},
+        {"symbol": "BTCUSDT", "leverage": Decimal("3.5"), "marginType": "CROSSED"},
         {"symbol": "BTCUSDT", "leverage": True, "marginType": "CROSSED"},
         {"symbol": "BTCUSDT", "leverage": 3, "marginType": "portfolio"},
     ],
@@ -317,6 +436,91 @@ def test_get_symbol_configs_rejects_malformed_venue_values(
 
     with pytest.raises(futures_risk.FuturesRiskServerError, match="invalid response"):
         _client(session).get_symbol_configs("BTCUSDT")
+
+
+class _ConcurrentVenueSession:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.leverage = 1
+        self.margin_type = "CROSSED"
+        self.calls: list[str] = []
+        self.first_margin_entered = threading.Event()
+        self.release_first_margin = threading.Event()
+        self.second_get_entered = threading.Event()
+        self._blocked_margin = False
+        self._get_count = 0
+
+    def get(self, url: str, **kwargs: object) -> _Response:
+        with self._lock:
+            self.calls.append("GET")
+            self._get_count += 1
+            if self._get_count == 2:
+                self.second_get_entered.set()
+            payload = [_config(leverage=self.leverage, margin_type=self.margin_type)]
+        return _ok(payload)
+
+    def post(self, url: str, **kwargs: object) -> _Response:
+        body = parse_qs(str(kwargs["data"]))
+        is_margin = url.endswith("/marginType")
+        with self._lock:
+            self.calls.append("MARGIN" if is_margin else "LEVERAGE")
+            should_block = is_margin and not self._blocked_margin
+            if should_block:
+                self._blocked_margin = True
+        if should_block:
+            self.first_margin_entered.set()
+            assert self.release_first_margin.wait(2.0)
+        with self._lock:
+            if is_margin:
+                self.margin_type = body["marginType"][0]
+            else:
+                self.leverage = int(body["leverage"][0])
+        return _ok({})
+
+
+def test_conflicting_same_symbol_cycles_are_serial_and_cache_only_latest() -> None:
+    session = _ConcurrentVenueSession()
+    client = FuturesRiskClient(
+        "public-key", "private-secret", "https://example.invalid",
+        session=session, max_retries=0,  # type: ignore[arg-type]
+    )
+    results: dict[int, LeverageApplyResult] = {}
+
+    first = threading.Thread(
+        target=lambda: results.setdefault(
+            3, client.ensure_symbol_config("BTCUSDT", 3, "CROSSED")
+        )
+    )
+    second = threading.Thread(
+        target=lambda: results.setdefault(
+            5, client.ensure_symbol_config("BTCUSDT", 5, "CROSSED")
+        )
+    )
+    first.start()
+    assert session.first_margin_entered.wait(2.0)
+    second.start()
+
+    assert session.second_get_entered.wait(0.1) is False
+    assert results == {}
+    session.release_first_margin.set()
+    first.join(2.0)
+    second.join(2.0)
+
+    assert not first.is_alive() and not second.is_alive()
+    assert results[3].confirmed is True
+    assert results[5].confirmed is True
+    assert results[3].observed == SymbolRiskConfig("BTCUSDT", 3, "CROSSED")
+    assert results[5].observed == SymbolRiskConfig("BTCUSDT", 5, "CROSSED")
+    assert session.calls == [
+        "GET", "MARGIN", "LEVERAGE", "GET",
+        "GET", "MARGIN", "LEVERAGE", "GET",
+    ]
+    assert client._applied == {("BTCUSDT", 5, "CROSSED")}
+
+    client.set_symbol_leverage("BTCUSDT", 3, "CROSSED")
+
+    assert session.calls[-2:] == ["MARGIN", "LEVERAGE"]
+    assert client._applied == {("BTCUSDT", 3, "CROSSED")}
 
 
 def test_singleton_read_and_ensure_apis_delegate(monkeypatch: pytest.MonkeyPatch) -> None:

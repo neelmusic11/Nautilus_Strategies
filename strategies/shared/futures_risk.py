@@ -84,9 +84,11 @@ import re
 import threading
 import time
 from dataclasses import dataclass
+from numbers import Number
 from typing import TYPE_CHECKING, Callable, Iterable, Optional
 
 import requests
+from urllib3.util import Timeout as TransportTimeout
 
 from strategies.shared.signing import binance_headers, sign_query
 
@@ -164,14 +166,18 @@ class SymbolRiskConfig:
 
 @dataclass(frozen=True)
 class LeverageApplyResult:
-    """Outcome of an authoritative read/apply/read confirmation cycle."""
+    """Outcome of an authoritative read/apply/read confirmation cycle.
+
+    ``changed`` is ``None`` when a mutation was attempted but no subsequent
+    authoritative read could determine whether venue state changed.
+    """
 
     symbol: str
     requested_leverage: int
     requested_margin_type: str
     observed: Optional[SymbolRiskConfig]
     confirmed: bool
-    changed: bool
+    changed: Optional[bool]
     error: Optional[str]
 
 
@@ -204,6 +210,7 @@ class FuturesRiskClient:
         # Idempotency cache: (symbol, leverage, margin_type) -> True
         self._applied: set = set()
         self._lock = threading.Lock()
+        self._symbol_locks: dict[str, threading.Lock] = {}
 
     # -- public API -------------------------------------------------------
 
@@ -262,8 +269,28 @@ class FuturesRiskClient:
         symbol_norm = _normalize_symbol(symbol, "ensure_symbol_config")
         leverage_norm = _normalize_leverage(leverage, "ensure_symbol_config")
         margin_norm = _normalize_margin_type(margin_type, "ensure_symbol_config")
+        with self._get_symbol_lock(symbol_norm):
+            return self._ensure_symbol_config_unlocked(
+                symbol_norm,
+                leverage_norm,
+                margin_norm,
+                deadline_monotonic=deadline_monotonic,
+                should_continue=should_continue,
+            )
+
+    def _ensure_symbol_config_unlocked(
+        self,
+        symbol_norm: str,
+        leverage_norm: int,
+        margin_norm: str,
+        *,
+        deadline_monotonic: Optional[float],
+        should_continue: Callable[[], bool],
+    ) -> LeverageApplyResult:
+        """Run one cycle while the caller holds the symbol-specific lock."""
         observed: Optional[SymbolRiskConfig] = None
-        changed = False
+        initial_observed: Optional[SymbolRiskConfig] = None
+        changed: Optional[bool] = False
 
         def result(*, confirmed: bool, error: Optional[str]) -> LeverageApplyResult:
             return LeverageApplyResult(
@@ -282,22 +309,61 @@ class FuturesRiskClient:
             )[0]
         except FuturesRiskError as exc:
             return result(confirmed=False, error=f"initial read failed: {exc}")
+        initial_observed = observed
 
         if not _should_continue(should_continue):
             return result(confirmed=False, error="cancelled/stale after initial read")
 
+        if self._deadline_expired(deadline_monotonic):
+            observed = None
+            return result(confirmed=False, error="timeout after initial read")
+
         desired = SymbolRiskConfig(symbol_norm, leverage_norm, margin_norm)
         if observed == desired:
-            with self._lock:
-                self._applied.add((symbol_norm, leverage_norm, margin_norm))
+            self._record_applied(symbol_norm, leverage_norm, margin_norm)
             return result(confirmed=True, error=None)
 
         # Venue state is authoritative. Discard every cache claim for a symbol
         # once external drift is observed.
-        with self._lock:
-            self._applied = {
-                key for key in self._applied if key[0] != symbol_norm
-            }
+        self._clear_applied(symbol_norm)
+
+        def finish_after_mutation(
+            error: str, *, continuation_permitted: bool
+        ) -> LeverageApplyResult:
+            nonlocal observed, changed
+            if (
+                not continuation_permitted
+                or self._deadline_expired(deadline_monotonic)
+            ):
+                observed = None
+                changed = None
+                return result(confirmed=False, error=error)
+            if not _should_continue(should_continue):
+                observed = None
+                changed = None
+                return result(
+                    confirmed=False,
+                    error=f"{error}; cancelled/stale before authoritative read",
+                )
+            try:
+                final_observed = self.get_symbol_configs(
+                    symbol_norm, deadline_monotonic=deadline_monotonic
+                )[0]
+            except FuturesRiskError as final_exc:
+                observed = None
+                changed = None
+                return result(
+                    confirmed=False,
+                    error=f"{error}; authoritative read unavailable: {final_exc}",
+                )
+            observed = final_observed
+            changed = observed != initial_observed
+            if not _should_continue(should_continue):
+                return result(
+                    confirmed=False,
+                    error=f"{error}; cancelled/stale after authoritative read",
+                )
+            return result(confirmed=False, error=error)
 
         if not _should_continue(should_continue):
             return result(confirmed=False, error="cancelled/stale before margin POST")
@@ -308,21 +374,30 @@ class FuturesRiskClient:
                 {"symbol": symbol_norm, "marginType": margin_norm},
                 deadline_monotonic,
             )
-            changed = True
         except FuturesRiskSymbolError as exc:
             if _binance_code(exc) == _BINANCE_MARGIN_TYPE_NO_CHANGE:
-                changed = True
+                pass
             else:
                 margin_exc = exc
         except FuturesRiskError as exc:
             margin_exc = exc
-        if not _should_continue(should_continue):
-            return result(confirmed=False, error="cancelled/stale after margin response")
+        continue_after_margin = _should_continue(should_continue)
+        if not continue_after_margin:
+            return finish_after_mutation(
+                "cancelled/stale after margin response",
+                continuation_permitted=False,
+            )
         if margin_exc is not None:
-            return result(confirmed=False, error=f"margin POST failed: {margin_exc}")
+            return finish_after_mutation(
+                f"margin POST failed: {margin_exc}",
+                continuation_permitted=True,
+            )
 
         if not _should_continue(should_continue):
-            return result(confirmed=False, error="cancelled/stale before leverage POST")
+            return finish_after_mutation(
+                "cancelled/stale before leverage POST",
+                continuation_permitted=False,
+            )
         leverage_exc: Optional[FuturesRiskError] = None
         try:
             self._post_for_ensure(
@@ -330,31 +405,45 @@ class FuturesRiskClient:
                 {"symbol": symbol_norm, "leverage": leverage_norm},
                 deadline_monotonic,
             )
-            changed = True
         except FuturesRiskError as exc:
             leverage_exc = exc
-        if not _should_continue(should_continue):
-            return result(confirmed=False, error="cancelled/stale after leverage response")
+        continue_after_leverage = _should_continue(should_continue)
+        if not continue_after_leverage:
+            return finish_after_mutation(
+                "cancelled/stale after leverage response",
+                continuation_permitted=False,
+            )
         if leverage_exc is not None:
-            return result(
-                confirmed=False, error=f"leverage POST failed: {leverage_exc}"
+            return finish_after_mutation(
+                f"leverage POST failed: {leverage_exc}",
+                continuation_permitted=True,
             )
 
         if not _should_continue(should_continue):
-            return result(confirmed=False, error="cancelled/stale before final read")
+            return finish_after_mutation(
+                "cancelled/stale before final read",
+                continuation_permitted=False,
+            )
         try:
             observed = self.get_symbol_configs(
                 symbol_norm, deadline_monotonic=deadline_monotonic
             )[0]
         except FuturesRiskError as exc:
+            observed = None
+            changed = None
             return result(confirmed=False, error=f"final read failed: {exc}")
+        changed = observed != initial_observed
         if not _should_continue(should_continue):
             return result(confirmed=False, error="cancelled/stale after final read")
 
+        if self._deadline_expired(deadline_monotonic):
+            observed = None
+            changed = None
+            return result(confirmed=False, error="timeout after final read")
+
         if observed != desired:
             return result(confirmed=False, error="final readback disagrees with request")
-        with self._lock:
-            self._applied.add((symbol_norm, leverage_norm, margin_norm))
+        self._record_applied(symbol_norm, leverage_norm, margin_norm)
         return result(confirmed=True, error=None)
 
     def set_symbol_leverage(
@@ -391,16 +480,30 @@ class FuturesRiskClient:
                 f"got {leverage!r}"
             )
 
-        key = (symbol, lev_int, margin_type_norm)
-        with self._lock:
-            if key in self._applied:
-                return
+        symbol_key = symbol.strip().upper()
+        key = (symbol_key, lev_int, margin_type_norm)
+        with self._get_symbol_lock(symbol_key):
+            with self._lock:
+                if key in self._applied:
+                    return
+            self._set_symbol_leverage_unlocked(
+                symbol, symbol_key, lev_int, margin_type_norm
+            )
+
+    def _set_symbol_leverage_unlocked(
+        self,
+        request_symbol: str,
+        symbol_key: str,
+        leverage: int,
+        margin_type: str,
+    ) -> None:
+        """Apply legacy POSTs while the caller holds the symbol lock."""
 
         # 1. Margin type
         try:
             self._post_signed(
                 "/fapi/v1/marginType",
-                {"symbol": symbol, "marginType": margin_type_norm},
+                {"symbol": request_symbol, "marginType": margin_type},
             )
         except FuturesRiskSymbolError as exc:
             # -4046: "No need to change margin type" - idempotent success
@@ -412,13 +515,37 @@ class FuturesRiskClient:
         # 2. Leverage
         self._post_signed(
             "/fapi/v1/leverage",
-            {"symbol": symbol, "leverage": lev_int},
+            {"symbol": request_symbol, "leverage": leverage},
         )
 
-        with self._lock:
-            self._applied.add(key)
+        self._record_applied(symbol_key, leverage, margin_type)
 
     # -- internal ---------------------------------------------------------
+
+    def _get_symbol_lock(self, symbol: str) -> threading.Lock:
+        with self._lock:
+            lock = self._symbol_locks.get(symbol)
+            if lock is None:
+                lock = threading.Lock()
+                self._symbol_locks[symbol] = lock
+            return lock
+
+    def _clear_applied(self, symbol: str) -> None:
+        with self._lock:
+            self._applied = {key for key in self._applied if key[0] != symbol}
+
+    def _record_applied(
+        self, symbol: str, leverage: int, margin_type: str
+    ) -> None:
+        with self._lock:
+            self._applied = {key for key in self._applied if key[0] != symbol}
+            self._applied.add((symbol, leverage, margin_type))
+
+    def _deadline_expired(self, deadline_monotonic: Optional[float]) -> bool:
+        return (
+            deadline_monotonic is not None
+            and self._monotonic() >= deadline_monotonic
+        )
 
     def _post_for_ensure(
         self, path: str, params: dict, deadline_monotonic: Optional[float]
@@ -467,6 +594,7 @@ class FuturesRiskClient:
         for attempt in range(self._max_retries + 1):
             timeout = self._deadline_timeout(deadline_monotonic, method, path)
             signed = sign_query(params, self._api_secret)
+            self._require_deadline(deadline_monotonic, method, path, "after signing")
             try:
                 if method == "GET":
                     resp = self._session.get(
@@ -476,7 +604,14 @@ class FuturesRiskClient:
                     resp = self._session.post(
                         url, data=signed, headers=headers, timeout=timeout
                     )
-                return self._decode_signed_response(method, path, resp)
+                self._require_deadline(
+                    deadline_monotonic, method, path, "after response"
+                )
+                decoded = self._decode_signed_response(method, path, resp)
+                self._require_deadline(
+                    deadline_monotonic, method, path, "after response decoding"
+                )
+                return decoded
             except (requests.RequestException, FuturesRiskRateLimited,
                     FuturesRiskServerError) as exc:
                 if isinstance(exc, requests.RequestException):
@@ -499,7 +634,7 @@ class FuturesRiskClient:
 
     def _deadline_timeout(
         self, deadline_monotonic: float, method: str, path: str
-    ) -> tuple[float, float]:
+    ) -> TransportTimeout:
         remaining = deadline_monotonic - self._monotonic()
         if remaining <= 0.0:
             raise FuturesRiskServerError(f"{method} {path}: timeout before request")
@@ -509,7 +644,15 @@ class FuturesRiskClient:
         read = request_budget - connect
         if connect <= 0.0 or read <= 0.0:
             raise FuturesRiskServerError(f"{method} {path}: timeout before request")
-        return connect, read
+        return TransportTimeout(total=request_budget, connect=connect, read=read)
+
+    def _require_deadline(
+        self, deadline_monotonic: float, method: str, path: str, phase: str
+    ) -> None:
+        if self._monotonic() >= deadline_monotonic:
+            raise FuturesRiskServerError(
+                f"{method} {path}: timeout {phase}"
+            )
 
     def _decode_signed_response(self, method: str, path: str, resp: object) -> object:
         status = resp.status_code
@@ -539,7 +682,7 @@ class FuturesRiskClient:
         safe = error.replace(self._api_key, "[redacted]")
         safe = safe.replace(self._api_secret, "[redacted]")
         return re.sub(
-            r"(?i)(signature(?:=|%3D))[^&\\s'\\\"]+", r"\1[redacted]", safe
+            r"(?i)(signature(?:=|%3D))[^&\s'\"]+", r"\1[redacted]", safe
         )
 
     def _post_signed(self, path: str, params: dict) -> dict:
@@ -792,11 +935,11 @@ def _normalize_symbol(symbol: object, caller: str) -> str:
 def _normalize_leverage(leverage: object, caller: str) -> int:
     if isinstance(leverage, bool):
         raise ValueError(f"{caller}: leverage must be an integer in [1, 125]")
-    if isinstance(leverage, float) and not leverage.is_integer():
-        raise ValueError(f"{caller}: leverage must be an integer in [1, 125]")
     try:
         normalized = int(leverage)
     except (TypeError, ValueError):
+        raise ValueError(f"{caller}: leverage must be an integer in [1, 125]")
+    if isinstance(leverage, Number) and leverage != normalized:
         raise ValueError(f"{caller}: leverage must be an integer in [1, 125]")
     if normalized < 1 or normalized > 125:
         raise ValueError(f"{caller}: leverage must be in [1, 125], got {leverage!r}")

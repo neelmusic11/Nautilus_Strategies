@@ -154,6 +154,37 @@ def test_failed_unchanged_target_remains_retryable() -> None:
         controller.close()
 
 
+def test_newer_failed_attempt_invalidates_same_generation_confirmation() -> None:
+    client = FakeClient()
+    controller = _controller(client)
+    snapshot = RegimeSnapshot(
+        state="A",
+        target_leverage=3,
+        source_open_ts=datetime(2026, 10, 23, 6, 0, tzinfo=UTC),
+        calculated_at=NOW,
+        data_status="healthy",
+        detail="healthy",
+    )
+    try:
+        controller.set_target(3)
+        confirmed = controller.confirm_before_entry("ETHUSDT")
+        client.outcomes.append(
+            _result("ETHUSDT", 3, confirmed=False, error="drift correction failed")
+        )
+
+        failed = controller.confirm_before_entry("ETHUSDT")
+        metadata = controller.metadata(snapshot, ["ETHUSDT"])
+
+        assert failed.item.generation == confirmed.item.generation
+        assert controller.last_confirmed["ETHUSDT"] == confirmed
+        assert controller.last_attempted["ETHUSDT"] == failed
+        assert controller.unconfirmed_symbols(["ETHUSDT"]) == ("ETHUSDT",)
+        assert metadata["regime_unconfirmed_symbols"] == '["ETHUSDT"]'
+        assert metadata["regime_last_error"] == "drift correction failed"
+    finally:
+        controller.close()
+
+
 def test_background_batch_delegates_authoritative_drift_to_ensure() -> None:
     client = FakeClient()
     client.configs["ETHUSDT"] = SymbolRiskConfig("ETHUSDT", 2, "ISOLATED")
@@ -351,6 +382,28 @@ def test_pre_entry_deadline_includes_wait_for_controller_symbol_lock() -> None:
         assert elapsed < 0.5
     finally:
         client.release.set()
+        controller.close()
+
+
+def test_pre_entry_deadline_caps_constructor_and_call_requests_at_three_seconds() -> (
+    None
+):
+    monotonic = MutableMonotonic()
+    monotonic.value = 100.0
+    client = FakeClient()
+    controller = _controller(
+        client,
+        monotonic=monotonic,
+        pre_entry_timeout_s=30.0,
+    )
+    try:
+        controller.set_target(3)
+
+        controller.confirm_before_entry("ETHUSDT")
+        controller.confirm_before_entry("BTCUSDT", timeout_s=60.0)
+
+        assert [call[3] for call in client.ensure_calls] == [103.0, 103.0]
+    finally:
         controller.close()
 
 
@@ -553,3 +606,20 @@ def test_close_does_not_restore_unfinished_carry_after_join() -> None:
     controller.close()
 
     assert controller.pending_symbols == ()
+
+
+def test_confirm_before_entry_after_close_fails_without_client_call() -> None:
+    client = FakeClient()
+    controller = _controller(client)
+    controller.set_target(3)
+    controller.confirm_before_entry("ETHUSDT")
+    client.ensure_calls.clear()
+    controller.close()
+
+    record = controller.confirm_before_entry("ETHUSDT")
+
+    assert record.confirmed is False
+    assert record.error == "controller closed"
+    assert client.ensure_calls == []
+    assert controller.last_attempted["ETHUSDT"] == record
+    assert controller.unconfirmed_symbols(["ETHUSDT"]) == ("ETHUSDT",)

@@ -236,7 +236,7 @@ class S8LeverageController:
         self._client = client
         self._clock = clock or (lambda: datetime.now(UTC))
         self._monotonic = monotonic
-        self._pre_entry_timeout_s = float(pre_entry_timeout_s)
+        self._pre_entry_timeout_s = min(float(pre_entry_timeout_s), PRE_ENTRY_TIMEOUT_S)
         self._worker_budget_s = float(worker_budget_s)
         self._executor = executor or ThreadPoolExecutor(
             max_workers=1,
@@ -364,13 +364,30 @@ class S8LeverageController:
         """Synchronously confirm the latest target before an entry is allowed."""
 
         symbol_norm = _normalize_symbol(symbol)
-        timeout = self._pre_entry_timeout_s if timeout_s is None else float(timeout_s)
+        requested_timeout = (
+            self._pre_entry_timeout_s if timeout_s is None else float(timeout_s)
+        )
+        timeout = min(requested_timeout, PRE_ENTRY_TIMEOUT_S)
         if timeout <= 0.0:
             raise ValueError("timeout_s must be positive")
         deadline = self._monotonic() + timeout
         attempted_at = self._now()
 
         with self._state_lock:
+            if self._closed:
+                item = self._desired.get(symbol_norm) or LeverageWorkItem(
+                    symbol_norm,
+                    self._target_leverage or 1,
+                    MARGIN_TYPE,
+                    self._generation,
+                )
+                return self._record_locked(
+                    item,
+                    attempted_at,
+                    confirmed=False,
+                    error="controller closed",
+                    confirmed_at=None,
+                )
             item = self._desired_item_locked(symbol_norm)
             self._priority_counter += 1
             priority = self._priority_counter
@@ -587,11 +604,21 @@ class S8LeverageController:
             )
             unconfirmed: list[str] = []
             for symbol in sorted(owned):
-                desired = self._desired.get(symbol)
-                confirmed = self._last_confirmed.get(symbol)
-                if desired is None or confirmed is None or confirmed.item != desired:
+                if not self._is_confirmed_locked(symbol):
                     unconfirmed.append(symbol)
             return tuple(unconfirmed)
+
+    def _is_confirmed_locked(self, symbol: str) -> bool:
+        desired = self._desired.get(symbol)
+        confirmed = self._last_confirmed.get(symbol)
+        attempted = self._last_attempted.get(symbol)
+        if desired is None or confirmed is None or confirmed.item != desired:
+            return False
+        return not (
+            attempted is not None
+            and attempted.item == desired
+            and not attempted.confirmed
+        )
 
     def metadata(
         self,

@@ -11,7 +11,9 @@ from collections import deque
 from decimal import Decimal
 import sys
 import threading
+import time
 from pathlib import Path
+from typing import get_type_hints
 from urllib.parse import parse_qs
 
 import pytest
@@ -147,6 +149,7 @@ def test_matching_readback_causes_zero_posts() -> None:
         error=None,
     )
     assert [call for call in session.calls if call[0] == "POST"] == []
+    assert get_type_hints(LeverageApplyResult)["changed"] is bool
 
 
 def test_external_drift_bypasses_old_idempotency_cache_and_is_corrected() -> None:
@@ -166,6 +169,7 @@ def test_external_drift_bypasses_old_idempotency_cache_and_is_corrected() -> Non
     assert [call[1].rsplit("/", 1)[-1] for call in session.calls] == [
         "symbolConfig", "marginType", "leverage", "symbolConfig",
     ]
+    assert client._applied == {("BTCUSDT", 3, "CROSSED")}
 
 
 def test_margin_no_change_4046_is_success_then_leverage_is_confirmed() -> None:
@@ -237,8 +241,10 @@ def test_timed_out_post_without_read_budget_reports_unknown_state() -> None:
 
     assert result.confirmed is False
     assert result.observed is None
-    assert result.changed is None
+    assert result.changed is False
+    assert isinstance(result.changed, bool)
     assert "timeout" in (result.error or "").lower()
+    assert "state unknown" in (result.error or "").lower()
 
 
 @pytest.mark.parametrize(
@@ -365,6 +371,44 @@ def test_matching_response_arriving_after_deadline_is_never_confirmed() -> None:
     assert "timeout" in (result.error or "").lower()
 
 
+def test_symbol_lock_wait_obeys_deadline_and_returns_unconfirmed() -> None:
+    session = _Session()
+    client = FuturesRiskClient(
+        "public-key",
+        "private-secret",
+        "https://example.invalid",
+        session=session,  # type: ignore[arg-type]
+        max_retries=0,
+        monotonic=time.monotonic,
+    )
+    held_lock = client._get_symbol_lock("BTCUSDT")
+    held_lock.acquire()
+
+    def release_later() -> None:
+        time.sleep(0.15)
+        held_lock.release()
+
+    releaser = threading.Thread(target=release_later)
+    releaser.start()
+    started = time.monotonic()
+    result = client.ensure_symbol_config(
+        "BTCUSDT",
+        3,
+        "CROSSED",
+        deadline_monotonic=started + 0.05,
+    )
+    elapsed = time.monotonic() - started
+    releaser.join(1.0)
+
+    assert result.confirmed is False
+    assert result.observed is None
+    assert result.changed is False
+    assert "lock" in (result.error or "").lower()
+    assert "timeout" in (result.error or "").lower()
+    assert elapsed <= 0.10
+    assert session.calls == []
+
+
 def test_deadline_suppresses_retry_when_backoff_cannot_fit() -> None:
     clock = _Clock()
     session = _Session(gets=[_Response(500, {}, "temporary")])
@@ -425,6 +469,8 @@ def test_legacy_post_errors_do_not_expose_response_secrets() -> None:
     [
         {"symbol": "BTCUSDT", "leverage": 3.5, "marginType": "CROSSED"},
         {"symbol": "BTCUSDT", "leverage": Decimal("3.5"), "marginType": "CROSSED"},
+        {"symbol": "BTCUSDT", "leverage": float("inf"), "marginType": "CROSSED"},
+        {"symbol": "BTCUSDT", "leverage": float("nan"), "marginType": "CROSSED"},
         {"symbol": "BTCUSDT", "leverage": True, "marginType": "CROSSED"},
         {"symbol": "BTCUSDT", "leverage": 3, "marginType": "portfolio"},
     ],
@@ -436,6 +482,25 @@ def test_get_symbol_configs_rejects_malformed_venue_values(
 
     with pytest.raises(futures_risk.FuturesRiskServerError, match="invalid response"):
         _client(session).get_symbol_configs("BTCUSDT")
+
+
+@pytest.mark.parametrize("leverage", [float("inf"), float("nan")])
+def test_ensure_rejects_non_finite_leverage_as_validation_error(
+    leverage: float,
+) -> None:
+    with pytest.raises(ValueError, match="integer"):
+        _client(_Session()).ensure_symbol_config("BTCUSDT", leverage, "CROSSED")
+
+
+def test_ensure_reports_malformed_venue_leverage_as_unconfirmed() -> None:
+    session = _Session(gets=[_ok([_config(leverage=float("inf"))])])
+
+    result = _client(session).ensure_symbol_config("BTCUSDT", 3, "CROSSED")
+
+    assert result.confirmed is False
+    assert result.observed is None
+    assert result.changed is False
+    assert "invalid response" in (result.error or "").lower()
 
 
 class _ConcurrentVenueSession:
@@ -478,7 +543,7 @@ class _ConcurrentVenueSession:
         return _ok({})
 
 
-def test_conflicting_same_symbol_cycles_are_serial_and_cache_only_latest() -> None:
+def test_conflicting_same_symbol_cycles_are_serial() -> None:
     session = _ConcurrentVenueSession()
     client = FuturesRiskClient(
         "public-key", "private-secret", "https://example.invalid",
@@ -515,12 +580,36 @@ def test_conflicting_same_symbol_cycles_are_serial_and_cache_only_latest() -> No
         "GET", "MARGIN", "LEVERAGE", "GET",
         "GET", "MARGIN", "LEVERAGE", "GET",
     ]
-    assert client._applied == {("BTCUSDT", 5, "CROSSED")}
+    assert client._applied == set()
+
+
+def test_legacy_cache_retains_historical_tuple_for_three_five_three() -> None:
+    session = _Session(posts=[_ok({}), _ok({}), _ok({}), _ok({})])
+    client = _client(session)
 
     client.set_symbol_leverage("BTCUSDT", 3, "CROSSED")
+    client.set_symbol_leverage("BTCUSDT", 5, "CROSSED")
+    client.set_symbol_leverage("BTCUSDT", 3, "CROSSED")
 
-    assert session.calls[-2:] == ["MARGIN", "LEVERAGE"]
-    assert client._applied == {("BTCUSDT", 3, "CROSSED")}
+    assert len(session.calls) == 4
+    assert client._applied == {
+        ("BTCUSDT", 3, "CROSSED"),
+        ("BTCUSDT", 5, "CROSSED"),
+    }
+
+
+def test_legacy_cache_keys_remain_case_sensitive() -> None:
+    session = _Session(posts=[_ok({}), _ok({}), _ok({}), _ok({})])
+    client = _client(session)
+
+    client.set_symbol_leverage("btcusdt", 3, "CROSSED")
+    client.set_symbol_leverage("BTCUSDT", 3, "CROSSED")
+
+    assert len(session.calls) == 4
+    assert client._applied == {
+        ("btcusdt", 3, "CROSSED"),
+        ("BTCUSDT", 3, "CROSSED"),
+    }
 
 
 def test_singleton_read_and_ensure_apis_delegate(monkeypatch: pytest.MonkeyPatch) -> None:

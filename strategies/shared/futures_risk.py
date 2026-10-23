@@ -168,8 +168,8 @@ class SymbolRiskConfig:
 class LeverageApplyResult:
     """Outcome of an authoritative read/apply/read confirmation cycle.
 
-    ``changed`` is ``None`` when a mutation was attempted but no subsequent
-    authoritative read could determine whether venue state changed.
+    ``changed`` is true only when authoritative final state differs from the
+    authoritative initial state. It remains false when final state is unknown.
     """
 
     symbol: str
@@ -177,7 +177,7 @@ class LeverageApplyResult:
     requested_margin_type: str
     observed: Optional[SymbolRiskConfig]
     confirmed: bool
-    changed: Optional[bool]
+    changed: bool
     error: Optional[str]
 
 
@@ -269,7 +269,22 @@ class FuturesRiskClient:
         symbol_norm = _normalize_symbol(symbol, "ensure_symbol_config")
         leverage_norm = _normalize_leverage(leverage, "ensure_symbol_config")
         margin_norm = _normalize_margin_type(margin_type, "ensure_symbol_config")
-        with self._get_symbol_lock(symbol_norm):
+        symbol_lock = self._get_symbol_lock(symbol_norm)
+        if deadline_monotonic is None:
+            symbol_lock.acquire()
+        else:
+            remaining = max(0.0, deadline_monotonic - self._monotonic())
+            if not symbol_lock.acquire(timeout=remaining):
+                return LeverageApplyResult(
+                    symbol=symbol_norm,
+                    requested_leverage=leverage_norm,
+                    requested_margin_type=margin_norm,
+                    observed=None,
+                    confirmed=False,
+                    changed=False,
+                    error="timeout waiting for symbol lock; state unknown",
+                )
+        try:
             return self._ensure_symbol_config_unlocked(
                 symbol_norm,
                 leverage_norm,
@@ -277,6 +292,8 @@ class FuturesRiskClient:
                 deadline_monotonic=deadline_monotonic,
                 should_continue=should_continue,
             )
+        finally:
+            symbol_lock.release()
 
     def _ensure_symbol_config_unlocked(
         self,
@@ -290,7 +307,7 @@ class FuturesRiskClient:
         """Run one cycle while the caller holds the symbol-specific lock."""
         observed: Optional[SymbolRiskConfig] = None
         initial_observed: Optional[SymbolRiskConfig] = None
-        changed: Optional[bool] = False
+        changed = False
 
         def result(*, confirmed: bool, error: Optional[str]) -> LeverageApplyResult:
             return LeverageApplyResult(
@@ -320,12 +337,7 @@ class FuturesRiskClient:
 
         desired = SymbolRiskConfig(symbol_norm, leverage_norm, margin_norm)
         if observed == desired:
-            self._record_applied(symbol_norm, leverage_norm, margin_norm)
             return result(confirmed=True, error=None)
-
-        # Venue state is authoritative. Discard every cache claim for a symbol
-        # once external drift is observed.
-        self._clear_applied(symbol_norm)
 
         def finish_after_mutation(
             error: str, *, continuation_permitted: bool
@@ -336,14 +348,19 @@ class FuturesRiskClient:
                 or self._deadline_expired(deadline_monotonic)
             ):
                 observed = None
-                changed = None
-                return result(confirmed=False, error=error)
+                changed = False
+                return result(
+                    confirmed=False, error=f"{error}; state unknown"
+                )
             if not _should_continue(should_continue):
                 observed = None
-                changed = None
+                changed = False
                 return result(
                     confirmed=False,
-                    error=f"{error}; cancelled/stale before authoritative read",
+                    error=(
+                        f"{error}; cancelled/stale before authoritative read; "
+                        "state unknown"
+                    ),
                 )
             try:
                 final_observed = self.get_symbol_configs(
@@ -351,10 +368,13 @@ class FuturesRiskClient:
                 )[0]
             except FuturesRiskError as final_exc:
                 observed = None
-                changed = None
+                changed = False
                 return result(
                     confirmed=False,
-                    error=f"{error}; authoritative read unavailable: {final_exc}",
+                    error=(
+                        f"{error}; authoritative read unavailable: {final_exc}; "
+                        "state unknown"
+                    ),
                 )
             observed = final_observed
             changed = observed != initial_observed
@@ -430,20 +450,25 @@ class FuturesRiskClient:
             )[0]
         except FuturesRiskError as exc:
             observed = None
-            changed = None
-            return result(confirmed=False, error=f"final read failed: {exc}")
+            changed = False
+            return result(
+                confirmed=False,
+                error=f"final read failed: {exc}; state unknown",
+            )
         changed = observed != initial_observed
         if not _should_continue(should_continue):
             return result(confirmed=False, error="cancelled/stale after final read")
 
         if self._deadline_expired(deadline_monotonic):
             observed = None
-            changed = None
-            return result(confirmed=False, error="timeout after final read")
+            changed = False
+            return result(
+                confirmed=False,
+                error="timeout after final read; state unknown",
+            )
 
         if observed != desired:
             return result(confirmed=False, error="final readback disagrees with request")
-        self._record_applied(symbol_norm, leverage_norm, margin_norm)
         return result(confirmed=True, error=None)
 
     def set_symbol_leverage(
@@ -480,20 +505,19 @@ class FuturesRiskClient:
                 f"got {leverage!r}"
             )
 
-        symbol_key = symbol.strip().upper()
-        key = (symbol_key, lev_int, margin_type_norm)
-        with self._get_symbol_lock(symbol_key):
+        symbol_lock_key = symbol.strip().upper()
+        key = (symbol, lev_int, margin_type_norm)
+        with self._get_symbol_lock(symbol_lock_key):
             with self._lock:
                 if key in self._applied:
                     return
             self._set_symbol_leverage_unlocked(
-                symbol, symbol_key, lev_int, margin_type_norm
+                symbol, lev_int, margin_type_norm
             )
 
     def _set_symbol_leverage_unlocked(
         self,
         request_symbol: str,
-        symbol_key: str,
         leverage: int,
         margin_type: str,
     ) -> None:
@@ -518,7 +542,7 @@ class FuturesRiskClient:
             {"symbol": request_symbol, "leverage": leverage},
         )
 
-        self._record_applied(symbol_key, leverage, margin_type)
+        self._record_applied(request_symbol, leverage, margin_type)
 
     # -- internal ---------------------------------------------------------
 
@@ -530,15 +554,10 @@ class FuturesRiskClient:
                 self._symbol_locks[symbol] = lock
             return lock
 
-    def _clear_applied(self, symbol: str) -> None:
-        with self._lock:
-            self._applied = {key for key in self._applied if key[0] != symbol}
-
     def _record_applied(
         self, symbol: str, leverage: int, margin_type: str
     ) -> None:
         with self._lock:
-            self._applied = {key for key in self._applied if key[0] != symbol}
             self._applied.add((symbol, leverage, margin_type))
 
     def _deadline_expired(self, deadline_monotonic: Optional[float]) -> bool:
@@ -937,7 +956,7 @@ def _normalize_leverage(leverage: object, caller: str) -> int:
         raise ValueError(f"{caller}: leverage must be an integer in [1, 125]")
     try:
         normalized = int(leverage)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError(f"{caller}: leverage must be an integer in [1, 125]")
     if isinstance(leverage, Number) and leverage != normalized:
         raise ValueError(f"{caller}: leverage must be an integer in [1, 125]")

@@ -7,17 +7,330 @@ These tests lock in every branch of the contract documented in
 """
 from __future__ import annotations
 
+from collections import deque
 import sys
 from pathlib import Path
+from urllib.parse import parse_qs
 
 import pytest
+import requests
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from strategies.shared.futures_risk import margin_ratio_ok  # noqa: E402
+from strategies.shared import futures_risk  # noqa: E402
+from strategies.shared.futures_risk import (  # noqa: E402
+    FuturesRiskClient,
+    LeverageApplyResult,
+    SymbolRiskConfig,
+    margin_ratio_ok,
+)
+
+
+class _Response:
+    def __init__(self, status_code: int, payload: object, text: str = "") -> None:
+        self.status_code = status_code
+        self._payload = payload
+        self.text = text
+
+    def json(self) -> object:
+        if isinstance(self._payload, Exception):
+            raise self._payload
+        return self._payload
+
+
+class _Session:
+    def __init__(self, *, gets: list[object] | None = None,
+                 posts: list[object] | None = None) -> None:
+        self.gets = deque(gets or [])
+        self.posts = deque(posts or [])
+        self.calls: list[tuple[str, str, dict]] = []
+
+    def _call(self, method: str, url: str, queue: deque, **kwargs: object) -> object:
+        self.calls.append((method, url, kwargs))
+        outcome = queue.popleft()
+        if callable(outcome):
+            return outcome(**kwargs)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    def get(self, url: str, **kwargs: object) -> object:
+        return self._call("GET", url, self.gets, **kwargs)
+
+    def post(self, url: str, **kwargs: object) -> object:
+        return self._call("POST", url, self.posts, **kwargs)
+
+
+class _Clock:
+    def __init__(self, now: float = 100.0) -> None:
+        self.now = now
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def _config(symbol: str = "BTCUSDT", leverage: int = 3,
+            margin_type: str = "CROSSED") -> dict[str, object]:
+    return {"symbol": symbol, "leverage": leverage, "marginType": margin_type}
+
+
+def _client(session: _Session, *, clock: _Clock | None = None,
+            max_retries: int = 0) -> FuturesRiskClient:
+    clock = clock or _Clock()
+    return FuturesRiskClient(
+        "public-key",
+        "private-secret",
+        "https://example.invalid",
+        session=session,  # type: ignore[arg-type]
+        max_retries=max_retries,
+        monotonic=clock.monotonic,
+        sleep=clock.sleep,
+    )
+
+
+def _ok(payload: object) -> _Response:
+    return _Response(200, payload)
+
+
+# ── authoritative Binance symbol configuration ─────────────────────────────
+
+
+def test_get_symbol_configs_reads_one_symbol_and_normalizes_cross() -> None:
+    session = _Session(gets=[_ok([_config(margin_type="CROSS")])])
+
+    observed = _client(session).get_symbol_configs("btcusdt")
+
+    assert observed == [SymbolRiskConfig("BTCUSDT", 3, "CROSSED")]
+    method, url, kwargs = session.calls[0]
+    assert method == "GET"
+    assert url.endswith("/fapi/v1/symbolConfig")
+    query = parse_qs(str(kwargs["params"]))
+    assert query["symbol"] == ["BTCUSDT"]
+    assert "signature" in query
+    assert kwargs["timeout"] == 10.0
+
+
+def test_get_symbol_configs_reads_and_validates_batch() -> None:
+    session = _Session(gets=[_ok([
+        _config("BTCUSDT", 2, "ISOLATED"),
+        _config("ETHUSDT", 5, "CROSSED"),
+    ])])
+
+    assert _client(session).get_symbol_configs() == [
+        SymbolRiskConfig("BTCUSDT", 2, "ISOLATED"),
+        SymbolRiskConfig("ETHUSDT", 5, "CROSSED"),
+    ]
+
+
+def test_matching_readback_causes_zero_posts() -> None:
+    session = _Session(gets=[_ok([_config()])])
+
+    result = _client(session).ensure_symbol_config("BTCUSDT", 3, "CROSS")
+
+    assert result == LeverageApplyResult(
+        symbol="BTCUSDT",
+        requested_leverage=3,
+        requested_margin_type="CROSSED",
+        observed=SymbolRiskConfig("BTCUSDT", 3, "CROSSED"),
+        confirmed=True,
+        changed=False,
+        error=None,
+    )
+    assert [call for call in session.calls if call[0] == "POST"] == []
+
+
+def test_external_drift_bypasses_old_idempotency_cache_and_is_corrected() -> None:
+    session = _Session(
+        gets=[_ok([_config(leverage=1, margin_type="ISOLATED")]),
+              _ok([_config(leverage=3, margin_type="CROSSED")])],
+        posts=[_ok({"code": 200}), _ok({"leverage": 3})],
+    )
+    client = _client(session)
+    client._applied.add(("BTCUSDT", 3, "CROSSED"))
+
+    result = client.ensure_symbol_config("BTCUSDT", 3, "CROSSED")
+
+    assert result.confirmed is True
+    assert result.changed is True
+    assert result.observed == SymbolRiskConfig("BTCUSDT", 3, "CROSSED")
+    assert [call[1].rsplit("/", 1)[-1] for call in session.calls] == [
+        "symbolConfig", "marginType", "leverage", "symbolConfig",
+    ]
+
+
+def test_margin_no_change_4046_is_success_then_leverage_is_confirmed() -> None:
+    session = _Session(
+        gets=[_ok([_config(leverage=1)]), _ok([_config(leverage=3)])],
+        posts=[_Response(400, {"code": -4046, "msg": "No need"}),
+               _ok({"leverage": 3})],
+    )
+
+    result = _client(session).ensure_symbol_config("BTCUSDT", 3, "CROSSED")
+
+    assert result.confirmed is True
+    assert result.changed is True
+    assert result.error is None
+
+
+def test_margin_success_and_leverage_failure_returns_partial_result() -> None:
+    session = _Session(
+        gets=[_ok([_config(leverage=1, margin_type="ISOLATED")])],
+        posts=[_ok({}), _Response(400, {"code": -4003, "msg": "rejected"})],
+    )
+
+    result = _client(session).ensure_symbol_config("BTCUSDT", 3, "CROSSED")
+
+    assert result.confirmed is False
+    assert result.changed is True
+    assert result.observed == SymbolRiskConfig("BTCUSDT", 1, "ISOLATED")
+    assert "leverage" in (result.error or "").lower()
+
+
+def test_final_readback_disagreement_is_unconfirmed() -> None:
+    session = _Session(
+        gets=[_ok([_config(leverage=1)]), _ok([_config(leverage=2)])],
+        posts=[_ok({}), _ok({})],
+    )
+
+    result = _client(session).ensure_symbol_config("BTCUSDT", 3, "CROSSED")
+
+    assert result.confirmed is False
+    assert result.changed is True
+    assert result.observed == SymbolRiskConfig("BTCUSDT", 2, "CROSSED")
+    assert "readback" in (result.error or "").lower()
+
+
+@pytest.mark.parametrize(
+    ("cancel_at", "expected_posts", "expected_gets"),
+    [(1, 0, 1), (2, 0, 1), (3, 1, 1), (4, 1, 1),
+     (5, 2, 1), (6, 2, 1), (7, 2, 2)],
+)
+def test_cancellation_at_every_mutation_boundary_stops_later_work(
+    cancel_at: int, expected_posts: int, expected_gets: int,
+) -> None:
+    session = _Session(
+        gets=[_ok([_config(leverage=1)]), _ok([_config(leverage=3)])],
+        posts=[_ok({}), _ok({})],
+    )
+    checks = 0
+
+    def should_continue() -> bool:
+        nonlocal checks
+        checks += 1
+        return checks != cancel_at
+
+    result = _client(session).ensure_symbol_config(
+        "BTCUSDT", 3, "CROSSED", should_continue=should_continue,
+    )
+
+    assert result.confirmed is False
+    assert "cancel" in (result.error or "").lower()
+    assert sum(call[0] == "POST" for call in session.calls) == expected_posts
+    assert sum(call[0] == "GET" for call in session.calls) == expected_gets
+
+
+def test_deadline_allocates_positive_phase_timeouts_within_total_budget() -> None:
+    clock = _Clock()
+    seen: list[tuple[float, float]] = []
+
+    def exhaust_budget(**kwargs: object) -> object:
+        timeout = kwargs["timeout"]
+        assert isinstance(timeout, tuple)
+        connect, read = timeout
+        assert connect > 0 and read > 0
+        seen.append(timeout)
+        clock.now += connect + read
+        raise requests.Timeout("transport timed out")
+
+    session = _Session(gets=[exhaust_budget])
+    result = _client(session, clock=clock, max_retries=3).ensure_symbol_config(
+        "BTCUSDT", 3, "CROSSED", deadline_monotonic=clock.now + 0.4,
+    )
+
+    assert result.confirmed is False
+    assert "timeout" in (result.error or "").lower()
+    assert len(seen) == 1
+    assert sum(seen[0]) <= 0.4
+    assert clock.now - 100.0 <= 0.4 + 1e-12
+
+
+def test_deadline_suppresses_retry_when_backoff_cannot_fit() -> None:
+    clock = _Clock()
+    session = _Session(gets=[_Response(500, {}, "temporary")])
+
+    result = _client(session, clock=clock, max_retries=3).ensure_symbol_config(
+        "BTCUSDT", 3, "CROSSED", deadline_monotonic=clock.now + 0.2,
+    )
+
+    assert result.confirmed is False
+    assert len(session.calls) == 1
+    assert clock.sleeps == []
+
+
+def test_errors_never_expose_credentials_or_signatures() -> None:
+    leaked = "public-key private-secret signature=top-secret-signature"
+    session = _Session(
+        gets=[_ok([_config(leverage=1)])],
+        posts=[_ok({}), _Response(400, {"code": -4003, "msg": leaked}, leaked)],
+    )
+
+    result = _client(session).ensure_symbol_config("BTCUSDT", 3, "CROSSED")
+    rendered = repr(result)
+
+    assert result.confirmed is False
+    for secret in ("public-key", "private-secret", "top-secret-signature"):
+        assert secret not in rendered
+
+
+def test_legacy_post_errors_do_not_expose_response_secrets() -> None:
+    leaked = "public-key private-secret signature=top-secret-signature"
+    session = _Session(posts=[_Response(400, {"code": -4003, "msg": leaked}, leaked)])
+
+    with pytest.raises(futures_risk.FuturesRiskSymbolError) as raised:
+        _client(session).set_symbol_leverage("BTCUSDT", 3, "CROSSED")
+
+    rendered = str(raised.value)
+    for secret in ("public-key", "private-secret", "top-secret-signature"):
+        assert secret not in rendered
+
+
+@pytest.mark.parametrize(
+    "bad_config",
+    [
+        {"symbol": "BTCUSDT", "leverage": 3.5, "marginType": "CROSSED"},
+        {"symbol": "BTCUSDT", "leverage": True, "marginType": "CROSSED"},
+        {"symbol": "BTCUSDT", "leverage": 3, "marginType": "portfolio"},
+    ],
+)
+def test_get_symbol_configs_rejects_malformed_venue_values(
+    bad_config: dict[str, object],
+) -> None:
+    session = _Session(gets=[_ok([bad_config])])
+
+    with pytest.raises(futures_risk.FuturesRiskServerError, match="invalid response"):
+        _client(session).get_symbol_configs("BTCUSDT")
+
+
+def test_singleton_read_and_ensure_apis_delegate(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = _Session(
+        gets=[_ok([_config()]), _ok([_config()])],
+    )
+    client = _client(session)
+    monkeypatch.setattr(futures_risk, "_client", client)
+
+    assert futures_risk.get_futures_risk_client() is client
+    assert futures_risk.get_symbol_configs("BTCUSDT") == [
+        SymbolRiskConfig("BTCUSDT", 3, "CROSSED")
+    ]
+    assert futures_risk.ensure_symbol_config("BTCUSDT", 3, "CROSSED").confirmed
 
 
 # ── happy path ──────────────────────────────────────────────────────────────

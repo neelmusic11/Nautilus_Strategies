@@ -12,7 +12,7 @@
 - [x] Implementation permission status stated
 - [x] Leverage-only scope selected
 - [x] Independent regime source selected
-- [ ] Written specification reviewed
+- [x] Written specification reviewed
 - [ ] Implementation plan approved
 - [ ] Failing tests observed before implementation
 - [ ] Deployment separately authorized

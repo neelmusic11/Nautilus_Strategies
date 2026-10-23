@@ -24,6 +24,7 @@ UTC = timezone.utc
 BTC_INTERVAL = timedelta(hours=6)
 REQUIRED_CANDLES = 500
 LOAD_DEADLINE_S = 2.0
+LOAD_SETUP_CLEANUP_RESERVE_S = 0.1
 
 REGIME_LEVERAGE = MappingProxyType({"A": 3, "B": 3, "C": 2, "D": 1})
 
@@ -113,21 +114,19 @@ def load_btc_6h_candles(
     cursor = None
     try:
         connection = connect(dsn, connect_timeout=1)
-        remaining = deadline - monotonic()
-        if remaining <= 0:
+        setup_started = monotonic()
+        query_budget = deadline - setup_started - LOAD_SETUP_CLEANUP_RESERVE_S
+        statement_timeout_ms = int(query_budget * 1000)
+        if statement_timeout_ms <= 0:
             raise TimeoutError("BTC candle load exceeded its 2-second deadline")
 
-        remaining_ms = max(1, int(remaining * 1000))
         cursor = connection.cursor()
-        cursor.execute("SET LOCAL statement_timeout = %s", (remaining_ms,))
+        cursor.execute("SET LOCAL statement_timeout = %s", (statement_timeout_ms,))
 
-        # SET LOCAL is itself a database round trip.  Recompute from the same
-        # absolute deadline so that its latency is not gifted to the SELECT.
-        remaining = deadline - monotonic()
-        if remaining <= 0:
+        setup_finished = monotonic()
+        setup_elapsed = setup_finished - setup_started
+        if setup_elapsed > LOAD_SETUP_CLEANUP_RESERVE_S or setup_finished >= deadline:
             raise TimeoutError("BTC candle load exceeded its 2-second deadline")
-        remaining_ms = max(1, int(remaining * 1000))
-        cursor.execute("SET LOCAL statement_timeout = %s", (remaining_ms,))
         cursor.execute(
             """
             SELECT ts, open, high, low, close
@@ -143,7 +142,7 @@ def load_btc_6h_candles(
             ) AS newest
             ORDER BY ts ASC
             """,
-            ("BINANCE", "BTCUSDT", "6h", cutoff),
+            ("BINANCE", "BTC", "6h", cutoff),
         )
         rows = cursor.fetchall()
 

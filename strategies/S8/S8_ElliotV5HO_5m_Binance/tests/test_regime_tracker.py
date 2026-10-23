@@ -455,17 +455,17 @@ def test_pg_loader_uses_canonical_query_ascending_result_and_remaining_deadline(
         "postgresql://marketdata",
         EXPECTED,
         connect=connect,
-        monotonic=_monotonic(10.0, 10.4, 10.7, 11.9),
+        monotonic=_monotonic(10.0, 10.4, 10.45, 11.9),
     )
 
     assert connect_calls == [("postgresql://marketdata", {"connect_timeout": 1})]
     timeout_sql, timeout_params = cursor.executions[0]
     assert timeout_sql == "SET LOCAL statement_timeout = %s"
-    assert 1 <= timeout_params[0] <= 1600
-    reset_sql, reset_params = cursor.executions[1]
-    assert reset_sql == "SET LOCAL statement_timeout = %s"
-    assert 1 <= reset_params[0] <= 1300
-    query, params = cursor.executions[2]
+    assert 1 <= timeout_params[0] <= 1500
+    # 0.40s connect + 0.05s SET + the server-enforced query budget leaves
+    # capacity inside the one absolute 2s deadline for cleanup.
+    assert 0.40 + 0.05 + timeout_params[0] / 1000 <= 2.0
+    query, params = cursor.executions[1]
     compact = " ".join(query.split())
     assert "SELECT ts, open, high, low, close" in compact
     assert "FROM candles" in compact
@@ -476,7 +476,10 @@ def test_pg_loader_uses_canonical_query_ascending_result_and_remaining_deadline(
     assert "ORDER BY ts DESC" in compact
     assert "LIMIT 500" in compact
     assert compact.endswith("ORDER BY ts ASC")
-    assert params == ("BINANCE", "BTCUSDT", "6h", EXPECTED)
+    # Canonical candles store bare base symbols (matching existing BTC
+    # consumers in this repository), not instrument-style BTCUSDT identifiers.
+    assert params == ("BINANCE", "BTC", "6h", EXPECTED)
+    assert len(cursor.executions) == 2
     assert list(result.columns) == ["ts", "open", "high", "low", "close"]
     assert result.iloc[0]["ts"] < result.iloc[-1]["ts"] == EXPECTED
     assert connection.rollback_calls == 1
@@ -508,13 +511,12 @@ def test_pg_loader_uses_one_absolute_deadline_across_connect_and_query():
             "dsn",
             EXPECTED,
             connect=lambda dsn, **kwargs: connection,
-            monotonic=_monotonic(20.0, 21.5, 21.75, 22.01),
+            monotonic=_monotonic(20.0, 21.5, 21.55, 22.01),
         )
 
-    assert cursor.executions[:2] == [
-        ("SET LOCAL statement_timeout = %s", (500,)),
-        ("SET LOCAL statement_timeout = %s", (250,)),
-    ]
+    assert cursor.executions[0][0] == "SET LOCAL statement_timeout = %s"
+    assert 1 <= cursor.executions[0][1][0] <= 400
+    assert "SELECT ts, open, high, low, close" in cursor.executions[1][0]
     assert connection.rollback_calls == 1
     assert connection.closed and cursor.closed
 
@@ -528,14 +530,14 @@ def test_pg_loader_treats_exact_deadline_as_exhausted():
             "dsn",
             EXPECTED,
             connect=lambda dsn, **kwargs: connection,
-            monotonic=_monotonic(20.0, 21.5, 21.75, 22.0),
+            monotonic=_monotonic(20.0, 21.5, 21.55, 22.0),
         )
 
     assert connection.rollback_calls == 1
     assert connection.closed and cursor.closed
 
 
-def test_pg_loader_stops_when_timeout_setup_consumes_remaining_deadline():
+def test_pg_loader_stops_before_select_when_set_exceeds_reserved_allowance():
     cursor = _FakeCursor(_db_rows())
     connection = _FakeConnection(cursor)
 
@@ -544,10 +546,12 @@ def test_pg_loader_stops_when_timeout_setup_consumes_remaining_deadline():
             "dsn",
             EXPECTED,
             connect=lambda dsn, **kwargs: connection,
-            monotonic=_monotonic(10.0, 11.0, 12.0),
+            monotonic=_monotonic(10.0, 11.0, 11.11),
         )
 
-    assert cursor.executions == [("SET LOCAL statement_timeout = %s", (1000,))]
+    assert len(cursor.executions) == 1
+    assert cursor.executions[0][0] == "SET LOCAL statement_timeout = %s"
+    assert 1 <= cursor.executions[0][1][0] <= 900
     assert connection.rollback_calls == 1
     assert connection.closed and cursor.closed
 
@@ -578,7 +582,7 @@ def test_pg_loader_rolls_back_and_closes_after_query_error():
             "dsn",
             EXPECTED,
             connect=lambda dsn, **kwargs: connection,
-            monotonic=_monotonic(0.0, 0.1, 0.2),
+            monotonic=_monotonic(0.0, 0.1, 0.15),
         )
 
     assert connection.rollback_calls == 1

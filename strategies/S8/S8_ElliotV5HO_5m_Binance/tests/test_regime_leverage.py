@@ -984,7 +984,7 @@ def test_metadata_redacts_quoted_and_encoded_sensitive_values(
     ("detail", "markers"),
     (
         (
-            "venue rejected Authorization: Bearer bearer-secret-sentinel; retryable",
+            "venue rejected Authorization: Bearer bearer-secret-sentinel\nretryable",
             ("bearer-secret-sentinel",),
         ),
         (
@@ -1018,6 +1018,103 @@ def test_metadata_redacts_credential_headers(
             "[redacted]" in error,
         )
         assert all(safety_checks)
+    finally:
+        controller.close()
+
+
+@pytest.mark.parametrize(
+    ("detail", "expected", "markers"),
+    (
+        (
+            "venue rejected Authorization: Custom custom-secret-sentinel",
+            "venue rejected Authorization: [redacted]",
+            ("custom-secret-sentinel",),
+        ),
+        (
+            "venue rejected\n"
+            'Authorization: Digest username="digest-user-sentinel", '
+            'realm="venue", response="digest-response-sentinel"\n'
+            "retryable on next line",
+            "venue rejected\nAuthorization: [redacted]\nretryable on next line",
+            ("digest-user-sentinel", "digest-response-sentinel"),
+        ),
+        (
+            "venue rejected Proxy-Authorization: NTLM ntlm-secret-sentinel",
+            "venue rejected Proxy-Authorization: [redacted]",
+            ("ntlm-secret-sentinel",),
+        ),
+        (
+            "venue rejected aUtHoRiZaTiOn   =   Custom case-secret-sentinel",
+            "venue rejected aUtHoRiZaTiOn   =   [redacted]",
+            ("case-secret-sentinel",),
+        ),
+        (
+            'venue rejected {"Authorization":"Custom quoted-secret-sentinel"}\n'
+            "safe context",
+            'venue rejected {"Authorization":[redacted]\nsafe context',
+            ("quoted-secret-sentinel",),
+        ),
+        (
+            "venue rejected %22Proxy-Authorization%22%3A%20NTLM "
+            "encoded-secret-sentinel",
+            "venue rejected %22Proxy-Authorization%22%3A%20[redacted]",
+            ("encoded-secret-sentinel",),
+        ),
+    ),
+    ids=(
+        "custom-scheme",
+        "digest-comma-parameters-and-multiline-context",
+        "proxy-ntlm",
+        "case-and-spacing",
+        "quoted-json-ish",
+        "url-encoded-separator",
+    ),
+)
+def test_metadata_redacts_entire_authorization_header_line(
+    detail: str,
+    expected: str,
+    markers: tuple[str, ...],
+) -> None:
+    controller = _controller(FakeClient())
+    snapshot = RegimeSnapshot(
+        state="D",
+        target_leverage=1,
+        source_open_ts=None,
+        calculated_at=NOW,
+        data_status="missing",
+        detail=detail,
+    )
+    try:
+        error = controller.metadata(snapshot, [])["regime_last_error"]
+
+        assert isinstance(error, str)
+        safety_checks = (
+            error == expected,
+            not _contains_marker(error, markers),
+        )
+        assert all(safety_checks)
+    finally:
+        controller.close()
+
+
+def test_metadata_bounds_long_authorization_header_redaction_time() -> None:
+    detail = "Authorization: Digest " + ("a=" + "x" * 100 + ",") * 20_000
+    controller = _controller(FakeClient())
+    snapshot = RegimeSnapshot(
+        state="D",
+        target_leverage=1,
+        source_open_ts=None,
+        calculated_at=NOW,
+        data_status="missing",
+        detail=detail,
+    )
+    try:
+        started_at = time.perf_counter()
+        error = controller.metadata(snapshot, [])["regime_last_error"]
+        elapsed_s = time.perf_counter() - started_at
+
+        assert error == "Authorization: [redacted]"
+        assert elapsed_s < 2.0
     finally:
         controller.close()
 

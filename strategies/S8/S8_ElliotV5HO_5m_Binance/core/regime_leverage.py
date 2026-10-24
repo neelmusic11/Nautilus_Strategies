@@ -53,8 +53,8 @@ _AUTHORIZATION_VALUE = re.compile(
     r"(?P<label>"
     r"(?<![A-Za-z0-9_])(?:[\"']|%22|%27)?(?:proxy-)?authorization"
     r"(?:[\"']|%22|%27)?(?:\s|%20)*(?:=|:|%3d|%3a)(?:\s|%20)*"
-    r"(?:(?:bearer|basic)(?:\s|%20)+)?"
-    r")" + _SENSITIVE_RENDERED_VALUE,
+    r")"
+    r"[^\r\n]*",
 )
 _COOKIE_VALUE = re.compile(
     r"(?ix)"

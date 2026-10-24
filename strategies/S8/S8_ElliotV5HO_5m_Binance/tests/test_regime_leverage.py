@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
+import inspect
 import json
 import threading
 import time
@@ -395,54 +396,142 @@ class BlockingEnsureClient(FakeClient):
         return result
 
 
-class PublicationBarrierClock:
-    def __init__(self) -> None:
-        self.entered = threading.Event()
-        self.release = threading.Event()
-        self._lock = threading.Lock()
-        self._foreground_thread: int | None = None
-        self._thread_calls: dict[int, int] = {}
-        self._sequence = 0
+class PauseBeforePublicationLock:
+    """Pause the foreground at its direct pre-publication state-lock acquire."""
 
-    def __call__(self) -> datetime:
-        thread_id = threading.get_ident()
-        with self._lock:
-            if self._foreground_thread is None:
-                self._foreground_thread = thread_id
-            thread_call = self._thread_calls.get(thread_id, 0) + 1
-            self._thread_calls[thread_id] = thread_call
-            self._sequence += 1
-            sequence = self._sequence
-            should_block = thread_id == self._foreground_thread and thread_call == 2
-        if should_block:
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._main_thread = threading.get_ident()
+        self._armed = threading.Event()
+        self.entered = threading.Event()
+        self.resume = threading.Event()
+
+    def acquire(self, *args: object, **kwargs: object) -> bool:
+        caller = inspect.currentframe()
+        caller = caller.f_back.f_back if caller and caller.f_back else None
+        if (
+            self._armed.is_set()
+            and threading.get_ident() != self._main_thread
+            and caller is not None
+            and caller.f_code.co_name == "_confirm_before_entry_active"
+        ):
+            self._armed.clear()
             self.entered.set()
-            assert self.release.wait(2.0)
-        return NOW + timedelta(microseconds=sequence)
+            assert self.resume.wait(2.0)
+        return self._lock.acquire(*args, **kwargs)  # type: ignore[arg-type]
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def __enter__(self) -> PauseBeforePublicationLock:
+        self.acquire()
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.release()
+
+    def _release_save(self) -> object:
+        return self._lock._release_save()  # type: ignore[attr-defined]
+
+    def _acquire_restore(self, state: object) -> None:
+        self._lock._acquire_restore(state)  # type: ignore[attr-defined]
+
+    def _is_owned(self) -> bool:
+        return self._lock._is_owned()  # type: ignore[attr-defined]
+
+    def arm(self) -> None:
+        self._armed.set()
+
+
+class ArmPublicationBarrierClient(FakeClient):
+    def __init__(self, barrier: PauseBeforePublicationLock) -> None:
+        super().__init__()
+        self._barrier = barrier
+
+    def ensure_symbol_config(
+        self, *args: object, **kwargs: object
+    ) -> LeverageApplyResult:
+        result = super().ensure_symbol_config(*args, **kwargs)  # type: ignore[arg-type]
+        self._barrier.arm()
+        return result
 
 
 def test_older_foreground_cannot_overwrite_newer_harvested_background() -> None:
-    clock = PublicationBarrierClock()
-    client = FakeClient()
-    controller = S8LeverageController(client, clock=clock)
+    barrier_lock = PauseBeforePublicationLock()
+    client = ArmPublicationBarrierClient(barrier_lock)
+    controller = _controller(client)
     controller.set_target(3)
+    controller._state_lock = barrier_lock  # type: ignore[assignment]
+    controller._foreground_condition = threading.Condition(barrier_lock)
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
             older = pool.submit(controller.confirm_before_entry, "ETHUSDT", 1.0)
-            assert clock.entered.wait(1.0)
+            assert barrier_lock.entered.wait(1.0)
 
             controller.enqueue_open_symbols(["ETHUSDT"])
             harvested = controller.harvest_background(wait=True)
             latest = controller.last_confirmed["ETHUSDT"]
             assert harvested == (latest,)
 
-            clock.release.set()
+            barrier_lock.resume.set()
             stale = older.result(timeout=2.0)
 
         assert stale.confirmed is False
         assert controller.last_attempted["ETHUSDT"] == latest
         assert controller.last_confirmed["ETHUSDT"] == latest
     finally:
-        clock.release.set()
+        barrier_lock.resume.set()
+        controller.close()
+
+
+def test_target_change_after_optimistic_check_cannot_return_stale_success() -> None:
+    barrier_lock = PauseBeforePublicationLock()
+    client = ArmPublicationBarrierClient(barrier_lock)
+    controller = _controller(client)
+    controller.set_target(3)
+    controller._state_lock = barrier_lock  # type: ignore[assignment]
+    controller._foreground_condition = threading.Condition(barrier_lock)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            foreground = pool.submit(controller.confirm_before_entry, "ETHUSDT", 1.0)
+            assert barrier_lock.entered.wait(1.0)
+
+            controller.set_target(1)
+            barrier_lock.resume.set()
+            result = foreground.result(timeout=2.0)
+
+        assert result.confirmed is False
+        assert result.confirmed_at is None
+        assert result.error == "cancelled/stale before publication"
+        assert "ETHUSDT" not in controller.last_confirmed
+    finally:
+        barrier_lock.resume.set()
+        controller.close()
+
+
+def test_deadline_expiry_after_optimistic_check_cannot_return_success() -> None:
+    monotonic = MutableMonotonic()
+    barrier_lock = PauseBeforePublicationLock()
+    client = ArmPublicationBarrierClient(barrier_lock)
+    controller = _controller(client, monotonic=monotonic)
+    controller.set_target(3)
+    controller._state_lock = barrier_lock  # type: ignore[assignment]
+    controller._foreground_condition = threading.Condition(barrier_lock)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            foreground = pool.submit(controller.confirm_before_entry, "ETHUSDT", 3.0)
+            assert barrier_lock.entered.wait(1.0)
+
+            monotonic.value = 4.0
+            barrier_lock.resume.set()
+            result = foreground.result(timeout=2.0)
+
+        assert result.confirmed is False
+        assert result.confirmed_at is None
+        assert result.error == "pre-entry confirmation deadline expired"
+        assert "ETHUSDT" not in controller.last_confirmed
+    finally:
+        barrier_lock.resume.set()
         controller.close()
 
 
@@ -484,6 +573,28 @@ def test_pre_entry_deadline_caps_constructor_and_call_requests_at_three_seconds(
         controller.confirm_before_entry("BTCUSDT", timeout_s=60.0)
 
         assert [call[3] for call in client.ensure_calls] == [103.0, 103.0]
+    finally:
+        controller.close()
+
+
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), float("-inf")])
+def test_constructor_rejects_non_finite_timeouts(invalid: float) -> None:
+    with pytest.raises(ValueError, match="finite"):
+        _controller(FakeClient(), pre_entry_timeout_s=invalid)
+    with pytest.raises(ValueError, match="finite"):
+        _controller(FakeClient(), worker_budget_s=invalid)
+
+
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), float("-inf")])
+def test_confirm_before_entry_rejects_non_finite_timeout(invalid: float) -> None:
+    controller = _controller(FakeClient())
+    try:
+        controller.set_target(3)
+
+        with pytest.raises(ValueError, match="finite"):
+            controller.confirm_before_entry("ETHUSDT", timeout_s=invalid)
+
+        assert controller.desired == {}
     finally:
         controller.close()
 

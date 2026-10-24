@@ -12,6 +12,7 @@ from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import math
 import threading
 import time
 from types import MappingProxyType
@@ -231,16 +232,22 @@ class S8LeverageController:
         pre_entry_timeout_s: float = PRE_ENTRY_TIMEOUT_S,
         worker_budget_s: float = WORKER_BUDGET_S,
     ) -> None:
-        if pre_entry_timeout_s <= 0.0:
+        pre_entry_timeout = float(pre_entry_timeout_s)
+        worker_budget = float(worker_budget_s)
+        if not math.isfinite(pre_entry_timeout):
+            raise ValueError("pre_entry_timeout_s must be finite")
+        if pre_entry_timeout <= 0.0:
             raise ValueError("pre_entry_timeout_s must be positive")
-        if not 0.0 < worker_budget_s <= WORKER_BUDGET_S:
+        if not math.isfinite(worker_budget):
+            raise ValueError("worker_budget_s must be finite")
+        if not 0.0 < worker_budget <= WORKER_BUDGET_S:
             raise ValueError("worker_budget_s must be in (0, 10]")
 
         self._client = client
         self._clock = clock or (lambda: datetime.now(UTC))
         self._monotonic = monotonic
-        self._pre_entry_timeout_s = min(float(pre_entry_timeout_s), PRE_ENTRY_TIMEOUT_S)
-        self._worker_budget_s = float(worker_budget_s)
+        self._pre_entry_timeout_s = min(pre_entry_timeout, PRE_ENTRY_TIMEOUT_S)
+        self._worker_budget_s = worker_budget
         self._owns_executor = executor is None
         self._executor = executor or ThreadPoolExecutor(
             max_workers=1,
@@ -391,6 +398,8 @@ class S8LeverageController:
         requested_timeout = (
             self._pre_entry_timeout_s if timeout_s is None else float(timeout_s)
         )
+        if not math.isfinite(requested_timeout):
+            raise ValueError("timeout_s must be finite")
         timeout = min(requested_timeout, PRE_ENTRY_TIMEOUT_S)
         if timeout <= 0.0:
             raise ValueError("timeout_s must be positive")
@@ -494,36 +503,43 @@ class S8LeverageController:
         finally:
             symbol_lock.release()
 
-        latest = current()
-        within_deadline = self._monotonic() < deadline
-        confirmed = latest and within_deadline and _result_matches(result, item)
-        if confirmed:
-            error = None
-        elif not latest:
-            error = "cancelled/stale after response"
-        elif not within_deadline:
-            error = "pre-entry confirmation deadline expired"
-        else:
-            error = getattr(result, "error", None) or (
-                "authoritative confirmation did not match latest target"
-            )
-
-        confirmed_at = self._now() if confirmed else None
-        if confirmed and not current():
-            confirmed = False
-            confirmed_at = None
-            error = "cancelled/stale before publication"
+        result_matches = _result_matches(result, item)
         with self._state_lock:
-            if current():
-                return self._record_locked(
+            latest = (
+                not self._closed
+                and self._desired.get(symbol_norm) == item
+                and self._priorities.get(symbol_norm) == priority
+                and self._latest_attempt_tokens.get(symbol_norm) == attempt_token
+            )
+            within_deadline = self._monotonic() < deadline
+            if not latest:
+                return ConfirmationRecord(
                     item,
-                    attempt_token,
                     attempted_at,
-                    confirmed=confirmed,
-                    error=error,
-                    confirmed_at=confirmed_at,
+                    None,
+                    False,
+                    "cancelled/stale before publication",
                 )
-        return ConfirmationRecord(item, attempted_at, confirmed_at, confirmed, error)
+            if not within_deadline:
+                confirmed = False
+                error = "pre-entry confirmation deadline expired"
+            elif result_matches:
+                confirmed = True
+                error = None
+            else:
+                confirmed = False
+                error = getattr(result, "error", None) or (
+                    "authoritative confirmation did not match latest target"
+                )
+            confirmed_at = self._now() if confirmed else None
+            return self._record_locked(
+                item,
+                attempt_token,
+                attempted_at,
+                confirmed=confirmed,
+                error=error,
+                confirmed_at=confirmed_at,
+            )
 
     def _background_current(self, work: _BackgroundInput) -> bool:
         with self._state_lock:

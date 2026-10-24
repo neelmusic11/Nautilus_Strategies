@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import threading
 import time
@@ -245,7 +245,7 @@ def test_background_is_sorted_deduplicated_capped_and_single_flight() -> None:
         controller.close()
 
 
-def test_carry_forward_symbols_are_processed_before_fresh_heartbeat_work() -> None:
+def test_oldest_pending_symbols_fill_batch_before_fresh_heartbeat_work() -> None:
     client = FakeClient()
     controller = _controller(client)
     symbols = [f"S{i:02d}USDT" for i in range(12)]
@@ -258,7 +258,37 @@ def test_carry_forward_symbols_are_processed_before_fresh_heartbeat_work() -> No
         controller.enqueue_open_symbols(reversed(symbols))
         controller.harvest_background(wait=True)
 
-        assert client.batch_calls[1][0] == ("S10USDT", "S11USDT")
+        assert client.batch_calls[1][0] == (
+            "S10USDT",
+            "S11USDT",
+            "S00USDT",
+            "S01USDT",
+            "S02USDT",
+            "S03USDT",
+            "S04USDT",
+            "S05USDT",
+            "S06USDT",
+            "S07USDT",
+        )
+    finally:
+        controller.close()
+
+
+def test_fifo_full_heartbeats_process_all_twenty_five_symbols() -> None:
+    client = FakeClient()
+    controller = _controller(client)
+    symbols = [f"S{i:02d}USDT" for i in range(25)]
+    try:
+        controller.set_target(3)
+        for _ in range(3):
+            controller.enqueue_open_symbols(reversed(symbols))
+            controller.harvest_background(wait=True)
+
+        first_three_batches = {
+            symbol for batch, _ in client.batch_calls[:3] for symbol in batch
+        }
+        assert first_three_batches == set(symbols)
+        assert [call[0] for call in client.ensure_calls[:25]] == symbols
     finally:
         controller.close()
 
@@ -363,6 +393,57 @@ class BlockingEnsureClient(FakeClient):
         result = _result(symbol, leverage)
         self.configs[symbol] = result.observed  # type: ignore[assignment]
         return result
+
+
+class PublicationBarrierClock:
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self._lock = threading.Lock()
+        self._foreground_thread: int | None = None
+        self._thread_calls: dict[int, int] = {}
+        self._sequence = 0
+
+    def __call__(self) -> datetime:
+        thread_id = threading.get_ident()
+        with self._lock:
+            if self._foreground_thread is None:
+                self._foreground_thread = thread_id
+            thread_call = self._thread_calls.get(thread_id, 0) + 1
+            self._thread_calls[thread_id] = thread_call
+            self._sequence += 1
+            sequence = self._sequence
+            should_block = thread_id == self._foreground_thread and thread_call == 2
+        if should_block:
+            self.entered.set()
+            assert self.release.wait(2.0)
+        return NOW + timedelta(microseconds=sequence)
+
+
+def test_older_foreground_cannot_overwrite_newer_harvested_background() -> None:
+    clock = PublicationBarrierClock()
+    client = FakeClient()
+    controller = S8LeverageController(client, clock=clock)
+    controller.set_target(3)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            older = pool.submit(controller.confirm_before_entry, "ETHUSDT", 1.0)
+            assert clock.entered.wait(1.0)
+
+            controller.enqueue_open_symbols(["ETHUSDT"])
+            harvested = controller.harvest_background(wait=True)
+            latest = controller.last_confirmed["ETHUSDT"]
+            assert harvested == (latest,)
+
+            clock.release.set()
+            stale = older.result(timeout=2.0)
+
+        assert stale.confirmed is False
+        assert controller.last_attempted["ETHUSDT"] == latest
+        assert controller.last_confirmed["ETHUSDT"] == latest
+    finally:
+        clock.release.set()
+        controller.close()
 
 
 def test_pre_entry_deadline_includes_wait_for_controller_symbol_lock() -> None:
@@ -471,6 +552,25 @@ def test_stale_confirmed_worker_result_cannot_overwrite_latest_confirmation() ->
         controller.harvest_background(wait=True)
         assert controller.last_confirmed["ETHUSDT"] == latest
         assert controller.last_confirmed["ETHUSDT"].item.leverage == 1
+    finally:
+        client.release.set()
+        controller.close()
+
+
+def test_removed_owned_symbols_are_not_mutated_after_batched_read() -> None:
+    client = BlockingBatchClient()
+    controller = _controller(client)
+    all_symbols = [f"S{i:02d}USDT" for i in range(12)]
+    try:
+        controller.set_target(3)
+        controller.enqueue_open_symbols(all_symbols)
+        assert client.entered.wait(1.0)
+
+        controller.enqueue_open_symbols(["S10USDT", "S11USDT"])
+        client.release.set()
+        controller.harvest_background(wait=True)
+
+        assert client.ensure_calls == []
     finally:
         client.release.set()
         controller.close()
@@ -608,12 +708,40 @@ def test_close_does_not_restore_unfinished_carry_after_join() -> None:
     assert controller.pending_symbols == ()
 
 
+def test_close_waits_for_foreground_and_rejects_its_late_result() -> None:
+    client = BlockingEnsureClient(ignore_predicate=True)
+    controller = _controller(client)
+    controller.set_target(3)
+    closed = threading.Event()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            foreground = pool.submit(controller.confirm_before_entry, "ETHUSDT", 1.0)
+            assert client.entered.wait(1.0)
+            closer = threading.Thread(target=lambda: (controller.close(), closed.set()))
+            closer.start()
+            assert closed.wait(0.05) is False
+
+            client.release.set()
+            result = foreground.result(timeout=2.0)
+            assert closed.wait(2.0)
+            closer.join(1.0)
+
+        assert result.confirmed is False
+        assert "ETHUSDT" not in controller.last_confirmed
+        assert "ETHUSDT" not in controller.last_attempted
+    finally:
+        client.release.set()
+        controller.close()
+
+
 def test_confirm_before_entry_after_close_fails_without_client_call() -> None:
     client = FakeClient()
     controller = _controller(client)
     controller.set_target(3)
-    controller.confirm_before_entry("ETHUSDT")
+    prior = controller.confirm_before_entry("ETHUSDT")
     client.ensure_calls.clear()
+    generation = controller.generation
+    desired = controller.desired
     controller.close()
 
     record = controller.confirm_before_entry("ETHUSDT")
@@ -621,5 +749,27 @@ def test_confirm_before_entry_after_close_fails_without_client_call() -> None:
     assert record.confirmed is False
     assert record.error == "controller closed"
     assert client.ensure_calls == []
-    assert controller.last_attempted["ETHUSDT"] == record
+    assert controller.last_attempted["ETHUSDT"] == prior
     assert controller.unconfirmed_symbols(["ETHUSDT"]) == ("ETHUSDT",)
+    with pytest.raises(RuntimeError, match="closed"):
+        controller.set_target(1)
+    assert controller.generation == generation
+    assert controller.desired == desired
+    assert controller.enqueue_open_symbols(["BTCUSDT"]) is False
+
+
+def test_close_does_not_shut_down_injected_executor() -> None:
+    client = FakeClient()
+    shared = ThreadPoolExecutor(max_workers=1)
+    controller = _controller(client, executor=shared)
+    try:
+        controller.set_target(3)
+        controller.enqueue_open_symbols(["ETHUSDT"])
+        controller.harvest_background(wait=True)
+
+        controller.close()
+
+        assert shared.submit(lambda: 42).result(timeout=1.0) == 42
+    finally:
+        controller.close()
+        shared.shutdown(wait=True)

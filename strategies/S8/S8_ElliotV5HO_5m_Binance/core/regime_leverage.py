@@ -6,6 +6,7 @@ worker receives only immutable venue work and never calls Nautilus APIs.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -48,6 +49,8 @@ class _BackgroundInput:
     item: LeverageWorkItem
     priority: int
     attempted_at: datetime
+    scope_revision: int
+    attempt_token: int
 
 
 @dataclass(frozen=True)
@@ -238,27 +241,33 @@ class S8LeverageController:
         self._monotonic = monotonic
         self._pre_entry_timeout_s = min(float(pre_entry_timeout_s), PRE_ENTRY_TIMEOUT_S)
         self._worker_budget_s = float(worker_budget_s)
+        self._owns_executor = executor is None
         self._executor = executor or ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="s8-leverage",
         )
 
         self._state_lock = threading.RLock()
+        self._foreground_condition = threading.Condition(self._state_lock)
         self._harvest_lock = threading.Lock()
         self._symbol_locks: dict[str, threading.Lock] = {}
         self._priorities: dict[str, int] = {}
         self._priority_counter = 0
+        self._attempt_counter = 0
+        self._latest_attempt_tokens: dict[str, int] = {}
         self._target_leverage: int | None = None
         self._generation = 0
         self._desired: dict[str, LeverageWorkItem] = {}
         self._last_attempted: dict[str, ConfirmationRecord] = {}
         self._last_confirmed: dict[str, ConfirmationRecord] = {}
         self._owned_symbols: set[str] = set()
-        self._pending: dict[str, _BackgroundInput] = {}
-        self._carry_forward: set[str] = set()
+        self._scope_revision = 0
+        self._pending: OrderedDict[str, _BackgroundInput] = OrderedDict()
         self._future: Future[_WorkerBatchResult] | None = None
         self._last_error: str | None = None
+        self._active_foreground = 0
         self._closed = False
+        self._close_complete = False
 
     @property
     def generation(self) -> int:
@@ -295,6 +304,8 @@ class S8LeverageController:
 
         target = _normalize_leverage(leverage)
         with self._state_lock:
+            if self._closed:
+                raise RuntimeError("leverage controller is closed")
             if target == self._target_leverage:
                 return self._generation
             self._target_leverage = target
@@ -313,6 +324,8 @@ class S8LeverageController:
                         item,
                         self._priorities.get(symbol, pending.priority),
                         pending.attempted_at,
+                        pending.scope_revision,
+                        0,
                     )
             return self._generation
 
@@ -336,6 +349,7 @@ class S8LeverageController:
     def _record_locked(
         self,
         item: LeverageWorkItem,
+        attempt_token: int,
         attempted_at: datetime,
         *,
         confirmed: bool,
@@ -349,12 +363,22 @@ class S8LeverageController:
             confirmed=confirmed,
             error=error,
         )
+        if (
+            self._closed
+            or self._latest_attempt_tokens.get(item.symbol) != attempt_token
+        ):
+            return record
         self._last_attempted[item.symbol] = record
         if confirmed:
             self._last_confirmed[item.symbol] = record
         elif error:
             self._last_error = error
         return record
+
+    def _next_attempt_token_locked(self, symbol: str) -> int:
+        self._attempt_counter += 1
+        self._latest_attempt_tokens[symbol] = self._attempt_counter
+        return self._attempt_counter
 
     def confirm_before_entry(
         self,
@@ -373,7 +397,7 @@ class S8LeverageController:
         deadline = self._monotonic() + timeout
         attempted_at = self._now()
 
-        with self._state_lock:
+        with self._foreground_condition:
             if self._closed:
                 item = self._desired.get(symbol_norm) or LeverageWorkItem(
                     symbol_norm,
@@ -381,24 +405,53 @@ class S8LeverageController:
                     MARGIN_TYPE,
                     self._generation,
                 )
-                return self._record_locked(
+                return ConfirmationRecord(
                     item,
                     attempted_at,
-                    confirmed=False,
-                    error="controller closed",
-                    confirmed_at=None,
+                    None,
+                    False,
+                    "controller closed",
                 )
             item = self._desired_item_locked(symbol_norm)
             self._priority_counter += 1
             priority = self._priority_counter
             self._priorities[symbol_norm] = priority
+            attempt_token = self._next_attempt_token_locked(symbol_norm)
             symbol_lock = self._symbol_locks[symbol_norm]
+            self._active_foreground += 1
+
+        try:
+            return self._confirm_before_entry_active(
+                item,
+                priority,
+                attempt_token,
+                symbol_lock,
+                deadline,
+                attempted_at,
+            )
+        finally:
+            with self._foreground_condition:
+                self._active_foreground -= 1
+                self._foreground_condition.notify_all()
+
+    def _confirm_before_entry_active(
+        self,
+        item: LeverageWorkItem,
+        priority: int,
+        attempt_token: int,
+        symbol_lock: threading.Lock,
+        deadline: float,
+        attempted_at: datetime,
+    ) -> ConfirmationRecord:
+        symbol_norm = item.symbol
 
         def current() -> bool:
             with self._state_lock:
                 return (
-                    self._desired.get(symbol_norm) == item
+                    not self._closed
+                    and self._desired.get(symbol_norm) == item
                     and self._priorities.get(symbol_norm) == priority
+                    and self._latest_attempt_tokens.get(symbol_norm) == attempt_token
                 )
 
         if not _acquire_until(symbol_lock, deadline, self._monotonic):
@@ -407,6 +460,7 @@ class S8LeverageController:
                 if current():
                     return self._record_locked(
                         item,
+                        attempt_token,
                         attempted_at,
                         confirmed=False,
                         error=error,
@@ -455,10 +509,15 @@ class S8LeverageController:
             )
 
         confirmed_at = self._now() if confirmed else None
+        if confirmed and not current():
+            confirmed = False
+            confirmed_at = None
+            error = "cancelled/stale before publication"
         with self._state_lock:
             if current():
                 return self._record_locked(
                     item,
+                    attempt_token,
                     attempted_at,
                     confirmed=confirmed,
                     error=error,
@@ -469,13 +528,21 @@ class S8LeverageController:
     def _background_current(self, work: _BackgroundInput) -> bool:
         with self._state_lock:
             return (
-                self._desired.get(work.item.symbol) == work.item
+                not self._closed
+                and self._desired.get(work.item.symbol) == work.item
                 and self._priorities.get(work.item.symbol, 0) == work.priority
+                and self._latest_attempt_tokens.get(work.item.symbol)
+                == work.attempt_token
+                and work.scope_revision == self._scope_revision
+                and work.item.symbol in self._owned_symbols
             )
 
     def enqueue_open_symbols(self, symbols: Iterable[str]) -> bool:
         """Replace owned-symbol scope and submit at most one background job."""
 
+        with self._state_lock:
+            if self._closed:
+                return False
         self.harvest_background()
         normalized = tuple(sorted({_normalize_symbol(symbol) for symbol in symbols}))
         attempted_at = self._now()
@@ -484,35 +551,46 @@ class S8LeverageController:
                 return False
             if self._target_leverage is None:
                 raise RuntimeError("set_target() must be called before venue work")
-            self._owned_symbols = set(normalized)
+            owned = set(normalized)
+            if owned != self._owned_symbols:
+                self._scope_revision += 1
+            self._owned_symbols = owned
             for symbol in tuple(self._pending):
                 if symbol not in self._owned_symbols:
                     del self._pending[symbol]
-                    self._carry_forward.discard(symbol)
             for symbol in normalized:
                 item = self._desired_item_locked(symbol)
                 self._pending[symbol] = _BackgroundInput(
                     item,
                     self._priorities[symbol],
                     attempted_at,
+                    self._scope_revision,
+                    0,
                 )
             if self._future is not None or not self._pending:
                 return False
             return self._submit_locked()
 
     def _submit_locked(self) -> bool:
-        carry = tuple(sorted(self._carry_forward.intersection(self._pending)))
-        candidates = carry if carry else tuple(sorted(self._pending))
-        selected_symbols = candidates[:MAX_SYMBOLS_PER_JOB]
-        batch = tuple(self._pending.pop(symbol) for symbol in selected_symbols)
-        self._carry_forward.difference_update(selected_symbols)
-        self._carry_forward.update(self._pending)
+        selected_symbols = tuple(self._pending)[:MAX_SYMBOLS_PER_JOB]
+        pending_batch = tuple(self._pending.pop(symbol) for symbol in selected_symbols)
+        batch = tuple(
+            _BackgroundInput(
+                work.item,
+                work.priority,
+                self._now(),
+                work.scope_revision,
+                self._next_attempt_token_locked(work.item.symbol),
+            )
+            for work in pending_batch
+        )
         symbol_locks = MappingProxyType(
             {work.item.symbol: self._symbol_locks[work.item.symbol] for work in batch}
         )
         for work in batch:
             self._record_locked(
                 work.item,
+                work.attempt_token,
                 work.attempted_at,
                 confirmed=False,
                 error=None,
@@ -531,11 +609,11 @@ class S8LeverageController:
         except Exception as exc:
             error = _safe_raised_error(exc, "background submission failed")
             self._last_error = error
+            self._prepend_pending_locked(batch)
             for work in batch:
-                self._pending[work.item.symbol] = work
-                self._carry_forward.add(work.item.symbol)
                 self._record_locked(
                     work.item,
+                    work.attempt_token,
                     work.attempted_at,
                     confirmed=False,
                     error=error,
@@ -561,9 +639,10 @@ class S8LeverageController:
                 with self._state_lock:
                     if self._future is future:
                         self._future = None
-                        self._last_error = _safe_raised_error(
-                            exc, "background worker failed"
-                        )
+                        if not self._closed:
+                            self._last_error = _safe_raised_error(
+                                exc, "background worker failed"
+                            )
                 return ()
 
             harvested: list[ConfirmationRecord] = []
@@ -572,10 +651,12 @@ class S8LeverageController:
                 if self._future is not future:
                     return ()
                 self._future = None
-                for work in batch_result.unfinished:
-                    if not self._closed and self._background_current(work):
-                        self._pending[work.item.symbol] = work
-                        self._carry_forward.add(work.item.symbol)
+                unfinished = tuple(
+                    work
+                    for work in batch_result.unfinished
+                    if not self._closed and self._background_current(work)
+                )
+                self._prepend_pending_locked(unfinished)
                 for outcome in batch_result.outcomes:
                     work = outcome.work
                     if not self._background_current(work):
@@ -584,6 +665,7 @@ class S8LeverageController:
                         completed_at = self._now()
                     record = self._record_locked(
                         work.item,
+                        work.attempt_token,
                         work.attempted_at,
                         confirmed=outcome.confirmed,
                         error=outcome.error,
@@ -591,6 +673,12 @@ class S8LeverageController:
                     )
                     harvested.append(record)
             return tuple(harvested)
+
+    def _prepend_pending_locked(self, work_items: Iterable[_BackgroundInput]) -> None:
+        pending = OrderedDict((work.item.symbol, work) for work in work_items)
+        for symbol, work in self._pending.items():
+            pending.setdefault(symbol, work)
+        self._pending = pending
 
     def unconfirmed_symbols(
         self,
@@ -609,6 +697,8 @@ class S8LeverageController:
             return tuple(unconfirmed)
 
     def _is_confirmed_locked(self, symbol: str) -> bool:
+        if self._closed:
+            return False
         desired = self._desired.get(symbol)
         confirmed = self._last_confirmed.get(symbol)
         attempted = self._last_attempted.get(symbol)
@@ -661,14 +751,30 @@ class S8LeverageController:
     def close(self) -> None:
         """Stop submissions and join the worker without cancelling requests."""
 
-        with self._state_lock:
+        with self._foreground_condition:
             if self._closed:
+                while not self._close_complete:
+                    self._foreground_condition.wait()
                 return
             self._closed = True
             self._pending.clear()
-            self._carry_forward.clear()
-        self._executor.shutdown(wait=True, cancel_futures=False)
-        self.harvest_background(wait=True)
+            future = self._future
+
+        try:
+            if self._owns_executor:
+                self._executor.shutdown(wait=True, cancel_futures=False)
+            elif future is not None:
+                try:
+                    future.result()
+                except Exception:
+                    pass
+        finally:
+            with self._foreground_condition:
+                while self._active_foreground:
+                    self._foreground_condition.wait()
+                self._future = None
+                self._close_complete = True
+                self._foreground_condition.notify_all()
 
 
 __all__ = [

@@ -1104,21 +1104,22 @@ class ElliotV5HO_NT(
                 return False
         tracker = self._regime_tracker
         controller = self._regime_controller
-        if tracker is None or controller is None:
+        if controller is None:
             return False
 
-        try:
-            if not tracker.is_current_for_expected_interval():
-                self._regime_snapshot = tracker.refresh()
-                self._regime_setup_error = None
-                controller.set_target(self._regime_snapshot.target_leverage)
-                self._log_regime_snapshot("pre_entry_refresh")
-        except Exception as exc:
-            self._set_regime_fail_safe(
-                f"BTC regime pre-entry refresh failed ({type(exc).__name__})"
-            )
-            self._publish_regime_metadata()
-            return False
+        if tracker is not None:
+            try:
+                if not tracker.is_current_for_expected_interval():
+                    self._regime_snapshot = tracker.refresh()
+                    self._regime_setup_error = None
+                    controller.set_target(self._regime_snapshot.target_leverage)
+                    self._log_regime_snapshot("pre_entry_refresh")
+            except Exception as exc:
+                self._set_regime_fail_safe(
+                    f"BTC regime pre-entry refresh failed ({type(exc).__name__})"
+                )
+                self._publish_regime_metadata()
+                return False
 
         snapshot = self._regime_snapshot
         if snapshot is None:

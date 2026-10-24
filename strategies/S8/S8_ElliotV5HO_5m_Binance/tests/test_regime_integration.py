@@ -451,9 +451,81 @@ def test_database_regime_failure_confirms_fail_safe_one_x_before_entry(
     assert tracker.refresh_calls == 1
     assert controller.targets == [1]
     assert ("confirm", "ETHUSDT") in controller.events
+    assert set(strategy._nui_client.metadata) == METADATA_KEYS
     expected = (10_000.0 / 10) * (1 - 0.0005) / 100.0 * 0.5
     assert made_qty == [expected]
     assert len(submitted) == 1
+
+
+def test_missing_tracker_with_controller_confirms_fail_safe_one_x_and_enters(
+    monkeypatch,
+) -> None:
+    made_qty: list[float] = []
+    submitted: list[object] = []
+    strategy = _bare_strategy()
+    controller = FakeController(confirmed=True)
+    strategy._regime_tracker = None
+    strategy._regime_controller = controller
+    strategy._regime_snapshot = None
+    strategy._marketdata_dsn = lambda: ""
+    strategy._fake_cache = FakeCache(
+        instrument=SimpleNamespace(
+            make_qty=lambda value: made_qty.append(value) or value
+        )
+    )
+    order = SimpleNamespace(client_order_id=SimpleNamespace(value="COID"))
+    strategy._fake_order_factory = SimpleNamespace(market=lambda **kwargs: order)
+    strategy.register_pending_entry = lambda *args: None
+    strategy.submit_order = lambda *args, **kwargs: submitted.append((args, kwargs))
+    strategy._sl_size_mult = lambda canon: 0.5
+    monkeypatch.setenv("FUTURES_DEFAULT_MARGIN_TYPE", "ISOLATED")
+    monkeypatch.setattr(s8, "build_hedging_position_id", lambda *args: "PID")
+
+    strategy._open_position("ETH", SimpleNamespace(close=100.0, ts_event=123))
+
+    assert strategy._regime_tracker is None
+    assert (
+        strategy._regime_snapshot.state,
+        strategy._regime_snapshot.target_leverage,
+        strategy._regime_snapshot.data_status,
+    ) == ("D", 1, "missing")
+    assert controller.targets == [1]
+    assert ("confirm", "ETHUSDT") in controller.events
+    assert set(strategy._nui_client.metadata) == METADATA_KEYS
+    expected = (10_000.0 / 10) * (1 - 0.0005) / 100.0 * 0.5
+    assert made_qty == [expected]
+    assert len(submitted) == 1
+
+
+def test_missing_tracker_and_controller_still_blocks_before_sizing(
+    monkeypatch,
+) -> None:
+    strategy = _bare_strategy()
+    strategy._regime_tracker = None
+    strategy._regime_controller = None
+    strategy._regime_snapshot = None
+    strategy._fake_cache = FakeCache(
+        instrument=SimpleNamespace(
+            make_qty=lambda value: pytest.fail("quantity calculated")
+        )
+    )
+    strategy._fake_order_factory = SimpleNamespace(
+        market=lambda **kwargs: pytest.fail("order created")
+    )
+    strategy._sl_size_mult = lambda canon: 1.0
+    monkeypatch.setenv("FUTURES_DEFAULT_MARGIN_TYPE", "ISOLATED")
+
+    def missing_client():
+        raise RuntimeError("not configured")
+
+    monkeypatch.setattr(s8, "get_futures_risk_client", missing_client)
+
+    strategy._open_position("ETH", SimpleNamespace(close=100.0, ts_event=123))
+
+    assert strategy._regime_tracker is None
+    assert strategy._regime_controller is None
+    assert strategy._regime_snapshot.state == "D"
+    assert strategy._regime_snapshot.target_leverage == 1
 
 
 def test_exit_remains_callable_when_regime_is_unavailable() -> None:

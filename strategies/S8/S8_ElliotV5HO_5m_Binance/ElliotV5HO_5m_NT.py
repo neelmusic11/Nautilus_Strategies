@@ -1121,12 +1121,10 @@ class ElliotV5HO_NT(
             return False
 
         snapshot = self._regime_snapshot
-        if snapshot is None or snapshot.data_status == "missing":
-            if snapshot is not None:
-                self._regime_setup_error = snapshot.detail
+        if snapshot is None:
             self._publish_regime_metadata()
             log.warning(
-                "[S8-REGIME] entry blocked symbol=%s reason=regime-unavailable",
+                "[S8-REGIME] entry blocked symbol=%s reason=regime-snapshot-unavailable",
                 instrument_symbol,
             )
             return False

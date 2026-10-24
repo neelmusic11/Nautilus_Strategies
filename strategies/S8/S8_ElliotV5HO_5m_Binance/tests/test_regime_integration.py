@@ -421,7 +421,11 @@ def test_pre_entry_success_preserves_exact_unlevered_quantity(monkeypatch) -> No
     assert len(submitted) == 1
 
 
-def test_database_regime_failure_blocks_entry_before_confirmation(monkeypatch) -> None:
+def test_database_regime_failure_confirms_fail_safe_one_x_before_entry(
+    monkeypatch,
+) -> None:
+    made_qty: list[float] = []
+    submitted: list[object] = []
     strategy = _bare_strategy()
     tracker = FakeTracker(MISSING)
     tracker.current = False
@@ -430,22 +434,26 @@ def test_database_regime_failure_blocks_entry_before_confirmation(monkeypatch) -
     strategy._regime_controller = controller
     strategy._regime_snapshot = MISSING
     strategy._fake_cache = FakeCache(
-        instrument=SimpleNamespace(make_qty=lambda value: value)
+        instrument=SimpleNamespace(
+            make_qty=lambda value: made_qty.append(value) or value
+        )
     )
-    strategy._fake_order_factory = SimpleNamespace(
-        market=lambda **kwargs: pytest.fail("order created")
-    )
-    strategy._sl_size_mult = lambda canon: 1.0
+    order = SimpleNamespace(client_order_id=SimpleNamespace(value="COID"))
+    strategy._fake_order_factory = SimpleNamespace(market=lambda **kwargs: order)
+    strategy.register_pending_entry = lambda *args: None
+    strategy.submit_order = lambda *args, **kwargs: submitted.append((args, kwargs))
+    strategy._sl_size_mult = lambda canon: 0.5
     monkeypatch.setenv("FUTURES_DEFAULT_MARGIN_TYPE", "ISOLATED")
+    monkeypatch.setattr(s8, "build_hedging_position_id", lambda *args: "PID")
 
     strategy._open_position("ETH", SimpleNamespace(close=100.0, ts_event=123))
 
     assert tracker.refresh_calls == 1
     assert controller.targets == [1]
-    assert not any(
-        isinstance(event, tuple) and event[0] == "confirm"
-        for event in controller.events
-    )
+    assert ("confirm", "ETHUSDT") in controller.events
+    expected = (10_000.0 / 10) * (1 - 0.0005) / 100.0 * 0.5
+    assert made_qty == [expected]
+    assert len(submitted) == 1
 
 
 def test_exit_remains_callable_when_regime_is_unavailable() -> None:

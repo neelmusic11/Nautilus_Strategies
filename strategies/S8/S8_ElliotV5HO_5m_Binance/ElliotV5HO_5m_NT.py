@@ -50,7 +50,10 @@ Development log: Development/research/strategy_league/logs/SL-04_ElliotV5HO.md
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import json
 import logging
+import os
 import sqlite3
 import time as _time
 from collections import deque
@@ -66,9 +69,19 @@ from nautilus_trader.trading.strategy import Strategy
 from strategies.shared.boot_checks import assert_bnb_burn_disabled
 from strategies.shared.position_id import build_hedging_position_id
 from strategies.shared.hard_floor_stop import SAFETY_ORDER_TAG  # I-1 safety-order tag
-from strategies.shared.futures_risk import get_strategy_equity
+from strategies.shared.futures_risk import (
+    get_futures_risk_client,
+    get_strategy_equity,
+)
 from strategies.shared.nui_pg_wiring import init_nui_and_pg, register_force_exit_callback
 from strategies.shared.pnl_heartbeat import get_strategy_open_upnl_from_pg
+from strategies.S8.S8_ElliotV5HO_5m_Binance.core.regime_leverage import (
+    S8LeverageController,
+)
+from strategies.S8.S8_ElliotV5HO_5m_Binance.core.regime_tracker import (
+    RegimeSnapshot,
+    S8RegimeTracker,
+)
 
 # B-007 (S8, 8th fleet deletion): S8 no longer inherits the 4 shared mixins.
 # All four CARRIED BEHAVIOR in S8 (like S5/S3, unlike S6/S1V1C/S11 where SLGate +
@@ -193,6 +206,8 @@ class ElliotV5HOConfig(StrategyConfig, frozen=True, forbid_unknown_fields=True):
     g2_thresholds: dict = {}  # NOTE: msgspec.Struct — field() stores descriptor, not dict
     g9_liq_enabled: bool = False
     reg_v11_enabled: bool = False
+    regime_leverage_enabled: bool = False
+    regime_leverage_stale_grace_s: int = 900
     g2_ho_enabled: bool = False
     s13_enabled: bool = False
     s14_enabled: bool = False
@@ -365,6 +380,14 @@ class ElliotV5HO_NT(
         self._entry_sequence: dict[str, int] = {}
         self._latest_mark: dict = {}
 
+        # Independent BTC-6h regime leverage is opt-in.  Keep disabled mode as
+        # plain state initialization: no DB access, client lookup, or executor.
+        self._regime_tracker: S8RegimeTracker | None = None
+        self._regime_controller: S8LeverageController | None = None
+        self._regime_snapshot: RegimeSnapshot | None = None
+        self._regime_setup_error: str | None = None
+        self._regime_owned_symbols: tuple[str, ...] = ()
+
         self._a_buy  = 2.0 / (config.base_nb_candles_buy + 1)
         self._a_sell = 2.0 / (config.base_nb_candles_sell + 1)
         self._a50    = 2.0 / 51
@@ -437,10 +460,30 @@ class ElliotV5HO_NT(
         if self.cfg.preload_end_ts_ns or self.cfg.pg_marketdata_dsn or self._marketdata_dsn():
             self._preload_from_db()
         self._sl_gates_init()
+        try:
+            self._setup_regime_leverage()
+        except Exception as exc:
+            self._set_regime_fail_safe(
+                f"regime leverage startup failed ({type(exc).__name__})"
+            )
+            self._publish_regime_metadata()
+            log.error(
+                "[S8-REGIME] startup boundary failed (%s)",
+                type(exc).__name__,
+            )
         log.info("[SL-04] on_start: %d symbols subscribed", len(syms))
 
     def on_stop(self) -> None:
         log.info("[SL-04] on_stop")
+        controller = getattr(self, "_regime_controller", None)
+        if controller is not None:
+            try:
+                controller.close()
+            except Exception as exc:
+                log.error(
+                    "[S8-REGIME] controller close failed (%s)",
+                    type(exc).__name__,
+                )
         if hasattr(self, "_signal_queue"):
             self._signal_queue.clear()
 
@@ -640,10 +683,12 @@ class ElliotV5HO_NT(
             gain = max(chg, 0.0)
             loss = max(-chg, 0.0)
             if st.rsi_n < 14:
-                st.rsi_g_sum += gain; st.rsi_l_sum += loss
+                st.rsi_g_sum += gain
+                st.rsi_l_sum += loss
                 st.rsi_n += 1
                 if st.rsi_n == 14:
-                    st.rsi_g = st.rsi_g_sum / 14; st.rsi_l = st.rsi_l_sum / 14
+                    st.rsi_g = st.rsi_g_sum / 14
+                    st.rsi_l = st.rsi_l_sum / 14
                     rs = st.rsi_g / st.rsi_l if st.rsi_l > 1e-10 else 1e9
                     st.rsi_val = 100.0 - 100.0 / (1.0 + rs)
             else:
@@ -771,8 +816,259 @@ class ElliotV5HO_NT(
         except Exception:
             return len(self._positions)
 
+    def _regime_enabled(self) -> bool:
+        return bool(getattr(self.cfg, "regime_leverage_enabled", False))
+
+    @staticmethod
+    def _regime_fail_safe(detail: str) -> RegimeSnapshot:
+        return RegimeSnapshot(
+            state="D",
+            target_leverage=1,
+            source_open_ts=None,
+            calculated_at=datetime.now(timezone.utc),
+            data_status="missing",
+            detail=detail,
+        )
+
+    @staticmethod
+    def _regime_venue_symbol(position: object) -> str:
+        instrument_id = getattr(position, "instrument_id")
+        symbol = getattr(getattr(instrument_id, "symbol"), "value")
+        normalized = str(symbol).strip().upper()
+        if normalized.endswith("-PERP"):
+            normalized = normalized[:-5]
+        return normalized
+
+    def _scan_owned_regime_symbols(self) -> tuple[str, ...]:
+        """Return sorted unique Binance symbols for S8-owned open positions."""
+
+        try:
+            positions = self.cache.positions_open(strategy_id=self.id)
+            symbols = tuple(sorted({self._regime_venue_symbol(pos) for pos in positions}))
+        except Exception as exc:
+            log.warning(
+                "[S8-REGIME] owned-position scan failed (%s)",
+                type(exc).__name__,
+            )
+            return self._regime_owned_symbols
+        self._regime_owned_symbols = symbols
+        return symbols
+
+    @staticmethod
+    def _regime_iso(value: datetime | None) -> str | None:
+        if value is None:
+            return None
+        return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def _fallback_regime_metadata(self) -> dict[str, object]:
+        snapshot = self._regime_snapshot or self._regime_fail_safe(
+            "regime leverage has not initialized"
+        )
+        return {
+            "regime_state": snapshot.state,
+            "regime_source_open_ts": self._regime_iso(snapshot.source_open_ts),
+            "regime_calculated_at": self._regime_iso(snapshot.calculated_at),
+            "regime_target_leverage": snapshot.target_leverage,
+            "regime_data_status": snapshot.data_status,
+            "regime_last_confirmed_at": None,
+            "regime_unconfirmed_symbols": json.dumps(
+                self._regime_owned_symbols,
+                separators=(",", ":"),
+            ),
+            "regime_last_error": self._regime_setup_error or snapshot.detail,
+        }
+
+    def _publish_regime_metadata(self) -> None:
+        if not self._regime_enabled():
+            return
+        client = getattr(self, "_nui_client", None)
+        if client is None:
+            return
+        controller = self._regime_controller
+        snapshot = self._regime_snapshot
+        if controller is not None and snapshot is not None:
+            try:
+                metadata = controller.metadata(snapshot, self._regime_owned_symbols)
+            except Exception as exc:
+                log.warning(
+                    "[S8-REGIME] metadata projection failed (%s)",
+                    type(exc).__name__,
+                )
+                metadata = self._fallback_regime_metadata()
+        else:
+            metadata = self._fallback_regime_metadata()
+        for key, value in metadata.items():
+            try:
+                client.set_metadata(key, value)
+            except Exception as exc:
+                log.warning(
+                    "[S8-REGIME] metadata write failed key=%s (%s)",
+                    key,
+                    type(exc).__name__,
+                )
+
+    def _set_regime_fail_safe(self, detail: str) -> None:
+        self._regime_setup_error = detail
+        self._regime_snapshot = self._regime_fail_safe(detail)
+        if self._regime_controller is not None:
+            try:
+                self._regime_controller.set_target(1)
+            except Exception as exc:
+                log.warning(
+                    "[S8-REGIME] fail-safe target update failed (%s)",
+                    type(exc).__name__,
+                )
+        self._log_regime_snapshot("fail_safe")
+
+    def _log_regime_snapshot(self, context: str) -> None:
+        snapshot = self._regime_snapshot
+        if snapshot is None:
+            return
+        log.info(
+            "[S8-REGIME] context=%s state=%s target=%sx data_status=%s "
+            "source_open_ts=%s independent_s8=true",
+            context,
+            snapshot.state,
+            snapshot.target_leverage,
+            snapshot.data_status,
+            self._regime_iso(snapshot.source_open_ts),
+        )
+
+    def _reconcile_regime_positions(self) -> None:
+        symbols = self._scan_owned_regime_symbols()
+        if self._regime_controller is None:
+            return
+        try:
+            self._regime_controller.enqueue_open_symbols(symbols)
+        except Exception as exc:
+            log.warning(
+                "[S8-REGIME] open-position reconciliation enqueue failed (%s)",
+                type(exc).__name__,
+            )
+
+    def _setup_regime_leverage(self) -> None:
+        """Best-effort startup/recovery wiring for independent S8 leverage."""
+
+        if not self._regime_enabled():
+            return
+        if os.environ.get("FUTURES_DEFAULT_MARGIN_TYPE") != "ISOLATED":
+            self._set_regime_fail_safe(
+                "FUTURES_DEFAULT_MARGIN_TYPE must be exactly ISOLATED"
+            )
+            self._reconcile_regime_positions()
+            self._publish_regime_metadata()
+            return
+
+        if self._regime_controller is None:
+            try:
+                client = get_futures_risk_client()
+                self._regime_controller = S8LeverageController(client)
+            except Exception as exc:
+                self._set_regime_fail_safe(
+                    f"configured futures-risk client unavailable ({type(exc).__name__})"
+                )
+                self._reconcile_regime_positions()
+                self._publish_regime_metadata()
+                return
+
+        if self._regime_tracker is None:
+            try:
+                dsn = self._marketdata_dsn()
+            except Exception as exc:
+                self._set_regime_fail_safe(
+                    f"BTC regime database DSN unavailable ({type(exc).__name__})"
+                )
+                self._reconcile_regime_positions()
+                self._publish_regime_metadata()
+                return
+            if not dsn:
+                self._set_regime_fail_safe("BTC regime database DSN unavailable")
+                self._reconcile_regime_positions()
+                self._publish_regime_metadata()
+                return
+            try:
+                self._regime_tracker = S8RegimeTracker(
+                    dsn,
+                    stale_grace_s=self.cfg.regime_leverage_stale_grace_s,
+                    logger=log,
+                )
+            except Exception as exc:
+                self._set_regime_fail_safe(
+                    f"BTC regime tracker unavailable ({type(exc).__name__})"
+                )
+                self._reconcile_regime_positions()
+                self._publish_regime_metadata()
+                return
+
+        try:
+            self._regime_snapshot = self._regime_tracker.refresh()
+            self._regime_setup_error = None
+            self._regime_controller.set_target(self._regime_snapshot.target_leverage)
+        except Exception as exc:
+            self._set_regime_fail_safe(
+                f"BTC regime startup refresh failed ({type(exc).__name__})"
+            )
+        self._log_regime_snapshot("startup")
+        self._reconcile_regime_positions()
+        self._publish_regime_metadata()
+
+    def _regime_heartbeat(self) -> None:
+        if not self._regime_enabled():
+            return
+        controller = self._regime_controller
+        tracker = self._regime_tracker
+        if controller is not None:
+            try:
+                harvested = controller.harvest_background()
+                for record in harvested:
+                    log.info(
+                        "[S8-REGIME] background symbol=%s target=%sx "
+                        "confirmed=%s account_symbol_scoped=true",
+                        record.item.symbol,
+                        record.item.leverage,
+                        record.confirmed,
+                    )
+            except Exception as exc:
+                log.warning(
+                    "[S8-REGIME] background harvest failed (%s)",
+                    type(exc).__name__,
+                )
+        if controller is None or tracker is None:
+            self._setup_regime_leverage()
+            return
+
+        if os.environ.get("FUTURES_DEFAULT_MARGIN_TYPE") != "ISOLATED":
+            self._set_regime_fail_safe(
+                "FUTURES_DEFAULT_MARGIN_TYPE must be exactly ISOLATED"
+            )
+        else:
+            try:
+                self._regime_snapshot = tracker.refresh()
+                self._regime_setup_error = None
+            except Exception as exc:
+                self._set_regime_fail_safe(
+                    f"BTC regime heartbeat refresh failed ({type(exc).__name__})"
+                )
+
+        try:
+            controller.set_target(self._regime_snapshot.target_leverage)
+        except Exception as exc:
+            self._set_regime_fail_safe(
+                f"regime target update failed ({type(exc).__name__})"
+            )
+        self._log_regime_snapshot("heartbeat")
+        self._reconcile_regime_positions()
+        self._publish_regime_metadata()
+
     def _nui_heartbeat(self, _) -> None:
         _heartbeat()
+        try:
+            self._regime_heartbeat()
+        except Exception as exc:
+            log.error(
+                "[S8-REGIME] heartbeat boundary failed (%s)",
+                type(exc).__name__,
+            )
         try:
             self._nui_client.poll(
                 equity=get_strategy_equity(self),
@@ -786,6 +1082,88 @@ class ElliotV5HO_NT(
     def on_mark_price(self, mark: MarkPriceUpdate) -> None:
         self._latest_mark[mark.instrument_id] = mark.value
 
+    def _confirm_regime_before_entry(self, instrument_symbol: str) -> bool:
+        """Confirm current isolated leverage before a genuinely new entry."""
+
+        if not self._regime_enabled():
+            return True
+        if os.environ.get("FUTURES_DEFAULT_MARGIN_TYPE") != "ISOLATED":
+            self._set_regime_fail_safe(
+                "FUTURES_DEFAULT_MARGIN_TYPE must be exactly ISOLATED"
+            )
+            self._publish_regime_metadata()
+            return False
+        if self._regime_tracker is None or self._regime_controller is None:
+            try:
+                self._setup_regime_leverage()
+            except Exception as exc:
+                self._set_regime_fail_safe(
+                    f"regime leverage recovery failed ({type(exc).__name__})"
+                )
+                self._publish_regime_metadata()
+                return False
+        tracker = self._regime_tracker
+        controller = self._regime_controller
+        if tracker is None or controller is None:
+            return False
+
+        try:
+            if not tracker.is_current_for_expected_interval():
+                self._regime_snapshot = tracker.refresh()
+                self._regime_setup_error = None
+                controller.set_target(self._regime_snapshot.target_leverage)
+                self._log_regime_snapshot("pre_entry_refresh")
+        except Exception as exc:
+            self._set_regime_fail_safe(
+                f"BTC regime pre-entry refresh failed ({type(exc).__name__})"
+            )
+            self._publish_regime_metadata()
+            return False
+
+        snapshot = self._regime_snapshot
+        if snapshot is None or snapshot.data_status == "missing":
+            if snapshot is not None:
+                self._regime_setup_error = snapshot.detail
+            self._publish_regime_metadata()
+            log.warning(
+                "[S8-REGIME] entry blocked symbol=%s reason=regime-unavailable",
+                instrument_symbol,
+            )
+            return False
+
+        venue_symbol = str(instrument_symbol).strip().upper()
+        if venue_symbol.endswith("-PERP"):
+            venue_symbol = venue_symbol[:-5]
+        try:
+            record = controller.confirm_before_entry(venue_symbol)
+        except Exception as exc:
+            log.warning(
+                "[S8-REGIME] entry confirmation failed symbol=%s (%s)",
+                venue_symbol,
+                type(exc).__name__,
+            )
+            self._publish_regime_metadata()
+            return False
+        self._publish_regime_metadata()
+        log.info(
+            "[S8-REGIME] pre_entry symbol=%s state=%s target=%sx confirmed=%s "
+            "account_symbol_scoped=true",
+            venue_symbol,
+            snapshot.state,
+            snapshot.target_leverage,
+            record.confirmed,
+        )
+        if not record.confirmed:
+            log.warning(
+                "[S8-REGIME] entry blocked symbol=%s state=%s target=%sx "
+                "reason=venue-unconfirmed",
+                venue_symbol,
+                snapshot.state,
+                snapshot.target_leverage,
+            )
+            return False
+        return True
+
     def _open_position(self, canon: str, bar: Bar) -> None:
         raw     = _FM.get(canon, canon)
         inst_id = InstrumentId.from_str(f"{raw}USDT-PERP.{self.cfg.venue}")
@@ -797,6 +1175,8 @@ class ElliotV5HO_NT(
             return
         instrument = self.cache.instrument(inst_id)
         if instrument is None:
+            return
+        if not self._confirm_regime_before_entry(inst_id.symbol.value):
             return
         qty_raw = (self.cfg.initial_equity / max(self.cfg.max_open_trades, 1)) \
             * (1 - self.cfg.fee) / float(bar.close)
@@ -829,7 +1209,8 @@ class ElliotV5HO_NT(
             instrument_id=inst_id,
         )
         if not positions:
-            self._positions.pop(canon, None); self._peak.pop(canon, None)
+            self._positions.pop(canon, None)
+            self._peak.pop(canon, None)
             self._entry_ts.pop(canon, None)
             return
         for pos in positions:
@@ -840,7 +1221,8 @@ class ElliotV5HO_NT(
             )
             self.register_pending_exit(close_order.client_order_id.value, inst_id.symbol.value)
             self.submit_order(close_order, position_id=pos.id)
-        self._positions.pop(canon, None); self._peak.pop(canon, None)
+        self._positions.pop(canon, None)
+        self._peak.pop(canon, None)
         self._entry_ts.pop(canon, None)
         log.info("[SL-04] %s CLOSE reason=%s", canon, reason)
 

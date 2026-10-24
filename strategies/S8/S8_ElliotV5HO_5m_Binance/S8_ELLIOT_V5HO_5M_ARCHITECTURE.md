@@ -677,46 +677,114 @@ calculation. It must not rebuild/restart a container, deploy, or contact a signe
 Binance endpoint. Any real venue GET/POST and any service restart require
 separate operator authorization.
 
+### Durable control evidence
+
+The restart gate is the durable pause acknowledgement emitted by the existing
+command path: `persisted=true`, or equivalent proof that the pause metadata was
+committed and read back. The acknowledgement `paused (in-memory only;
+persistence failed)` is an explicit stop condition. `_nui_client.is_paused`, a
+heartbeat, or a paused status label proves only current-process behavior and
+must never be used by itself to authorize config change, rebuild, restart, or
+universe refresh. Reconfirm the durable pause after every restart and before
+any verification or resume attempt. Entries stay blocked while paused; exits
+and position management remain enabled.
+
+An operator-owned affected-symbol change manifest is also mandatory. It must be
+stored durably outside both the strategy process and this worktree; the specific
+site storage location is an operations decision. Before first enable, and before
+every later restart or universe refresh while the feature is enabled, resolve
+the complete effective S8 universe: configured symbols or PG discovery, optional
+RC1 filtering, blacklist removal, and `_FM` ticker-to-Binance venue mapping.
+Fetch an authoritative Binance `symbolConfig` margin/leverage baseline for every
+resolved venue symbol. Then atomically append an immutable manifest record and
+read the committed record back.
+
+Each record must include:
+
+- schema version, unique record id, UTC timestamp, operation, and strategy id
+  `s8_elliotv5ho_5m_binance_nt`;
+- deployment commit and image/build identity, plus config version/checksum;
+- universe source/cutoff/filter inputs, ordered canonical universe, and complete
+  canonical-to-venue symbol mapping;
+- authoritative read-back timestamp and, for every venue symbol, margin type,
+  leverage, success/error, and shared-account ownership/overlap disposition;
+- the approved post-disable `ISOLATED` margin/leverage baseline for that symbol;
+- previous-record id/hash, current-universe set, and the cumulative union of all
+  venue symbols ever affected by this feature; and
+- atomic persistence acknowledgement plus committed record id/hash and re-read
+  result.
+
+The record is accepted only if all baseline reads succeed, the atomic append and
+re-read succeed, its prior link is valid, and `cumulative_union` equals the prior
+union plus the complete current venue universe. The union is append-only: a flat
+symbol or one later removed from the universe remains in it. Failure to resolve
+the universe, read any symbol, persist/re-read the record, or preserve the union
+aborts enable/restart/resume. This external record is the rollback inventory;
+open positions, the current universe, and controller/process memory are not.
+
 For an authorized rollout:
 
-1. Send S8 `PAUSE_ENTRIES` through the existing operator command path. Wait for
-   S8 to consume it and confirm `_nui_client.is_paused` is effective before any
-   config change or restart. The guard blocks direct and queued entry paths;
-   exit evaluation/order submission and position management remain enabled.
-2. Confirm the YAML opt-in and grace, exact `ISOLATED` environment value,
+1. Send S8 `PAUSE_ENTRIES` through the existing operator command path before any
+   config change, rebuild, restart, or universe refresh. Require the durable
+   acknowledgement defined above; abort on `paused (in-memory only; persistence
+   failed)`. The guard blocks direct and queued entry paths; exit evaluation,
+   exit order submission, and position management remain enabled.
+2. Resolve and baseline the effective universe, atomically append the external
+   manifest record, and verify it by re-read under the acceptance rules above.
+   Coordinate every shared-account/same-symbol baseline and intended change with
+   the other owners. Do not proceed on partial evidence.
+3. Confirm the YAML opt-in and grace, exact `ISOLATED` environment value,
    mounted PostgreSQL/venue credentials, and `reg_v11_enabled: false`. Run a
    read-only tracker calculation and record current UTC time, expected completed
    open, source open, data status, state, and target without printing the DSN.
-3. Review the open-`live_trades` overlap query above. Map exchange ticker aliases
+4. Review the open-`live_trades` overlap query above. Map exchange ticker aliases
    to Binance venue symbols before comparing with venue positions.
-4. Rebuild/restart only under the separate rollout authorization. Before any
-   resume, confirm the restarted S8 is healthy and the persisted/operator pause
-   is still effective.
-5. While paused, verify the startup snapshot and subsequent heartbeat. Evidence
+5. Rebuild/restart only under the separate rollout authorization. Immediately
+   after restart, re-establish and read back the durable persisted pause; do not
+   infer it from `_nui_client.is_paused`, heartbeat, or display status.
+6. While paused, verify the startup snapshot and subsequent heartbeat. Evidence
    must be `healthy` for the expected completed BTC 6-hour open, or an explicitly
    accepted boundary `grace` retaining valid prior evidence. Require the intended
    A/B/C/D target and no repeated PostgreSQL, timeout, REST, or reconciliation
    errors.
-6. Authoritatively read back `ISOLATED` and the expected leverage for every
+7. Authoritatively read back `ISOLATED` and the expected leverage for every
    S8-owned venue symbol, including shared-account overlaps. Require
-   `regime_unconfirmed_symbols == []` and `regime_last_error == null`.
-7. Only then send `RESUME_ENTRIES` and confirm the pause state clears. If any
-   condition is not proven, leave entries paused; exits remain enabled.
+   `regime_unconfirmed_symbols == []` and `regime_last_error == null`. Atomically
+   append the per-symbol verification outcomes to the external manifest and
+   verify the committed record by re-read.
+8. Only then send `RESUME_ENTRIES`, require its durable acknowledgement, and
+   confirm the pause state clears. If any condition is not proven, leave entries
+   paused; exits remain enabled.
 
 For an authorized disable/rollback:
 
-1. Send `PAUSE_ENTRIES` and confirm it is effective before changing config.
-   Continue normal exits and position management.
-2. Set `strategy.regime_leverage_enabled: false`, then use the separately
-   authorized controlled rebuild/restart procedure. Confirm the restarted S8 is
-   healthy and still paused before doing anything else.
-3. Review shared-account overlaps and choose the desired margin type/leverage for
-   every affected venue symbol. Disabled mode stops S8 candle polling,
-   futures-risk setup, reconciliation, metadata writes, and the leverage entry
-   gate; it does not revert Binance account-symbol configuration.
-4. Using separately authorized venue tooling, deliberately normalize each
-   affected symbol and authoritatively read it back. Keep `ISOLATED`; do not use
-   CROSS/CROSSED as a rollback mechanism. Do not infer success from cached state
-   or the now-disabled S8 metadata path.
-5. Send `RESUME_ENTRIES` only after the desired venue configuration and ordinary
-   S8 health are confirmed. Otherwise remain paused with exits enabled.
+1. Send `PAUSE_ENTRIES` before changing config and require the same durable
+   acknowledgement. Abort on `paused (in-memory only; persistence failed)`;
+   never restart based only on `_nui_client.is_paused`. Continue normal exits
+   and position management.
+2. Load and validate the external manifest chain and its cumulative union.
+   Coordinate the approved post-disable settings for shared-account/same-symbol
+   entries with every other owner. Abort if the manifest cannot be persisted,
+   read back, linked, or shown complete.
+3. Set `strategy.regime_leverage_enabled: false`, then use the separately
+   authorized controlled rebuild/restart procedure. Immediately after restart,
+   reconfirm the durable persisted pause before verification or normalization.
+   Disabled mode stops S8 candle polling, futures-risk setup, reconciliation,
+   metadata writes, and the leverage entry gate; it does not revert Binance
+   account-symbol configuration.
+4. Using separately authorized venue tooling, normalize **every venue symbol in
+   the manifest's cumulative union** to its approved post-disable `ISOLATED`
+   margin/leverage baseline and authoritatively read each one back. Do not use
+   current open positions, current universe, controller memory, CROSS/CROSSED,
+   cached state, or the now-disabled S8 metadata path as proof or scope.
+5. Atomically append per-symbol requested value, authoritative result/error,
+   timestamp, operator/change reference, and final union to the external
+   manifest; verify the committed record by re-read. Any failure keeps entries
+   paused and requires resolution.
+6. Send `RESUME_ENTRIES` only after all union members, durable evidence, overlap
+   coordination, and ordinary S8 health are confirmed. Require the durable
+   resume acknowledgement; otherwise remain paused with exits enabled.
+
+These steps define controls for separately authorized operations. Preparing or
+verifying this documentation performed no signed venue action, config change,
+rebuild, restart, deployment, or live pause/resume.

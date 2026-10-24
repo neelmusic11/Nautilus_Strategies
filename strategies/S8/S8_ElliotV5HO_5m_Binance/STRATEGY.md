@@ -151,40 +151,67 @@ No verification command in this repository is authorization to rebuild,
 restart, deploy, or send a signed Binance request. For a separately authorized
 rollout, use this order:
 
-1. Issue the existing S8 `PAUSE_ENTRIES` command and confirm the strategy's
-   pause state is effective before changing config or restarting. This gate
+1. Issue the existing S8 `PAUSE_ENTRIES` command before any config change,
+   rebuild, restart, or universe refresh. Require its durable acknowledgement
+   (`persisted=true`, or an equivalent committed-and-read-back acknowledgement).
+   Explicitly abort on `paused (in-memory only; persistence failed)`: process-
+   local `_nui_client.is_paused` alone never authorizes a restart. This gate
    blocks new entries and discards/halts queued entry signals; normal exits and
    position management remain enabled.
-2. Confirm `FUTURES_DEFAULT_MARGIN_TYPE=ISOLATED`, YAML opt-in is `true`, grace
+2. Before first enable, and before every later restart or universe refresh while
+   enabled, resolve the complete effective S8 universe (PG discovery, optional
+   RC1, blacklist, and ticker mapping included). Authoritatively read the
+   baseline Binance `symbolConfig` margin type and leverage for every resolved
+   venue symbol. Atomically append this snapshot to an operator-controlled,
+   durable change manifest outside the process and worktree, then read it back.
+   Each immutable record must contain UTC timestamp, strategy id, deployment
+   commit/image and config identity, universe inputs/result and venue mapping,
+   per-symbol baseline read-back plus result/error, previous-record id/hash, and
+   the cumulative union of all current and historical affected venue symbols.
+   Accept only if every read succeeds, persistence and re-read succeed, and the
+   union equals the prior union plus the current universe. Never delete a flat
+   or removed historical symbol. Abort enable/restart/resume on any failure.
+3. Confirm `FUTURES_DEFAULT_MARGIN_TYPE=ISOLATED`, YAML opt-in is `true`, grace
    is within 60..3600 seconds, and `reg_v11_enabled` remains `false`. Review
    PostgreSQL open `live_trades`, grouped by symbol and strategy, for
-   shared-account overlap.
-3. Perform the controlled rebuild/restart only under separate operator
-   authorization. After restart, confirm S8 is healthy **and still paused**.
-4. While entries remain paused, confirm the newest canonical BTC 6-hour source
+   shared-account overlap; coordinate manifest baselines and intended changes
+   with every owner sharing the account/symbol.
+4. Perform the controlled rebuild/restart only under separate operator
+   authorization. After restart, reconfirm a durable persisted pause before
+   verification; a heartbeat, status label, or `_nui_client.is_paused` alone is
+   insufficient.
+5. While entries remain paused, confirm the newest canonical BTC 6-hour source
    open equals the expected completed open and metadata reports `healthy` (or an
    explicitly accepted boundary `grace`) with the intended A/B/C/D target.
    Confirm startup/heartbeat logs have no repeated PostgreSQL, deadline,
    read-back, or reconciliation errors.
-5. Authoritatively read back Binance margin type and leverage for every S8-owned
+6. Authoritatively read back Binance margin type and leverage for every S8-owned
    venue symbol, including shared-account overlaps. Require `ISOLATED`, the
    current target, `regime_unconfirmed_symbols == []`, and
-   `regime_last_error == null` before resuming entries.
-6. Only after all checks pass, issue `RESUME_ENTRIES` and confirm the pause state
-   clears. If any check fails, keep entries paused while exits remain enabled.
+   `regime_last_error == null`; durably append and re-read the verification
+   result in the external manifest before resuming entries.
+7. Only after all checks pass, issue `RESUME_ENTRIES` and confirm the durable
+   resume acknowledgement. If any check fails, keep entries paused while exits
+   remain enabled.
 
-For rollback, first issue `PAUSE_ENTRIES` and confirm it is effective. Then set
-`strategy.regime_leverage_enabled: false` and perform the controlled
-rebuild/restart only under separate authorization. Confirm S8 is healthy and
-still paused after restart. Disabled mode performs none of the new candle I/O,
-client setup, reconciliation, metadata writes, or leverage entry blocking, but
-it does **not** restore prior Binance settings. Before `RESUME_ENTRIES`, review
-shared-account overlaps, deliberately normalize every affected venue symbol to
-the operator's desired margin type/leverage using authorized tooling, and
-confirm the final venue state by authoritative read-back. Keep `ISOLATED`; do
-not use a CROSS/CROSSED change as rollback. Resume only after venue state and
-ordinary strategy health are confirmed; otherwise remain paused with exits
-enabled.
+For rollback, first issue `PAUSE_ENTRIES` and require the same durable
+`persisted=true` (or equivalent) acknowledgement; abort on `paused (in-memory
+only; persistence failed)` and do not change config or restart based on
+`_nui_client.is_paused`. Load and verify the external manifest's cumulative
+union before disabling. Then set `strategy.regime_leverage_enabled: false` and
+perform the controlled rebuild/restart only under separate authorization.
+Reconfirm the durable pause after restart. Disabled mode performs none of the
+new candle I/O, client setup, reconciliation, metadata writes, or leverage entry
+blocking, but it does **not** restore prior Binance settings. While paused,
+coordinate shared-account ownership and deliberately normalize **every symbol
+in the cumulative union** to the approved post-disable `ISOLATED` margin type
+and leverage using authorized tooling; current open positions, current universe,
+or controller memory are not an affected-symbol inventory. Authoritatively read
+back every result, atomically append the per-symbol outcome/errors and approved
+baseline to the durable manifest, and verify that record by re-read. Resume only
+after all symbols and ordinary strategy health are confirmed; otherwise remain
+paused with exits enabled. This runbook describes those separately authorized
+live actions; this documentation change performed none of them.
 
 ---
 

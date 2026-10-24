@@ -20,6 +20,13 @@
 - [x] Rollout/rollback runbook documents mandatory `PAUSE_ENTRIES` before
       config/restart, exits-stay-enabled behavior, post-restart verification,
       authoritative venue normalization/read-back, and verify-then-resume order
+- [x] Runbook requires durable `persisted=true` (or equivalent) pause evidence,
+      aborts on `paused (in-memory only; persistence failed)`, rejects process-
+      local `is_paused` as restart authority, and reconfirms pause after restart
+- [x] Runbook defines the durable external, atomic affected-symbol manifest,
+      authoritative per-symbol baseline, append-only cumulative union,
+      shared-account coordination, acceptance/abort criteria, and union-wide
+      post-disable normalization/read-back evidence
 - [x] Static compilation completed with `python3` (the plan's literal `python`
       executable is absent from this shell)
 - [x] Documentation diff check passed
@@ -40,4 +47,6 @@
       `RESUME_ENTRIES` rollout sequence executed
 - [ ] Authorized pause-first disable/restart/venue-normalization rollback
       sequence executed
+- [ ] Durable pause acknowledgement and external cumulative affected-symbol
+      manifest captured and read back by authorized operations
 - [ ] Deployment separately authorized

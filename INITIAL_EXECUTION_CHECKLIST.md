@@ -34,8 +34,8 @@
 - [x] Static compilation completed with `python3` (the plan's literal `python`
       executable is absent from this shell)
 - [x] Documentation diff check passed
-- [x] Focused S8/shared/regime/futures/signing suite passed: 264 tests
-- [ ] Full plan test command green (264 passed; 4 unrelated hard-coded
+- [x] Focused S8/shared/regime/futures/signing suite passed: 271 tests
+- [ ] Full plan test command green (271 passed; 4 unrelated hard-coded
       `user_data` worktree-path failures; with an in-memory namespace shim, the
       two symbol tests pass and two pre-existing S6 calibration tests fail on
       `KeyError: 'date'`)

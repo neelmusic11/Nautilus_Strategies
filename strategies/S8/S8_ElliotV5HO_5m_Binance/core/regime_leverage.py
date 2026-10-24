@@ -504,6 +504,8 @@ class S8LeverageController:
             symbol_lock.release()
 
         result_matches = _result_matches(result, item)
+        result_error = getattr(result, "error", None)
+        confirmed_at_candidate = self._now() if result_matches else None
         with self._state_lock:
             latest = (
                 not self._closed
@@ -528,17 +530,16 @@ class S8LeverageController:
                 error = None
             else:
                 confirmed = False
-                error = getattr(result, "error", None) or (
+                error = result_error or (
                     "authoritative confirmation did not match latest target"
                 )
-            confirmed_at = self._now() if confirmed else None
             return self._record_locked(
                 item,
                 attempt_token,
                 attempted_at,
                 confirmed=confirmed,
                 error=error,
-                confirmed_at=confirmed_at,
+                confirmed_at=confirmed_at_candidate if confirmed else None,
             )
 
     def _background_current(self, work: _BackgroundInput) -> bool:

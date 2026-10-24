@@ -535,6 +535,36 @@ def test_deadline_expiry_after_optimistic_check_cannot_return_success() -> None:
         controller.close()
 
 
+def test_confirmation_timestamp_cannot_push_success_past_deadline() -> None:
+    monotonic = MutableMonotonic()
+    clock_calls = 0
+
+    def deadline_advancing_clock() -> datetime:
+        nonlocal clock_calls
+        clock_calls += 1
+        if clock_calls == 2:
+            monotonic.value = 0.051
+        return NOW
+
+    controller = S8LeverageController(
+        FakeClient(),
+        clock=deadline_advancing_clock,
+        monotonic=monotonic,
+    )
+    try:
+        controller.set_target(3)
+
+        result = controller.confirm_before_entry("ETHUSDT", timeout_s=0.05)
+
+        assert result.confirmed is False
+        assert result.confirmed_at is None
+        assert result.error == "pre-entry confirmation deadline expired"
+        assert controller.last_attempted["ETHUSDT"] == result
+        assert "ETHUSDT" not in controller.last_confirmed
+    finally:
+        controller.close()
+
+
 def test_pre_entry_deadline_includes_wait_for_controller_symbol_lock() -> None:
     client = BlockingEnsureClient(ignore_predicate=True)
     controller = _controller(client)

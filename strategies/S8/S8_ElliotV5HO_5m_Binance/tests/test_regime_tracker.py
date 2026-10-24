@@ -427,7 +427,7 @@ def test_missing_loader_result_and_loader_exception_fail_safe():
         1,
         "missing",
     )
-    assert "database unavailable" in failed.detail
+    assert failed.detail == "BTC candle load failed (OSError)"
 
 
 def test_classifier_exception_and_invalid_output_fail_safe():
@@ -445,13 +445,51 @@ def test_classifier_exception_and_invalid_output_fail_safe():
         1,
         "invalid",
     )
-    assert "classifier exploded" in exception.detail
+    assert exception.detail == "BTC regime classifier failed (RuntimeError)"
     assert (invalid.state, invalid.target_leverage, invalid.data_status) == (
         "D",
         1,
         "invalid",
     )
     assert "invalid state" in invalid.detail
+
+
+def _contains_marker(text: str, markers: tuple[str, ...]) -> bool:
+    return any(marker in text for marker in markers)
+
+
+def test_loader_and_classifier_exception_details_never_expose_secrets() -> None:
+    markers = (
+        "loader-password-sentinel",
+        "explicit-password-sentinel",
+        "signature-sentinel",
+        "api-key-sentinel",
+    )
+    sensitive_detail = (
+        "postgresql://regime:loader-password-sentinel@db.internal/regime "
+        "password=explicit-password-sentinel "
+        "signature=signature-sentinel api_key=api-key-sentinel"
+    )
+
+    def broken_loader(dsn, cutoff):
+        raise RuntimeError(sensitive_detail)
+
+    def broken_classifier(frame, *, logger):
+        raise RuntimeError(sensitive_detail)
+
+    loader_failure = _tracker(broken_loader).refresh()
+    classifier_failure = _tracker(
+        lambda dsn, cutoff: _frame(), classifier=broken_classifier
+    ).refresh()
+
+    assert loader_failure.data_status == "missing"
+    assert classifier_failure.data_status == "invalid"
+    loader_detail_is_safe = not _contains_marker(loader_failure.detail, markers)
+    classifier_detail_is_safe = not _contains_marker(classifier_failure.detail, markers)
+    assert loader_detail_is_safe
+    assert classifier_detail_is_safe
+    assert len(loader_failure.detail) <= 128
+    assert len(classifier_failure.detail) <= 128
 
 
 class _FakeCursor:

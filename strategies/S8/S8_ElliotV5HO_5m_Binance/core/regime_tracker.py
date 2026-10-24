@@ -198,6 +198,13 @@ def _invalid_snapshot(
     return RegimeSnapshot("D", 1, source, now, "invalid", detail)
 
 
+def _safe_exception_summary(context: str, exc: BaseException) -> str:
+    """Summarize an untrusted exception without projecting its message."""
+
+    exception_type = type(exc).__name__[:64]
+    return f"{context} ({exception_type})"[:128]
+
+
 def _validated_frame(data: Any, *, expected: datetime) -> tuple[pd.DataFrame, datetime]:
     if not isinstance(data, pd.DataFrame):
         raise CandleDataError("candle loader must return a pandas DataFrame")
@@ -320,7 +327,10 @@ class S8RegimeTracker:
         try:
             data = self.loader(self.dsn, expected)
         except CandleDataError as exc:
-            snapshot = _invalid_snapshot(calculated_at, f"invalid candle data: {exc}")
+            snapshot = _invalid_snapshot(
+                calculated_at,
+                _safe_exception_summary("invalid candle data", exc),
+            )
             self._snapshot = snapshot
             return snapshot
         except Exception as exc:
@@ -330,7 +340,7 @@ class S8RegimeTracker:
                 None,
                 calculated_at,
                 "missing",
-                f"BTC candle load failed: {exc}",
+                _safe_exception_summary("BTC candle load failed", exc),
             )
             self._snapshot = snapshot
             return snapshot
@@ -349,8 +359,15 @@ class S8RegimeTracker:
 
         try:
             frame, latest = _validated_frame(data, expected=expected)
-        except Exception as exc:
+        except CandleDataError as exc:
             snapshot = _invalid_snapshot(calculated_at, f"invalid candle data: {exc}")
+            self._snapshot = snapshot
+            return snapshot
+        except Exception as exc:
+            snapshot = _invalid_snapshot(
+                calculated_at,
+                _safe_exception_summary("invalid candle data", exc),
+            )
             self._snapshot = snapshot
             return snapshot
 
@@ -401,12 +418,18 @@ class S8RegimeTracker:
         try:
             result = self.classifier(frame, logger=self.logger)
             state = result if isinstance(result, str) else result[0]
-            if state not in REGIME_LEVERAGE:
-                raise ValueError(f"classifier returned invalid state {state!r}")
         except Exception as exc:
             snapshot = _invalid_snapshot(
                 calculated_at,
-                f"BTC regime classifier failed: {exc}",
+                _safe_exception_summary("BTC regime classifier failed", exc),
+                source=latest,
+            )
+            self._snapshot = snapshot
+            return snapshot
+        if state not in REGIME_LEVERAGE:
+            snapshot = _invalid_snapshot(
+                calculated_at,
+                "BTC regime classifier returned invalid state",
                 source=latest,
             )
             self._snapshot = snapshot

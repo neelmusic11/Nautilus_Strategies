@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import math
+import re
 import threading
 import time
 from types import MappingProxyType
@@ -26,6 +27,16 @@ MARGIN_TYPE = "ISOLATED"
 PRE_ENTRY_TIMEOUT_S = 3.0
 WORKER_BUDGET_S = 10.0
 MAX_SYMBOLS_PER_JOB = 10
+MAX_METADATA_ERROR_LENGTH = 512
+
+_CREDENTIAL_URI = re.compile(
+    r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s]+",
+)
+_SENSITIVE_VALUE = re.compile(
+    r"(?i)\b(api[_ -]?key|apikey|x-mbx-apikey|signature|secret|token|password|passwd|dsn)"
+    r"(\s*(?:=|:|%3d)\s*)"
+    r"(?:\"[^\"]*\"|'[^']*'|[^,\s;&]+)",
+)
 
 
 @dataclass(frozen=True)
@@ -112,6 +123,20 @@ def _safe_raised_error(exc: BaseException, context: str) -> str:
     """Do not project arbitrary exception text, which may contain signed data."""
 
     return f"{context} ({type(exc).__name__})"
+
+
+def _safe_metadata_error(error: object | None) -> str | None:
+    """Return a bounded metadata-safe rendering of an untrusted error."""
+
+    if error is None:
+        return None
+    try:
+        text = str(error)
+    except Exception as exc:
+        text = _safe_raised_error(exc, "error rendering failed")
+    text = _CREDENTIAL_URI.sub(r"\1[redacted]", text)
+    text = _SENSITIVE_VALUE.sub(r"\1\2[redacted]", text)
+    return text[:MAX_METADATA_ERROR_LENGTH]
 
 
 def _acquire_until(
@@ -604,15 +629,6 @@ class S8LeverageController:
         symbol_locks = MappingProxyType(
             {work.item.symbol: self._symbol_locks[work.item.symbol] for work in batch}
         )
-        for work in batch:
-            self._record_locked(
-                work.item,
-                work.attempt_token,
-                work.attempted_at,
-                confirmed=False,
-                error=None,
-                confirmed_at=None,
-            )
         try:
             self._future = self._executor.submit(
                 _run_background_batch,
@@ -741,9 +757,12 @@ class S8LeverageController:
             if not tracker_healthy:
                 detail = getattr(snapshot, "detail", None)
                 if detail:
-                    self._last_error = str(detail)
+                    self._last_error = _safe_metadata_error(detail)
             elif not unconfirmed:
                 self._last_error = None
+
+            safe_last_error = _safe_metadata_error(self._last_error)
+            self._last_error = safe_last_error
 
             successful_times = [
                 record.confirmed_at
@@ -762,7 +781,7 @@ class S8LeverageController:
                     unconfirmed,
                     separators=(",", ":"),
                 ),
-                "regime_last_error": self._last_error,
+                "regime_last_error": safe_last_error,
             }
 
     def close(self) -> None:

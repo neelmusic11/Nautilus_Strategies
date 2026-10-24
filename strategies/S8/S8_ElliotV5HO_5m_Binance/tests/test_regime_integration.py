@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import Future
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +11,12 @@ import yaml
 from strategies.S8.S8_ElliotV5HO_5m_Binance import ElliotV5HO_5m_NT as s8
 from strategies.S8.S8_ElliotV5HO_5m_Binance.core.regime_tracker import (
     RegimeSnapshot,
+    S8RegimeTracker,
 )
+from strategies.S8.S8_ElliotV5HO_5m_Binance.core.regime_leverage import (
+    S8LeverageController,
+)
+from strategies.shared.futures_risk import LeverageApplyResult, SymbolRiskConfig
 
 
 UTC = timezone.utc
@@ -145,6 +151,51 @@ class FakeCache:
     def instrument(self, instrument_id):
         self.events.append("instrument")
         return self.instrument_value
+
+
+class InlineExecutor:
+    def submit(self, fn, /, *args, **kwargs):
+        future = Future()
+        try:
+            future.set_result(fn(*args, **kwargs))
+        except BaseException as exc:
+            future.set_exception(exc)
+        return future
+
+
+class SequencedRiskClient:
+    def __init__(self) -> None:
+        self.configs: dict[str, SymbolRiskConfig] = {}
+        self.confirmations = iter((True, False, False))
+
+    def get_symbol_configs(self, symbols, *, deadline_monotonic=None):
+        return [
+            self.configs.get(symbol, SymbolRiskConfig(symbol, 1, "CROSSED"))
+            for symbol in symbols
+        ]
+
+    def ensure_symbol_config(
+        self,
+        symbol,
+        leverage,
+        margin_type,
+        *,
+        deadline_monotonic=None,
+        should_continue=lambda: True,
+    ):
+        confirmed = next(self.confirmations)
+        observed = SymbolRiskConfig(symbol, leverage, margin_type)
+        if confirmed:
+            self.configs[symbol] = observed
+        return LeverageApplyResult(
+            symbol=symbol,
+            requested_leverage=leverage,
+            requested_margin_type=margin_type,
+            observed=observed,
+            confirmed=confirmed,
+            changed=True,
+            error=None if confirmed else "heartbeat drift correction failed",
+        )
 
 
 class StrategyHarness(s8.ElliotV5HO_NT):
@@ -403,6 +454,97 @@ def test_heartbeat_runs_regime_steps_in_required_order_before_poll(monkeypatch) 
     assert labels.index("scan") < labels.index("enqueue")
     assert labels.index("enqueue") < labels.index("metadata")
     assert labels.index("metadata") < labels.index("poll")
+
+
+def test_heartbeat_reenqueue_keeps_harvested_confirmation_until_completed_failure(
+    monkeypatch,
+) -> None:
+    client = SequencedRiskClient()
+    controller = S8LeverageController(
+        client,
+        clock=lambda: NOW,
+        executor=InlineExecutor(),
+    )
+    tracker = FakeTracker(HEALTHY)
+    strategy = _bare_strategy()
+    strategy._regime_tracker = tracker
+    strategy._regime_controller = controller
+    strategy._regime_snapshot = MISSING
+    strategy._regime_owned_symbols = ("ETHUSDT",)
+    strategy._fake_cache = FakeCache([_position("ETHUSDT-PERP")])
+    strategy._nui_client = StringifyingNui()
+    monkeypatch.setenv("FUTURES_DEFAULT_MARGIN_TYPE", "ISOLATED")
+    try:
+        controller.set_target(3)
+        assert controller.enqueue_open_symbols(["ETHUSDT"])
+        controller.metadata(MISSING, ["ETHUSDT"])
+        client.configs["ETHUSDT"] = SymbolRiskConfig("ETHUSDT", 2, "ISOLATED")
+
+        strategy._regime_heartbeat()
+
+        assert strategy._nui_client.metadata["regime_unconfirmed_symbols"] == "[]"
+        assert strategy._nui_client.metadata["regime_last_error"] == "null"
+
+        strategy._regime_heartbeat()
+
+        assert (
+            strategy._nui_client.metadata["regime_unconfirmed_symbols"] == '["ETHUSDT"]'
+        )
+        assert (
+            strategy._nui_client.metadata["regime_last_error"]
+            == "heartbeat drift correction failed"
+        )
+    finally:
+        controller.close()
+
+
+def test_loader_exception_secrets_do_not_reach_snapshot_metadata_or_nui() -> None:
+    markers = (
+        "loader-password-sentinel",
+        "explicit-password-sentinel",
+        "signature-sentinel",
+        "api-key-sentinel",
+    )
+    detail = (
+        "postgresql://regime:loader-password-sentinel@db.internal/regime "
+        "password=explicit-password-sentinel "
+        "signature=signature-sentinel api_key=api-key-sentinel"
+    )
+
+    def broken_loader(dsn, cutoff):
+        raise RuntimeError(detail)
+
+    tracker = S8RegimeTracker("postgresql://unused", loader=broken_loader)
+    snapshot = tracker.refresh(NOW)
+    controller = S8LeverageController(
+        object(),
+        clock=lambda: NOW,
+        executor=InlineExecutor(),
+    )
+    strategy = _bare_strategy()
+    strategy._regime_snapshot = snapshot
+    strategy._regime_controller = controller
+    strategy._nui_client = FakeNui()
+    try:
+        metadata = controller.metadata(snapshot, [])
+        strategy._publish_regime_metadata()
+        projected = tuple(str(value) for value in metadata.values())
+        persisted = tuple(
+            str(value) for value in strategy._nui_client.metadata.values()
+        )
+
+        snapshot_is_safe = not any(marker in snapshot.detail for marker in markers)
+        metadata_is_safe = not any(
+            marker in value for marker in markers for value in projected
+        )
+        nui_is_safe = not any(
+            marker in value for marker in markers for value in persisted
+        )
+        assert snapshot_is_safe
+        assert metadata_is_safe
+        assert nui_is_safe
+    finally:
+        controller.close()
 
 
 def test_pre_entry_failure_blocks_before_quantity_and_order(monkeypatch) -> None:

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import FrozenInstanceError
 from datetime import datetime, timezone
 import inspect
@@ -106,6 +106,20 @@ def _controller(client: object, **kwargs: object) -> S8LeverageController:
     )
 
 
+def _contains_marker(text: str, markers: tuple[str, ...]) -> bool:
+    return any(marker in text for marker in markers)
+
+
+class InlineExecutor:
+    def submit(self, fn, /, *args, **kwargs):
+        future = Future()
+        try:
+            future.set_result(fn(*args, **kwargs))
+        except BaseException as exc:
+            future.set_exception(exc)
+        return future
+
+
 def test_records_are_frozen_and_target_generation_changes_only_with_target() -> None:
     client = FakeClient()
     controller = _controller(client)
@@ -182,6 +196,57 @@ def test_newer_failed_attempt_invalidates_same_generation_confirmation() -> None
         assert controller.unconfirmed_symbols(["ETHUSDT"]) == ("ETHUSDT",)
         assert metadata["regime_unconfirmed_symbols"] == '["ETHUSDT"]'
         assert metadata["regime_last_error"] == "drift correction failed"
+    finally:
+        controller.close()
+
+
+def test_same_generation_reenqueue_preserves_confirmation_until_failure_harvest() -> (
+    None
+):
+    client = FakeClient()
+    client.outcomes = [
+        _result("ETHUSDT", 3),
+        _result("ETHUSDT", 3, confirmed=False, error="drift correction failed"),
+    ]
+    controller = _controller(client, executor=InlineExecutor())
+    healthy = RegimeSnapshot(
+        state="A",
+        target_leverage=3,
+        source_open_ts=datetime(2026, 10, 23, 6, 0, tzinfo=UTC),
+        calculated_at=NOW,
+        data_status="healthy",
+        detail="healthy",
+    )
+    unavailable = RegimeSnapshot(
+        state="D",
+        target_leverage=1,
+        source_open_ts=None,
+        calculated_at=NOW,
+        data_status="missing",
+        detail="prior tracker outage",
+    )
+    try:
+        controller.set_target(3)
+        assert controller.enqueue_open_symbols(["ETHUSDT"])
+        first = controller.harvest_background(wait=True)
+        assert first[0].confirmed is True
+        assert (
+            controller.metadata(unavailable, ["ETHUSDT"])["regime_last_error"]
+            == "prior tracker outage"
+        )
+
+        client.configs["ETHUSDT"] = SymbolRiskConfig("ETHUSDT", 2, "ISOLATED")
+        assert controller.enqueue_open_symbols(["ETHUSDT"])
+        while_in_flight = controller.metadata(healthy, ["ETHUSDT"])
+
+        assert while_in_flight["regime_unconfirmed_symbols"] == "[]"
+        assert while_in_flight["regime_last_error"] is None
+
+        failed = controller.harvest_background(wait=True)
+        after_failure = controller.metadata(healthy, ["ETHUSDT"])
+        assert failed[0].confirmed is False
+        assert after_failure["regime_unconfirmed_symbols"] == '["ETHUSDT"]'
+        assert after_failure["regime_last_error"] == "drift correction failed"
     finally:
         controller.close()
 
@@ -812,6 +877,40 @@ def test_metadata_uses_null_source_and_tracker_error_until_tracker_healthy() -> 
         metadata = controller.metadata(snapshot, [])
         assert metadata["regime_source_open_ts"] is None
         assert metadata["regime_last_error"] == "BTC candles unavailable"
+    finally:
+        controller.close()
+
+
+def test_metadata_redacts_and_bounds_untrusted_error_detail() -> None:
+    markers = (
+        "metadata-password-sentinel",
+        "explicit-password-sentinel",
+        "signature-sentinel",
+        "api-key-sentinel",
+    )
+    detail = (
+        "postgresql://regime:metadata-password-sentinel@db.internal/regime "
+        "password=explicit-password-sentinel "
+        "signature=signature-sentinel api_key=api-key-sentinel " + "context " * 200
+    )
+    controller = _controller(FakeClient())
+    snapshot = RegimeSnapshot(
+        state="D",
+        target_leverage=1,
+        source_open_ts=None,
+        calculated_at=NOW,
+        data_status="missing",
+        detail=detail,
+    )
+    try:
+        metadata = controller.metadata(snapshot, [])
+        error = metadata["regime_last_error"]
+
+        assert isinstance(error, str)
+        error_is_safe = not _contains_marker(error, markers)
+        assert error_is_safe
+        assert len(error) <= 512
+        assert "[redacted]" in error
     finally:
         controller.close()
 

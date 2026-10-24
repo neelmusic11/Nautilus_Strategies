@@ -56,6 +56,15 @@ class FakeNui:
         self.events.append(("poll", kwargs))
 
 
+class StringifyingNui(FakeNui):
+    """Mirror the production NUI SDK, which persists ``str(value)``."""
+
+    def set_metadata(self, key: str, value: object) -> None:
+        persisted = str(value)
+        self.events.append(("metadata", key, persisted))
+        self.metadata[key] = persisted
+
+
 class FakeTracker:
     def __init__(self, snapshot: RegimeSnapshot = HEALTHY) -> None:
         self.snapshot = None
@@ -156,10 +165,10 @@ def _position(symbol: str):
     )
 
 
-def _bare_strategy(*, enabled: bool = True):
+def _bare_strategy(*, enabled: bool = True, grace: int = 900):
     config = s8.ElliotV5HOConfig(
         regime_leverage_enabled=enabled,
-        regime_leverage_stale_grace_s=900,
+        regime_leverage_stale_grace_s=grace,
         pg_marketdata_dsn="postgresql://unused",
         initial_equity=10_000.0,
         max_open_trades=10,
@@ -244,6 +253,73 @@ def test_enabled_setup_requires_exact_isolated_margin(monkeypatch, margin_type) 
     assert strategy._regime_controller is None
     assert strategy._regime_setup_error
     assert set(strategy._nui_client.metadata) == METADATA_KEYS
+
+
+@pytest.mark.parametrize("grace", [59, 3601])
+def test_invalid_grace_is_hard_precondition_before_client_and_sizing(
+    monkeypatch, grace
+) -> None:
+    client_calls: list[object] = []
+    controller_calls: list[object] = []
+    strategy = _bare_strategy(grace=grace)
+    strategy._fake_cache = FakeCache(
+        instrument=SimpleNamespace(
+            make_qty=lambda value: pytest.fail("quantity calculated")
+        )
+    )
+    strategy._fake_order_factory = SimpleNamespace(
+        market=lambda **kwargs: pytest.fail("order created")
+    )
+    strategy._sl_size_mult = lambda canon: 1.0
+    monkeypatch.setenv("FUTURES_DEFAULT_MARGIN_TYPE", "ISOLATED")
+    monkeypatch.setattr(
+        s8,
+        "get_futures_risk_client",
+        lambda: client_calls.append(object()) or object(),
+    )
+    monkeypatch.setattr(
+        s8,
+        "S8LeverageController",
+        lambda client: controller_calls.append(client) or FakeController(),
+    )
+
+    strategy._open_position("ETH", SimpleNamespace(close=100.0, ts_event=123))
+
+    assert client_calls == []
+    assert controller_calls == []
+    assert strategy._regime_controller is None
+    assert strategy._regime_snapshot.state == "D"
+    assert strategy._regime_snapshot.target_leverage == 1
+    assert "between 60 and 3600" in strategy._regime_setup_error
+
+
+def test_metadata_nullable_fields_persist_as_json_null_not_python_none() -> None:
+    strategy = _bare_strategy()
+    strategy._nui_client = StringifyingNui()
+    strategy._regime_snapshot = MISSING
+    strategy._regime_controller = SimpleNamespace(
+        metadata=lambda snapshot, symbols: {
+            "regime_state": "D",
+            "regime_source_open_ts": None,
+            "regime_calculated_at": "2026-10-23T12:05:00Z",
+            "regime_target_leverage": 1,
+            "regime_data_status": "missing",
+            "regime_last_confirmed_at": None,
+            "regime_unconfirmed_symbols": "[]",
+            "regime_last_error": None,
+        }
+    )
+
+    strategy._publish_regime_metadata()
+
+    assert set(strategy._nui_client.metadata) == METADATA_KEYS
+    for key in {
+        "regime_source_open_ts",
+        "regime_last_confirmed_at",
+        "regime_last_error",
+    }:
+        assert strategy._nui_client.metadata[key] == "null"
+        assert strategy._nui_client.metadata[key] != "None"
 
 
 def test_enabled_setup_refreshes_sets_target_scans_and_enqueues(monkeypatch) -> None:

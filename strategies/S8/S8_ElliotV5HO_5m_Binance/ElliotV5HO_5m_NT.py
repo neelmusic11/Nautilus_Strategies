@@ -54,6 +54,7 @@ from datetime import datetime, timezone
 import json
 import logging
 import os
+import re
 import sqlite3
 import time as _time
 from collections import deque
@@ -117,6 +118,16 @@ from strategies.shared.entry_metadata import BaseEntryMetadata
 log = logging.getLogger(__name__)
 
 _HEALTH_FILE = _Path("/tmp/elliotv5ho_5m_health")
+_REGIME_NULLABLE_METADATA_KEYS = frozenset(
+    {
+        "regime_source_open_ts",
+        "regime_last_confirmed_at",
+        "regime_last_error",
+    }
+)
+_REGIME_SENSITIVE_LOG_VALUE = re.compile(
+    r"(?i)\b(api[_-]?key|signature|secret|token|password)\b(\s*[:=]\s*)([^,\s;&]+)"
+)
 
 
 def _heartbeat() -> None:
@@ -878,6 +889,28 @@ class ElliotV5HO_NT(
             "regime_last_error": self._regime_setup_error or snapshot.detail,
         }
 
+    @staticmethod
+    def _regime_metadata_wire_value(key: str, value: object) -> object:
+        if key in _REGIME_NULLABLE_METADATA_KEYS and value is None:
+            return "null"
+        return value
+
+    @staticmethod
+    def _regime_log_error(error: object) -> str:
+        if error is None:
+            return "null"
+        text = _REGIME_SENSITIVE_LOG_VALUE.sub(r"\1\2[redacted]", str(error))
+        return text[:512]
+
+    def _regime_grace_precondition_error(self) -> str | None:
+        grace = self.cfg.regime_leverage_stale_grace_s
+        if isinstance(grace, bool) or not isinstance(grace, int) or not 60 <= grace <= 3600:
+            return (
+                "regime_leverage_stale_grace_s must be an integer between "
+                "60 and 3600 seconds"
+            )
+        return None
+
     def _publish_regime_metadata(self) -> None:
         if not self._regime_enabled():
             return
@@ -899,7 +932,10 @@ class ElliotV5HO_NT(
             metadata = self._fallback_regime_metadata()
         for key, value in metadata.items():
             try:
-                client.set_metadata(key, value)
+                client.set_metadata(
+                    key,
+                    self._regime_metadata_wire_value(key, value),
+                )
             except Exception as exc:
                 log.warning(
                     "[S8-REGIME] metadata write failed key=%s (%s)",
@@ -950,6 +986,12 @@ class ElliotV5HO_NT(
         """Best-effort startup/recovery wiring for independent S8 leverage."""
 
         if not self._regime_enabled():
+            return
+        grace_error = self._regime_grace_precondition_error()
+        if grace_error is not None:
+            self._set_regime_fail_safe(grace_error)
+            self._reconcile_regime_positions()
+            self._publish_regime_metadata()
             return
         if os.environ.get("FUTURES_DEFAULT_MARGIN_TYPE") != "ISOLATED":
             self._set_regime_fail_safe(
@@ -1021,13 +1063,21 @@ class ElliotV5HO_NT(
             try:
                 harvested = controller.harvest_background()
                 for record in harvested:
-                    log.info(
-                        "[S8-REGIME] background symbol=%s target=%sx "
-                        "confirmed=%s account_symbol_scoped=true",
-                        record.item.symbol,
-                        record.item.leverage,
-                        record.confirmed,
-                    )
+                    if record.confirmed:
+                        log.info(
+                            "[S8-REGIME] background symbol=%s target=%sx "
+                            "confirmed=true account_symbol_scoped=true",
+                            record.item.symbol,
+                            record.item.leverage,
+                        )
+                    else:
+                        log.warning(
+                            "[S8-REGIME] background symbol=%s target=%sx "
+                            "confirmed=false error=%s account_symbol_scoped=true",
+                            record.item.symbol,
+                            record.item.leverage,
+                            self._regime_log_error(record.error),
+                        )
             except Exception as exc:
                 log.warning(
                     "[S8-REGIME] background harvest failed (%s)",
@@ -1087,6 +1137,11 @@ class ElliotV5HO_NT(
 
         if not self._regime_enabled():
             return True
+        grace_error = self._regime_grace_precondition_error()
+        if grace_error is not None:
+            self._set_regime_fail_safe(grace_error)
+            self._publish_regime_metadata()
+            return False
         if os.environ.get("FUTURES_DEFAULT_MARGIN_TYPE") != "ISOLATED":
             self._set_regime_fail_safe(
                 "FUTURES_DEFAULT_MARGIN_TYPE must be exactly ISOLATED"
@@ -1155,10 +1210,11 @@ class ElliotV5HO_NT(
         if not record.confirmed:
             log.warning(
                 "[S8-REGIME] entry blocked symbol=%s state=%s target=%sx "
-                "reason=venue-unconfirmed",
+                "reason=venue-unconfirmed error=%s",
                 venue_symbol,
                 snapshot.state,
                 snapshot.target_leverage,
+                self._regime_log_error(record.error),
             )
             return False
         return True

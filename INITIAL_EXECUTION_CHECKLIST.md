@@ -27,6 +27,10 @@
       authoritative per-symbol baseline, append-only cumulative union,
       shared-account coordination, acceptance/abort criteria, and union-wide
       post-disable normalization/read-back evidence
+- [x] Runbook treats non-persisted `RESUME_ENTRIES` as an active-entry incident,
+      requires immediate live re-pause or the existing site emergency/upstream
+      entry block, prohibits restart during recovery, records failure/recovery
+      durably, revalidates safety, and requires `persisted=true` for completion
 - [x] Static compilation completed with `python3` (the plan's literal `python`
       executable is absent from this shell)
 - [x] Documentation diff check passed
@@ -49,4 +53,6 @@
       sequence executed
 - [ ] Durable pause acknowledgement and external cumulative affected-symbol
       manifest captured and read back by authorized operations
+- [ ] Non-persisted resume incident containment/recovery procedure exercised by
+      authorized operations (not required during offline verification)
 - [ ] Deployment separately authorized

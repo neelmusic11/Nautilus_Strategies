@@ -190,9 +190,12 @@ rollout, use this order:
    current target, `regime_unconfirmed_symbols == []`, and
    `regime_last_error == null`; durably append and re-read the verification
    result in the external manifest before resuming entries.
-7. Only after all checks pass, issue `RESUME_ENTRIES` and confirm the durable
-   resume acknowledgement. If any check fails, keep entries paused while exits
-   remain enabled.
+7. Only after all checks pass, issue `RESUME_ENTRIES`. Rollout is complete only
+   when its acknowledgement reports `persisted=true` (or equivalent committed
+   proof). Before sending it, a failed prerequisite leaves entries paused while
+   exits remain enabled. After sending it, handle any non-persisted resume using
+   the active-entry incident procedure below; never describe that state as
+   paused.
 
 For rollback, first issue `PAUSE_ENTRIES` and require the same durable
 `persisted=true` (or equivalent) acknowledgement; abort on `paused (in-memory
@@ -208,10 +211,30 @@ in the cumulative union** to the approved post-disable `ISOLATED` margin type
 and leverage using authorized tooling; current open positions, current universe,
 or controller memory are not an affected-symbol inventory. Authoritatively read
 back every result, atomically append the per-symbol outcome/errors and approved
-baseline to the durable manifest, and verify that record by re-read. Resume only
-after all symbols and ordinary strategy health are confirmed; otherwise remain
-paused with exits enabled. This runbook describes those separately authorized
+baseline to the durable manifest, and verify that record by re-read. Do not send
+`RESUME_ENTRIES` until all symbols and ordinary strategy health are confirmed;
+a failed prerequisite before that command leaves entries paused with exits
+enabled. Rollback completion requires the persisted resume acknowledgement and
+incident handling below. This runbook describes those separately authorized
 live actions; this documentation change performed none of them.
+
+For **both rollout and rollback**, `resumed (in-memory only; persistence
+failed)` means the mounted SDK has already set `_paused=False`: entry signals
+are active for this process even though durable resume persistence failed. Treat
+that acknowledgement as an active-entry window, not a safely paused failure.
+Immediately issue `PAUSE_ENTRIES` and verify the live process-local pause is
+effective; do **not** restart. If that immediate live pause cannot be confirmed,
+activate the existing external emergency/upstream entry block or stop signal
+delivery according to the site procedure—this runbook does not assert an
+automatic mechanism—while allowing exits and position management to continue.
+Repair pause persistence without restarting, issue `PAUSE_ENTRIES` again, and
+obtain a durable `persisted=true` pause acknowledgement. Then revalidate the
+regime evidence, overlap decisions, manifest, and authoritative venue state
+before retrying `RESUME_ENTRIES`. Durably record the failed resume, the active-
+entry exposure interval, emergency control if used, live and durable pause
+recovery, safety revalidation, and retry outcome. Resume completion requires a
+final `persisted=true` acknowledgement; otherwise repeat incident containment
+and do not claim rollout or rollback complete.
 
 ---
 

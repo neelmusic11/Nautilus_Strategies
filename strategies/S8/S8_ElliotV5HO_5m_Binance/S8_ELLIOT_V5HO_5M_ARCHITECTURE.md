@@ -722,6 +722,39 @@ the universe, read any symbol, persist/re-read the record, or preserve the union
 aborts enable/restart/resume. This external record is the rollback inventory;
 open positions, the current universe, and controller/process memory are not.
 
+#### Non-persisted resume is an active-entry incident
+
+The mounted SDK processes `RESUME_ENTRIES` by setting `_paused=False` before it
+attempts to persist that state. Therefore `resumed (in-memory only; persistence
+failed)` means entries are active in the running process; it does **not** leave
+S8 safely paused. This procedure applies identically to rollout and rollback:
+
+1. Treat the failed durable resume as an active-entry window. Immediately send
+   `PAUSE_ENTRIES` and verify the running process's in-memory pause is effective.
+   Do not rebuild or restart: until durable persistence is repaired, a restart
+   can restore a different stale pause value.
+2. If the immediate live pause cannot be confirmed, invoke the existing
+   external emergency/upstream entry block or stop signal delivery under the
+   site's incident procedure. This documentation does not invent or claim an
+   automatic fallback. Keep exits and position management allowed.
+3. Repair persistence without restarting. Send `PAUSE_ENTRIES` again and require
+   its durable `persisted=true` (or equivalent committed-and-read-back)
+   acknowledgement; process-local `_nui_client.is_paused` is enough to confirm
+   immediate containment, but not enough to end the incident or authorize a
+   restart.
+4. Revalidate completed-6h regime freshness/status, overlap decisions, external
+   manifest integrity, every required authoritative venue margin/leverage
+   read-back, `regime_unconfirmed_symbols == []`, and
+   `regime_last_error == null` before another resume attempt.
+5. Atomically append and re-read a durable incident/recovery record containing
+   the failed resume acknowledgement and timestamp, active-entry exposure
+   interval, any external block used, live-pause confirmation, persistence
+   repair, durable-pause acknowledgement, repeated safety evidence, operator or
+   incident reference, and retry outcome.
+6. Retry `RESUME_ENTRIES`. Completion requires `persisted=true`. If persistence
+   fails again, entries are active again: repeat containment from step 1 and do
+   not claim rollout or rollback complete.
+
 For an authorized rollout:
 
 1. Send S8 `PAUSE_ENTRIES` through the existing operator command path before any
@@ -752,9 +785,10 @@ For an authorized rollout:
    `regime_unconfirmed_symbols == []` and `regime_last_error == null`. Atomically
    append the per-symbol verification outcomes to the external manifest and
    verify the committed record by re-read.
-8. Only then send `RESUME_ENTRIES`, require its durable acknowledgement, and
-   confirm the pause state clears. If any condition is not proven, leave entries
-   paused; exits remain enabled.
+8. Only then send `RESUME_ENTRIES`. Rollout completion requires its
+   `persisted=true` acknowledgement. A prerequisite failure before the command
+   leaves entries paused with exits enabled; a non-persisted resume after the
+   command activates entries and must follow the incident procedure above.
 
 For an authorized disable/rollback:
 
@@ -782,8 +816,11 @@ For an authorized disable/rollback:
    manifest; verify the committed record by re-read. Any failure keeps entries
    paused and requires resolution.
 6. Send `RESUME_ENTRIES` only after all union members, durable evidence, overlap
-   coordination, and ordinary S8 health are confirmed. Require the durable
-   resume acknowledgement; otherwise remain paused with exits enabled.
+   coordination, and ordinary S8 health are confirmed. Rollback completion
+   requires its `persisted=true` acknowledgement. A prerequisite failure before
+   the command leaves entries paused with exits enabled; a non-persisted resume
+   after the command activates entries and must follow the incident procedure
+   above.
 
 These steps define controls for separately authorized operations. Preparing or
 verifying this documentation performed no signed venue action, config change,

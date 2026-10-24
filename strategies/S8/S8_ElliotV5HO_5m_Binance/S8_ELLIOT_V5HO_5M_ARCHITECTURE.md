@@ -1,15 +1,22 @@
 # S8 Elliot V5HO 5m Architecture
 
-Evidence date: 2026-06-06.
+Source-evidence date: 2026-10-24. Historical runtime evidence below remains
+dated 2026-06-06; the independent regime-leverage change has not been claimed as
+rebuilt, restarted, deployed, or confirmed live by this document.
 
-This document covers live NT-v3 service `s8-elliotv5ho-5m` / container `nt-v3-s8-elliotv5ho-5m`, strategy id `s8_elliotv5ho_5m_binance_nt`.
+This document covers the NT-v3 service definition `s8-elliotv5ho-5m`, container
+name `nt-v3-s8-elliotv5ho-5m`, and strategy id
+`s8_elliotv5ho_5m_binance_nt`.
 
 ## Evidence Inventory
 
 - Live compose fragment: `/home/neelesh/NT-V3/strategies.d/s8-elliotv5ho-5m.yml`
 - Strategy config: `strategy_config.yaml`
 - Strategy code: `ElliotV5HO_5m_NT.py`
-- Imported shared modules: `boot_checks`, `daily_pnl_kill_mixin`, `futures_risk`, `nui_pg_wiring`, `order_lifecycle_mixin`, `position_metadata_mixin`, `sl_gate_mixin`
+- Independent regime modules: `core/regime_tracker.py`,
+  `core/regime_leverage.py`, and shared `btc_regime.py` / `futures_risk.py`
+- Other shared modules include `boot_checks`, `futures_risk`, `nui_pg_wiring`,
+  position/order services, and risk-gate services.
 - Docker state observed 2026-06-06: `nt-v3-s8-elliotv5ho-5m` was `Up 3 days (healthy)`
 
 ## Runtime Topology
@@ -32,6 +39,19 @@ nt-v3-s8-elliotv5ho-5m
 
 The strategy is the 5m original ElliotV5HO, long-only, using EWO dip-buy with EMA offset, Freqtrade ROI exits, and trailing stop. It differs from S5 by staying pure 5m and not using the 30m dynamic low-offset plus 1h trend filter variant. Configured controls include startup bars `79`, buy/sell EMA windows, low/high offsets, EWO high/low thresholds, RSI buy threshold, stoploss, ROI tiers, trailing stop, G1 disabled universally, G9/G7 enabled, REG-V11 disabled pending BTC 365d 1h backfill and seeding validation, hard floor, daily kill, position id prefix `S8-ELLIOT-`, and UPNL streaming enabled.
 
+Independent regime leverage is a separate configuration surface:
+
+- The Python config default is `regime_leverage_enabled: false`; disabled mode
+  allocates no tracker, client, or worker and adds no leverage entry gate.
+- S8's strategy YAML explicitly opts in with
+  `regime_leverage_enabled: true` and
+  `regime_leverage_stale_grace_s: 900`.
+- Grace must be an integer from 60 through 3600 seconds.
+- `FUTURES_DEFAULT_MARGIN_TYPE` must be exactly `ISOLATED`. Unset, `CROSS`, or
+  `CROSSED` is a failed precondition.
+- `reg_v11_enabled` remains `false`; the independent venue-leverage feature
+  does not enable or seed the shared 1-hour REG-V11 sizing gate.
+
 ## Strategy Components
 
 ```text
@@ -39,14 +59,20 @@ ElliotV5HOConfig
 _EntryMeta
 _S5m
 ElliotV5HO_NT
-  -> DailyPnLKillMixin
-  -> OrderLifecycleMixin
-  -> PositionMetadataMixin
-  -> SLGateMixin
   -> Strategy
+  owns DailyPnLKillService
+  owns OrderLogService / OrderEventLogForwarder
+  owns PositionMetadataService / PositionMetadataForwarder
+  owns SLGateService / RiskGateForwarder
 ```
 
 Main moving methods: `on_start`, `on_bar`, `_process_5m`, `_update_indicators`, `_open_position`, `_close_position`, `_g1_ok`, `_g9_ok`, `_flush_signal_queue`, `_rc1_ok`, `_load_first_bar_ts`, `_preload_from_db`, `on_mark_price`, and order callbacks.
+
+Regime-leverage methods add `_setup_regime_leverage`, `_regime_heartbeat`,
+`_reconcile_regime_positions`, `_publish_regime_metadata`, and
+`_confirm_regime_before_entry`. `S8RegimeTracker` owns PostgreSQL evidence and
+the fail-safe snapshot. `S8LeverageController` owns desired generations,
+per-symbol authoritative confirmation, and bounded background reconciliation.
 
 ## Signal Flow
 
@@ -68,6 +94,7 @@ Main moving methods: `on_start`, `on_bar`, `_process_5m`, `_update_indicators`, 
         +-- REG-V11 size/regime gate (YAML disabled)
         +-- G7 volume-sorted queue
         +-- max 10 positions
+        +-- independent BTC 6h target + authoritative ISOLATED read-back
         +-- market BUY
 ```
 
@@ -79,7 +106,12 @@ Entry is the classic 5m EWO dip-buy: price below EMA buy offset with EWO/RSI thr
 - BNB burn preflight verifies fee/commission assumptions.
 - `get_strategy_equity` is used for sizing/equity state.
 - NUI/PG wiring registers force-exit and heartbeat.
-- `PositionMetadataMixin` tracks per-position entry metadata across fills.
+- The composed `PositionMetadataService` tracks per-position entry metadata
+  across fills through the compatibility forwarding surface.
+- Independent leverage changes exchange margin/leverage configuration only. It
+  does not multiply quantity, allocation, or notional.
+- A new entry is blocked unless the latest desired `ISOLATED` leverage is
+  confirmed by Binance read-back. Exit paths do not depend on that confirmation.
 - Docker health checks `/tmp/elliotv5ho_5m_health` under 600 seconds. The
   file is touched during `on_start`, every `on_bar`, and each NUI heartbeat so
   the container does not depend on the first 5m bar before reporting healthy.
@@ -95,9 +127,10 @@ stdlib: logging, sqlite3, time, collections.deque, dataclasses.dataclass/field,
         pathlib.Path, typing.Optional
 Nautilus: StrategyConfig, Bar, BarType, MarkPriceUpdate, BarAggregation,
           OrderSide, TimeInForce, InstrumentId, Strategy
-shared: assert_bnb_burn_disabled, DailyPnLKillMixin, get_strategy_equity,
-        init_nui_and_pg, register_force_exit_callback, OrderLifecycleMixin,
-        PositionMetadataMixin, SLGateMixin
+shared: assert_bnb_burn_disabled, futures-risk client/equity helpers,
+        init_nui_and_pg, register_force_exit_callback, composed position/order/
+        risk services
+S8 core: S8RegimeTracker, RegimeSnapshot, S8LeverageController
 ```
 
 Config-key inventory: runner fields, all NT futures/Redis keys, `symbol_map.PEPE`, all 5m EWO signal/trailing/gate/runtime keys, and all NUI keys.
@@ -138,7 +171,10 @@ ORDER FLOW
 
 _open_position()
   |
-  +-- equity and capacity check
+  +-- adopted-position and instrument guards
+  +-- refresh non-current BTC 6h evidence
+  +-- authoritative ISOLATED + target confirmation
+  +-- existing equity/capacity/quantity calculation (unchanged)
   +-- market BUY
   +-- pending _EntryMeta
   +-- submit_order()
@@ -425,8 +461,245 @@ SIGNAL FLOW EXTENSION - DATA AND ORDER FEEDBACK
 
 ## Data Boundary
 
-- Current supported cadence: 5m strategy bars plus mark-price updates for UPNL.
-- Runtime sources: Binance live futures bars/marks, SQLite cold-start preload, PG dynamic universe discovery, Redis MessageBus, PG/NUI reporting.
+- Current supported cadence: 5m strategy bars, mark-price updates for UPNL,
+  and independently polled BTC 6-hour regime evidence.
+- Runtime sources: Binance live futures bars/marks, SQLite cold-start preload,
+  PostgreSQL dynamic universe and BTC 6-hour candles, Redis MessageBus, PG/NUI
+  reporting, and signed Binance symbol-configuration read-back when the feature
+  is enabled.
 - Consumer required cadence: 5m strategy loop plus 3 minute NUI heartbeat. The
   Docker health file is written by both paths and once at startup.
-- Known boundary gaps from evidence: no DB freshness query was run.
+- The independent regime implementation accepts only completed UTC 6-hour
+  candles. At `now`, the latest eligible open is `floor_6h(now) - 6h`.
+- Runtime freshness and signed venue confirmation remain rollout evidence, not
+  claims made by this source architecture document.
+
+## Independent Regime-Leverage Architecture
+
+### Classifier ownership and cadence
+
+S6 and S8 call the same pure A/B/C/D classifier in
+`strategies/shared/btc_regime.py`, preserving S6's SMA/ATR/rank math and equality
+boundaries. They do not share a mutable snapshot or scheduler:
+
+| Consumer | Source | Refresh cadence | State ownership |
+| --- | --- | --- | --- |
+| S6 | Its existing BTC 6h input path | Startup and S6 month-boundary calibration | S6 only |
+| S8 | Canonical PostgreSQL `candles` | Startup, every three-minute heartbeat, and pre-entry when the cached snapshot is not current/healthy | S8 only |
+
+Temporary S6/S8 disagreement is therefore expected and does not indicate a
+classifier mismatch. S8's immutable venue mapping is:
+
+| State | Market classification | Target |
+| --- | --- | ---: |
+| A | bull, stable | 3x |
+| B | bull, chaotic | 3x |
+| C | bear, stable | 2x |
+| D | bear, chaotic | 1x |
+
+These values configure Binance account-symbol leverage. They are not sizing
+multipliers. `_open_position` calculates quantity only after confirmation and
+retains the existing equity, maximum-trade, fee, and risk-size formula.
+
+### Tracker evidence contract
+
+`S8RegimeTracker` requests the newest 500 rows at or before the expected
+completed open with a shared two-second connection/query deadline. It requires:
+
+- exactly 500 rows from `venue='BINANCE'`, `symbol='BTC'`, `timeframe='6h'`;
+- timezone-aware UTC timestamps, strictly increasing and unique;
+- exactly six hours between each adjacent row;
+- no row later than the query cutoff or expected completed open;
+- finite, strictly positive OHLC values, `high >= low`, and open/close within
+  `[low, high]`.
+
+The resulting immutable snapshot contains `state`, `target_leverage`,
+`source_open_ts`, `calculated_at`, `data_status`, and `detail`. Healthy evidence
+is classified with the shared S6 math. Missing or unavailable data yields
+`missing`; malformed data or classifier failure yields `invalid`; lag beyond
+the permitted boundary yields `stale`. Each fail-safe state targets D/1x.
+
+Grace is deliberately narrow. Only a newest row exactly one interval behind
+the expected open, while still within the configured post-boundary window, can
+produce `grace`. A matching prior healthy snapshot retains its state/target;
+without one, grace is D/1x. Two or more missing intervals are immediately
+stale, and a one-interval lag becomes stale when grace expires. A grace target
+still requires authoritative venue confirmation before entry.
+
+### Venue controller and concurrency
+
+`S8LeverageController` records distinct desired, last-attempted, and
+last-confirmed values per venue symbol. A target change increments a generation.
+The shared futures-risk client performs an authoritative read/apply/read cycle
+against Binance symbol configuration; its process-local idempotency cache is
+not accepted as proof. Both `marginType == ISOLATED` and the requested leverage
+must match the final read-back.
+
+The synchronous new-entry path is serialized per symbol and limited to a
+three-second total deadline. Background reconciliation uses one worker, one job
+at a time, at most ten unique S8-owned open symbols per job, and a ten-second
+budget. Background and foreground paths share the per-symbol mutex and check
+target generation/priority around venue operations. Stale work stops; an older
+generation cannot be published as confirmation for a newer target. Work left
+unfinished or unconfirmed is retried on a later heartbeat.
+
+Only immutable work items enter the background worker. The worker does not call
+Nautilus strategy, cache, clock, or order APIs. Existing-position failures do
+not create corrective orders or close the position.
+
+## Lifecycle Flow
+
+### Startup
+
+When the feature is enabled, `on_start` performs this best-effort sequence after
+the existing startup/preload/gate initialization:
+
+1. Validate the 60..3600-second grace setting and exact `ISOLATED` environment
+   precondition.
+2. Obtain the configured shared futures-risk client.
+3. Resolve the PostgreSQL DSN and create the S8 tracker.
+4. Read/validate/classify 500 completed BTC 6-hour candles, or publish D/1x on
+   untrusted evidence.
+5. Set the controller target, publish the eight metadata fields, and log the
+   independent S8 snapshot.
+6. Scan `cache.positions_open(strategy_id=self.id)`, normalize/sort/deduplicate
+   the venue symbols, and enqueue them for background reconciliation.
+
+A setup failure does not abort exit or position-management startup. Missing
+credentials/client or a failed margin precondition cannot be authoritatively
+confirmed and therefore blocks new entries. Missing/invalid market evidence may
+allow an otherwise valid entry only after the fail-safe 1x `ISOLATED` target is
+authoritatively confirmed.
+
+### Heartbeat
+
+The existing three-minute NUI heartbeat first harvests completed background
+results. It retries setup if dependencies were unavailable, rechecks the margin
+precondition, refreshes PostgreSQL evidence, updates the desired target, scans
+currently owned open symbols, queues the next bounded reconciliation, publishes
+metadata, and then preserves the existing NUI `poll` call. Repeating the owned
+scan is intentional: positions restored after `on_start` are picked up later.
+
+### Entry
+
+After adopted-position and missing-instrument guards, but before quantity or
+order creation, `_open_position` calls `_confirm_regime_before_entry`:
+
+1. Revalidate grace and `ISOLATED` preconditions.
+2. Recover tracker/controller setup if possible.
+3. Refresh PostgreSQL if the cached snapshot is not healthy for the expected
+   completed interval.
+4. Read the venue configuration; apply `ISOLATED` and the target if necessary;
+   read back again.
+5. Submit the unchanged S8 order only when the latest target is confirmed.
+
+An unconfirmed result returns before pending-entry registration or order
+submission. Existing close paths have no regime-confirmation dependency.
+
+### Shutdown
+
+`on_stop` closes the controller before clearing the existing signal queue. The
+controller stops new submissions, waits for its bounded worker/foreground calls,
+and does not cancel an already in-flight signed request.
+
+## Observability Contract
+
+Every tracker transition and leverage attempt is projected into structured
+`[S8-REGIME]` logs. Snapshot logs include context, A/B/C/D state, target,
+`data_status`, source open, and `independent_s8=true`. Per-symbol logs include
+venue symbol, target, confirmation outcome, and
+`account_symbol_scoped=true`. Errors are bounded and sensitive labeled values
+are redacted; credentials, signatures, and signed query bodies must never be
+logged.
+
+The strategy publishes exactly these eight NUI metadata keys:
+
+| Key | Contract |
+| --- | --- |
+| `regime_state` | `A`, `B`, `C`, or `D` |
+| `regime_source_open_ts` | Source candle open as UTC ISO-8601 `Z`, or JSON-null semantics |
+| `regime_calculated_at` | Snapshot calculation time as UTC ISO-8601 `Z` |
+| `regime_target_leverage` | Integer 1, 2, or 3 |
+| `regime_data_status` | `healthy`, `grace`, `missing`, `invalid`, or `stale` |
+| `regime_last_confirmed_at` | Latest successful S8 symbol confirmation as UTC ISO-8601 `Z`, or JSON-null semantics |
+| `regime_unconfirmed_symbols` | Deterministically sorted compact JSON array of venue-symbol strings |
+| `regime_last_error` | Most recent tracker/controller error, or JSON-null semantics |
+
+`regime_last_error` clears only when tracker evidence is healthy and all
+currently owned symbols are confirmed. Per-symbol confirmation details stay in
+structured logs; position metadata and database schemas are unchanged.
+
+## Failure Matrix
+
+| Condition | Desired state | Entry behavior | Existing positions/exits |
+| --- | --- | --- | --- |
+| Feature disabled | No regime target/client/tracker/worker | Existing S8 behavior; no new block | Existing behavior |
+| Grace invalid or margin precondition not exactly `ISOLATED` | D/1x fail-safe | Block | Continue management/exits |
+| Credentials/client unavailable | D/1x fail-safe, unconfirmed | Block | Continue; no signed work available |
+| PostgreSQL unavailable or candle data missing/invalid/stale | D/1x (or retained healthy target only in valid grace) | Require authoritative target confirmation | Queue/retry owned-symbol target when controller exists |
+| Venue timeout/rejection/partial success/read-back mismatch | Keep prior confirmed record; latest desired remains unconfirmed | Block affected new entry | Alert and retry; do not force-close |
+| CROSS-to-ISOLATED refusal on an open symbol | Desired target remains `ISOLATED` and unconfirmed | Block affected new entry | Leave position untouched; retry |
+
+Entering fail-safe D updates the desired target to 1x and causes S8-owned open
+symbols to be queued for reconciliation. A failure to apply 1x is observable but
+does not trigger a position close.
+
+## Shared-Account Scope
+
+Binance futures leverage belongs to the account and venue symbol, not the
+strategy. Independent S8 operation can therefore change the leverage affecting
+an S6, S3, S4, or S5 position on the same symbol. The approved behavior is
+**proceed and warn**. Runtime does not claim complete overlap detection because
+separate strategy containers do not share complete ownership caches.
+
+Operational rollout must use both sources:
+
+```sql
+SELECT symbol,
+       array_agg(DISTINCT strategy_id ORDER BY strategy_id) AS strategies,
+       count(*) AS open_rows
+FROM live_trades
+WHERE status = 'open'
+GROUP BY symbol
+HAVING count(DISTINCT strategy_id) > 1
+ORDER BY symbol;
+```
+
+Review that read-only result alongside authoritative Binance position and
+symbol-configuration read-back. This query identifies ledger overlaps; it does
+not provide strategy-level leverage isolation. Conflicting targets require a
+future account-wide coordinator or separate accounts.
+
+## Operational Verification and Disable Procedure
+
+Implementation verification is offline/static plus a read-only PostgreSQL
+calculation. It must not rebuild/restart a container, deploy, or contact a signed
+Binance endpoint. Any real venue GET/POST and any service restart require
+separate operator authorization.
+
+For an authorized rollout:
+
+1. Before restart, confirm the YAML opt-in and grace, exact `ISOLATED`
+   environment value, mounted PostgreSQL/venue credentials, and
+   `reg_v11_enabled: false`.
+2. Run a read-only tracker calculation and record current UTC time, expected
+   completed open, source open, data status, state, and target. Do not print the
+   DSN.
+3. Review the open-`live_trades` overlap query above. Map any exchange ticker
+   aliases to the Binance venue symbol before comparing with venue positions.
+4. Rebuild/restart only under the separate rollout authorization. Verify the
+   startup snapshot/metadata and ordinary health/heartbeat before allowing new
+   entries.
+5. Authoritatively read back `ISOLATED` and the expected leverage for every
+   S8-owned open symbol. Confirm `regime_unconfirmed_symbols == []`, healthy
+   source freshness, no repeated REST/PG errors, and no unexpected shared-symbol
+   conflict.
+
+To disable/roll back the feature, set
+`strategy.regime_leverage_enabled: false` and use the normal separately
+authorized controlled rebuild/restart procedure. Disabled mode stops the new
+candle polling, futures-risk setup, background reconciliation, metadata writes,
+and leverage-based entry gate. Do not change the margin type to CROSS/CROSSED as
+a rollback mechanism. Binance retains the last account-symbol leverage after
+the feature is disabled, so the operator must deliberately select and
+authoritatively confirm any desired venue configuration for open/shared symbols.

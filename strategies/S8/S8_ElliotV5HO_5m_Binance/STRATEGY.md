@@ -1,6 +1,6 @@
 # SL-04 ElliotV5HO-5m — Strategy Reference
 
-Last updated: 2026-07-17
+Last updated: 2026-10-24
 
 ---
 
@@ -11,6 +11,9 @@ Last updated: 2026-07-17
 - Compose overlay: `NT-V3/strategies.d/s8-elliotv5ho-5m.yml`
 - Account: futures (Binance USDT-M Perps). OMS: `HEDGING`. Long-only.
 - Phase status: **Phase C1 port complete + Dynamic Universe applied (2026-05-18)**. Pre-live gates pending (T12 smoke, Gate-3 sign-off).
+- Independent BTC 6-hour regime leverage is implemented in source and enabled in
+  the deployed-config YAML. This document does **not** assert that an image was
+  rebuilt, a service was restarted, or the setting was confirmed live.
 - Note: This is the **5m original** (pure 5m EWO). The 30m Neel variant (with dynamic `low_offset_dyn` + 1h trend filter) is in slot S5.
 
 ---
@@ -24,7 +27,10 @@ Look-ahead audit: **DISMISSED** (2026-05-17). NT port uses only 5m closed bars; 
 
 **Source backtest:** `research_NTC/strategy_league/strategies/ElliotV5HO_NT.py`.
 
-**Class MRO:** `[OrderLifecycleMixin, PositionMetadataMixin, SLGateMixin, DailyPnLKillMixin, Strategy]` — see [`strategies/shared/MIXIN_ORDER.md`](../../shared/MIXIN_ORDER.md).
+**Runtime shape:** `ElliotV5HO_NT` inherits directly from `Strategy` and owns
+composed order-log, position-metadata, SL-gate, and daily-kill services. Thin
+compatibility shims preserve the established call sites and fill-handler
+surface.
 
 ---
 
@@ -59,6 +65,9 @@ Exit:
 | G9 volume | `min_daily_notional_usdt: 5_000_000` ($5M/day, ~185 symbols) — ON |
 | G7 signal sort | `g7_volume_sort: true` — signals sorted by `close × volume` desc per bar; also updates `self._peak[sym]` when executing from queue |
 | REG-V11 | `reg_v11_enabled: false` — disabled until BTC 365d 1h backfill + REG-V11 seeding are validated |
+| Independent regime leverage | Python default `regime_leverage_enabled = false`; this strategy's YAML opts in with `true` and a 900-second ingestion grace |
+| Margin precondition | `FUTURES_DEFAULT_MARGIN_TYPE` must resolve to exactly `ISOLATED` while independent leverage is enabled |
+| Venue leverage | BTC 6h state A/B = 3x, C = 2x, D = 1x; account-symbol configuration only |
 | RC1 history | `rc1_enabled: false` — DEFERRED (instrument_listing_dates table not ready) |
 | Universe | `universe: []` — dynamic, PG-discovered via `shared/universe_discovery.py` |
 
@@ -70,6 +79,99 @@ Exit:
 - The older `research/strategy_league/logs/SL-04_ElliotV5HO.md` and `strategies/strategy_league/ElliotV5HO_NT.py` are stale for this decision: they document the earlier missing-ROI/wrong-source state rather than the 2026-06-14 live S8 correction.
 
 **Bug fixed 2026-05-18:** `_sl_on_btc_bar` call site was passing 4 args `(high, low, volume, ts_event)`. Mixin signature takes only `(self, high, low)`. Fixed at `ElliotV5HO_5m_NT.py:307`.
+
+### 3.2 Independent BTC 6-hour regime leverage
+
+This control reuses S6's classifier math, not S6's cached state or refresh
+schedule. S6 retains its startup/month-boundary cadence. S8 independently reads
+the 500 newest eligible Binance BTC 6-hour candles from canonical PostgreSQL at
+startup and on each three-minute heartbeat. Immediately before a new entry, S8
+refreshes again whenever its cached snapshot is not healthy for the currently
+expected completed interval. The latest eligible open is
+`floor_6h(now_utc) - 6h`; an in-progress 6-hour candle is never evidence.
+
+| Regime | Meaning | Required exchange leverage |
+| --- | --- | ---: |
+| A | Bull + stable | 3x |
+| B | Bull + chaotic | 3x |
+| C | Bear + stable | 2x |
+| D | Bear + chaotic | 1x |
+
+The target changes Binance margin/leverage configuration for a symbol. It does
+not multiply S8 quantity, capital allocation, or order notional. Signal logic,
+position limits, stops, ROI behavior, long-only direction, and
+`reg_v11_enabled: false` are unchanged.
+
+The tracker requires exactly 500 strictly ordered, unique, contiguous UTC
+6-hour rows with finite, positive, internally consistent OHLC values. Missing,
+invalid, future, incomplete, or stale evidence fails safe to D/1x. During the
+configured grace immediately after a UTC 00/06/12/18 boundary, exactly one
+missing interval may retain the last healthy target; without a matching healthy
+snapshot it remains D/1x. State D is not an entry bypass: the symbol must still
+be authoritatively confirmed as `ISOLATED` at 1x before an entry can proceed.
+
+Every genuinely new entry performs a Binance read-back and applies/reads back
+`ISOLATED` plus the current target when needed. An unavailable client, timeout,
+rejection, partial mutation, read-back mismatch, invalid grace setting, or
+non-`ISOLATED` runner precondition blocks that entry. Existing exits and
+position management remain active. S8-owned open symbols discovered through
+`cache.positions_open(strategy_id=self.id)` are sorted/deduplicated and retried
+by a single bounded background worker at startup and every heartbeat; failures
+alert and retry but do not force-close the position.
+
+Binance leverage is scoped to the account and venue symbol, not to a Nautilus
+strategy. S8 therefore follows a **proceed-and-warn** policy: it does not block
+solely because S6, S3, S4, or S5 may hold the same symbol. A change made for S8
+can change the effective leverage of another strategy on that account. Local
+container caches cannot prove complete overlap. An authorized rollout must
+group open PostgreSQL `live_trades` by symbol and strategy, then compare those
+rows with authoritative Binance position/config read-back before permitting
+entries.
+
+Strategy-level NUI metadata is published after startup, heartbeat refreshes,
+and confirmation attempts:
+
+- `regime_state`
+- `regime_source_open_ts`
+- `regime_calculated_at`
+- `regime_target_leverage`
+- `regime_data_status` (`healthy`, `grace`, `missing`, `invalid`, or `stale`)
+- `regime_last_confirmed_at`
+- `regime_unconfirmed_symbols` (sorted compact JSON array of venue symbols)
+- `regime_last_error`
+
+UTC timestamps use ISO-8601 `Z`; nullable values are written as JSON `null`
+semantics. Structured `[S8-REGIME]` logs identify independent S8 state/target,
+confirmation outcome, and account-symbol scope without emitting credentials or
+signed request material.
+
+#### Operator verification and rollback boundary
+
+No verification command in this repository is authorization to rebuild,
+restart, deploy, or send a signed Binance request. For a separately authorized
+rollout, verify all of the following after the controlled restart:
+
+1. `FUTURES_DEFAULT_MARGIN_TYPE=ISOLATED`, YAML opt-in is `true`, grace is
+   within 60..3600 seconds, and `reg_v11_enabled` remains `false`.
+2. The newest canonical BTC 6-hour source open equals the expected completed
+   open, and metadata reports `healthy` (or the explicitly understood boundary
+   grace) with the intended A/B/C/D target.
+3. Startup and heartbeat logs show the independent S8 snapshot; there are no
+   repeated PostgreSQL, deadline, read-back, or reconciliation errors.
+4. PostgreSQL open `live_trades`, grouped by symbol and strategy, is reviewed
+   for shared-account overlap. For each S8-owned symbol, Binance read-back
+   confirms `ISOLATED` and the target before entries are enabled.
+5. `regime_unconfirmed_symbols` drains to `[]` for currently owned symbols and
+   `regime_last_error` clears only when tracker data is healthy and those symbols
+   are confirmed.
+
+The lowest-risk feature rollback is to set
+`strategy.regime_leverage_enabled: false` and perform a separately authorized,
+controlled rebuild/restart. Disabled mode performs none of the new candle I/O,
+client setup, reconciliation, metadata writes, or leverage entry blocking.
+Disabling does **not** restore prior Binance leverage: the last venue setting is
+account-symbol state and persists until an operator deliberately changes and
+confirms it. Keep `ISOLATED`; do not use a CROSS/CROSSED change as rollback.
 
 ---
 
@@ -101,5 +203,6 @@ the signed-off table into the deployment PR description.
 | 2026-05-18 | Dynamic Universe | G9($5M)/G1/G7/REG-V11 code wired; `universe:[]`→PG-discovered; `_sl_on_btc_bar` 4-arg bug fixed; `_peak[sym]` updated in `_flush_signal_queue` |
 | 2026-06-14 | Faithful 5m correction | ROI table and gated custom-SL added by commit `c664dc2`; ROI re-backtest recorded as near-neutral with per-window mean OOS ~1.5 Sharpe and HOLDOUT 1.28 |
 | 2026-07-17 | Gate config audit | G1 documented as universally disabled; REG-V11 documented disabled in current YAML |
+| 2026-10-24 | Independent regime leverage documentation | Source/config contract and rollout boundary documented; no deployment, restart, or live venue confirmation claimed |
 | _TBD_ | T12 smoke | trade count vs SLBT W9 |
 | _TBD_ | Gate 3 | operator sign-off |

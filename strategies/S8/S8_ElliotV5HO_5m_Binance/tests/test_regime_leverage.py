@@ -915,6 +915,153 @@ def test_metadata_redacts_and_bounds_untrusted_error_detail() -> None:
         controller.close()
 
 
+@pytest.mark.parametrize(
+    ("detail", "marker"),
+    (
+        (
+            'venue rejected {"api_key":"json-secret-sentinel"}; retryable',
+            "json-secret-sentinel",
+        ),
+        (
+            "venue rejected {'password': 'dict-secret-sentinel'}; retryable",
+            "dict-secret-sentinel",
+        ),
+        (
+            'venue rejected {"X-MBX-APIKEY" : "header-secret-sentinel"}; retryable',
+            "header-secret-sentinel",
+        ),
+        (
+            'venue rejected {"ApI_KeY"  :  "case-spacing-secret-sentinel"}; retryable',
+            "case-spacing-secret-sentinel",
+        ),
+        (
+            "venue rejected %22api_key%22%3A%20%22encoded-json-secret-sentinel%22; retryable",
+            "encoded-json-secret-sentinel",
+        ),
+        (
+            "venue rejected %27PASSWORD%27%3D%27encoded-dict-secret-sentinel%27; retryable",
+            "encoded-dict-secret-sentinel",
+        ),
+    ),
+    ids=(
+        "json",
+        "python-dict",
+        "quoted-binance-header",
+        "case-and-spacing",
+        "url-encoded-json-separators",
+        "url-encoded-dict-separators",
+    ),
+)
+def test_metadata_redacts_quoted_and_encoded_sensitive_values(
+    detail: str,
+    marker: str,
+) -> None:
+    controller = _controller(FakeClient())
+    snapshot = RegimeSnapshot(
+        state="D",
+        target_leverage=1,
+        source_open_ts=None,
+        calculated_at=NOW,
+        data_status="missing",
+        detail=detail,
+    )
+    try:
+        error = controller.metadata(snapshot, [])["regime_last_error"]
+
+        assert isinstance(error, str)
+        safety_checks = (
+            not _contains_marker(error, (marker,)),
+            "venue rejected" in error,
+            "retryable" in error,
+            "[redacted]" in error,
+        )
+        assert all(safety_checks)
+    finally:
+        controller.close()
+
+
+@pytest.mark.parametrize(
+    ("detail", "markers"),
+    (
+        (
+            "venue rejected Authorization: Bearer bearer-secret-sentinel; retryable",
+            ("bearer-secret-sentinel",),
+        ),
+        (
+            "venue rejected Cookie: session_id=cookie-secret-sentinel; csrf=csrf-secret-sentinel, retryable",
+            ("cookie-secret-sentinel", "csrf-secret-sentinel"),
+        ),
+    ),
+    ids=("authorization-bearer", "cookie"),
+)
+def test_metadata_redacts_credential_headers(
+    detail: str,
+    markers: tuple[str, ...],
+) -> None:
+    controller = _controller(FakeClient())
+    snapshot = RegimeSnapshot(
+        state="D",
+        target_leverage=1,
+        source_open_ts=None,
+        calculated_at=NOW,
+        data_status="missing",
+        detail=detail,
+    )
+    try:
+        error = controller.metadata(snapshot, [])["regime_last_error"]
+
+        assert isinstance(error, str)
+        safety_checks = (
+            not _contains_marker(error, markers),
+            "venue rejected" in error,
+            "retryable" in error,
+            "[redacted]" in error,
+        )
+        assert all(safety_checks)
+    finally:
+        controller.close()
+
+
+def test_metadata_preserves_harmless_error_context() -> None:
+    detail = (
+        "authorization failed because venue clock skewed; "
+        "cookie parser disabled; token bucket exhausted; API key permissions missing"
+    )
+    controller = _controller(FakeClient())
+    snapshot = RegimeSnapshot(
+        state="D",
+        target_leverage=1,
+        source_open_ts=None,
+        calculated_at=NOW,
+        data_status="missing",
+        detail=detail,
+    )
+    try:
+        assert controller.metadata(snapshot, [])["regime_last_error"] == detail
+    finally:
+        controller.close()
+
+
+def test_metadata_bounds_long_adversarial_error_before_redaction() -> None:
+    detail = '"api_key"' + ("%2\\\"'" * 250_000)
+    controller = _controller(FakeClient())
+    snapshot = RegimeSnapshot(
+        state="D",
+        target_leverage=1,
+        source_open_ts=None,
+        calculated_at=NOW,
+        data_status="missing",
+        detail=detail,
+    )
+    try:
+        error = controller.metadata(snapshot, [])["regime_last_error"]
+
+        assert isinstance(error, str)
+        assert len(error) <= 512
+    finally:
+        controller.close()
+
+
 def test_close_rejects_new_jobs_and_waits_for_in_flight_request() -> None:
     client = BlockingBatchClient()
     controller = _controller(client)

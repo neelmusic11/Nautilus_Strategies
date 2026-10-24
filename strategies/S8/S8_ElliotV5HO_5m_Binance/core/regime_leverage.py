@@ -28,14 +28,45 @@ PRE_ENTRY_TIMEOUT_S = 3.0
 WORKER_BUDGET_S = 10.0
 MAX_SYMBOLS_PER_JOB = 10
 MAX_METADATA_ERROR_LENGTH = 512
+MAX_METADATA_ERROR_SCAN_LENGTH = 4096
 
 _CREDENTIAL_URI = re.compile(
     r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s]+",
 )
+_SENSITIVE_RENDERED_VALUE = (
+    r'(?:"(?:\\.|[^"\\\r\n])*"|'
+    r"'(?:\\.|[^'\\\r\n])*'|"
+    r"%22(?:%(?!22)|[^%\r\n])*%22|"
+    r"%27(?:%(?!27)|[^%\r\n])*%27|"
+    r"[^,\s;&}\]]+)"
+)
 _SENSITIVE_VALUE = re.compile(
-    r"(?i)\b(api[_ -]?key|apikey|x-mbx-apikey|signature|secret|token|password|passwd|dsn)"
-    r"(\s*(?:=|:|%3d)\s*)"
-    r"(?:\"[^\"]*\"|'[^']*'|[^,\s;&]+)",
+    r"(?ix)"
+    r"(?P<label>"
+    r"(?<![A-Za-z0-9_])(?:[\"']|%22|%27)?"
+    r"(?:api[_ -]?key|apikey|x-mbx-apikey|signature|secret|token|password|passwd|dsn)"
+    r"(?:[\"']|%22|%27)?(?:\s|%20)*(?:=|:|%3d|%3a)(?:\s|%20)*"
+    r")" + _SENSITIVE_RENDERED_VALUE,
+)
+_AUTHORIZATION_VALUE = re.compile(
+    r"(?ix)"
+    r"(?P<label>"
+    r"(?<![A-Za-z0-9_])(?:[\"']|%22|%27)?(?:proxy-)?authorization"
+    r"(?:[\"']|%22|%27)?(?:\s|%20)*(?:=|:|%3d|%3a)(?:\s|%20)*"
+    r"(?:(?:bearer|basic)(?:\s|%20)+)?"
+    r")" + _SENSITIVE_RENDERED_VALUE,
+)
+_COOKIE_VALUE = re.compile(
+    r"(?ix)"
+    r"(?P<label>"
+    r"(?<![A-Za-z0-9_])(?:[\"']|%22|%27)?(?:set-)?cookie"
+    r"(?:[\"']|%22|%27)?(?:\s|%20)*(?:=|:|%3d|%3a)(?:\s|%20)*"
+    r")"
+    r'(?:"(?:\\.|[^"\\\r\n])*"|'
+    r"'(?:\\.|[^'\\\r\n])*'|"
+    r"%22(?:%(?!22)|[^%\r\n])*%22|"
+    r"%27(?:%(?!27)|[^%\r\n])*%27|"
+    r"[^,\r\n}\]]+)",
 )
 
 
@@ -134,8 +165,11 @@ def _safe_metadata_error(error: object | None) -> str | None:
         text = str(error)
     except Exception as exc:
         text = _safe_raised_error(exc, "error rendering failed")
+    text = text[:MAX_METADATA_ERROR_SCAN_LENGTH]
     text = _CREDENTIAL_URI.sub(r"\1[redacted]", text)
-    text = _SENSITIVE_VALUE.sub(r"\1\2[redacted]", text)
+    text = _AUTHORIZATION_VALUE.sub(r"\g<label>[redacted]", text)
+    text = _COOKIE_VALUE.sub(r"\g<label>[redacted]", text)
+    text = _SENSITIVE_VALUE.sub(r"\g<label>[redacted]", text)
     return text[:MAX_METADATA_ERROR_LENGTH]
 
 

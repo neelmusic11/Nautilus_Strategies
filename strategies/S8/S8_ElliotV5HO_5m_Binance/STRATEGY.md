@@ -149,29 +149,42 @@ signed request material.
 
 No verification command in this repository is authorization to rebuild,
 restart, deploy, or send a signed Binance request. For a separately authorized
-rollout, verify all of the following after the controlled restart:
+rollout, use this order:
 
-1. `FUTURES_DEFAULT_MARGIN_TYPE=ISOLATED`, YAML opt-in is `true`, grace is
-   within 60..3600 seconds, and `reg_v11_enabled` remains `false`.
-2. The newest canonical BTC 6-hour source open equals the expected completed
-   open, and metadata reports `healthy` (or the explicitly understood boundary
-   grace) with the intended A/B/C/D target.
-3. Startup and heartbeat logs show the independent S8 snapshot; there are no
-   repeated PostgreSQL, deadline, read-back, or reconciliation errors.
-4. PostgreSQL open `live_trades`, grouped by symbol and strategy, is reviewed
-   for shared-account overlap. For each S8-owned symbol, Binance read-back
-   confirms `ISOLATED` and the target before entries are enabled.
-5. `regime_unconfirmed_symbols` drains to `[]` for currently owned symbols and
-   `regime_last_error` clears only when tracker data is healthy and those symbols
-   are confirmed.
+1. Issue the existing S8 `PAUSE_ENTRIES` command and confirm the strategy's
+   pause state is effective before changing config or restarting. This gate
+   blocks new entries and discards/halts queued entry signals; normal exits and
+   position management remain enabled.
+2. Confirm `FUTURES_DEFAULT_MARGIN_TYPE=ISOLATED`, YAML opt-in is `true`, grace
+   is within 60..3600 seconds, and `reg_v11_enabled` remains `false`. Review
+   PostgreSQL open `live_trades`, grouped by symbol and strategy, for
+   shared-account overlap.
+3. Perform the controlled rebuild/restart only under separate operator
+   authorization. After restart, confirm S8 is healthy **and still paused**.
+4. While entries remain paused, confirm the newest canonical BTC 6-hour source
+   open equals the expected completed open and metadata reports `healthy` (or an
+   explicitly accepted boundary `grace`) with the intended A/B/C/D target.
+   Confirm startup/heartbeat logs have no repeated PostgreSQL, deadline,
+   read-back, or reconciliation errors.
+5. Authoritatively read back Binance margin type and leverage for every S8-owned
+   venue symbol, including shared-account overlaps. Require `ISOLATED`, the
+   current target, `regime_unconfirmed_symbols == []`, and
+   `regime_last_error == null` before resuming entries.
+6. Only after all checks pass, issue `RESUME_ENTRIES` and confirm the pause state
+   clears. If any check fails, keep entries paused while exits remain enabled.
 
-The lowest-risk feature rollback is to set
-`strategy.regime_leverage_enabled: false` and perform a separately authorized,
-controlled rebuild/restart. Disabled mode performs none of the new candle I/O,
-client setup, reconciliation, metadata writes, or leverage entry blocking.
-Disabling does **not** restore prior Binance leverage: the last venue setting is
-account-symbol state and persists until an operator deliberately changes and
-confirms it. Keep `ISOLATED`; do not use a CROSS/CROSSED change as rollback.
+For rollback, first issue `PAUSE_ENTRIES` and confirm it is effective. Then set
+`strategy.regime_leverage_enabled: false` and perform the controlled
+rebuild/restart only under separate authorization. Confirm S8 is healthy and
+still paused after restart. Disabled mode performs none of the new candle I/O,
+client setup, reconciliation, metadata writes, or leverage entry blocking, but
+it does **not** restore prior Binance settings. Before `RESUME_ENTRIES`, review
+shared-account overlaps, deliberately normalize every affected venue symbol to
+the operator's desired margin type/leverage using authorized tooling, and
+confirm the final venue state by authoritative read-back. Keep `ISOLATED`; do
+not use a CROSS/CROSSED change as rollback. Resume only after venue state and
+ordinary strategy health are confirmed; otherwise remain paused with exits
+enabled.
 
 ---
 

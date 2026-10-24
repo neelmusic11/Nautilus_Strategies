@@ -679,27 +679,44 @@ separate operator authorization.
 
 For an authorized rollout:
 
-1. Before restart, confirm the YAML opt-in and grace, exact `ISOLATED`
-   environment value, mounted PostgreSQL/venue credentials, and
-   `reg_v11_enabled: false`.
-2. Run a read-only tracker calculation and record current UTC time, expected
-   completed open, source open, data status, state, and target. Do not print the
-   DSN.
-3. Review the open-`live_trades` overlap query above. Map any exchange ticker
-   aliases to the Binance venue symbol before comparing with venue positions.
-4. Rebuild/restart only under the separate rollout authorization. Verify the
-   startup snapshot/metadata and ordinary health/heartbeat before allowing new
-   entries.
-5. Authoritatively read back `ISOLATED` and the expected leverage for every
-   S8-owned open symbol. Confirm `regime_unconfirmed_symbols == []`, healthy
-   source freshness, no repeated REST/PG errors, and no unexpected shared-symbol
-   conflict.
+1. Send S8 `PAUSE_ENTRIES` through the existing operator command path. Wait for
+   S8 to consume it and confirm `_nui_client.is_paused` is effective before any
+   config change or restart. The guard blocks direct and queued entry paths;
+   exit evaluation/order submission and position management remain enabled.
+2. Confirm the YAML opt-in and grace, exact `ISOLATED` environment value,
+   mounted PostgreSQL/venue credentials, and `reg_v11_enabled: false`. Run a
+   read-only tracker calculation and record current UTC time, expected completed
+   open, source open, data status, state, and target without printing the DSN.
+3. Review the open-`live_trades` overlap query above. Map exchange ticker aliases
+   to Binance venue symbols before comparing with venue positions.
+4. Rebuild/restart only under the separate rollout authorization. Before any
+   resume, confirm the restarted S8 is healthy and the persisted/operator pause
+   is still effective.
+5. While paused, verify the startup snapshot and subsequent heartbeat. Evidence
+   must be `healthy` for the expected completed BTC 6-hour open, or an explicitly
+   accepted boundary `grace` retaining valid prior evidence. Require the intended
+   A/B/C/D target and no repeated PostgreSQL, timeout, REST, or reconciliation
+   errors.
+6. Authoritatively read back `ISOLATED` and the expected leverage for every
+   S8-owned venue symbol, including shared-account overlaps. Require
+   `regime_unconfirmed_symbols == []` and `regime_last_error == null`.
+7. Only then send `RESUME_ENTRIES` and confirm the pause state clears. If any
+   condition is not proven, leave entries paused; exits remain enabled.
 
-To disable/roll back the feature, set
-`strategy.regime_leverage_enabled: false` and use the normal separately
-authorized controlled rebuild/restart procedure. Disabled mode stops the new
-candle polling, futures-risk setup, background reconciliation, metadata writes,
-and leverage-based entry gate. Do not change the margin type to CROSS/CROSSED as
-a rollback mechanism. Binance retains the last account-symbol leverage after
-the feature is disabled, so the operator must deliberately select and
-authoritatively confirm any desired venue configuration for open/shared symbols.
+For an authorized disable/rollback:
+
+1. Send `PAUSE_ENTRIES` and confirm it is effective before changing config.
+   Continue normal exits and position management.
+2. Set `strategy.regime_leverage_enabled: false`, then use the separately
+   authorized controlled rebuild/restart procedure. Confirm the restarted S8 is
+   healthy and still paused before doing anything else.
+3. Review shared-account overlaps and choose the desired margin type/leverage for
+   every affected venue symbol. Disabled mode stops S8 candle polling,
+   futures-risk setup, reconciliation, metadata writes, and the leverage entry
+   gate; it does not revert Binance account-symbol configuration.
+4. Using separately authorized venue tooling, deliberately normalize each
+   affected symbol and authoritatively read it back. Keep `ISOLATED`; do not use
+   CROSS/CROSSED as a rollback mechanism. Do not infer success from cached state
+   or the now-disabled S8 metadata path.
+5. Send `RESUME_ENTRIES` only after the desired venue configuration and ordinary
+   S8 health are confirmed. Otherwise remain paused with exits enabled.

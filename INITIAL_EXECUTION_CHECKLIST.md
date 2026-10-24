@@ -17,6 +17,9 @@
 - [ ] Failing tests observed before implementation (not retroactively marked;
       no persisted pre-implementation failure capture was available to Task 6)
 - [x] S8 independent-regime operational documentation updated from source
+- [x] Rollout/rollback runbook documents mandatory `PAUSE_ENTRIES` before
+      config/restart, exits-stay-enabled behavior, post-restart verification,
+      authoritative venue normalization/read-back, and verify-then-resume order
 - [x] Static compilation completed with `python3` (the plan's literal `python`
       executable is absent from this shell)
 - [x] Documentation diff check passed
@@ -33,4 +36,8 @@
       `2026-10-24T00:00:00Z`, `healthy`, State C, target 2x; DSN not printed
 - [x] No signed Binance request, image rebuild, service restart, or deployment
       performed during implementation verification
+- [ ] Authorized `PAUSE_ENTRIES` / restart / venue verification /
+      `RESUME_ENTRIES` rollout sequence executed
+- [ ] Authorized pause-first disable/restart/venue-normalization rollback
+      sequence executed
 - [ ] Deployment separately authorized

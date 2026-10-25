@@ -699,6 +699,17 @@ Fetch an authoritative Binance `symbolConfig` margin/leverage baseline for every
 resolved venue symbol. Then atomically append an immutable manifest record and
 read the committed record back.
 
+Binance Demo may represent a listed but not-yet-initialized account symbol as
+`leverage=0`; record that authoritative sentinel as `unconfigured` and assign a
+conservative post-disable baseline of `ISOLATED`/1x because zero is not a
+writable leverage. A PG-discovered symbol which is absent from both the signed
+`symbolConfig` batch and Demo `exchangeInfo` is authoritatively unsupported on
+that venue: retain it in the resolved-universe evidence with both absence
+checks, mark it `affected=false`, and exclude it from the affected-symbol
+cumulative union. Any symbol present in `exchangeInfo` but missing from
+`symbolConfig`, or any other read disagreement, is an abort condition. Runtime
+entry confirmation for an unsupported symbol remains fail-closed.
+
 Each record must include:
 
 - schema version, unique record id, UTC timestamp, operation, and strategy id
@@ -714,13 +725,15 @@ Each record must include:
 - atomic persistence acknowledgement plus committed record id/hash and re-read
   result.
 
-The record is accepted only if all baseline reads succeed, the atomic append and
-re-read succeed, its prior link is valid, and `cumulative_union` equals the prior
-union plus the complete current venue universe. The union is append-only: a flat
-symbol or one later removed from the universe remains in it. Failure to resolve
-the universe, read any symbol, persist/re-read the record, or preserve the union
-aborts enable/restart/resume. This external record is the rollback inventory;
-open positions, the current universe, and controller/process memory are not.
+The record is accepted only if all supported-symbol baseline reads and all
+unsupported-symbol dual-absence checks succeed, the atomic append and re-read
+succeed, its prior link is valid, and `cumulative_union` equals the prior union
+plus the complete current supported venue universe. The union is append-only: a
+flat symbol or one later removed from the universe remains in it. Failure to
+resolve the universe, read any supported symbol, prove an unsupported symbol's
+dual absence, persist/re-read the record, or preserve the union aborts
+enable/restart/resume. This external record is the rollback inventory; open
+positions, the current universe, and controller/process memory are not.
 
 #### Non-persisted resume is an active-entry incident
 

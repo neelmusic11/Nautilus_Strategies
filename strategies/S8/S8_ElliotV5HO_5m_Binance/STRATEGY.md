@@ -168,9 +168,16 @@ rollout, use this order:
    commit/image and config identity, universe inputs/result and venue mapping,
    per-symbol baseline read-back plus result/error, previous-record id/hash, and
    the cumulative union of all current and historical affected venue symbols.
-   Accept only if every read succeeds, persistence and re-read succeed, and the
-   union equals the prior union plus the current universe. Never delete a flat
-   or removed historical symbol. Abort enable/restart/resume on any failure.
+   Treat signed `symbolConfig` leverage 0 as an authoritative unconfigured
+   sentinel and use conservative `ISOLATED`/1x as its post-disable baseline.
+   A PG symbol absent from both signed `symbolConfig` and Demo `exchangeInfo`
+   must remain in the evidence as `affected=false` but is excluded from the
+   rollback union; presence in `exchangeInfo` with no `symbolConfig` row is an
+   abort. Accept only if every supported-symbol read and unsupported-symbol
+   dual-absence check succeeds, persistence and re-read succeed, and the union
+   equals the prior union plus the current supported universe. Never delete a
+   flat or removed historical affected symbol. Abort enable/restart/resume on
+   any failure.
 3. Confirm `FUTURES_DEFAULT_MARGIN_TYPE=ISOLATED`, YAML opt-in is `true`, grace
    is within 60..3600 seconds, and `reg_v11_enabled` remains `false`. Review
    PostgreSQL open `live_trades`, grouped by symbol and strategy, for

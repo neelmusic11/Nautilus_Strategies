@@ -54,6 +54,14 @@
 - [x] The rollout-only `leverage=0` response exposed a request-vs-observation
       validation bug; a test-first fix now accepts zero only as an observed
       unconfigured sentinel while requested/final leverage remains 1..125.
+- [x] External pre-enable manifest atomically persisted and re-read at
+      `/home/neelesh/.local/state/nt-v3/s8-regime-leverage/manifest-20261025T034642Z-3c1612e87911.json`
+      (record `17b9b6b6-6999-4e1f-9c8b-e25f4b216c9d`, SHA-256
+      `3c1612e87911894d009f3fcb1af93097c42563bec0c5dd65d478345349bc4762`):
+      516 resolved symbols, 479 Demo-supported/affected, 37 proven absent from
+      both `symbolConfig` and `exchangeInfo`, 447 configured, 32 unconfigured
+      zero sentinels, and the `RLC` S5/S8 overlap recorded. File mode is 0600;
+      secret-label scan passed.
 - [ ] Authorized `PAUSE_ENTRIES` / restart / venue verification /
       `RESUME_ENTRIES` rollout sequence executed
 - [ ] Authorized pause-first disable/restart/venue-normalization rollback

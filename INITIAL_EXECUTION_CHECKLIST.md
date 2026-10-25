@@ -34,8 +34,8 @@
 - [x] Static compilation completed with `python3` (the plan's literal `python`
       executable is absent from this shell)
 - [x] Documentation diff check passed
-- [x] Focused S8/shared/regime/futures/signing suite passed: 271 tests
-- [ ] Full plan test command green (271 passed; 4 unrelated hard-coded
+- [x] Focused S8/shared/regime/futures/signing suite passed: 274 tests
+- [ ] Full plan test command green (274 passed; 4 unrelated hard-coded
       `user_data` worktree-path failures; with an in-memory namespace shim, the
       two symbol tests pass and two pre-existing S6 calibration tests fail on
       `KeyError: 'date'`)
@@ -45,8 +45,15 @@
 - [x] Read-only PostgreSQL regime calculation captured at
       `2026-10-24T11:26:36.055012Z`: expected/source open
       `2026-10-24T00:00:00Z`, `healthy`, State C, target 2x; DSN not printed
-- [x] No signed Binance request, image rebuild, service restart, or deployment
-      performed during implementation verification
+- [x] Offline implementation verification performed no signed Binance request,
+      image rebuild, service restart, or deployment
+- [x] Authorized rollout preflight began at `2026-10-25T03:42:06Z`: S8 was
+      durably paused (`metadata.paused=1`) and a read-only signed Binance Demo
+      `symbolConfig` batch returned 743 rows (567 configured, 176 venue-reported
+      unconfigured `leverage=0` rows). No venue POST had been sent at this gate.
+- [x] The rollout-only `leverage=0` response exposed a request-vs-observation
+      validation bug; a test-first fix now accepts zero only as an observed
+      unconfigured sentinel while requested/final leverage remains 1..125.
 - [ ] Authorized `PAUSE_ENTRIES` / restart / venue verification /
       `RESUME_ENTRIES` rollout sequence executed
 - [ ] Authorized pause-first disable/restart/venue-normalization rollback

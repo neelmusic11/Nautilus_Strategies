@@ -134,6 +134,45 @@ def test_get_symbol_configs_reads_and_validates_batch() -> None:
     ]
 
 
+def test_get_symbol_configs_accepts_binance_unconfigured_leverage_zero() -> None:
+    session = _Session(gets=[_ok([_config(leverage=0, margin_type="ISOLATED")])])
+
+    observed = _client(session).get_symbol_configs("BTCUSDT")
+
+    assert observed == [SymbolRiskConfig("BTCUSDT", 0, "ISOLATED")]
+
+
+def test_ensure_configures_binance_unconfigured_leverage_zero() -> None:
+    session = _Session(
+        gets=[
+            _ok([_config(leverage=0, margin_type="ISOLATED")]),
+            _ok([_config(leverage=2, margin_type="ISOLATED")]),
+        ],
+        posts=[
+            _Response(400, {"code": -4046, "msg": "No need"}),
+            _ok({"leverage": 2}),
+        ],
+    )
+
+    result = _client(session).ensure_symbol_config("BTCUSDT", 2, "ISOLATED")
+
+    assert result == LeverageApplyResult(
+        symbol="BTCUSDT",
+        requested_leverage=2,
+        requested_margin_type="ISOLATED",
+        observed=SymbolRiskConfig("BTCUSDT", 2, "ISOLATED"),
+        confirmed=True,
+        changed=True,
+        error=None,
+    )
+    assert [call[1].rsplit("/", 1)[-1] for call in session.calls] == [
+        "symbolConfig",
+        "marginType",
+        "leverage",
+        "symbolConfig",
+    ]
+
+
 def test_matching_readback_causes_zero_posts() -> None:
     session = _Session(gets=[_ok([_config()])])
 
@@ -472,6 +511,7 @@ def test_legacy_post_errors_do_not_expose_response_secrets() -> None:
         {"symbol": "BTCUSDT", "leverage": float("inf"), "marginType": "CROSSED"},
         {"symbol": "BTCUSDT", "leverage": float("nan"), "marginType": "CROSSED"},
         {"symbol": "BTCUSDT", "leverage": True, "marginType": "CROSSED"},
+        {"symbol": "BTCUSDT", "leverage": -1, "marginType": "CROSSED"},
         {"symbol": "BTCUSDT", "leverage": 3, "marginType": "portfolio"},
     ],
 )

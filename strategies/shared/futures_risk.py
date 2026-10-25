@@ -157,7 +157,13 @@ _BINANCE_MARGIN_TYPE_NO_CHANGE = -4046
 
 @dataclass(frozen=True)
 class SymbolRiskConfig:
-    """Authoritative Binance USD-M configuration for one symbol."""
+    """Authoritative Binance USD-M configuration for one symbol.
+
+    Binance Demo reports ``leverage=0`` for symbols whose account-level
+    leverage has not been initialized yet.  Requested/final leverage remains
+    constrained to 1..125; zero is accepted only as an observed venue sentinel
+    so ``ensure_symbol_config`` can initialize and confirm the symbol.
+    """
 
     symbol: str
     leverage: int
@@ -979,6 +985,26 @@ def _normalize_margin_type(margin_type: object, caller: str) -> str:
     return normalized
 
 
+def _normalize_observed_leverage(leverage: object, caller: str) -> int:
+    """Validate a venue read-back, including Binance's unconfigured zero."""
+
+    if isinstance(leverage, bool):
+        raise ValueError(f"{caller}: leverage must be an integer in [0, 125]")
+    try:
+        normalized = int(leverage)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(
+            f"{caller}: leverage must be an integer in [0, 125]"
+        ) from None
+    if isinstance(leverage, Number) and leverage != normalized:
+        raise ValueError(f"{caller}: leverage must be an integer in [0, 125]")
+    if normalized < 0 or normalized > 125:
+        raise ValueError(
+            f"{caller}: leverage must be in [0, 125], got {leverage!r}"
+        )
+    return normalized
+
+
 def _normalize_symbol_configs(payload: object) -> list[SymbolRiskConfig]:
     if not isinstance(payload, list):
         raise FuturesRiskServerError(
@@ -993,7 +1019,7 @@ def _normalize_symbol_configs(payload: object) -> list[SymbolRiskConfig]:
             )
         try:
             symbol = _normalize_symbol(item.get("symbol"), "symbolConfig response")
-            leverage = _normalize_leverage(
+            leverage = _normalize_observed_leverage(
                 item.get("leverage"), "symbolConfig response"
             )
             margin_type = _normalize_margin_type(

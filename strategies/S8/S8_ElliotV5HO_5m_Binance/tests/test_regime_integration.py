@@ -153,6 +153,36 @@ class FakeCache:
         return self.instrument_value
 
 
+class FakePgCursor:
+    def __init__(self, rows=(), error: Exception | None = None) -> None:
+        self.rows = list(rows)
+        self.error = error
+        self.executed: list[tuple[str, tuple[str, ...]]] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        return False
+
+    def execute(self, sql: str, params: tuple[str, ...]) -> None:
+        self.executed.append((sql, params))
+        if self.error is not None:
+            raise self.error
+
+    def fetchall(self):
+        return list(self.rows)
+
+
+class FakePgConnection:
+    def __init__(self, rows=(), error: Exception | None = None) -> None:
+        self.closed = 0
+        self.cursor_value = FakePgCursor(rows, error)
+
+    def cursor(self):
+        return self.cursor_value
+
+
 class InlineExecutor:
     def submit(self, fn, /, *args, **kwargs):
         future = Future()
@@ -399,6 +429,33 @@ def test_enabled_setup_refreshes_sets_target_scans_and_enqueues(monkeypatch) -> 
     assert controller.enqueued == [("BTCUSDT", "ETHUSDT")]
     assert strategy.cache.calls == [{"strategy_id": strategy.id}]
     assert set(strategy._nui_client.metadata) == METADATA_KEYS
+
+
+def test_owned_regime_scan_unions_cache_with_strategy_scoped_pg_rows() -> None:
+    strategy = _bare_strategy()
+    strategy._fake_cache = FakeCache([_position("ANIMEUSDT-PERP")])
+    connection = FakePgConnection(rows=[("PEPE",), ("RLC",), ("ANIME",)])
+    strategy._pg = SimpleNamespace(_conn=connection)
+
+    symbols = strategy._scan_owned_regime_symbols()
+
+    assert symbols == ("1000PEPEUSDT", "ANIMEUSDT", "RLCUSDT")
+    assert connection.cursor_value.executed
+    sql, params = connection.cursor_value.executed[0]
+    assert "status = 'open'" in sql
+    assert "strategy_id = %s" in sql
+    assert params == ("s8_elliotv5ho_5m_binance_nt",)
+
+
+def test_owned_regime_scan_preserves_prior_scope_when_pg_read_fails() -> None:
+    strategy = _bare_strategy()
+    strategy._fake_cache = FakeCache([_position("ANIMEUSDT-PERP")])
+    strategy._regime_owned_symbols = ("RLCUSDT",)
+    strategy._pg = SimpleNamespace(
+        _conn=FakePgConnection(error=RuntimeError("database unavailable"))
+    )
+
+    assert strategy._scan_owned_regime_symbols() == ("ANIMEUSDT", "RLCUSDT")
 
 
 def test_missing_configured_client_fails_safe_without_tracker_or_worker(

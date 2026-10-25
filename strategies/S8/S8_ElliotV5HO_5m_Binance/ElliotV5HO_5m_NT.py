@@ -842,26 +842,63 @@ class ElliotV5HO_NT(
         )
 
     @staticmethod
-    def _regime_venue_symbol(position: object) -> str:
-        instrument_id = getattr(position, "instrument_id")
-        symbol = getattr(getattr(instrument_id, "symbol"), "value")
+    def _regime_venue_symbol_text(symbol: object) -> str:
         normalized = str(symbol).strip().upper()
+        if "." in normalized:
+            normalized = normalized.split(".", 1)[0]
         if normalized.endswith("-PERP"):
             normalized = normalized[:-5]
-        return normalized
+        if normalized.endswith("USDT"):
+            normalized = normalized[:-4]
+        canonical = _FR.get(normalized, normalized)
+        return f"{_FM.get(canonical, canonical)}USDT"
+
+    @classmethod
+    def _regime_venue_symbol(cls, position: object) -> str:
+        instrument_id = getattr(position, "instrument_id")
+        symbol = getattr(getattr(instrument_id, "symbol"), "value")
+        return cls._regime_venue_symbol_text(symbol)
 
     def _scan_owned_regime_symbols(self) -> tuple[str, ...]:
-        """Return sorted unique Binance symbols for S8-owned open positions."""
+        """Return cache + canonical PG-open Binance symbols owned by S8."""
 
+        previous = set(self._regime_owned_symbols)
+        cache_symbols: set[str] = set()
         try:
             positions = self.cache.positions_open(strategy_id=self.id)
-            symbols = tuple(sorted({self._regime_venue_symbol(pos) for pos in positions}))
+            cache_symbols = {self._regime_venue_symbol(pos) for pos in positions}
         except Exception as exc:
             log.warning(
                 "[S8-REGIME] owned-position scan failed (%s)",
                 type(exc).__name__,
             )
-            return self._regime_owned_symbols
+
+        pg_symbols: set[str] = set()
+        pg_complete = False
+        writer = getattr(self, "_pg", None)
+        connection = getattr(writer, "_conn", None)
+        if connection is not None and not getattr(connection, "closed", True):
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT DISTINCT symbol FROM live_trades "
+                        "WHERE status = 'open' AND strategy_id = %s",
+                        (self.cfg.nui_strategy_id,),
+                    )
+                    pg_symbols = {
+                        self._regime_venue_symbol_text(row[0])
+                        for row in cursor.fetchall()
+                    }
+                pg_complete = True
+            except Exception as exc:
+                log.warning(
+                    "[S8-REGIME] PG-owned-position scan failed (%s)",
+                    type(exc).__name__,
+                )
+
+        symbols = tuple(
+            sorted(cache_symbols | pg_symbols | (set() if pg_complete else previous))
+        )
         self._regime_owned_symbols = symbols
         return symbols
 

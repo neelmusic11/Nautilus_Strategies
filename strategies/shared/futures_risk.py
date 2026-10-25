@@ -77,6 +77,7 @@ Exception hierarchy
   |- ``FuturesRiskSymbolError``     4xx with Binance code - symbol/params
   `- ``FuturesRiskServerError``     network/5xx/invalid-json after retries
 """
+
 from __future__ import annotations
 
 import random
@@ -202,9 +203,7 @@ class FuturesRiskClient:
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         if not api_key or not api_secret:
-            raise ValueError(
-                "FuturesRiskClient: api_key and api_secret are required"
-            )
+            raise ValueError("FuturesRiskClient: api_key and api_secret are required")
         self._api_key = api_key
         self._api_secret = api_secret
         self._base_url = base_url.rstrip("/")
@@ -349,15 +348,10 @@ class FuturesRiskClient:
             error: str, *, continuation_permitted: bool
         ) -> LeverageApplyResult:
             nonlocal observed, changed
-            if (
-                not continuation_permitted
-                or self._deadline_expired(deadline_monotonic)
-            ):
+            if not continuation_permitted or self._deadline_expired(deadline_monotonic):
                 observed = None
                 changed = False
-                return result(
-                    confirmed=False, error=f"{error}; state unknown"
-                )
+                return result(confirmed=False, error=f"{error}; state unknown")
             if not _should_continue(should_continue):
                 observed = None
                 changed = False
@@ -391,59 +385,63 @@ class FuturesRiskClient:
                 )
             return result(confirmed=False, error=error)
 
-        if not _should_continue(should_continue):
-            return result(confirmed=False, error="cancelled/stale before margin POST")
-        margin_exc: Optional[FuturesRiskError] = None
-        try:
-            self._post_for_ensure(
-                "/fapi/v1/marginType",
-                {"symbol": symbol_norm, "marginType": margin_norm},
-                deadline_monotonic,
-            )
-        except FuturesRiskSymbolError as exc:
-            if _binance_code(exc) == _BINANCE_MARGIN_TYPE_NO_CHANGE:
-                pass
-            else:
+        if observed.margin_type != margin_norm:
+            if not _should_continue(should_continue):
+                return result(
+                    confirmed=False, error="cancelled/stale before margin POST"
+                )
+            margin_exc: Optional[FuturesRiskError] = None
+            try:
+                self._post_for_ensure(
+                    "/fapi/v1/marginType",
+                    {"symbol": symbol_norm, "marginType": margin_norm},
+                    deadline_monotonic,
+                )
+            except FuturesRiskSymbolError as exc:
+                if _binance_code(exc) == _BINANCE_MARGIN_TYPE_NO_CHANGE:
+                    pass
+                else:
+                    margin_exc = exc
+            except FuturesRiskError as exc:
                 margin_exc = exc
-        except FuturesRiskError as exc:
-            margin_exc = exc
-        continue_after_margin = _should_continue(should_continue)
-        if not continue_after_margin:
-            return finish_after_mutation(
-                "cancelled/stale after margin response",
-                continuation_permitted=False,
-            )
-        if margin_exc is not None:
-            return finish_after_mutation(
-                f"margin POST failed: {margin_exc}",
-                continuation_permitted=True,
-            )
+            continue_after_margin = _should_continue(should_continue)
+            if not continue_after_margin:
+                return finish_after_mutation(
+                    "cancelled/stale after margin response",
+                    continuation_permitted=False,
+                )
+            if margin_exc is not None:
+                return finish_after_mutation(
+                    f"margin POST failed: {margin_exc}",
+                    continuation_permitted=True,
+                )
 
-        if not _should_continue(should_continue):
-            return finish_after_mutation(
-                "cancelled/stale before leverage POST",
-                continuation_permitted=False,
-            )
-        leverage_exc: Optional[FuturesRiskError] = None
-        try:
-            self._post_for_ensure(
-                "/fapi/v1/leverage",
-                {"symbol": symbol_norm, "leverage": leverage_norm},
-                deadline_monotonic,
-            )
-        except FuturesRiskError as exc:
-            leverage_exc = exc
-        continue_after_leverage = _should_continue(should_continue)
-        if not continue_after_leverage:
-            return finish_after_mutation(
-                "cancelled/stale after leverage response",
-                continuation_permitted=False,
-            )
-        if leverage_exc is not None:
-            return finish_after_mutation(
-                f"leverage POST failed: {leverage_exc}",
-                continuation_permitted=True,
-            )
+        if observed.leverage != leverage_norm:
+            if not _should_continue(should_continue):
+                return finish_after_mutation(
+                    "cancelled/stale before leverage POST",
+                    continuation_permitted=False,
+                )
+            leverage_exc: Optional[FuturesRiskError] = None
+            try:
+                self._post_for_ensure(
+                    "/fapi/v1/leverage",
+                    {"symbol": symbol_norm, "leverage": leverage_norm},
+                    deadline_monotonic,
+                )
+            except FuturesRiskError as exc:
+                leverage_exc = exc
+            continue_after_leverage = _should_continue(should_continue)
+            if not continue_after_leverage:
+                return finish_after_mutation(
+                    "cancelled/stale after leverage response",
+                    continuation_permitted=False,
+                )
+            if leverage_exc is not None:
+                return finish_after_mutation(
+                    f"leverage POST failed: {leverage_exc}",
+                    continuation_permitted=True,
+                )
 
         if not _should_continue(should_continue):
             return finish_after_mutation(
@@ -474,7 +472,9 @@ class FuturesRiskClient:
             )
 
         if observed != desired:
-            return result(confirmed=False, error="final readback disagrees with request")
+            return result(
+                confirmed=False, error="final readback disagrees with request"
+            )
         return result(confirmed=True, error=None)
 
     def set_symbol_leverage(
@@ -507,8 +507,7 @@ class FuturesRiskClient:
         lev_int = int(leverage)
         if lev_int < 1 or lev_int > 125:
             raise ValueError(
-                f"set_symbol_leverage: leverage must be in [1, 125], "
-                f"got {leverage!r}"
+                f"set_symbol_leverage: leverage must be in [1, 125], got {leverage!r}"
             )
 
         symbol_lock_key = symbol.strip().upper()
@@ -517,9 +516,7 @@ class FuturesRiskClient:
             with self._lock:
                 if key in self._applied:
                     return
-            self._set_symbol_leverage_unlocked(
-                symbol, lev_int, margin_type_norm
-            )
+            self._set_symbol_leverage_unlocked(symbol, lev_int, margin_type_norm)
 
     def _set_symbol_leverage_unlocked(
         self,
@@ -560,16 +557,13 @@ class FuturesRiskClient:
                 self._symbol_locks[symbol] = lock
             return lock
 
-    def _record_applied(
-        self, symbol: str, leverage: int, margin_type: str
-    ) -> None:
+    def _record_applied(self, symbol: str, leverage: int, margin_type: str) -> None:
         with self._lock:
             self._applied.add((symbol, leverage, margin_type))
 
     def _deadline_expired(self, deadline_monotonic: Optional[float]) -> bool:
         return (
-            deadline_monotonic is not None
-            and self._monotonic() >= deadline_monotonic
+            deadline_monotonic is not None and self._monotonic() >= deadline_monotonic
         )
 
     def _post_for_ensure(
@@ -577,9 +571,7 @@ class FuturesRiskClient:
     ) -> object:
         if deadline_monotonic is None:
             return self._post_signed(path, params)
-        return self._request_signed_deadline(
-            "POST", path, params, deadline_monotonic
-        )
+        return self._request_signed_deadline("POST", path, params, deadline_monotonic)
 
     def _get_signed(self, path: str, params: dict) -> object:
         url = f"{self._base_url}{path}"
@@ -637,8 +629,11 @@ class FuturesRiskClient:
                     deadline_monotonic, method, path, "after response decoding"
                 )
                 return decoded
-            except (requests.RequestException, FuturesRiskRateLimited,
-                    FuturesRiskServerError) as exc:
+            except (
+                requests.RequestException,
+                FuturesRiskRateLimited,
+                FuturesRiskServerError,
+            ) as exc:
                 if isinstance(exc, requests.RequestException):
                     last_exc = FuturesRiskServerError(
                         f"{method} {path}: timeout or network error"
@@ -647,7 +642,7 @@ class FuturesRiskClient:
                     last_exc = exc
                 if attempt >= self._max_retries:
                     raise last_exc
-                delay = min(_BACKOFF_BASE_S * (2 ** attempt), _BACKOFF_CAP_S)
+                delay = min(_BACKOFF_BASE_S * (2**attempt), _BACKOFF_CAP_S)
                 remaining = deadline_monotonic - self._monotonic()
                 if remaining <= delay + 1e-9:
                     raise FuturesRiskServerError(
@@ -675,9 +670,7 @@ class FuturesRiskClient:
         self, deadline_monotonic: float, method: str, path: str, phase: str
     ) -> None:
         if self._monotonic() >= deadline_monotonic:
-            raise FuturesRiskServerError(
-                f"{method} {path}: timeout {phase}"
-            )
+            raise FuturesRiskServerError(f"{method} {path}: timeout {phase}")
 
     def _decode_signed_response(self, method: str, path: str, resp: object) -> object:
         status = resp.status_code
@@ -693,9 +686,7 @@ class FuturesRiskClient:
                 code = body_json.get("code") if isinstance(body_json, dict) else None
             except ValueError:
                 code = None
-            raise FuturesRiskSymbolError(
-                f"{method} {path}: HTTP {status} code={code}"
-            )
+            raise FuturesRiskSymbolError(f"{method} {path}: HTTP {status} code={code}")
         try:
             return resp.json()
         except ValueError:
@@ -706,9 +697,7 @@ class FuturesRiskClient:
             return None
         safe = error.replace(self._api_key, "[redacted]")
         safe = safe.replace(self._api_secret, "[redacted]")
-        return re.sub(
-            r"(?i)(signature(?:=|%3D))[^&\s'\"]+", r"\1[redacted]", safe
-        )
+        return re.sub(r"(?i)(signature(?:=|%3D))[^&\s'\"]+", r"\1[redacted]", safe)
 
     def _post_signed(self, path: str, params: dict) -> dict:
         url = f"{self._base_url}{path}"
@@ -740,27 +729,21 @@ class FuturesRiskClient:
             status = resp.status_code
 
             if status in (418, 429):
-                last_exc = FuturesRiskRateLimited(
-                    f"POST {path}: HTTP {status}"
-                )
+                last_exc = FuturesRiskRateLimited(f"POST {path}: HTTP {status}")
                 if attempt < self._max_retries:
                     _backoff(attempt)
                     continue
                 raise last_exc
 
             if 500 <= status < 600:
-                last_exc = FuturesRiskServerError(
-                    f"POST {path}: HTTP {status}"
-                )
+                last_exc = FuturesRiskServerError(f"POST {path}: HTTP {status}")
                 if attempt < self._max_retries:
                     _backoff(attempt)
                     continue
                 raise last_exc
 
             if status in (401, 403):
-                raise FuturesRiskAuthError(
-                    f"POST {path}: HTTP {status}"
-                )
+                raise FuturesRiskAuthError(f"POST {path}: HTTP {status}")
 
             if 400 <= status < 500:
                 code: Optional[int]
@@ -769,16 +752,12 @@ class FuturesRiskClient:
                     code = body_json.get("code")
                 except ValueError:
                     code = None
-                raise FuturesRiskSymbolError(
-                    f"POST {path}: HTTP {status} code={code}"
-                )
+                raise FuturesRiskSymbolError(f"POST {path}: HTTP {status} code={code}")
 
             try:
                 return resp.json()
             except ValueError:
-                raise FuturesRiskServerError(
-                    f"POST {path}: invalid JSON"
-                )
+                raise FuturesRiskServerError(f"POST {path}: invalid JSON")
 
         # Exhausted retry budget.
         assert last_exc is not None
@@ -945,8 +924,7 @@ def _get_client() -> FuturesRiskClient:
     with _client_lock:
         if _client is None:
             raise RuntimeError(
-                "futures_risk: configure() must be called before "
-                "set_symbol_leverage()"
+                "futures_risk: configure() must be called before set_symbol_leverage()"
             )
         return _client
 
@@ -979,8 +957,7 @@ def _normalize_margin_type(margin_type: object, caller: str) -> str:
         normalized = "CROSSED"
     if normalized not in ("ISOLATED", "CROSSED"):
         raise ValueError(
-            f"{caller}: margin_type must be ISOLATED or CROSSED, "
-            f"got {margin_type!r}"
+            f"{caller}: margin_type must be ISOLATED or CROSSED, got {margin_type!r}"
         )
     return normalized
 
@@ -993,15 +970,11 @@ def _normalize_observed_leverage(leverage: object, caller: str) -> int:
     try:
         normalized = int(leverage)  # type: ignore[arg-type]
     except (TypeError, ValueError, OverflowError):
-        raise ValueError(
-            f"{caller}: leverage must be an integer in [0, 125]"
-        ) from None
+        raise ValueError(f"{caller}: leverage must be an integer in [0, 125]") from None
     if isinstance(leverage, Number) and leverage != normalized:
         raise ValueError(f"{caller}: leverage must be an integer in [0, 125]")
     if normalized < 0 or normalized > 125:
-        raise ValueError(
-            f"{caller}: leverage must be in [0, 125], got {leverage!r}"
-        )
+        raise ValueError(f"{caller}: leverage must be in [0, 125], got {leverage!r}")
     return normalized
 
 
@@ -1062,7 +1035,7 @@ def _binance_code(exc: Exception) -> Optional[int]:
     idx = text.find(marker)
     if idx < 0:
         return None
-    tail = text[idx + len(marker):]
+    tail = text[idx + len(marker) :]
     end = 0
     while end < len(tail) and (tail[end] == "-" or tail[end].isdigit()):
         end += 1
@@ -1075,7 +1048,7 @@ def _binance_code(exc: Exception) -> Optional[int]:
 
 
 def _backoff(attempt: int) -> None:
-    delay = min(_BACKOFF_BASE_S * (2 ** attempt), _BACKOFF_CAP_S)
+    delay = min(_BACKOFF_BASE_S * (2**attempt), _BACKOFF_CAP_S)
     delay += random.uniform(0.0, 0.25)
     time.sleep(delay)
 

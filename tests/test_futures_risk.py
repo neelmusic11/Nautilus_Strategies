@@ -5,6 +5,7 @@ a liquidation cascade when multiple positions move adversely together.
 These tests lock in every branch of the contract documented in
 ``strategies/shared/futures_risk.py``.
 """
+
 from __future__ import annotations
 
 from collections import deque
@@ -46,8 +47,9 @@ class _Response:
 
 
 class _Session:
-    def __init__(self, *, gets: list[object] | None = None,
-                 posts: list[object] | None = None) -> None:
+    def __init__(
+        self, *, gets: list[object] | None = None, posts: list[object] | None = None
+    ) -> None:
         self.gets = deque(gets or [])
         self.posts = deque(posts or [])
         self.calls: list[tuple[str, str, dict]] = []
@@ -81,13 +83,15 @@ class _Clock:
         self.now += seconds
 
 
-def _config(symbol: str = "BTCUSDT", leverage: int = 3,
-            margin_type: str = "CROSSED") -> dict[str, object]:
+def _config(
+    symbol: str = "BTCUSDT", leverage: int = 3, margin_type: str = "CROSSED"
+) -> dict[str, object]:
     return {"symbol": symbol, "leverage": leverage, "marginType": margin_type}
 
 
-def _client(session: _Session, *, clock: _Clock | None = None,
-            max_retries: int = 0) -> FuturesRiskClient:
+def _client(
+    session: _Session, *, clock: _Clock | None = None, max_retries: int = 0
+) -> FuturesRiskClient:
     clock = clock or _Clock()
     return FuturesRiskClient(
         "public-key",
@@ -123,10 +127,16 @@ def test_get_symbol_configs_reads_one_symbol_and_normalizes_cross() -> None:
 
 
 def test_get_symbol_configs_reads_and_validates_batch() -> None:
-    session = _Session(gets=[_ok([
-        _config("BTCUSDT", 2, "ISOLATED"),
-        _config("ETHUSDT", 5, "CROSSED"),
-    ])])
+    session = _Session(
+        gets=[
+            _ok(
+                [
+                    _config("BTCUSDT", 2, "ISOLATED"),
+                    _config("ETHUSDT", 5, "CROSSED"),
+                ]
+            )
+        ]
+    )
 
     assert _client(session).get_symbol_configs() == [
         SymbolRiskConfig("BTCUSDT", 2, "ISOLATED"),
@@ -148,10 +158,7 @@ def test_ensure_configures_binance_unconfigured_leverage_zero() -> None:
             _ok([_config(leverage=0, margin_type="ISOLATED")]),
             _ok([_config(leverage=2, margin_type="ISOLATED")]),
         ],
-        posts=[
-            _Response(400, {"code": -4046, "msg": "No need"}),
-            _ok({"leverage": 2}),
-        ],
+        posts=[_ok({"leverage": 2})],
     )
 
     result = _client(session).ensure_symbol_config("BTCUSDT", 2, "ISOLATED")
@@ -167,7 +174,6 @@ def test_ensure_configures_binance_unconfigured_leverage_zero() -> None:
     )
     assert [call[1].rsplit("/", 1)[-1] for call in session.calls] == [
         "symbolConfig",
-        "marginType",
         "leverage",
         "symbolConfig",
     ]
@@ -191,10 +197,33 @@ def test_matching_readback_causes_zero_posts() -> None:
     assert get_type_hints(LeverageApplyResult)["changed"] is bool
 
 
+def test_matching_isolated_margin_skips_redundant_margin_post() -> None:
+    session = _Session(
+        gets=[
+            _ok([_config(leverage=1, margin_type="ISOLATED")]),
+            _ok([_config(leverage=2, margin_type="ISOLATED")]),
+        ],
+        posts=[_ok({"leverage": 2})],
+    )
+
+    result = _client(session).ensure_symbol_config("BTCUSDT", 2, "ISOLATED")
+
+    assert result.confirmed is True
+    assert result.changed is True
+    assert result.observed == SymbolRiskConfig("BTCUSDT", 2, "ISOLATED")
+    assert [call[1].rsplit("/", 1)[-1] for call in session.calls] == [
+        "symbolConfig",
+        "leverage",
+        "symbolConfig",
+    ]
+
+
 def test_external_drift_bypasses_old_idempotency_cache_and_is_corrected() -> None:
     session = _Session(
-        gets=[_ok([_config(leverage=1, margin_type="ISOLATED")]),
-              _ok([_config(leverage=3, margin_type="CROSSED")])],
+        gets=[
+            _ok([_config(leverage=1, margin_type="ISOLATED")]),
+            _ok([_config(leverage=3, margin_type="CROSSED")]),
+        ],
         posts=[_ok({"code": 200}), _ok({"leverage": 3})],
     )
     client = _client(session)
@@ -206,16 +235,21 @@ def test_external_drift_bypasses_old_idempotency_cache_and_is_corrected() -> Non
     assert result.changed is True
     assert result.observed == SymbolRiskConfig("BTCUSDT", 3, "CROSSED")
     assert [call[1].rsplit("/", 1)[-1] for call in session.calls] == [
-        "symbolConfig", "marginType", "leverage", "symbolConfig",
+        "symbolConfig",
+        "marginType",
+        "leverage",
+        "symbolConfig",
     ]
     assert client._applied == {("BTCUSDT", 3, "CROSSED")}
 
 
 def test_margin_no_change_4046_is_success_then_leverage_is_confirmed() -> None:
     session = _Session(
-        gets=[_ok([_config(leverage=1)]), _ok([_config(leverage=3)])],
-        posts=[_Response(400, {"code": -4046, "msg": "No need"}),
-               _ok({"leverage": 3})],
+        gets=[
+            _ok([_config(leverage=1, margin_type="ISOLATED")]),
+            _ok([_config(leverage=3, margin_type="CROSSED")]),
+        ],
+        posts=[_Response(400, {"code": -4046, "msg": "No need"}), _ok({"leverage": 3})],
     )
 
     result = _client(session).ensure_symbol_config("BTCUSDT", 3, "CROSSED")
@@ -253,7 +287,10 @@ def test_timed_out_post_recovers_authoritative_partial_state() -> None:
     )
 
     result = _client(session, clock=clock).ensure_symbol_config(
-        "BTCUSDT", 3, "CROSSED", deadline_monotonic=clock.now + 2.0,
+        "BTCUSDT",
+        3,
+        "CROSSED",
+        deadline_monotonic=clock.now + 2.0,
     )
 
     assert result.confirmed is False
@@ -275,7 +312,10 @@ def test_timed_out_post_without_read_budget_reports_unknown_state() -> None:
     )
 
     result = _client(session, clock=clock).ensure_symbol_config(
-        "BTCUSDT", 3, "CROSSED", deadline_monotonic=clock.now + 0.5,
+        "BTCUSDT",
+        3,
+        "CROSSED",
+        deadline_monotonic=clock.now + 0.5,
     )
 
     assert result.confirmed is False
@@ -313,7 +353,10 @@ def test_partial_failure_recovery_checks_cancellation_around_final_read(
         return checks != cancel_at
 
     result = _client(session).ensure_symbol_config(
-        "BTCUSDT", 3, "CROSSED", should_continue=should_continue,
+        "BTCUSDT",
+        3,
+        "CROSSED",
+        should_continue=should_continue,
     )
 
     assert result.confirmed is False
@@ -338,14 +381,18 @@ def test_final_readback_disagreement_is_unconfirmed() -> None:
 
 @pytest.mark.parametrize(
     ("cancel_at", "expected_posts", "expected_gets"),
-    [(1, 0, 1), (2, 0, 1), (3, 1, 1), (4, 1, 1),
-     (5, 2, 1), (6, 2, 1), (7, 2, 2)],
+    [(1, 0, 1), (2, 0, 1), (3, 1, 1), (4, 1, 1), (5, 2, 1), (6, 2, 1), (7, 2, 2)],
 )
 def test_cancellation_at_every_mutation_boundary_stops_later_work(
-    cancel_at: int, expected_posts: int, expected_gets: int,
+    cancel_at: int,
+    expected_posts: int,
+    expected_gets: int,
 ) -> None:
     session = _Session(
-        gets=[_ok([_config(leverage=1)]), _ok([_config(leverage=3)])],
+        gets=[
+            _ok([_config(leverage=1, margin_type="ISOLATED")]),
+            _ok([_config(leverage=3, margin_type="CROSSED")]),
+        ],
         posts=[_ok({}), _ok({})],
     )
     checks = 0
@@ -356,7 +403,10 @@ def test_cancellation_at_every_mutation_boundary_stops_later_work(
         return checks != cancel_at
 
     result = _client(session).ensure_symbol_config(
-        "BTCUSDT", 3, "CROSSED", should_continue=should_continue,
+        "BTCUSDT",
+        3,
+        "CROSSED",
+        should_continue=should_continue,
     )
 
     assert result.confirmed is False
@@ -381,7 +431,10 @@ def test_deadline_allocates_positive_phase_timeouts_within_total_budget() -> Non
 
     session = _Session(gets=[exhaust_budget])
     result = _client(session, clock=clock, max_retries=3).ensure_symbol_config(
-        "BTCUSDT", 3, "CROSSED", deadline_monotonic=clock.now + 0.4,
+        "BTCUSDT",
+        3,
+        "CROSSED",
+        deadline_monotonic=clock.now + 0.4,
     )
 
     assert result.confirmed is False
@@ -401,7 +454,10 @@ def test_matching_response_arriving_after_deadline_is_never_confirmed() -> None:
     session = _Session(gets=[late_match])
 
     result = _client(session, clock=clock).ensure_symbol_config(
-        "BTCUSDT", 3, "CROSSED", deadline_monotonic=clock.now + 0.5,
+        "BTCUSDT",
+        3,
+        "CROSSED",
+        deadline_monotonic=clock.now + 0.5,
     )
 
     assert result.confirmed is False
@@ -453,7 +509,10 @@ def test_deadline_suppresses_retry_when_backoff_cannot_fit() -> None:
     session = _Session(gets=[_Response(500, {}, "temporary")])
 
     result = _client(session, clock=clock, max_retries=3).ensure_symbol_config(
-        "BTCUSDT", 3, "CROSSED", deadline_monotonic=clock.now + 0.2,
+        "BTCUSDT",
+        3,
+        "CROSSED",
+        deadline_monotonic=clock.now + 0.2,
     )
 
     assert result.confirmed is False
@@ -478,10 +537,7 @@ def test_errors_never_expose_credentials_or_signatures() -> None:
 
 def test_signature_redaction_removes_plain_and_encoded_sensitive_tails() -> None:
     client = _client(_Session())
-    error = (
-        "one signature=abcSENSITIVEtail&x=1 "
-        "two signature%3DxyzOTHERsensitive value"
-    )
+    error = "one signature=abcSENSITIVEtail&x=1 two signature%3DxyzOTHERsensitive value"
 
     rendered = client._safe_error(error)
 
@@ -547,7 +603,7 @@ class _ConcurrentVenueSession:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.leverage = 1
-        self.margin_type = "CROSSED"
+        self.margin_type = "ISOLATED"
         self.calls: list[str] = []
         self.first_margin_entered = threading.Event()
         self.release_first_margin = threading.Event()
@@ -586,8 +642,11 @@ class _ConcurrentVenueSession:
 def test_conflicting_same_symbol_cycles_are_serial() -> None:
     session = _ConcurrentVenueSession()
     client = FuturesRiskClient(
-        "public-key", "private-secret", "https://example.invalid",
-        session=session, max_retries=0,  # type: ignore[arg-type]
+        "public-key",
+        "private-secret",
+        "https://example.invalid",
+        session=session,
+        max_retries=0,  # type: ignore[arg-type]
     )
     results: dict[int, LeverageApplyResult] = {}
 
@@ -617,8 +676,13 @@ def test_conflicting_same_symbol_cycles_are_serial() -> None:
     assert results[3].observed == SymbolRiskConfig("BTCUSDT", 3, "CROSSED")
     assert results[5].observed == SymbolRiskConfig("BTCUSDT", 5, "CROSSED")
     assert session.calls == [
-        "GET", "MARGIN", "LEVERAGE", "GET",
-        "GET", "MARGIN", "LEVERAGE", "GET",
+        "GET",
+        "MARGIN",
+        "LEVERAGE",
+        "GET",
+        "GET",
+        "LEVERAGE",
+        "GET",
     ]
     assert client._applied == set()
 
@@ -652,7 +716,9 @@ def test_legacy_cache_keys_remain_case_sensitive() -> None:
     }
 
 
-def test_singleton_read_and_ensure_apis_delegate(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_singleton_read_and_ensure_apis_delegate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     session = _Session(
         gets=[_ok([_config()]), _ok([_config()])],
     )
@@ -668,146 +734,186 @@ def test_singleton_read_and_ensure_apis_delegate(monkeypatch: pytest.MonkeyPatch
 
 # ── happy path ──────────────────────────────────────────────────────────────
 
+
 def test_plenty_of_headroom_allows_entry() -> None:
-    assert margin_ratio_ok(
-        new_notional=1_000.0,
-        equity=10_000.0,
-        free_margin=10_000.0,
-        leverage=10.0,
-        buffer=0.30,
-    ) is True
+    assert (
+        margin_ratio_ok(
+            new_notional=1_000.0,
+            equity=10_000.0,
+            free_margin=10_000.0,
+            leverage=10.0,
+            buffer=0.30,
+        )
+        is True
+    )
 
 
 def test_exactly_at_buffer_threshold_allows() -> None:
     # required_margin = 1000/10 = 100. free_after = 10000-100 = 9900.
     # min_free = 0.99 * 10000 = 9900. equal → allowed.
-    assert margin_ratio_ok(
-        new_notional=1_000.0,
-        equity=10_000.0,
-        free_margin=10_000.0,
-        leverage=10.0,
-        buffer=0.99,
-    ) is True
+    assert (
+        margin_ratio_ok(
+            new_notional=1_000.0,
+            equity=10_000.0,
+            free_margin=10_000.0,
+            leverage=10.0,
+            buffer=0.99,
+        )
+        is True
+    )
 
 
 def test_one_dollar_below_buffer_blocks() -> None:
     # required_margin = 101/10 = 10.1. free_after = 10000-10.1 = 9989.9.
     # min_free = 0.999 * 10000 = 9990. 9989.9 < 9990 → blocked.
-    assert margin_ratio_ok(
-        new_notional=101.0,
-        equity=10_000.0,
-        free_margin=10_000.0,
-        leverage=10.0,
-        buffer=0.999,
-    ) is False
+    assert (
+        margin_ratio_ok(
+            new_notional=101.0,
+            equity=10_000.0,
+            free_margin=10_000.0,
+            leverage=10.0,
+            buffer=0.999,
+        )
+        is False
+    )
 
 
 # ── buffer semantics ────────────────────────────────────────────────────────
 
+
 def test_zero_buffer_allows_up_to_free_margin() -> None:
     # required = 1000/1 = 1000. free_after = 1000-1000 = 0. min_free = 0.
     # 0 >= 0 → allowed.
-    assert margin_ratio_ok(
-        new_notional=1_000.0,
-        equity=5_000.0,
-        free_margin=1_000.0,
-        leverage=1.0,
-        buffer=0.0,
-    ) is True
+    assert (
+        margin_ratio_ok(
+            new_notional=1_000.0,
+            equity=5_000.0,
+            free_margin=1_000.0,
+            leverage=1.0,
+            buffer=0.0,
+        )
+        is True
+    )
 
 
 def test_negative_buffer_treated_as_zero() -> None:
-    assert margin_ratio_ok(
-        new_notional=1_000.0,
-        equity=5_000.0,
-        free_margin=1_000.0,
-        leverage=1.0,
-        buffer=-0.5,
-    ) is True
+    assert (
+        margin_ratio_ok(
+            new_notional=1_000.0,
+            equity=5_000.0,
+            free_margin=1_000.0,
+            leverage=1.0,
+            buffer=-0.5,
+        )
+        is True
+    )
 
 
 def test_buffer_one_or_greater_always_blocks() -> None:
     # Can't reserve 100% of equity AND pay for a trade.
     for b in (1.0, 1.5, 100.0):
-        assert margin_ratio_ok(
-            new_notional=1.0,
-            equity=10_000.0,
-            free_margin=10_000.0,
-            leverage=10.0,
-            buffer=b,
-        ) is False
+        assert (
+            margin_ratio_ok(
+                new_notional=1.0,
+                equity=10_000.0,
+                free_margin=10_000.0,
+                leverage=10.0,
+                buffer=b,
+            )
+            is False
+        )
 
 
 # ── new_notional edge cases ─────────────────────────────────────────────────
 
+
 def test_zero_notional_always_allows() -> None:
-    assert margin_ratio_ok(
-        new_notional=0.0,
-        equity=10_000.0,
-        free_margin=0.0,
-        leverage=10.0,
-        buffer=0.50,
-    ) is True
+    assert (
+        margin_ratio_ok(
+            new_notional=0.0,
+            equity=10_000.0,
+            free_margin=0.0,
+            leverage=10.0,
+            buffer=0.50,
+        )
+        is True
+    )
 
 
 def test_negative_notional_allows() -> None:
     """Shouldn't happen but defensive — no margin reserved on a 'free' trade."""
-    assert margin_ratio_ok(
-        new_notional=-100.0,
-        equity=10_000.0,
-        free_margin=10_000.0,
-        leverage=10.0,
-        buffer=0.50,
-    ) is True
+    assert (
+        margin_ratio_ok(
+            new_notional=-100.0,
+            equity=10_000.0,
+            free_margin=10_000.0,
+            leverage=10.0,
+            buffer=0.50,
+        )
+        is True
+    )
 
 
 # ── account-state edge cases ────────────────────────────────────────────────
 
+
 def test_zero_equity_blocks() -> None:
-    assert margin_ratio_ok(
-        new_notional=1_000.0,
-        equity=0.0,
-        free_margin=10_000.0,
-        leverage=10.0,
-        buffer=0.30,
-    ) is False
+    assert (
+        margin_ratio_ok(
+            new_notional=1_000.0,
+            equity=0.0,
+            free_margin=10_000.0,
+            leverage=10.0,
+            buffer=0.30,
+        )
+        is False
+    )
 
 
 def test_negative_equity_blocks() -> None:
-    assert margin_ratio_ok(
-        new_notional=1_000.0,
-        equity=-1.0,
-        free_margin=10_000.0,
-        leverage=10.0,
-        buffer=0.30,
-    ) is False
+    assert (
+        margin_ratio_ok(
+            new_notional=1_000.0,
+            equity=-1.0,
+            free_margin=10_000.0,
+            leverage=10.0,
+            buffer=0.30,
+        )
+        is False
+    )
 
 
 def test_zero_leverage_blocks() -> None:
-    assert margin_ratio_ok(
-        new_notional=1_000.0,
-        equity=10_000.0,
-        free_margin=10_000.0,
-        leverage=0.0,
-        buffer=0.30,
-    ) is False
+    assert (
+        margin_ratio_ok(
+            new_notional=1_000.0,
+            equity=10_000.0,
+            free_margin=10_000.0,
+            leverage=0.0,
+            buffer=0.30,
+        )
+        is False
+    )
 
 
 def test_negative_free_margin_blocks() -> None:
-    assert margin_ratio_ok(
-        new_notional=1_000.0,
-        equity=10_000.0,
-        free_margin=-1.0,
-        leverage=10.0,
-        buffer=0.30,
-    ) is False
+    assert (
+        margin_ratio_ok(
+            new_notional=1_000.0,
+            equity=10_000.0,
+            free_margin=-1.0,
+            leverage=10.0,
+            buffer=0.30,
+        )
+        is False
+    )
 
 
 # ── leverage scaling ────────────────────────────────────────────────────────
 
+
 def test_higher_leverage_reduces_required_margin() -> None:
-    base = dict(new_notional=10_000.0, equity=5_000.0,
-                free_margin=2_000.0, buffer=0.20)
+    base = dict(new_notional=10_000.0, equity=5_000.0, free_margin=2_000.0, buffer=0.20)
     # leverage=5 → required=2000 → free_after=0 → min_free=1000 → blocked
     assert margin_ratio_ok(**base, leverage=5.0) is False
     # leverage=20 → required=500 → free_after=1500 → min_free=1000 → allowed
@@ -815,6 +921,7 @@ def test_higher_leverage_reduces_required_margin() -> None:
 
 
 # ── kw-only enforcement ─────────────────────────────────────────────────────
+
 
 def test_positional_args_rejected() -> None:
     """Protect call sites from mis-ordered positional args (money-at-stake)."""
@@ -824,18 +931,22 @@ def test_positional_args_rejected() -> None:
 
 # ── realistic canary scenario ───────────────────────────────────────────────
 
+
 def test_canary_50pct_buffer_typical_entry() -> None:
     # Operator sets buffer=0.50 (aggressive). Account has $10k equity,
     # $7k free (i.e., $3k already in used margin). New $4k notional at
     # 10x leverage needs $400 margin. free_after = 6600. min_free = 5000.
     # 6600 >= 5000 → allowed.
-    assert margin_ratio_ok(
-        new_notional=4_000.0,
-        equity=10_000.0,
-        free_margin=7_000.0,
-        leverage=10.0,
-        buffer=0.50,
-    ) is True
+    assert (
+        margin_ratio_ok(
+            new_notional=4_000.0,
+            equity=10_000.0,
+            free_margin=7_000.0,
+            leverage=10.0,
+            buffer=0.50,
+        )
+        is True
+    )
 
 
 def test_canary_50pct_buffer_overextended_account() -> None:
@@ -843,10 +954,13 @@ def test_canary_50pct_buffer_overextended_account() -> None:
     # eat the free margin down to $5300. New $4k entry at 10x needs
     # $400 margin. free_after = 4900 < min_free = 5000. Blocked.
     # (This is exactly the scenario the gate is designed to catch.)
-    assert margin_ratio_ok(
-        new_notional=4_000.0,
-        equity=10_000.0,
-        free_margin=5_300.0,
-        leverage=10.0,
-        buffer=0.50,
-    ) is False
+    assert (
+        margin_ratio_ok(
+            new_notional=4_000.0,
+            equity=10_000.0,
+            free_margin=5_300.0,
+            leverage=10.0,
+            buffer=0.50,
+        )
+        is False
+    )

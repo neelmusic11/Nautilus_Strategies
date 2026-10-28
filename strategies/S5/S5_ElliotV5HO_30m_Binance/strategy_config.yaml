@@ -81,6 +81,17 @@ nt:
     streams_prefix: nautilus_msgbus
     stream_per_topic: false
 
+capital:
+  pool: binance_usdtm_futures
+  allocation_pct: null
+  compounding: realized_only
+  compounding_enabled: false
+  safety_buffer_pct: "0.00"
+  sizing_basis: realized_wallet
+  slicing:
+    mode: equal_max_open_trade_fraction
+    fraction: null
+
 # ── Strategy config ───────────────────────────────────────────────────────
 # NOTE: this section MUST be named `strategy:` — run.py builds the strategy
 # config from cfg.get("strategy", {}) (run.py:940). It was previously mislabeled

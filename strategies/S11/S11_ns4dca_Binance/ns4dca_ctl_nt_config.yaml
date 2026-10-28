@@ -132,6 +132,19 @@ nt:
   # here until Phase 5 is greenlighted — pristine v1.224.0 NT-core's
   # CachePostgresAdapter is partial and will crash boot.
 
+capital:
+  pool: binance_spot
+  allocation_pct: null
+  compounding: realized_only
+  compounding_enabled: false
+  safety_buffer_pct: "0.00"
+  sizing_basis: realized_wallet
+  slicing:
+    mode: fixed_fraction
+    # One-time audited derivation from the deployed legacy stake/budget ratio.
+    # Runtime sizing consumes this persisted fraction, not either legacy amount.
+    fraction: "0.25"
+
 strategy:
   venue: binance
   timeframe: 5m

@@ -68,6 +68,10 @@ from strategies.shared.symbol_normalization import (
     normalize_logical_symbol,
     to_futures_ticker,
 )
+from strategies.shared.capital_policy import (
+    parse_capital_policy,
+    resolve_strategy_accounting_mode,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -915,86 +919,201 @@ def _build_external_order_claims(cfg: dict, *, include_universe: bool = False) -
     # Source 2: PG live_trades (authoritative per-strategy ownership ledger)
     nui_strategy_id = str((cfg.get("nui", {}) or {}).get("strategy_id", "") or "")
     if nui_strategy_id:
-        for instrument_id in _pg_explicit_claim_instrument_ids_for_strategy(nui_strategy_id):
+        durable_snapshot = _pg_strategy_claim_snapshot_for_strategy(nui_strategy_id)
+        for instrument_id in _pg_explicit_claim_instrument_ids_for_strategy(
+            nui_strategy_id, snapshot=durable_snapshot
+        ):
             claims.add(instrument_id)
+        if not durable_snapshot.lookup_available:
+            log.error(
+                "Durable strategy claim lookup unavailable for %s; refusing to "
+                "synthesize wildcard ownership from live_trades",
+                nui_strategy_id,
+            )
+            return sorted(claims)
+        exact_instrument_ids = {
+            instrument_id
+            for instrument_id, side, _venue_id, _state, _owner in durable_snapshot.rows
+            if side in {"LONG", "SHORT"}
+        }
         for sym in _pg_claim_symbols_for_strategy(nui_strategy_id):
             base = _resolve_base(sym, "PG live_trades")
             if base is None:
                 continue
-            claims.add(f"{base}{suffix}.{venue}")
+            instrument_id = f"{base}{suffix}.{venue}"
+            if instrument_id in exact_instrument_ids:
+                log.warning(
+                    "Skipping live_trades wildcard claim for %s because exact-side "
+                    "durable ownership evidence exists; Phase 3 does not broaden it",
+                    instrument_id,
+                )
+                continue
+            claims.add(instrument_id)
 
     return sorted(claims)
 
 
-def _pg_explicit_claim_instrument_ids_for_strategy(strategy_id: str) -> list[str]:
-    """Return operator-declared durable external-order claims for a strategy.
+class _StrategyClaimSnapshot(NamedTuple):
+    rows: tuple[tuple[str, str, str | None, str, str], ...]
+    strategy_id: str
+    lookup_available: bool = True
 
-    The `strategy_instrument_claims` table is the explicit ownership ledger for
-    dynamic-universe strategies. It is intentionally full-InstrumentId shaped
-    (`BTCUSDT-PERP.BINANCE`) so the runner does not broaden a claim by applying
-    current symbol-map logic to historical operator intent.
 
-    Missing table/DSN returns [] for rolling upgrades. Active duplicate claims
-    for the same instrument across strategies raise RuntimeError and stop boot:
-    shared-account reconciliation must fail closed rather than allowing two
-    strategies to claim the same venue position.
+def _is_pre014_undefined_claim_column(exc: Exception) -> bool:
+    sqlstate = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
+    if sqlstate != "42703":
+        return False
+    diag = getattr(exc, "diag", None)
+    column_name = str(getattr(diag, "column_name", "") or "").lower().rsplit(".", 1)[-1]
+    expected_columns = {"position_side", "venue_position_id", "lifecycle_state"}
+    if column_name:
+        return column_name in expected_columns
+    message = str(exc).lower()
+    return any(column in message for column in expected_columns)
+
+
+def _pg_strategy_claim_snapshot_for_strategy(strategy_id: str) -> _StrategyClaimSnapshot:
+    """Read wildcard and exact-side claim evidence in one durable lookup.
+
+    The returned evidence is diagnostic in Phase 3.  Only legacy ``BOTH`` rows
+    continue into NT's existing instrument-wildcard registry.  Exact claims are
+    resolved by the extended core registry and are never broadened here.
     """
     dsn, _src = _read_dsn_from_file_env("POSTGRES_DSN_FILE", "pg_strategy_dsn")
     if not dsn:
-        return []
+        return _StrategyClaimSnapshot((), strategy_id, False)
     try:
         conn = _pg_connect(dsn)
     except Exception:
-        return []
+        return _StrategyClaimSnapshot((), strategy_id, False)
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT DISTINCT instrument_id
-                FROM strategy_instrument_claims
-                WHERE strategy_id = %s
-                  AND active IS TRUE
-                ORDER BY instrument_id
-                """,
-                (strategy_id,),
-            )
-            rows = cur.fetchall() or []
-            instrument_ids = [str(r[0]) for r in rows if r and r[0]]
-            if not instrument_ids:
-                return []
-            cur.execute(
-                """
-                SELECT mine.instrument_id, other.strategy_id
-                FROM strategy_instrument_claims AS mine
-                JOIN strategy_instrument_claims AS other
-                  ON other.instrument_id = mine.instrument_id
-                 AND other.active IS TRUE
-                 AND other.strategy_id <> mine.strategy_id
-                WHERE mine.strategy_id = %s
-                  AND mine.active IS TRUE
-                ORDER BY mine.instrument_id, other.strategy_id
-                """,
-                (strategy_id,),
-            )
-            conflicts = cur.fetchall() or []
-            if conflicts:
-                detail = ", ".join(f"{r[0]} owned by {r[1]}" for r in conflicts[:10])
-                raise RuntimeError(
-                    "conflicting active external_order_claims in "
-                    f"strategy_instrument_claims for {strategy_id}: {detail}"
+            try:
+                cur.execute(
+                    """
+                    SELECT claims.instrument_id,
+                           claims.position_side,
+                           claims.venue_position_id,
+                           claims.lifecycle_state,
+                           claims.strategy_id
+                    FROM strategy_instrument_claims AS claims
+                    WHERE claims.active IS TRUE
+                      AND claims.lifecycle_state <> 'RELEASED'
+                    ORDER BY claims.instrument_id, claims.position_side, claims.strategy_id
+                    """,
+                    (),
                 )
-            return instrument_ids
-    except RuntimeError:
-        raise
+                raw_rows = cur.fetchall() or []
+                rows = tuple(
+                    (
+                        str(row[0]),
+                        str(row[1]).upper(),
+                        str(row[2]) if row[2] else None,
+                        str(row[3]).upper(),
+                        str(row[4]),
+                    )
+                    for row in raw_rows
+                    if row and row[0]
+                )
+            except Exception as exc:
+                if not _is_pre014_undefined_claim_column(exc):
+                    raise
+                # Rolling compatibility with the pre-014 table.  PostgreSQL
+                # aborts the transaction after an undefined-column error.
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                cur.execute(
+                    """
+                    SELECT DISTINCT instrument_id
+                    FROM strategy_instrument_claims
+                    WHERE strategy_id = %s AND active IS TRUE
+                    ORDER BY instrument_id
+                    """,
+                    (strategy_id,),
+                )
+                rows = tuple(
+                    (str(row[0]), "BOTH", None, "ACTIVE", strategy_id)
+                    for row in (cur.fetchall() or [])
+                    if row and row[0]
+                )
+            return _StrategyClaimSnapshot(rows, strategy_id, True)
     except Exception as exc:
         if "strategy_instrument_claims" not in str(exc):
             log.warning("[runner] explicit external_order_claims lookup failed: %s", exc)
-        return []
+        return _StrategyClaimSnapshot((), strategy_id, False)
     finally:
         try:
             conn.close()
         except Exception:
             pass
+
+
+def _pg_explicit_claim_instrument_ids_for_strategy(
+    strategy_id: str,
+    *,
+    snapshot: _StrategyClaimSnapshot | None = None,
+) -> list[str]:
+    """Return only legacy ``BOTH`` wildcard claims for NT compatibility."""
+    evidence = snapshot or _pg_strategy_claim_snapshot_for_strategy(strategy_id)
+    own_wildcards = {
+        instrument_id
+        for instrument_id, side, _venue_position_id, _state, owner in evidence.rows
+        if owner == strategy_id and side == "BOTH"
+    }
+    conflicting_wildcards = sorted({
+        instrument_id
+        for instrument_id, side, _venue_position_id, _state, owner in evidence.rows
+        if owner != strategy_id and side == "BOTH" and instrument_id in own_wildcards
+    })
+    if conflicting_wildcards:
+        raise RuntimeError(
+            "conflicting active external_order_claims in strategy_instrument_claims "
+            f"for {strategy_id}: {', '.join(conflicting_wildcards)}"
+        )
+    return sorted(own_wildcards)
+
+
+def _pg_exact_claim_diagnostics_for_strategy(
+    strategy_id: str,
+    *,
+    snapshot: _StrategyClaimSnapshot | None = None,
+) -> dict[str, Any]:
+    """Classify exact ownership conflicts without any trading side effect."""
+    evidence = snapshot or _pg_strategy_claim_snapshot_for_strategy(strategy_id)
+    own = [row for row in evidence.rows if row[4] == strategy_id]
+    others = [row for row in evidence.rows if row[4] != strategy_id]
+    exact_claims = sorted({
+        venue_position_id
+        for _instrument, side, venue_position_id, _state, _owner in own
+        if side in {"LONG", "SHORT"} and venue_position_id
+    })
+    conflicts: list[dict[str, str]] = []
+    for instrument, side, venue_position_id, _state, _owner in own:
+        for other_instrument, other_side, other_venue_id, _other_state, other_owner in others:
+            if instrument != other_instrument:
+                continue
+            conflict_involves_exact = side in {"LONG", "SHORT"} or other_side in {
+                "LONG", "SHORT"
+            }
+            if conflict_involves_exact and (
+                side == "BOTH" or other_side == "BOTH" or side == other_side
+            ):
+                conflicts.append({
+                    "instrument_id": instrument,
+                    "position_side": side,
+                    "venue_position_id": venue_position_id or "",
+                    "conflicting_strategy_id": other_owner,
+                    "conflicting_position_side": other_side,
+                    "conflicting_venue_position_id": other_venue_id or "",
+                })
+    return {
+        "exact_claims": exact_claims,
+        "conflicts": conflicts,
+        "lookup_available": evidence.lookup_available,
+        "display_blocked": bool(conflicts) or not evidence.lookup_available,
+    }
 
 
 def _pg_claim_symbols_for_strategy(strategy_id: str) -> list[str]:
@@ -1421,6 +1540,29 @@ def _build_cache_config(nt_cfg: dict):
         return None
 
 
+def validate_strategy_accounting_startup(cfg: dict) -> tuple[str, Any | None]:
+    """Validate immutable Phase 3 mode/policy before any node can run."""
+    accounting_mode = resolve_strategy_accounting_mode()
+    capital_raw = cfg.get("capital")
+    if capital_raw is None:
+        if accounting_mode != "off":
+            raise ValueError(
+                "capital block is required when STRATEGY_ACCOUNTING_MODE is not off"
+            )
+        return accounting_mode, None
+
+    policy = parse_capital_policy(capital_raw)
+    expected_pool = {
+        "futures": "binance_usdtm_futures",
+        "spot": "binance_spot",
+    }.get(str(cfg.get("account", "")).lower())
+    if expected_pool is not None and policy.pool != expected_pool:
+        raise ValueError(
+            f"capital.pool {policy.pool!r} does not match account {cfg.get('account')!r}"
+        )
+    return accounting_mode, policy
+
+
 def build_nui_runtime_metadata(
     cfg: dict,
     dry_run: bool,
@@ -1488,15 +1630,66 @@ def build_nui_runtime_metadata(
     if nt_contract["venue_oms_types"]:
         metadata["venue_oms_types"] = nt_contract["venue_oms_types"]
 
+    accounting_mode, policy = validate_strategy_accounting_startup(cfg)
+    metadata["strategy_accounting_mode"] = accounting_mode
+    if policy is not None:
+        allocation_text = (
+            "" if policy.allocation_pct is None else format(policy.allocation_pct, "f")
+        )
+        fraction_text = (
+            "" if policy.slicing.fraction is None else format(policy.slicing.fraction, "f")
+        )
+        metadata.update({
+            "capital_pool": policy.pool,
+            "capital_allocation_pct": allocation_text,
+            "capital_compounding": policy.compounding,
+            "capital_compounding_enabled": policy.compounding_enabled,
+            "capital_safety_buffer_pct": format(policy.safety_buffer_pct, "f"),
+            "capital_sizing_basis": policy.sizing_basis,
+            "capital_slicing_mode": policy.slicing.mode,
+            "capital_slicing_fraction": fraction_text,
+            "capital_policy_hash": policy.policy_hash,
+        })
+        blockers: list[str] = []
+        if policy.allocation_pct is None:
+            blockers.append("allocation_pct_missing")
+        strategy_id = str((cfg.get("nui", {}) or {}).get("strategy_id", "") or "")
+        if accounting_mode != "off" and strategy_id:
+            claim_diagnostics = _pg_exact_claim_diagnostics_for_strategy(strategy_id)
+            if claim_diagnostics["display_blocked"]:
+                blocker = (
+                    "claim_lookup_unavailable"
+                    if not claim_diagnostics["lookup_available"]
+                    else "exact_side_claim_conflict"
+                )
+                blockers.append(blocker)
+            metadata["strategy_claim_exact_count"] = len(claim_diagnostics["exact_claims"])
+            metadata["strategy_claim_conflict_count"] = len(claim_diagnostics["conflicts"])
+        if accounting_mode == "display":
+            # Task 3.1 does not activate/version allocations or attest the
+            # epoch/reconciliation/external-activity prerequisites.  Later
+            # Phase 3 projection work replaces this conservative blocker with
+            # the authoritative prerequisite result; never infer readiness
+            # from a YAML percentage alone.
+            blockers.append("authoritative_prerequisites_unverified")
+        metadata["strategy_accounting_display_blockers"] = blockers
+        metadata["strategy_accounting_display_available"] = (
+            accounting_mode == "display" and not blockers
+        )
     if "initial_equity" in metadata:
         initial_equity = float(metadata["initial_equity"])
-        metadata.update({
-            "capital_model": "initial_equity",
-            "capital_config_key": "initial_equity",
-            "configured_capital": initial_equity,
-            "configured_capital_label": "Initial Equity",
-            "configured_capital_currency": "USD",
-        })
+        if accounting_mode == "off":
+            metadata.update({
+                "capital_model": "initial_equity",
+                "capital_config_key": "initial_equity",
+                "configured_capital": initial_equity,
+                "configured_capital_label": "Initial Equity",
+                "configured_capital_currency": "USD",
+            })
+        else:
+            metadata.pop("initial_equity", None)
+            metadata["simulation_initial_equity"] = initial_equity
+            metadata["initial_equity_scope"] = "simulation_only"
     elif "notional_usdt" in metadata:
         notional_usdt = float(metadata["notional_usdt"])
         assets = strategy_config.get("assets") or strategy_config.get("asset_pairs") or ()
@@ -1532,6 +1725,41 @@ def _metadata_value_to_text(value: Any) -> str:
     return str(value)
 
 
+_MANAGED_CAPITAL_METADATA_KEYS = frozenset({
+    "initial_equity",
+    "simulation_initial_equity",
+    "initial_equity_scope",
+    "capital_model",
+    "capital_config_key",
+    "configured_assets",
+    "configured_capital",
+    "configured_capital_label",
+    "configured_capital_currency",
+    "gross_notional_usdt",
+    "capital_pool",
+    "capital_allocation_pct",
+    "capital_compounding",
+    "capital_compounding_enabled",
+    "capital_safety_buffer_pct",
+    "capital_sizing_basis",
+    "capital_slicing_mode",
+    "capital_slicing_fraction",
+    "capital_policy_hash",
+    "strategy_accounting_display_blockers",
+    "strategy_accounting_display_available",
+    "strategy_claim_exact_count",
+    "strategy_claim_conflict_count",
+})
+
+
+def _stale_capital_metadata_keys(metadata: dict[str, Any]) -> list[str]:
+    return sorted(
+        f"config_{key}"
+        for key in _MANAGED_CAPITAL_METADATA_KEYS
+        if key not in metadata
+    )
+
+
 def write_nui_runtime_metadata(
     db_path: str,
     strategy_id: str,
@@ -1560,6 +1788,13 @@ def write_nui_runtime_metadata(
             (strategy_id, f"config_{key}", _metadata_value_to_text(value), now)
             for key, value in metadata.items()
         ]
+        stale_keys = _stale_capital_metadata_keys(metadata)
+        if stale_keys:
+            placeholders = ",".join("?" for _ in stale_keys)
+            conn.execute(
+                f"DELETE FROM metadata WHERE strategy_id = ? AND key IN ({placeholders})",
+                (strategy_id, *stale_keys),
+            )
         conn.executemany(
             """
             INSERT INTO metadata (strategy_id, key, value, updated_at)
@@ -1589,25 +1824,30 @@ def write_nui_runtime_metadata_pg(
         (strategy_id, f"config_{key}", _metadata_value_to_text(value), now)
         for key, value in metadata.items()
     ]
-    if not rows:
-        return
 
     conn = _pg_connect(dsn)
     try:
         with conn.cursor() as cur:
-            cur.executemany(
-                """
-                INSERT INTO metadata (strategy_id, key, value, updated_at)
-                -- T-P2-05: metadata.updated_at is timestamptz; the 4th bind is a
-                -- float epoch (time.time()) → cast on the PG side. (The SQLite
-                -- fallback above is untyped and binds the float directly.)
-                VALUES (%s,%s,%s,to_timestamp(%s))
-                ON CONFLICT(strategy_id, key) DO UPDATE SET
-                    value      = excluded.value,
-                    updated_at = excluded.updated_at
-                """,
-                rows,
-            )
+            stale_keys = _stale_capital_metadata_keys(metadata)
+            if stale_keys:
+                cur.execute(
+                    "DELETE FROM metadata WHERE strategy_id = %s AND key = ANY(%s)",
+                    (strategy_id, stale_keys),
+                )
+            if rows:
+                cur.executemany(
+                    """
+                    INSERT INTO metadata (strategy_id, key, value, updated_at)
+                    -- T-P2-05: metadata.updated_at is timestamptz; the 4th bind is a
+                    -- float epoch (time.time()) → cast on the PG side. (The SQLite
+                    -- fallback above is untyped and binds the float directly.)
+                    VALUES (%s,%s,%s,to_timestamp(%s))
+                    ON CONFLICT(strategy_id, key) DO UPDATE SET
+                        value      = excluded.value,
+                        updated_at = excluded.updated_at
+                    """,
+                    rows,
+                )
         conn.commit()
     except Exception:
         try:
@@ -2855,6 +3095,12 @@ def main() -> None:
     dry_run = args.dry_run
     demo = args.demo
     testnet = getattr(args, "testnet", False)
+
+    # Phase 3 configuration is a hard startup contract.  Validate it before
+    # any node construction or non-local startup work; persistence of the
+    # resulting metadata remains best-effort later, but invalid mode/policy
+    # must never be reduced to a warning followed by node.run().
+    validate_strategy_accounting_startup(cfg)
 
     # ── API key check (skip for dry-run — uses public endpoints) ──────────
     if not dry_run:

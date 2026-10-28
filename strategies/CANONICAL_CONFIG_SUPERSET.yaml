@@ -5,6 +5,18 @@
 # Fields: 173 total - 37 shared+uniform (active), 9 shared-but-divergent (commented), 127 strategy-specific (commented).
 # Each strategy config is a SUBSET of this template: copy it, then keep the lines you need.
 
+# ---- Shared Phase 3 capital policy (runner-validated; never copied into strategy dataclasses) ----
+capital:
+  pool: binance_usdtm_futures
+  allocation_pct: null
+  compounding: realized_only
+  compounding_enabled: false
+  safety_buffer_pct: "0.00"
+  sizing_basis: realized_wallet
+  slicing:
+    mode: equal_max_open_trade_fraction
+    fraction: null
+
 # ---- Shared core: declared by ALL strategies, same default - active ----
 daily_kill_threshold: 0.08   # all strategies
 db_path: ''   # all strategies

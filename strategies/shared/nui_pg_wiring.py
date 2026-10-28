@@ -72,6 +72,10 @@ from strategies.shared.hard_floor_stop import (
     resolve_force_exit_target_position_ids,
 )
 from strategies.shared.command_lifecycle import install_command_lifecycle
+from strategies.shared.capital_policy import (
+    legacy_initial_equity_client_kwargs,
+    legacy_initial_equity_metadata,
+)
 
 
 DEFAULT_HEARTBEAT_INTERVAL_SECS = 180
@@ -339,7 +343,7 @@ def seed_strategy_config_metadata(client, cfg) -> None:
     if client is None:
         return
     payload = {
-        "initial_equity":   float(getattr(cfg, "initial_equity", 0.0) or 0.0),
+        **legacy_initial_equity_metadata(cfg),
         "venue":            str(getattr(cfg, "venue", "BINANCE") or "BINANCE").upper(),
         "timeframe":        str(getattr(cfg, "timeframe", "5m") or "5m"),
         "dry_run":          bool(getattr(cfg, "dry_run", True)),
@@ -408,7 +412,6 @@ def init_nui_and_pg(strategy) -> None:
         version=cfg.nui_version,
         mode=_resolve_nui_mode(cfg),
         venue=DEFAULT_VENUE,
-        initial_equity=cfg.initial_equity,
         account_type=DEFAULT_ACCOUNT_TYPE,
         runtime_account_id=_resolve_single_runtime_account_id(strategy),
         runtime_declared_position_mode=str(
@@ -416,6 +419,7 @@ def init_nui_and_pg(strategy) -> None:
         ).strip().upper(),
         runtime_position_mode_source="runner_config",
         runtime_nt_strategy_id=str(strategy.id),
+        **legacy_initial_equity_client_kwargs(cfg),
     )
 
     # 3) force_exit is NO LONGER wired on the SDK-daemon command-callback path

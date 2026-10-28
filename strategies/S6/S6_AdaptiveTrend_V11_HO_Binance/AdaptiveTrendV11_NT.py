@@ -4083,6 +4083,7 @@ class AdaptiveTrendV11_NTStrategy(
                 else ""
             )
             # NautilusUIClient is a dataclass — strategy_id and display_name are required
+            from strategies.shared.capital_policy import legacy_initial_equity_client_kwargs
             self._nui_client = sdk.NautilusUIClient(
                 strategy_id    = self._cfg.nui_strategy_id,
                 display_name   = self._cfg.nui_display_name,
@@ -4092,13 +4093,6 @@ class AdaptiveTrendV11_NTStrategy(
                 trades_db_path = self._cfg.trades_db_path,
                 venue          = "BINANCE",
                 poll_interval_s = getattr(self._cfg, 'nui_heartbeat_interval_m', 3) * 60,
-                # CAPITAL-TRUTH 2026-04-26: thread initial_equity from YAML
-                # so the SDK persists it to strategies.initial_equity. Without
-                # this PG showed initial_equity=None for at_v11_ho even though
-                # the YAML had 1500.0 — broke per-strategy capital aggregation
-                # in the NUI Total-Equity tile. S11/S1V1C/S1V12 already pass it;
-                # S6 was the lone holdout.
-                initial_equity = float(self._cfg.initial_equity),
                 account_type = "futures",
                 runtime_account_id = runtime_account_id,
                 runtime_declared_position_mode = str(
@@ -4106,20 +4100,15 @@ class AdaptiveTrendV11_NTStrategy(
                 ).strip().upper(),
                 runtime_position_mode_source = "runner_config",
                 runtime_nt_strategy_id = str(self.id),
+                **legacy_initial_equity_client_kwargs(self._cfg),
             )
 
             # actor=self auto-wires SDK default handlers for force_exit,
             # reduce_position, resubmit_order via NT primitives. Custom
             # callback below overwrites the force_exit default.
             self._nui_client.register(actor=self)
-            self._nui_client.set_config({
-                "initial_equity":  self._cfg.initial_equity,
-                "venue":           self._cfg.venue.upper(),
-                "timeframe":       self._cfg.timeframe,
-                "dry_run":         self._cfg.dry_run,
-                "max_long_trades": self._cfg.max_long_trades,
-                "max_short_trades": self._cfg.max_short_trades,
-            })
+            from strategies.shared.nui_pg_wiring import seed_strategy_config_metadata
+            seed_strategy_config_metadata(self._nui_client, self._cfg)
             # Capability flags: enable only controls that this strategy enforces.
             self._nui_client.set_metadata("cap_pause_entries", "true")
             self._nui_client.set_metadata("cap_pair_locks", "true")

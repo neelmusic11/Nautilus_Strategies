@@ -2027,6 +2027,7 @@ class Newstrategy4dcaCTL_NTStrategy(
         try:
             sys.path.insert(0, "/app/sdk")
             from client import NautilusUIClient
+            from strategies.shared.capital_policy import legacy_initial_equity_client_kwargs
             self._nui_client = NautilusUIClient(
                 strategy_id=self._cfg.nui_strategy_id,
                 display_name=self._cfg.nui_display_name,
@@ -2036,11 +2037,7 @@ class Newstrategy4dcaCTL_NTStrategy(
                 trades_db_path=self._cfg.trades_db_path,
                 venue="BINANCE",
                 poll_interval_s=self._cfg.nui_heartbeat_interval_m * 60,
-                # Capital truth source: pass config-declared initial_equity so
-                # SDK.register() can detect mid-session capital edits and
-                # atomically reset equity_peak + peak_seeded_at. See
-                # ops/docs/system/CAPITAL_TRUTH_SOURCE.md.
-                initial_equity=float(self._cfg.initial_equity),
+                **legacy_initial_equity_client_kwargs(self._cfg),
             )
             # actor=self auto-wires SDK default handlers for force_exit,
             # reduce_position, and resubmit_order via NT primitives so the

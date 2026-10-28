@@ -106,6 +106,17 @@ nt:
 symbol_map:
   PEPE: 1000PEPE
 
+capital:
+  pool: binance_usdtm_futures
+  allocation_pct: null
+  compounding: realized_only
+  compounding_enabled: false
+  safety_buffer_pct: "0.00"
+  sizing_basis: realized_wallet
+  slicing:
+    mode: signal_weighted
+    fraction: null
+
 strategy:
   # Seed universe — initial WebSocket subscriptions for bar warmup.
   # Calibration loads ALL 650 symbols from SQLite DB (not just these 30).

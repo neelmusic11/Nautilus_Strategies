@@ -5,6 +5,7 @@ import importlib.util
 import inspect
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,12 +14,31 @@ ROOT = Path(__file__).resolve().parents[1]
 RUNNER_PATH = ROOT / "strategies" / "run.py"
 
 
+@pytest.fixture(autouse=True)
+def _immutable_strategy_accounting_settings(monkeypatch):
+    from strategies.shared import capital_policy
+
+    monkeypatch.setattr(
+        capital_policy,
+        "_load_nt_get_settings",
+        lambda: lambda: SimpleNamespace(strategy_accounting_mode="off"),
+    )
+
+
 def _load_runner():
     spec = importlib.util.spec_from_file_location("nt_v3_runner_module", RUNNER_PATH)
     module = importlib.util.module_from_spec(spec)
     assert spec is not None and spec.loader is not None
     spec.loader.exec_module(module)
     return module
+
+
+def _mark_durable_claim_lookup_available(monkeypatch, runner):
+    monkeypatch.setattr(
+        runner,
+        "_pg_strategy_claim_snapshot_for_strategy",
+        lambda strategy_id: runner._StrategyClaimSnapshot((), strategy_id, True),
+    )
 
 
 def _base_cfg():
@@ -866,6 +886,7 @@ def test_pg_claim_symbols_open_managed_row_does_not_require_audit_trail(monkeypa
 
 def test_build_external_order_claims_merges_pg_reclaim_symbols(monkeypatch):
     runner = _load_runner()
+    _mark_durable_claim_lookup_available(monkeypatch, runner)
     cfg = {
         "account": "spot",
         "symbol_map": {},
@@ -904,7 +925,7 @@ def test_build_external_order_claims_merges_explicit_pg_claims(monkeypatch):
     monkeypatch.setattr(
         runner,
         "_pg_explicit_claim_instrument_ids_for_strategy",
-        lambda _sid: ["BTCUSDT-PERP.BINANCE", "ETHUSDT-PERP.BINANCE"],
+        lambda _sid, **_: ["BTCUSDT-PERP.BINANCE", "ETHUSDT-PERP.BINANCE"],
     )
 
     claims = runner._build_external_order_claims(cfg)
@@ -931,14 +952,16 @@ def test_build_external_order_claims_does_not_claim_yaml_universe_without_owners
         },
     }
     monkeypatch.setattr(runner, "_pg_claim_symbols_for_strategy", lambda _sid: [])
-    monkeypatch.setattr(runner, "_pg_explicit_claim_instrument_ids_for_strategy", lambda _sid: [])
+    monkeypatch.setattr(
+        runner, "_pg_explicit_claim_instrument_ids_for_strategy", lambda _sid, **_: []
+    )
 
     claims = runner._build_external_order_claims(cfg)
 
     assert claims == []
 
 
-def test_explicit_pg_claim_conflict_fails_closed(monkeypatch):
+def test_explicit_pg_claim_conflict_is_diagnostic_without_dropping_wildcard(monkeypatch):
     runner = _load_runner()
 
     class _ConflictCursor:
@@ -955,9 +978,22 @@ def test_explicit_pg_claim_conflict_fails_closed(monkeypatch):
             self.calls += 1
 
         def fetchall(self):
-            if self.calls == 1:
-                return [("BTCUSDT-PERP.BINANCE",)]
-            return [("BTCUSDT-PERP.BINANCE", "other_strategy")]
+            return [
+                (
+                    "BTCUSDT-PERP.BINANCE",
+                    "BOTH",
+                    None,
+                    "ACTIVE",
+                    "s8_elliotv5ho_5m_binance_nt",
+                ),
+                (
+                    "BTCUSDT-PERP.BINANCE",
+                    "LONG",
+                    "BTCUSDT-PERP.BINANCE-LONG",
+                    "ACTIVE",
+                    "other_strategy",
+                ),
+            ]
 
     class _ConflictConn:
         closed = False
@@ -975,8 +1011,15 @@ def test_explicit_pg_claim_conflict_fails_closed(monkeypatch):
     )
     monkeypatch.setattr(runner, "_pg_connect", lambda _dsn: _ConflictConn())
 
-    with pytest.raises(RuntimeError, match="conflicting active external_order_claims"):
-        runner._pg_explicit_claim_instrument_ids_for_strategy("s8_elliotv5ho_5m_binance_nt")
+    snapshot = runner._pg_strategy_claim_snapshot_for_strategy(
+        "s8_elliotv5ho_5m_binance_nt"
+    )
+    assert runner._pg_explicit_claim_instrument_ids_for_strategy(
+        "s8_elliotv5ho_5m_binance_nt", snapshot=snapshot
+    ) == ["BTCUSDT-PERP.BINANCE"]
+    assert runner._pg_exact_claim_diagnostics_for_strategy(
+        "s8_elliotv5ho_5m_binance_nt", snapshot=snapshot
+    )["display_blocked"] is True
 
 
 # ── NT-V3 #44 regression coverage ────────────────────────────────────────────
@@ -1002,6 +1045,7 @@ def test_build_external_order_claims_handles_pg_returning_already_suffixed_symbo
     again. Doubled suffix is the bug signature; any output containing
     `USDT-PERPUSDT-PERP` is a regression."""
     runner = _load_runner()
+    _mark_durable_claim_lookup_available(monkeypatch, runner)
     cfg = {
         "account": "futures",
         "symbol_map": {},
@@ -1086,6 +1130,7 @@ def test_build_external_order_claims_preserves_1000_prefix_for_pepe(monkeypatch)
     → SAME `1000PEPEUSDT-PERP.BINANCE` (NOT
     `1000PEPEUSDT-PERPUSDT-PERP.BINANCE`)."""
     runner = _load_runner()
+    _mark_durable_claim_lookup_available(monkeypatch, runner)
     cfg = {
         "account": "futures",
         "symbol_map": {},
@@ -1117,6 +1162,7 @@ def test_build_external_order_claims_symbol_map_override_still_works(monkeypatch
     pipeline. If a strategy declares `symbol_map: {LAB: LABSPECIAL}`,
     the output base must be `LABSPECIAL`, not the normalized form."""
     runner = _load_runner()
+    _mark_durable_claim_lookup_available(monkeypatch, runner)
     cfg = {
         "account": "futures",
         "symbol_map": {"LAB": "LABSPECIAL"},
@@ -1213,6 +1259,7 @@ def test_build_external_order_claims_skips_empty_normalize_with_warn(
     triage path is clear."""
     import logging as _logging
     runner = _load_runner()
+    _mark_durable_claim_lookup_available(monkeypatch, runner)
     cfg = {
         "account": "futures",
         "symbol_map": {},
@@ -1289,6 +1336,7 @@ def test_build_external_order_claims_spot_path_handles_already_suffixed_symbols(
     the spot variant — without it, only the futures path is exercised
     by the new tests."""
     runner = _load_runner()
+    _mark_durable_claim_lookup_available(monkeypatch, runner)
     cfg = {
         "account": "spot",
         "symbol_map": {},
@@ -1343,6 +1391,7 @@ def test_build_external_order_claims_symbol_map_raw_key_override_still_fires(
     ``"PEPE"``, the claim MUST be ``"PEPESPECIALUSDT-PERP.BINANCE"``,
     not ``"1000PEPEUSDT-PERP.BINANCE"``."""
     runner = _load_runner()
+    _mark_durable_claim_lookup_available(monkeypatch, runner)
     cfg = {
         "account": "futures",
         "symbol_map": {"PEPE": "PEPESPECIAL"},
@@ -1381,6 +1430,7 @@ def test_build_external_order_claims_symbol_map_override_applies_to_venue_form_i
     fleet use bare-logical keys (PEPE/BONK/SHIB), so the change is
     behaviour-preserving for every real operator config."""
     runner = _load_runner()
+    _mark_durable_claim_lookup_available(monkeypatch, runner)
     cfg = {
         "account": "futures",
         "symbol_map": {"LAB": "LABSPECIAL"},
@@ -1421,6 +1471,7 @@ def test_build_external_order_claims_no_double_suffix_under_any_input(monkeypatc
     the count-only check."""
     import re as _re
     runner = _load_runner()
+    _mark_durable_claim_lookup_available(monkeypatch, runner)
     cfg = {
         "account": "futures",
         "symbol_map": {},
@@ -1503,6 +1554,7 @@ def test_reconciliation_instrument_ids_combines_universe_and_claims(monkeypatch)
     pytest.importorskip("nautilus_trader.model.identifiers")
     monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "local")
     runner = _load_runner()
+    _mark_durable_claim_lookup_available(monkeypatch, runner)
     monkeypatch.setattr(runner, "_pg_claim_symbols_for_strategy", lambda _sid: ["AAVE", "STRK"])
 
     values = runner.build_exec_engine_config_values(
@@ -1522,6 +1574,7 @@ def test_reconciliation_instrument_ids_dedupes_overlap(monkeypatch):
     pytest.importorskip("nautilus_trader.model.identifiers")
     monkeypatch.setenv("NTV3_NT_CORE_BUILD_MODE", "local")
     runner = _load_runner()
+    _mark_durable_claim_lookup_available(monkeypatch, runner)
     monkeypatch.setattr(runner, "_pg_claim_symbols_for_strategy", lambda _sid: ["AAVE", "STRK"])
 
     values = runner.build_exec_engine_config_values(

@@ -73,6 +73,7 @@ import sys
 import gc
 from collections import deque
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Optional
 
 import numpy as np
@@ -137,6 +138,10 @@ from strategies.shared.services.position_metadata_service import (
 from strategies.shared.order_sizing import quantize_qty_to_step
 from strategies.shared.risk_state import load_peak, save_peak
 from strategies.shared.trade_logging import record_open
+from strategies.shared.strategy_capital import (
+    configured_fixed_fraction,
+    record_shadow_entry_intent,
+)
 
 # Strategy-specific imports (core/ is a sibling directory)
 _S13_DIR = _Path(__file__).parent
@@ -1204,6 +1209,23 @@ class Newstrategy4dcaCTL_NTStrategy(
 
             # RR-W1-001: Register pending entry context with metadata
             coid = order.client_order_id.value
+            current_basis = Decimal(str(self._cfg.initial_equity))
+            shadow_multiplier = configured_fixed_fraction() or Decimal("0")
+            record_shadow_entry_intent(
+                self,
+                client_order_id=coid,
+                instrument_id=str(iid),
+                side="BUY",
+                position_side="BOTH",
+                desired_quantity=Decimal(str(qty)),
+                price_evidence=Decimal(str(price)),
+                price_evidence_source="strategy_entry_price",
+                current_basis=current_basis,
+                current_desired_capital=Decimal(str(STAKE_AMOUNT)),
+                shadow_multiplier=shadow_multiplier,
+                leverage=None,
+                margin_mode=None,
+            )
             self._pending_entries[coid] = sym  # backward compat for symbol lookup
             self.register_pending_entry(coid, _S11EntryMetadata(
                 entry_tag=tag,

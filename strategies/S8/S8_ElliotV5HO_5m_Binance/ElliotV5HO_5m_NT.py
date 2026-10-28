@@ -59,6 +59,7 @@ import sqlite3
 import time as _time
 from collections import deque
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path as _Path
 from typing import Optional
 
@@ -77,6 +78,7 @@ from strategies.shared.futures_risk import (
 from strategies.shared.nui_pg_wiring import init_nui_and_pg, register_force_exit_callback
 from strategies.shared.position_recovery import load_open_positions_from_pg
 from strategies.shared.pnl_heartbeat import get_strategy_open_upnl_from_pg
+from strategies.shared.strategy_capital import record_shadow_entry_intent
 from strategies.S8.S8_ElliotV5HO_5m_Binance.core.regime_leverage import (
     S8LeverageController,
 )
@@ -1218,6 +1220,8 @@ class ElliotV5HO_NT(
     def _confirm_regime_before_entry(self, instrument_symbol: str) -> bool:
         """Confirm current isolated leverage before a genuinely new entry."""
 
+        self._entry_leverage_evidence = None
+
         if not self._regime_enabled():
             return True
         grace_error = self._regime_grace_precondition_error()
@@ -1300,6 +1304,10 @@ class ElliotV5HO_NT(
                 self._regime_log_error(record.error),
             )
             return False
+        self._entry_leverage_evidence = (
+            Decimal(str(record.item.leverage)),
+            record.item.margin_type,
+        )
         return True
 
     def _open_position(self, canon: str, bar: Bar) -> None:
@@ -1316,9 +1324,10 @@ class ElliotV5HO_NT(
             return
         if not self._confirm_regime_before_entry(inst_id.symbol.value):
             return
+        size_mult = self._sl_size_mult(canon)
         qty_raw = (self.cfg.initial_equity / max(self.cfg.max_open_trades, 1)) \
             * (1 - self.cfg.fee) / float(bar.close)
-        qty_raw *= self._sl_size_mult(canon)
+        qty_raw *= size_mult
         try:
             qty = instrument.make_qty(qty_raw)
         except ValueError:
@@ -1333,6 +1342,28 @@ class ElliotV5HO_NT(
             inst_id.symbol.value,
             self._entry_sequence[canon],
             PositionSide.LONG,
+        )
+        current_basis = Decimal(str(self.cfg.initial_equity))
+        shadow_multiplier = (
+            (Decimal("1") - Decimal(str(self.cfg.fee)))
+            * Decimal(str(size_mult))
+            / Decimal(str(max(self.cfg.max_open_trades, 1)))
+        )
+        leverage_evidence = getattr(self, "_entry_leverage_evidence", None)
+        record_shadow_entry_intent(
+            self,
+            client_order_id=order.client_order_id.value,
+            instrument_id=str(inst_id),
+            side="BUY",
+            position_side="LONG",
+            desired_quantity=Decimal(str(qty)),
+            price_evidence=Decimal(str(bar.close)),
+            price_evidence_source="strategy_bar_close",
+            current_basis=current_basis,
+            current_desired_capital=current_basis * shadow_multiplier,
+            shadow_multiplier=shadow_multiplier,
+            leverage=leverage_evidence[0] if leverage_evidence else None,
+            margin_mode=leverage_evidence[1] if leverage_evidence else None,
         )
         self.register_pending_entry(order.client_order_id.value, _EntryMeta(canon=canon, entry_price=float(bar.close)))
         self.submit_order(order, position_id=pid)

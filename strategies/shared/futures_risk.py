@@ -85,6 +85,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass
+from decimal import Decimal
 from numbers import Number
 from typing import TYPE_CHECKING, Callable, Iterable, Optional
 
@@ -92,6 +93,7 @@ import requests
 from urllib3.util import Timeout as TransportTimeout
 
 from strategies.shared.signing import binance_headers, sign_query
+from strategies.shared.strategy_capital import compare_strategy_capital_basis
 
 if TYPE_CHECKING:
     from nautilus_trader.trading.strategy import Strategy
@@ -837,7 +839,7 @@ def ensure_symbol_config(
     )
 
 
-def get_strategy_equity(strategy: "Strategy") -> float:
+def _legacy_strategy_equity(strategy: "Strategy") -> float:
     """Per-strategy live equity (mark-to-market), isolated from other strategies.
 
     Returns:
@@ -918,6 +920,23 @@ def get_strategy_equity(strategy: "Strategy") -> float:
             pass
 
     return initial + realized + unrealized
+
+
+def get_strategy_equity(strategy: "Strategy") -> float:
+    """Preserve the public float API while observing one Decimal snapshot.
+
+    Phase 3 keeps the existing equity as the submitted sizing basis.  In
+    live/demo shadow mode the shared adapter reads and compares the frozen
+    allocation, but its result cannot resize or reject the entry.
+    """
+    current = Decimal(str(_legacy_strategy_equity(strategy)))
+    snapshot = compare_strategy_capital_basis(
+        strategy,
+        current_basis=current,
+        current_desired_capital=current,
+        shadow_multiplier=Decimal("1"),
+    )
+    return float(snapshot.current_basis)
 
 
 def _get_client() -> FuturesRiskClient:

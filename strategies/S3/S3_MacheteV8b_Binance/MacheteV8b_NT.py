@@ -37,6 +37,7 @@ import sqlite3
 import time as _time
 from collections import deque
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path as _Path
 from typing import Optional
 
@@ -54,6 +55,7 @@ from strategies.shared.hard_floor_stop import SAFETY_ORDER_TAG  # I-1 safety-ord
 from strategies.shared.nui_pg_wiring import init_nui_and_pg, register_force_exit_callback
 from strategies.shared.pnl_heartbeat import get_strategy_open_upnl_from_pg
 from strategies.shared.position_recovery import load_open_positions_from_pg
+from strategies.shared.strategy_capital import record_shadow_entry_intent
 
 # B-007 (S3, 5th fleet deletion): S3 no longer inherits the 4 shared mixins.
 # All four CARRIED BEHAVIOR in S3 (like S5, unlike S6/S1V1C/S11 where SLGate +
@@ -1527,8 +1529,9 @@ class MacheteV8b_NT(
             equity = self.cfg.initial_equity
 
         price   = float(bar.close)
+        size_mult = self._sl_size_mult(canon)
         qty_raw = (equity / self.cfg.max_open_trades) / price
-        qty_raw *= self._sl_size_mult(canon)
+        qty_raw *= size_mult
         try:
             qty = instrument.make_qty(qty_raw)
         except ValueError:
@@ -1549,6 +1552,23 @@ class MacheteV8b_NT(
             inst_id.symbol.value,
             self._entry_sequence[canon],
             PositionSide.LONG,
+        )
+        current_basis = Decimal(str(equity))
+        shadow_multiplier = Decimal(str(size_mult)) / Decimal(str(self.cfg.max_open_trades))
+        record_shadow_entry_intent(
+            self,
+            client_order_id=order.client_order_id.value,
+            instrument_id=str(inst_id),
+            side="BUY",
+            position_side="LONG",
+            desired_quantity=Decimal(str(qty)),
+            price_evidence=Decimal(str(price)),
+            price_evidence_source="strategy_bar_close",
+            current_basis=current_basis,
+            current_desired_capital=current_basis * shadow_multiplier,
+            shadow_multiplier=shadow_multiplier,
+            leverage=None,
+            margin_mode=None,
         )
         self.register_pending_entry(order.client_order_id.value, _EntryMeta(canon=canon, entry_price=price))
         self.submit_order(order, position_id=pid)

@@ -197,6 +197,7 @@ import logging
 import sys
 from collections import deque
 from dataclasses import dataclass, field
+from decimal import Decimal
 
 import numpy as np
 import pandas as pd
@@ -253,6 +254,7 @@ from strategies.shared.log_truth import (
     fetch_log_truth_keys as _fetch_log_truth_keys,
     is_strategy_owned_position as _is_strategy_owned_position,
 )
+from strategies.shared.strategy_capital import record_shadow_entry_intent
 
 # Per-strategy prefix tokens for log-truth admission. Narrowing the fleet-wide
 # default prevents cross-strategy phantom adoption (e.g. AT-V11 admitting an
@@ -3183,6 +3185,37 @@ class AdaptiveTrendV11_NTStrategy(
                 time_in_force=TimeInForce.IOC,
             )
             coid = str(order.client_order_id)
+            current_basis = Decimal(str(live_equity))
+            shadow_multiplier = (
+                (Decimal("1") - Decimal(str(buffer_pct)))
+                * Decimal(str(weight))
+            )
+            leverage = (
+                Decimal(str(self._leverage_for_regime()))
+                if self._cfg.leverage_enabled and self._fr_ready
+                else None
+            )
+            margin_mode = (
+                self._cfg.leverage_margin_type
+                if leverage is not None
+                else None
+            )
+            record_shadow_entry_intent(
+                self,
+                client_order_id=coid,
+                instrument_id=str(iid),
+                side=side.name,
+                position_side="LONG" if direction == "long" else "SHORT",
+                desired_quantity=Decimal(str(qty)),
+                price_evidence=Decimal(str(entry_price)),
+                price_evidence_source="strategy_entry_price",
+                price_evidence_at=bar_ts.to_pydatetime(),
+                current_basis=current_basis,
+                current_desired_capital=current_basis * shadow_multiplier,
+                shadow_multiplier=shadow_multiplier,
+                leverage=leverage,
+                margin_mode=margin_mode,
+            )
             self._pending_entries[coid] = {
                 "sym": sym,
                 "initial_stop": float(initial_stop),

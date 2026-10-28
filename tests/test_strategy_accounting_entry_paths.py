@@ -1,0 +1,525 @@
+from __future__ import annotations
+
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pytest
+
+
+def _capital_policy(pool: str = "binance_usdtm_futures", mode: str = "signal_weighted"):
+    from strategies.shared.capital_policy import parse_capital_policy
+
+    return parse_capital_policy(
+        {
+            "pool": pool,
+            "allocation_pct": None,
+            "compounding": "realized_only",
+            "compounding_enabled": False,
+            "safety_buffer_pct": "0.00",
+            "sizing_basis": "realized_wallet",
+            "slicing": {
+                "mode": mode,
+                "fraction": "0.25" if mode == "fixed_fraction" else None,
+            },
+        }
+    )
+
+
+class _Client:
+    def __init__(self, snapshot=None, *, result=True):
+        self.snapshot = snapshot
+        self.result = result
+        self.reads = []
+        self.intents = []
+
+    def read_strategy_capital_snapshot(self, *, pool):
+        self.reads.append(pool)
+        return self.snapshot
+
+    def record_strategy_entry_intent(self, **kwargs):
+        self.intents.append(kwargs)
+        return self.result
+
+
+class _Log:
+    def __init__(self):
+        self.messages = []
+
+    def warning(self, message):
+        self.messages.append(str(message))
+
+
+def _strategy(client):
+    return SimpleNamespace(
+        _nui_client=client,
+        cfg=SimpleNamespace(nui_strategy_id="strategy-a"),
+        id="Strategy-A-001",
+        log=_Log(),
+    )
+
+
+def _configure(*, accounting_mode="shadow", runtime_mode="demo", policy=None):
+    from strategies.shared.strategy_capital import configure_strategy_capital_runtime
+
+    configure_strategy_capital_runtime(
+        accounting_mode=accounting_mode,
+        runtime_mode=runtime_mode,
+        policy=policy or _capital_policy(),
+    )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_capital_runtime():
+    _configure(accounting_mode="off", runtime_mode="dry", policy=_capital_policy())
+    yield
+    _configure(accounting_mode="off", runtime_mode="dry", policy=_capital_policy())
+
+
+def test_decimal_shadow_basis_compares_without_changing_current_desired_capital():
+    from strategies.shared.strategy_capital import compare_strategy_capital_basis
+
+    _configure()
+    client = _Client({"frozen_allocated_budget": Decimal("900.123456789")})
+    result = compare_strategy_capital_basis(
+        _strategy(client),
+        current_basis=Decimal("500.333333333"),
+        current_desired_capital=Decimal("25.01666666665"),
+        shadow_multiplier=Decimal("0.05"),
+    )
+
+    assert result.current_desired_capital == Decimal("25.01666666665")
+    assert result.frozen_allocated_budget == Decimal("900.123456789")
+    assert result.shadow_desired_capital == Decimal("45.00617283945")
+    assert result.delta == Decimal("19.98950617280")
+    assert client.reads == ["binance_usdtm_futures"]
+    assert all(isinstance(value, Decimal) for value in (
+        result.current_basis,
+        result.current_desired_capital,
+        result.frozen_allocated_budget,
+        result.shadow_desired_capital,
+        result.delta,
+    ))
+
+
+def test_off_and_simulation_modes_preserve_legacy_behavior_without_accounting_reads():
+    from strategies.shared.strategy_capital import compare_strategy_capital_basis
+
+    client = _Client({"frozen_allocated_budget": Decimal("999")})
+    strategy = _strategy(client)
+    for accounting_mode, runtime_mode in (("off", "demo"), ("shadow", "dry")):
+        _configure(accounting_mode=accounting_mode, runtime_mode=runtime_mode)
+        result = compare_strategy_capital_basis(
+            strategy,
+            current_basis=Decimal("100"),
+            current_desired_capital=Decimal("10"),
+            shadow_multiplier=Decimal("0.1"),
+        )
+        assert result.current_desired_capital == Decimal("10")
+        assert result.frozen_allocated_budget is None
+    assert client.reads == []
+
+
+def test_off_entry_intent_skips_malformed_inputs_and_publishes_nothing():
+    from strategies.shared.strategy_capital import record_shadow_entry_intent
+
+    _configure(accounting_mode="off", runtime_mode="demo")
+    client = _Client({"frozen_allocated_budget": Decimal("999")})
+    strategy = _strategy(client)
+
+    assert record_shadow_entry_intent(
+        strategy,
+        client_order_id="OFF-MALFORMED",
+        instrument_id="ETHUSDT-PERP.BINANCE",
+        side="BUY",
+        position_side="LONG",
+        desired_quantity=object(),
+        price_evidence=Decimal("NaN"),
+        price_evidence_source="unused",
+        current_basis=object(),
+        current_desired_capital=Decimal("Infinity"),
+        shadow_multiplier=object(),
+        leverage=object(),
+        margin_mode=object(),
+    ) is False
+    assert client.reads == []
+    assert client.intents == []
+    assert not hasattr(strategy, "_strategy_capital_snapshot")
+    assert strategy.log.messages == []
+
+
+def test_shadow_intent_uses_exact_client_contract_and_never_resizes_quantity():
+    from strategies.shared.strategy_capital import record_shadow_entry_intent
+
+    _configure()
+    client = _Client({"frozen_allocated_budget": Decimal("800")})
+    strategy = _strategy(client)
+    original_quantity = Decimal("1.23456789")
+
+    recorded = record_shadow_entry_intent(
+        strategy,
+        client_order_id="S6-ORDER-1",
+        instrument_id="BTCUSDT-PERP.BINANCE",
+        side="BUY",
+        position_side="LONG",
+        desired_quantity=original_quantity,
+        price_evidence=Decimal("60000.123456"),
+        price_evidence_source="strategy_entry_price",
+        current_basis=Decimal("500"),
+        current_desired_capital=Decimal("50"),
+        shadow_multiplier=Decimal("0.1"),
+        leverage=Decimal("3"),
+        margin_mode="ISOLATED",
+    )
+
+    assert recorded is True
+    assert len(client.intents) == 1
+    intent = client.intents[0]
+    assert intent["request_id"] == "S6-ORDER-1"
+    assert intent["desired_quantity"] == original_quantity
+    assert intent["desired_notional"] == original_quantity * Decimal("60000.123456")
+    assert intent["desired_capital"] == Decimal("50")
+    assert intent["leverage"] == Decimal("3")
+    assert intent["margin_mode"] == "ISOLATED"
+    assert intent["intent_config_hash"] == _capital_policy().policy_hash
+    assert "reservation" not in intent
+    assert "claim" not in intent
+
+
+def test_missing_futures_leverage_evidence_is_durably_recorded_as_unknown():
+    from strategies.shared.strategy_capital import record_shadow_entry_intent
+
+    _configure()
+    client = _Client({"frozen_allocated_budget": Decimal("800")})
+    strategy = _strategy(client)
+    recorded = record_shadow_entry_intent(
+        strategy,
+        client_order_id="S3-ORDER-1",
+        instrument_id="ETHUSDT-PERP.BINANCE",
+        side="BUY",
+        position_side="LONG",
+        desired_quantity=Decimal("1"),
+        price_evidence=Decimal("2500"),
+        price_evidence_source="strategy_bar_close",
+        current_basis=Decimal("100"),
+        current_desired_capital=Decimal("10"),
+        shadow_multiplier=Decimal("0.1"),
+        leverage=None,
+        margin_mode=None,
+    )
+    assert recorded is True
+    assert len(client.intents) == 1
+    assert client.intents[0]["leverage"] is None
+    assert client.intents[0]["margin_mode"] is None
+
+
+@pytest.mark.parametrize("malformed", ("900", 900.0, object()))
+def test_malformed_authoritative_snapshot_is_diagnostic_and_entry_stays_nonblocking(malformed):
+    from strategies.shared.strategy_capital import record_shadow_entry_intent
+
+    _configure()
+    client = _Client({"frozen_allocated_budget": malformed})
+    strategy = _strategy(client)
+    assert record_shadow_entry_intent(
+        strategy,
+        client_order_id="S6-MALFORMED",
+        instrument_id="BTCUSDT-PERP.BINANCE",
+        side="BUY",
+        position_side="LONG",
+        desired_quantity=Decimal("1"),
+        price_evidence=Decimal("100"),
+        price_evidence_source="strategy_entry_price",
+        current_basis=Decimal("500"),
+        current_desired_capital=Decimal("50"),
+        shadow_multiplier=Decimal("0.1"),
+        leverage=Decimal("3"),
+        margin_mode="ISOLATED",
+    ) is True
+    assert len(client.intents) == 1
+    assert any("snapshot" in message for message in strategy.log.messages)
+
+
+def test_shadow_client_failure_is_nonblocking_and_does_not_change_inputs():
+    from strategies.shared.strategy_capital import record_shadow_entry_intent
+
+    _configure()
+    client = _Client({"frozen_allocated_budget": Decimal("800")}, result=False)
+    quantity = Decimal("2.5")
+    assert record_shadow_entry_intent(
+        _strategy(client),
+        client_order_id="S6-ORDER-2",
+        instrument_id="ETHUSDT-PERP.BINANCE",
+        side="SELL",
+        position_side="SHORT",
+        desired_quantity=quantity,
+        price_evidence=Decimal("2500"),
+        price_evidence_source="strategy_entry_price",
+        current_basis=Decimal("100"),
+        current_desired_capital=Decimal("10"),
+        shadow_multiplier=Decimal("0.1"),
+        leverage=Decimal("2"),
+        margin_mode="ISOLATED",
+    ) is False
+    assert quantity == Decimal("2.5")
+
+
+@pytest.mark.parametrize(
+    "malformed_field,malformed_value",
+    (
+        ("current_basis", Decimal("NaN")),
+        ("desired_quantity", object()),
+        ("price_evidence", Decimal("Infinity")),
+        ("shadow_multiplier", object()),
+        ("snapshot", object()),
+    ),
+)
+def test_shadow_malformed_accounting_evidence_never_interrupts_real_s3_entry(
+    monkeypatch, malformed_field, malformed_value
+):
+    from strategies.S3.S3_MacheteV8b_Binance import MacheteV8b_NT as module
+    from strategies.shared.strategy_capital import record_shadow_entry_intent
+
+    _configure()
+    events, submitted = [], []
+    snapshot_value = (
+        malformed_value if malformed_field == "snapshot" else Decimal("800")
+    )
+    client = _Client({"frozen_allocated_budget": snapshot_value})
+    order = SimpleNamespace(client_order_id=SimpleNamespace(value="S3-NONBLOCKING"))
+    instrument = SimpleNamespace(make_qty=lambda value: Decimal("0.3"))
+    strategy = SimpleNamespace(
+        cfg=SimpleNamespace(
+            venue="BINANCE",
+            max_open_trades=10,
+            initial_equity=400,
+            position_id_prefix="S3-",
+            nui_strategy_id="strategy-a",
+        ),
+        cache=SimpleNamespace(
+            positions_open=lambda **_: [], instrument=lambda _: instrument
+        ),
+        id="S3",
+        _nui_client=client,
+        log=_Log(),
+        _positions={},
+        _entry_sequence={},
+        _sl_size_mult=lambda _: 0.6,
+        order_factory=SimpleNamespace(
+            market=lambda **kwargs: setattr(order, "quantity", kwargs["quantity"])
+            or order
+        ),
+        register_pending_entry=lambda *args: events.append("pending"),
+        submit_order=lambda *args, **kwargs: (
+            events.append("submit"),
+            submitted.append((args, kwargs)),
+        ),
+    )
+
+    def malformed_record(*args, **kwargs):
+        if malformed_field != "snapshot":
+            kwargs[malformed_field] = malformed_value
+        return record_shadow_entry_intent(*args, **kwargs)
+
+    monkeypatch.setattr(module, "build_hedging_position_id", lambda *args: "PID")
+    monkeypatch.setattr(module, "get_strategy_equity", lambda _: 500)
+    monkeypatch.setattr(module, "record_shadow_entry_intent", malformed_record)
+
+    module.MacheteV8b_NT._open_position(
+        strategy, "ETH", SimpleNamespace(close=100)
+    )
+
+    assert events == ["pending", "submit"]
+    assert len(submitted) == 1
+    assert submitted[0][0][0].quantity == Decimal("0.3")
+    assert strategy._positions["ETH"] == 100
+    assert strategy.log.messages
+
+
+def _entry_capture(events, captured):
+    def capture(*args, **kwargs):
+        events.append("intent")
+        captured.append(kwargs)
+        return True
+
+    return capture
+
+
+def _assert_entry_parity(
+    events, captured, submitted, *, quantity, basis, capital, multiplier
+):
+    assert events == ["intent", "pending", "submit"]
+    assert len(captured) == 1
+    assert len(submitted) == 1
+    assert captured[0]["desired_quantity"] == Decimal(quantity)
+    assert captured[0]["current_basis"] == Decimal(basis)
+    assert captured[0]["current_desired_capital"] == Decimal(capital)
+    assert captured[0]["shadow_multiplier"] == Decimal(multiplier)
+    assert Decimal(str(submitted[0][0][0].quantity)) == Decimal(quantity)
+
+
+def test_s3_real_entry_seam_preserves_quantity_basis_and_ordering(monkeypatch):
+    from strategies.S3.S3_MacheteV8b_Binance import MacheteV8b_NT as module
+
+    events, captured, submitted = [], [], []
+    order = SimpleNamespace(client_order_id=SimpleNamespace(value="S3-CID"))
+    instrument = SimpleNamespace(make_qty=lambda value: value)
+    strategy = SimpleNamespace(
+        cfg=SimpleNamespace(venue="BINANCE", max_open_trades=10, initial_equity=400, position_id_prefix="S3-"),
+        cache=SimpleNamespace(positions_open=lambda **_: [], instrument=lambda _: instrument),
+        portfolio=SimpleNamespace(net_liquidation_value=lambda _: 500),
+        id="S3",
+        _positions={},
+        _entry_sequence={},
+        _sl_size_mult=lambda _: 0.6,
+        order_factory=SimpleNamespace(
+            market=lambda **kwargs: setattr(order, "quantity", kwargs["quantity"]) or order
+        ),
+        register_pending_entry=lambda *args: events.append("pending"),
+        submit_order=lambda *args, **kwargs: (events.append("submit"), submitted.append((args, kwargs))),
+    )
+    monkeypatch.setattr(module, "build_hedging_position_id", lambda *args: "PID")
+    monkeypatch.setattr(module, "record_shadow_entry_intent", _entry_capture(events, captured))
+    module.MacheteV8b_NT._open_position(strategy, "ETH", SimpleNamespace(close=100))
+    _assert_entry_parity(
+        events, captured, submitted,
+        quantity="0.3", basis="500", capital="30.00", multiplier="0.06",
+    )
+    assert captured[0]["leverage"] is None and captured[0]["margin_mode"] is None
+
+
+@pytest.mark.parametrize(
+    "module_name,class_name,bar_count_name,expected_quantity",
+    (
+        ("strategies.S4.S4_RalliV1_Binance.RalliV1_NT", "RalliV1_NTStrategy", "bar_count_5m", "0.3996"),
+        ("strategies.S5.S5_ElliotV5HO_30m_Binance.ElliotV5HO_30m_NT", "ElliotV5HO_30m_NTStrategy", "bar_count_30m", "0.3996"),
+    ),
+)
+def test_s4_s5_real_entry_seams_preserve_quantity_basis_and_ordering(
+    monkeypatch, module_name, class_name, bar_count_name, expected_quantity
+):
+    import importlib
+
+    module = importlib.import_module(module_name)
+    events, captured, submitted = [], [], []
+    order = SimpleNamespace(client_order_id=SimpleNamespace(value="CID"))
+    instrument_id = SimpleNamespace(symbol=SimpleNamespace(value="ETHUSDT-PERP"), __str__=lambda self: "ETHUSDT-PERP.BINANCE")
+    instrument = SimpleNamespace(make_qty=lambda value: value)
+    state = SimpleNamespace(
+        instrument_id=instrument_id,
+        entry_price=None,
+        entry_tag="",
+        peak_price=None,
+        entry_bar_count=0,
+        entry_sequence=0,
+        position_id=None,
+        **{bar_count_name: 12},
+    )
+    strategy = SimpleNamespace(
+        cfg=SimpleNamespace(paper_mode=False, dry_run=False, initial_equity=400, max_open_trades=10, fee=0.001, position_id_prefix="PX-"),
+        cache=SimpleNamespace(instrument=lambda _: instrument),
+        clock=SimpleNamespace(timestamp_ns=lambda: 123),
+        id="strategy",
+        order_factory=SimpleNamespace(
+            market=lambda **kwargs: setattr(order, "quantity", kwargs["quantity"]) or order
+        ),
+        register_pending_entry=lambda *args: events.append("pending"),
+        submit_order=lambda *args, **kwargs: (events.append("submit"), submitted.append((args, kwargs))),
+    )
+    monkeypatch.setattr(module, "build_hedging_position_id", lambda *args: "PID")
+    monkeypatch.setattr(module, "record_shadow_entry_intent", _entry_capture(events, captured))
+    getattr(getattr(module, class_name), "_open_position")(
+        strategy, "ETH", state, entry_tag="tag", entry_price=100
+    )
+    _assert_entry_parity(
+        events, captured, submitted,
+        quantity=expected_quantity, basis="400", capital="39.9600", multiplier="0.0999",
+    )
+    assert captured[0]["leverage"] is None and captured[0]["margin_mode"] is None
+
+
+def test_s6_real_entry_seam_preserves_quantity_basis_and_ordering(monkeypatch):
+    from strategies.S6.S6_AdaptiveTrend_V11_HO_Binance import AdaptiveTrendV11_NT as module
+
+    events, captured, submitted = [], [], []
+    order = SimpleNamespace(client_order_id="S6-CID")
+    strategy = SimpleNamespace(
+        _instrument_ids={"ETH": "ETHUSDT-PERP.BINANCE"},
+        _recovery_complete=True,
+        cache=SimpleNamespace(instrument=lambda _: object()),
+        _cfg=SimpleNamespace(mark_price_enabled=True, margin_buffer_pct=0.05, dry_run=False, leverage_enabled=True, leverage_margin_type="ISOLATED"),
+        _equity=400,
+        _fr_ready=True,
+        _leverage_for_regime=lambda: 3,
+        _next_hedging_position_id=lambda *args: "PID",
+        order_factory=SimpleNamespace(
+            market=lambda **kwargs: setattr(order, "quantity", kwargs["quantity"]) or order
+        ),
+        _pending_entries={},
+        _current_month="2026-10",
+        _bar_buffers={"ETH": []},
+        register_pending_entry=lambda *args: events.append("pending"),
+        submit_order=lambda *args, **kwargs: (events.append("submit"), submitted.append((args, kwargs))),
+        id="S6",
+    )
+    monkeypatch.setattr(module, "get_strategy_equity", lambda _: 650)
+    monkeypatch.setattr(module, "quantize_qty_to_step", lambda value, *args, **kwargs: value)
+    monkeypatch.setattr(module, "record_shadow_entry_intent", _entry_capture(events, captured))
+    module.AdaptiveTrendV11_NTStrategy._submit_entry(
+        strategy, "ETH", "long", 100, 90, 0.1, ("ETH", 1, 2, 3, True),
+        __import__("pandas").Timestamp("2026-10-28T00:00:00Z"),
+    )
+    _assert_entry_parity(
+        events, captured, submitted,
+        quantity="0.6175", basis="650", capital="61.750", multiplier="0.095",
+    )
+    assert captured[0]["leverage"] == Decimal("3")
+
+
+def test_s11_real_entry_seam_preserves_quantity_basis_and_ordering(monkeypatch):
+    from strategies.S11.S11_ns4dca_Binance import Newstrategy4dcaCTL_NT as module
+
+    events, captured, submitted = [], [], []
+    order = SimpleNamespace(client_order_id=SimpleNamespace(value="S11-CID"))
+    strategy = SimpleNamespace(
+        _recovery_complete=True,
+        _cfg=SimpleNamespace(dry_run=False, initial_equity=400, max_open_trades=4),
+        _instrument_ids={"ETH": "ETHUSDT.BINANCE"},
+        cache=SimpleNamespace(instrument=lambda _: object()),
+        order_factory=SimpleNamespace(
+            market=lambda **kwargs: setattr(order, "quantity", kwargs["quantity"]) or order
+        ),
+        _pending_entries={},
+        register_pending_entry=lambda *args: events.append("pending"),
+        submit_order=lambda *args, **kwargs: (events.append("submit"), submitted.append((args, kwargs))),
+        id="S11",
+    )
+    monkeypatch.setattr(module, "quantize_qty_to_step", lambda value, *args, **kwargs: value)
+    monkeypatch.setattr(module, "configured_fixed_fraction", lambda: Decimal("0.25"))
+    monkeypatch.setattr(module, "record_shadow_entry_intent", _entry_capture(events, captured))
+    module.Newstrategy4dcaCTL_NTStrategy._open_position(strategy, "ETH", 25, "tag")
+    _assert_entry_parity(
+        events, captured, submitted,
+        quantity="4.0", basis="400", capital="100.0", multiplier="0.25",
+    )
+
+
+def test_futures_equity_public_api_uses_shared_snapshot_but_keeps_shadow_parity(monkeypatch):
+    from strategies.shared import futures_risk
+
+    captured = []
+
+    def compare(strategy, **kwargs):
+        captured.append(kwargs)
+        return SimpleNamespace(current_basis=kwargs["current_basis"])
+
+    monkeypatch.setattr(futures_risk, "compare_strategy_capital_basis", compare)
+    strategy = SimpleNamespace(
+        config=SimpleNamespace(initial_equity=Decimal("100")),
+        _realized_pnl_tally=Decimal("7.25"),
+        _latest_mark={},
+        cache=SimpleNamespace(positions_open=lambda **_: []),
+        id="Strategy-A-001",
+    )
+    assert futures_risk.get_strategy_equity(strategy) == 107.25
+    assert captured[0]["current_basis"] == Decimal("107.25")
+    assert captured[0]["current_desired_capital"] == Decimal("107.25")
+    assert captured[0]["shadow_multiplier"] == Decimal("1")

@@ -72,6 +72,7 @@ from strategies.shared.capital_policy import (
     parse_capital_policy,
     resolve_strategy_accounting_mode,
 )
+from strategies.shared.strategy_capital import configure_strategy_capital_runtime
 
 
 # ---------------------------------------------------------------------------
@@ -3100,7 +3101,12 @@ def main() -> None:
     # any node construction or non-local startup work; persistence of the
     # resulting metadata remains best-effort later, but invalid mode/policy
     # must never be reduced to a warning followed by node.run().
-    validate_strategy_accounting_startup(cfg)
+    accounting_mode, capital_policy = validate_strategy_accounting_startup(cfg)
+    configure_strategy_capital_runtime(
+        accounting_mode=accounting_mode,
+        runtime_mode=_resolve_mode_str(dry_run, demo, testnet),
+        policy=capital_policy,
+    )
 
     # ── API key check (skip for dry-run — uses public endpoints) ──────────
     if not dry_run:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import Future
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -92,6 +93,7 @@ class FakeController:
         self.confirmed = confirmed
         self.events = events if events is not None else []
         self.targets: list[int] = []
+        self.target = HEALTHY.target_leverage
         self.enqueued: list[tuple[str, ...]] = []
         self.closed = False
 
@@ -102,6 +104,7 @@ class FakeController:
     def set_target(self, leverage: int) -> int:
         self.events.append(("target", leverage))
         self.targets.append(leverage)
+        self.target = leverage
         return len(self.targets)
 
     def enqueue_open_symbols(self, symbols):
@@ -113,7 +116,9 @@ class FakeController:
     def confirm_before_entry(self, symbol: str):
         self.events.append(("confirm", symbol))
         return SimpleNamespace(
-            confirmed=self.confirmed, error=None if self.confirmed else "no"
+            confirmed=self.confirmed,
+            error=None if self.confirmed else "no",
+            item=SimpleNamespace(leverage=self.target, margin_type="ISOLATED"),
         )
 
     def metadata(self, snapshot, owned_symbols):
@@ -625,6 +630,11 @@ def test_pre_entry_failure_blocks_before_quantity_and_order(monkeypatch) -> None
     strategy._sl_size_mult = lambda canon: 1.0
     monkeypatch.setenv("FUTURES_DEFAULT_MARGIN_TYPE", "ISOLATED")
     monkeypatch.setattr(s8, "build_hedging_position_id", lambda *args: "PID")
+    monkeypatch.setattr(
+        s8,
+        "record_shadow_entry_intent",
+        lambda *args, **kwargs: pytest.fail("accounting intent recorded"),
+    )
 
     strategy._open_position("ETH", SimpleNamespace(close=100.0, ts_event=123))
 
@@ -668,6 +678,7 @@ def test_pre_entry_success_preserves_exact_unlevered_quantity(monkeypatch) -> No
     events: list[object] = []
     made_qty: list[float] = []
     submitted: list[object] = []
+    intents: list[dict[str, object]] = []
     strategy = _bare_strategy()
     tracker = FakeTracker()
     controller = FakeController(events=events)
@@ -679,21 +690,51 @@ def test_pre_entry_success_preserves_exact_unlevered_quantity(monkeypatch) -> No
     strategy._fake_cache = FakeCache(instrument=instrument, events=events)
     order = SimpleNamespace(client_order_id=SimpleNamespace(value="COID"))
     strategy._fake_order_factory = SimpleNamespace(
-        market=lambda **kwargs: events.append("order") or order
+        market=lambda **kwargs: (
+            events.append("order"),
+            setattr(order, "quantity", kwargs["quantity"]),
+            order,
+        )[-1]
     )
     strategy.register_pending_entry = lambda *args: events.append("register")
-    strategy.submit_order = lambda *args, **kwargs: submitted.append((args, kwargs))
+    strategy.submit_order = lambda *args, **kwargs: (
+        events.append("submit"),
+        submitted.append((args, kwargs)),
+    )
     strategy._sl_size_mult = lambda canon: 0.5
     monkeypatch.setenv("FUTURES_DEFAULT_MARGIN_TYPE", "ISOLATED")
     monkeypatch.setattr(s8, "build_hedging_position_id", lambda *args: "PID")
+    monkeypatch.setattr(
+        s8,
+        "record_shadow_entry_intent",
+        lambda *args, **kwargs: events.append("intent") or intents.append(kwargs) or True,
+    )
 
     strategy._open_position("ETH", SimpleNamespace(close=100.0, ts_event=123))
 
     expected = (10_000.0 / 10) * (1 - 0.0005) / 100.0 * 0.5
     assert made_qty == [expected]
     assert events.index("instrument") < events.index(("confirm", "ETHUSDT"))
-    assert events.index(("confirm", "ETHUSDT")) < events.index("order")
+    assert events.index(("confirm", "ETHUSDT")) < events.index("intent")
+    assert events.index("intent") < events.index("register") < events.index("submit")
+    assert intents == [
+        {
+            "client_order_id": "COID",
+            "instrument_id": "ETHUSDT-PERP.BINANCE",
+            "side": "BUY",
+            "position_side": "LONG",
+            "desired_quantity": Decimal(str(expected)),
+            "price_evidence": Decimal("100.0"),
+            "price_evidence_source": "strategy_bar_close",
+            "current_basis": Decimal("10000.0"),
+            "current_desired_capital": Decimal("499.750000"),
+            "shadow_multiplier": Decimal("0.049975"),
+            "leverage": Decimal("3"),
+            "margin_mode": "ISOLATED",
+        }
+    ]
     assert len(submitted) == 1
+    assert submitted[0][0][0].quantity == expected
 
 
 def test_database_regime_failure_confirms_fail_safe_one_x_before_entry(

@@ -1442,8 +1442,9 @@ class RalliV1_NTStrategy(
         )
 
     def _count_open_positions(self) -> int:
+        pending_entries = len(getattr(self, "_pending_entry_ctx", {}))
         try:
-            return len(self.cache.positions_open(strategy_id=self.id))
+            return len(self.cache.positions_open(strategy_id=self.id)) + pending_entries
         except Exception:
             return sum(
                 1 for st in self._states.values() if st.entry_price is not None

@@ -237,7 +237,7 @@ class Newstrategy4dcaCTL_NTConfig(StrategyConfig, frozen=True, forbid_unknown_fi
     # ── Execution ────────────────────────────────────────────────────────
     initial_equity: float = 4097.0
     dry_run:        bool  = True
-    max_open_trades: int  = 15
+    max_open_trades: int  = 10
     fee:            float = 0.001   # 0.10% per side (Binance spot)
 
     # ── Risk-state persistence (P02 / G4) ────────────────────────────────
@@ -472,14 +472,16 @@ class Newstrategy4dcaCTL_NTStrategy(
         return not self.portfolio.is_flat(iid)
 
     def _get_open_count(self) -> int:
-        """Count open positions.
+        """Count filled positions and entries awaiting a terminal event.
 
         Dry-run: len(_open_positions).
-        Live: NT cache positions_open count.
+        Live: NT cache positions_open count plus pending entries.
         """
         if self._cfg.dry_run:
             return len(self._open_positions)
-        return self.open_position_count()
+        return self.open_position_count() + len(
+            getattr(self, "_pending_entry_ctx", {})
+        )
 
     def _get_sym_metadata(self, sym: str) -> _S11EntryMetadata | None:
         """Get metadata for a symbol's position.

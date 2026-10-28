@@ -1358,7 +1358,10 @@ class MacheteV8b_NT(
 
     def _effective_open_count(self) -> int:
         self._refresh_pg_recovered_positions()
-        return max(self._cache_open_count(), len(self._effective_open_symbols()))
+        cache_and_pending = self._cache_open_count() + len(
+            getattr(self, "_pending_entry_ctx", {})
+        )
+        return max(cache_and_pending, len(self._effective_open_symbols()))
 
     def _has_open_or_pending(self, canon: str) -> bool:
         return canon in self._effective_open_symbols()

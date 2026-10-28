@@ -94,7 +94,7 @@ strategy:
   universe: []
 
   venue: BINANCE
-  dry_run: true     # flip to false at Gate 3 promotion; preserve before live cutover
+  dry_run: false    # Demo mode — submit paper orders to Binance Demo
 
   # Cold-start preload (C0.4) — paths set in compose overlay env via
   # bind-mount of /shared/master_data.sqlite.

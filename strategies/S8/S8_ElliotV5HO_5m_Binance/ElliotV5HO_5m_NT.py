@@ -75,6 +75,7 @@ from strategies.shared.futures_risk import (
     get_strategy_equity,
 )
 from strategies.shared.nui_pg_wiring import init_nui_and_pg, register_force_exit_callback
+from strategies.shared.position_recovery import load_open_positions_from_pg
 from strategies.shared.pnl_heartbeat import get_strategy_open_upnl_from_pg
 from strategies.S8.S8_ElliotV5HO_5m_Binance.core.regime_leverage import (
     S8LeverageController,
@@ -432,6 +433,7 @@ class ElliotV5HO_NT(
             allow_override=self.cfg.allow_bnb_discount,
         )
         init_nui_and_pg(self)
+        self._seed_positions_from_pg()
         register_force_exit_callback(self)
 
         # ── Resolve dynamic universe ──────────────────────────────────────────
@@ -660,12 +662,13 @@ class ElliotV5HO_NT(
             if (sig1 or sig2):
                 if self.cfg.rc1_enabled and not self._rc1_ok(canon, bar.ts_event):
                     return
-                if len(self._positions) < self.cfg.max_open_trades:
+                open_count = self._count_open_positions()
+                if open_count < self.cfg.max_open_trades:
                     log.info(
                         "[SL-04] %s ENTRY close=%.4f ewo=%.3f rsi=%.1f "
                         "sig1=%s sig2=%s open=%d/%d",
                         canon, close, ewo, st.rsi_val,
-                        sig1, sig2, len(self._positions) + 1, self.cfg.max_open_trades,
+                        sig1, sig2, open_count + 1, self.cfg.max_open_trades,
                     )
                     if self.cfg.g7_volume_sort:
                         ts_key = int(bar.ts_event)
@@ -822,10 +825,53 @@ class ElliotV5HO_NT(
         return resp.json()
 
     def _count_open_positions(self) -> int:
+        pending_entries = len(getattr(self, "_pending_entry_ctx", {}))
         try:
-            return len(self.cache.positions_open(strategy_id=self.id))
+            cache_and_pending = (
+                len(self.cache.positions_open(strategy_id=self.id))
+                + pending_entries
+            )
+            return max(cache_and_pending, len(self._positions))
         except Exception:
             return len(self._positions)
+
+    def _seed_positions_from_pg(self) -> int:
+        """Restore S8-owned open symbols when NT reconciles them as EXTERNAL."""
+        pg = getattr(self, "_pg", None)
+        conn = getattr(pg, "_conn", None)
+        if conn is None:
+            log.warning("[SL-04] PG capacity seed skipped: writer has no connection")
+            return 0
+        try:
+            recovered = load_open_positions_from_pg(
+                conn,
+                self.cfg.nui_strategy_id,
+            )
+        except Exception as exc:
+            log.warning("[SL-04] PG capacity seed failed: %s", exc)
+            return 0
+
+        seeded = 0
+        for row in recovered:
+            symbol = str(row.symbol or "").upper().strip().split(".", 1)[0]
+            if symbol.endswith("-PERP"):
+                symbol = symbol[:-5]
+            if symbol.endswith("USDT"):
+                symbol = symbol[:-4]
+            canon = _FR.get(symbol, symbol)
+            if not canon:
+                continue
+            if canon not in self._positions:
+                seeded += 1
+            self._positions[canon] = row.entry_price if row.entry_price > 0 else 0.0
+
+        if seeded:
+            log.warning(
+                "[SL-04] seeded %d open S8 position(s) from PG for restart "
+                "capacity enforcement",
+                seeded,
+            )
+        return seeded
 
     def _regime_enabled(self) -> bool:
         return bool(getattr(self.cfg, "regime_leverage_enabled", False))
@@ -1360,7 +1406,7 @@ class ElliotV5HO_NT(
             sym = sig["sym"]
             if sym in self._positions:
                 continue
-            if len(self._positions) >= self.cfg.max_open_trades:
+            if self._count_open_positions() >= self.cfg.max_open_trades:
                 break
             self._open_position(sym, sig["bar"])
             self._peak[sym] = float(sig["bar"].close)

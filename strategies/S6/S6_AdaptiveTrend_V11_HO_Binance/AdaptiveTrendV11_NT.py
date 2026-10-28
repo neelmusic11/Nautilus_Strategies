@@ -1868,7 +1868,7 @@ class AdaptiveTrendV11_NTStrategy(
         return pos, meta
 
     def _get_long_short_counts(self) -> tuple[int, int]:
-        """Count long and short positions."""
+        """Count filled and pending entries against their side-specific caps."""
         if self._cfg.dry_run:
             n_long = sum(1 for p in self._open_positions.values() if p.direction == "long")
             n_short = sum(1 for p in self._open_positions.values() if p.direction == "short")
@@ -1880,6 +1880,11 @@ class AdaptiveTrendV11_NTStrategy(
                     n_long += 1
                 elif meta.direction == "short":
                     n_short += 1
+        for meta in getattr(self, "_pending_entry_ctx", {}).values():
+            if getattr(meta, "direction", "") == "long":
+                n_long += 1
+            elif getattr(meta, "direction", "") == "short":
+                n_short += 1
         return n_long, n_short
 
     def _current_open_position_symbols(self) -> set[str]:

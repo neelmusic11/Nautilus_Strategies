@@ -142,7 +142,7 @@ strategy:
   # Execution
   initial_equity: 400.0
   dry_run: false  # Demo mode — submits paper orders to Binance demo environment
-  max_open_trades: 15
+  max_open_trades: 10
   fee: 0.001            # 0.10% per side (Binance spot)
 
   # Universe — explicitly list all pairs from core/config.py UNIVERSE so the

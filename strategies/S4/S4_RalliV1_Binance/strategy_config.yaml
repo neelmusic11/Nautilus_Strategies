@@ -82,7 +82,7 @@ nt:
 strategy:
   universe: []
   venue: BINANCE
-  dry_run: true
+  dry_run: false  # Demo mode — submit paper orders to Binance Demo
 
   db_path: "/mnt/data/master_data.sqlite"
   preload_end_ts_ns: 0

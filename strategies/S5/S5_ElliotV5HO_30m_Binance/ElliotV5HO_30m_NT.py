@@ -1162,11 +1162,10 @@ class ElliotV5HO_30m_NTStrategy(
     # ── Order routing (paper-mode aware) ──────────────────────────────────
 
     def _count_open_positions(self) -> int:
-        """G3.T2 (fixes I-5): prefer NT cache (survives container restart)
-        and fall back to shadow `_SymState.entry_price` only when the cache
-        is unavailable (unit tests, preload mode before engine wiring)."""
+        """Count filled cache positions plus entries awaiting a terminal event."""
+        pending_entries = len(getattr(self, "_pending_entry_ctx", {}))
         try:
-            return len(self.cache.positions_open(strategy_id=self.id))
+            return len(self.cache.positions_open(strategy_id=self.id)) + pending_entries
         except Exception:
             return sum(
                 1 for st in self._states.values() if st.entry_price is not None

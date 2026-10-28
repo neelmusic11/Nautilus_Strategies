@@ -43,6 +43,7 @@ def test_flush_signal_queue_still_opens_entries_when_not_paused():
         _positions={},
         _peak={},
         cfg=SimpleNamespace(max_open_trades=5),
+        _count_open_positions=lambda: 0,
         _open_position=lambda sym, queued_bar: opened.append((sym, queued_bar)),
     )
     strategy._entries_paused = lambda: ElliotV5HO_NT._entries_paused(strategy)

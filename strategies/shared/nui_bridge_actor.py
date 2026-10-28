@@ -361,6 +361,67 @@ def _import_read_dsn():
     return None
 
 
+def _import_record_order_fill_evidence():
+    """Import the one protected Phase 3 fill-evidence SDK seam.
+
+    The bridge supplies its existing connection; this must never construct a
+    second writer or write the immutable strategy-accounting columns directly.
+    """
+    try:
+        from nautilus_ui.sdk.pg_trade_writer import record_order_fill_evidence
+        return record_order_fill_evidence
+    except ImportError:
+        pass
+    try:
+        from sdk.pg_trade_writer import record_order_fill_evidence
+        return record_order_fill_evidence
+    except ImportError:
+        return None
+
+
+def _import_record_strategy_funding_evidence():
+    """Import the one protected Phase 3 funding-evidence SDK seam."""
+    try:
+        from nautilus_ui.sdk.pg_trade_writer import record_strategy_funding_evidence
+        return record_strategy_funding_evidence
+    except ImportError:
+        pass
+    try:
+        from sdk.pg_trade_writer import record_strategy_funding_evidence
+        return record_strategy_funding_evidence
+    except ImportError:
+        return None
+
+
+def _import_record_strategy_funding_adjustment():
+    """Import the protected Phase 3 funding-PnL corroboration seam."""
+    try:
+        from nautilus_ui.sdk.pg_trade_writer import record_strategy_funding_adjustment
+        return record_strategy_funding_adjustment
+    except ImportError:
+        pass
+    try:
+        from sdk.pg_trade_writer import record_strategy_funding_adjustment
+        return record_strategy_funding_adjustment
+    except ImportError:
+        return None
+
+
+def _resolve_strategy_accounting_mode() -> str:
+    """Return the immutable runner mode, defaulting safely to legacy/off."""
+    try:
+        from strategies.shared.capital_policy import resolve_strategy_accounting_mode
+    except ImportError:
+        try:
+            from .capital_policy import resolve_strategy_accounting_mode
+        except ImportError:
+            return "off"
+    try:
+        return resolve_strategy_accounting_mode()
+    except Exception:
+        return "off"
+
+
 def _import_identity_repair_observation_sdk():
     """Import the Task-14 passive observation SDK across package layouts."""
     try:
@@ -746,6 +807,92 @@ def _money_value(value: Any, default: str | None = None) -> str | None:
             return str(Decimal(text))
         except (InvalidOperation, ValueError, TypeError):
             return default
+
+
+def _exact_decimal(value: Any) -> Decimal | None:
+    """Extract an exact finite Decimal without passing through float."""
+    if value is None:
+        return None
+    method = getattr(value, "as_decimal", None)
+    try:
+        raw = method() if callable(method) else value
+    except Exception as exc:
+        raise ValueError("exact Decimal extraction failed") from exc
+    if isinstance(raw, (bool, float)):
+        raise TypeError("authoritative accounting values cannot use float or bool")
+    if not isinstance(raw, (Decimal, str, int)):
+        raise TypeError("authoritative accounting values require Decimal, text, or integer")
+    try:
+        parsed = raw if isinstance(raw, Decimal) else Decimal(str(raw))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise ValueError("invalid exact Decimal value") from exc
+    if not parsed.is_finite():
+        raise ValueError("authoritative accounting values must be finite")
+    return parsed
+
+
+def _native_position_side(position_id: Any) -> str | None:
+    """Read only an explicit native suffix; never infer a leg from BUY/SELL."""
+    text = str(position_id or "").strip().upper()
+    for side in ("LONG", "SHORT", "BOTH"):
+        if text.endswith(f"-{side}"):
+            return side
+    return None
+
+
+def _order_fill_evidence(event: Any, instrument: Any = None) -> dict[str, Any]:
+    """Build exact immutable fill evidence from one native OrderFilled event."""
+    commission = getattr(event, "commission", None)
+    commission_amount = _exact_decimal(commission)
+    commission_asset_obj = getattr(commission, "currency", None)
+    commission_asset = str(commission_asset_obj) if commission_asset_obj else None
+    commission_currency_obj = getattr(event, "currency", None)
+    commission_currency = str(commission_currency_obj) if commission_currency_obj else None
+
+    fee_price = None
+    fee_price_source = None
+    fee_price_at = None
+    base_currency = getattr(instrument, "base_currency", None)
+    quote_currency = getattr(instrument, "quote_currency", None)
+    # A fill price converts the instrument base into its quote currency only.
+    # It is not valid evidence for an unrelated fee token such as BNB.
+    if (
+        commission_asset
+        and commission_currency
+        and base_currency is not None
+        and quote_currency is not None
+        and commission_asset == str(base_currency)
+        and commission_currency == str(quote_currency)
+    ):
+        fee_price = _exact_decimal(getattr(event, "last_px", None))
+        if fee_price is not None:
+            fee_price_source = "ORDER_FILL_LAST_PRICE"
+            ts_ns = int(getattr(event, "ts_event", 0) or 0)
+            if ts_ns > 0:
+                fee_price_at = datetime.fromtimestamp(
+                    ts_ns // 1_000_000_000,
+                    tz=timezone.utc,
+                ) + timedelta(microseconds=(ts_ns % 1_000_000_000) // 1_000)
+
+    position_id_obj = getattr(event, "position_id", None)
+    position_id = str(position_id_obj).strip() if position_id_obj is not None else None
+    position_id = position_id or None
+    return {
+        "venue_trade_id": str(getattr(event, "trade_id", "") or "").strip() or None,
+        # Nautilus OrderFilled exposes no separate venue-fill/event identity.
+        # Keep these absent rather than aliasing an internal UUID or trade ID.
+        "venue_fill_id": None,
+        "venue_event_id": None,
+        "position_id": position_id,
+        "venue_position_id": position_id,
+        "position_side": _native_position_side(position_id),
+        "commission_amount": commission_amount,
+        "commission_asset": commission_asset,
+        "commission_currency": commission_currency,
+        "fee_price": fee_price,
+        "fee_price_source": fee_price_source,
+        "fee_price_at": fee_price_at,
+    }
 
 
 def _money_currency(value: Any, default: str = "USDT") -> str:
@@ -1152,7 +1299,9 @@ class NUIBridgeActor(Actor):
         # Write-side PG reconnect cooldown. The LISTEN connection has its own
         # lifecycle; quote/uPnL persistence must also self-heal after PG restarts.
         self._pg_reconnect_at: float = 0.0
-        # AL-P1-DATA-001/002: track which instruments have mark/funding subscriptions
+        # AL-P1-DATA-001/002: track mark subscriptions and legacy funding cleanup.
+        # Binance funding evidence arrives on the custom mark stream, not through
+        # Actor.subscribe_funding_rates (unsupported by the adapter).
         self._mark_subscribed: set = set()
         self._funding_subscribed: set = set()
         # AL-P2-DATA-001/007: quote tick throttle tracking (instrument_id → last_notify_ns)
@@ -1971,6 +2120,148 @@ class NUIBridgeActor(Actor):
 
     # ── Order Events ────────────────────────────────────────────────────
 
+    def _record_order_fill_evidence(
+        self,
+        *,
+        event: OrderFilled,
+        order_event_id: int,
+        instrument: Any = None,
+    ) -> bool:
+        """Append exact fill evidence through the protected NT SDK contract."""
+        if not self._pg_available or self._pg_conn is None:
+            return False
+        try:
+            # Extract and validate every authoritative value before importing or
+            # invoking the database seam.  Any coercion defect is evidence-only.
+            account_type = str(getattr(self.config, "account_type", "") or "").lower()
+            pool_key = {
+                "futures": "binance_usdtm_futures",
+                "spot": "binance_spot",
+            }.get(account_type)
+            evidence = _order_fill_evidence(event, instrument)
+            position_side = evidence["position_side"]
+            if (
+                account_type == "spot"
+                or str(getattr(self.config, "oms_type", "") or "").upper() == "NETTING"
+            ):
+                position_side = "BOTH"
+
+            venue_order_id = str(getattr(event, "venue_order_id", "") or "").strip()
+            venue_trade_id = evidence["venue_trade_id"]
+            if not pool_key or not venue_order_id or not venue_trade_id or not position_side:
+                self.log.warning(
+                    "[NUIBridge] Phase 3 fill evidence incomplete; attribution remains "
+                    "HOUSE/UNATTRIBUTED | strategy=%s client_order_id=%s "
+                    "venue_order_id=%s venue_trade_id=%s position_side=%s",
+                    self._strategy_id,
+                    getattr(event, "client_order_id", None),
+                    venue_order_id or None,
+                    venue_trade_id,
+                    position_side,
+                )
+                return False
+
+            recorder = _import_record_order_fill_evidence()
+            if recorder is None:
+                return False
+
+            return bool(recorder(
+                self._pg_conn,
+                order_event_id=order_event_id,
+                pool_key=pool_key,
+                # Match the existing native FILLED row exactly. Manager-facing
+                # ownership is recovered through immutable opening evidence.
+                strategy_id=str(event.strategy_id),
+                client_order_id=str(event.client_order_id),
+                instrument_id=str(event.instrument_id),
+                venue_order_id=venue_order_id,
+                venue_trade_id=venue_trade_id,
+                venue_fill_id=evidence["venue_fill_id"],
+                venue_event_id=evidence["venue_event_id"],
+                position_id=evidence["position_id"],
+                venue_position_id=evidence["venue_position_id"],
+                position_side=position_side,
+                commission_amount=evidence["commission_amount"],
+                commission_asset=evidence["commission_asset"],
+                commission_currency=evidence["commission_currency"],
+                fee_price=evidence["fee_price"],
+                fee_price_source=evidence["fee_price_source"],
+                fee_price_at=evidence["fee_price_at"],
+            ))
+        except Exception as exc:
+            try:
+                self.log.warning(
+                    "[NUIBridge] Phase 3 fill evidence failed open: %s",
+                    exc,
+                )
+            except Exception:
+                pass
+            return False
+
+    def _record_strategy_funding_evidence(
+        self,
+        *,
+        evidence: dict[str, Any],
+    ) -> bool:
+        """Append exact funding-leg evidence through the protected SDK."""
+        if not self._pg_available or self._pg_conn is None:
+            return False
+        try:
+            recorder = _import_record_strategy_funding_evidence()
+            if recorder is None:
+                return False
+            return bool(recorder(self._pg_conn, **evidence))
+        except Exception as exc:
+            try:
+                self.log.warning(
+                    "[NUIBridge] Phase 3 funding evidence failed open: %s",
+                    exc,
+                )
+            except Exception:
+                pass
+            return False
+
+    def _record_strategy_funding_adjustment(
+        self,
+        *,
+        event: PositionAdjusted,
+    ) -> bool:
+        """Merge exact funding PnL through the protected, race-safe SDK seam."""
+        if not self._pg_available or self._pg_conn is None:
+            return False
+        try:
+            pnl_change = _exact_decimal(event.pnl_change)
+            if pnl_change is None:
+                raise ValueError("funding adjustment requires exact pnl_change")
+            cumulative_value = getattr(event, "cumulative_pnl", None)
+            cumulative_pnl = (
+                _exact_decimal(cumulative_value)
+                if cumulative_value is not None
+                else None
+            )
+            recorder = _import_record_strategy_funding_adjustment()
+            if recorder is None:
+                return False
+            return bool(recorder(
+                self._pg_conn,
+                position_id=str(event.position_id),
+                strategy_id=str(event.strategy_id),
+                instrument_id=str(event.instrument_id),
+                pnl_change=pnl_change,
+                cumulative_pnl=cumulative_pnl,
+                funding_timestamp_ns=event.ts_event,
+                observed_at_ns=event.ts_init,
+            ))
+        except Exception as exc:
+            try:
+                self.log.warning(
+                    "[NUIBridge] Phase 3 funding adjustment failed open: %s",
+                    exc,
+                )
+            except Exception:
+                pass
+            return False
+
     def _on_order_event(self, event) -> None:
         """Handle any OrderEvent — persist to order_events table + NOTIFY.
 
@@ -2059,7 +2350,52 @@ class NUIBridgeActor(Actor):
         if hasattr(event, "reason") and event.reason:
             row["reason"] = str(event.reason)
 
-        self._insert_order_event(row)
+        order_event_id = self._insert_order_event(row)
+
+        # Default-off preserves the historical path exactly.  Non-off modes
+        # only enrich immutable evidence after the legacy fill row exists.
+        if isinstance(event, OrderFilled) and order_event_id is not None:
+            accounting_mode = _resolve_strategy_accounting_mode()
+            if accounting_mode != "off":
+                evidence_ready = True
+                connection = getattr(self, "_pg_conn", None)
+                # Reconciliation can temporarily leave the shared connection in
+                # non-autocommit mode.  Make the already-inserted legacy fill
+                # durable before the protected helper can roll back its own
+                # failed enrichment.  Legacy/off never takes this branch.
+                if connection is not None and getattr(connection, "autocommit", True) is False:
+                    try:
+                        connection.commit()
+                    except Exception as exc:
+                        evidence_ready = False
+                        try:
+                            self.log.warning(
+                                "[NUIBridge] Phase 3 fill evidence skipped because "
+                                "the legacy fill commit failed: %s",
+                                exc,
+                            )
+                        except Exception:
+                            pass
+                if evidence_ready:
+                    instrument = None
+                    try:
+                        instrument = self.cache.instrument(event.instrument_id)
+                    except Exception:
+                        pass
+                    try:
+                        self._record_order_fill_evidence(
+                            event=event,
+                            order_event_id=order_event_id,
+                            instrument=instrument,
+                        )
+                    except Exception as exc:
+                        try:
+                            self.log.warning(
+                                "[NUIBridge] Phase 3 fill evidence failed open: %s",
+                                exc,
+                            )
+                        except Exception:
+                            pass
 
         # Phase 15 M-CL2: project this event onto the command lifecycle IFF the
         # order carries a cmd:<command_id> tag (set by the M-CL3+ executor). Orders
@@ -3869,7 +4205,22 @@ class NUIBridgeActor(Actor):
         if isinstance(event, PositionAdjusted):
             adj_type = int(event.adjustment_type)  # 1=COMMISSION, 2=FUNDING
             pnl_change = float(event.pnl_change.as_double()) if event.pnl_change else 0.0
-            self._insert_funding_adjustment({
+            accounting_mode = _resolve_strategy_accounting_mode()
+            position_side = (
+                _native_position_side(event.position_id)
+                if accounting_mode != "off"
+                else None
+            )
+            if accounting_mode != "off" and position_side is None:
+                try:
+                    self.log.warning(
+                        "[NUIBridge] PositionAdjusted lacks exact native side; "
+                        "funding attribution remains diagnostic | position_id=%s",
+                        event.position_id,
+                    )
+                except Exception:
+                    pass
+            adjustment_row = {
                 "position_id": str(event.position_id),
                 "strategy_id": str(event.strategy_id),
                 "instrument_id": str(event.instrument_id),
@@ -3877,13 +4228,34 @@ class NUIBridgeActor(Actor):
                 "pnl_change": pnl_change,
                 "ts_event": event.ts_event,
                 "ts_init": event.ts_init,
-            })
-            self._pg_notify("POSITION_ADJUSTED", {
+            }
+            notification = {
                 "strategy_id": str(event.strategy_id),
                 "position_id": str(event.position_id),
                 "adjustment_type": "FUNDING" if adj_type == 2 else "COMMISSION",
                 "pnl_change": str(pnl_change),
-            })
+            }
+            if accounting_mode != "off":
+                adjustment_row["position_side"] = position_side
+                notification["position_side"] = position_side
+            # In non-off modes, protected merge makes ACCOUNT_UPDATE exact-leg
+            # evidence and PositionAdjusted PnL corroboration converge on one
+            # natural-key row regardless of arrival order. Off mode preserves
+            # the legacy direct insert; commissions remain unchanged.
+            if accounting_mode == "off" or adj_type != 2:
+                self._insert_funding_adjustment(adjustment_row)
+            else:
+                try:
+                    self._record_strategy_funding_adjustment(event=event)
+                except Exception as exc:
+                    try:
+                        self.log.warning(
+                            "[NUIBridge] Phase 3 funding adjustment failed open: %s",
+                            exc,
+                        )
+                    except Exception:
+                        pass
+            self._pg_notify("POSITION_ADJUSTED", notification)
             return
 
         if isinstance(event, PositionOpened):
@@ -4013,8 +4385,127 @@ class NUIBridgeActor(Actor):
 
     # ── Account Events ──────────────────────────────────────────────────
 
+    def _record_account_funding_evidence(self, event) -> None:
+        """Persist exact owned legs from a complete Binance FUNDING_FEE event."""
+        if _resolve_strategy_accounting_mode() == "off":
+            return
+        if str(getattr(self.config, "account_type", "") or "").lower() != "futures":
+            return
+        info = getattr(event, "info", None)
+        if not isinstance(info, dict):
+            return
+        update = info.get("binance_account_update")
+        if not isinstance(update, dict):
+            return
+        if (
+            update.get("event_type") != "ACCOUNT_UPDATE"
+            or update.get("reason") != "FUNDING_FEE"
+            or update.get("position_evidence_complete") is not True
+        ):
+            return
+        transaction_time_ms = update.get("transaction_time_ms")
+        funding_symbol = update.get("funding_symbol")
+        positions = update.get("positions")
+        if (
+            type(transaction_time_ms) is not int
+            or transaction_time_ms <= 0
+            or not isinstance(funding_symbol, str)
+            or not funding_symbol
+            or not isinstance(positions, list)
+            or not positions
+        ):
+            return
+        funding_timestamp_ns = getattr(event, "ts_event", None)
+        observed_at_ns = getattr(event, "ts_init", None)
+        if (
+            type(funding_timestamp_ns) is not int
+            or type(observed_at_ns) is not int
+            or funding_timestamp_ns != transaction_time_ms * 1_000_000
+            or observed_at_ns <= 0
+        ):
+            return
+
+        expected_leg_count = len(positions)
+        matched_evidence: list[dict[str, Any]] = []
+        for leg in positions:
+            if not isinstance(leg, dict):
+                continue
+            instrument_id = str(leg.get("instrument_id") or "").strip()
+            raw_symbol = str(leg.get("symbol") or "").strip()
+            position_side = str(leg.get("position_side") or "").strip().upper()
+            margin_type = str(leg.get("margin_type") or "").strip().upper()
+            if (
+                not instrument_id
+                or raw_symbol != funding_symbol
+                or position_side not in {"LONG", "SHORT"}
+                or margin_type != "ISOLATED"
+            ):
+                continue
+            signed_quantity = _exact_decimal(leg.get("position_amount"))
+            if (
+                signed_quantity is None
+                or (position_side == "LONG" and signed_quantity <= 0)
+                or (position_side == "SHORT" and signed_quantity >= 0)
+            ):
+                continue
+            try:
+                native_instrument_id = InstrumentId.from_str(instrument_id)
+            except Exception:
+                continue
+            candidates = list(
+                self.cache.positions_open(instrument_id=native_instrument_id),
+            )
+            matches: list[tuple[str, str]] = []
+            for position in candidates:
+                position_id = str(getattr(position, "id", "") or "").strip()
+                strategy_id_obj = getattr(position, "strategy_id", None)
+                strategy_id = str(strategy_id_obj or "").strip()
+                is_external = getattr(strategy_id_obj, "is_external", None)
+                quantity_method = getattr(position, "signed_decimal_qty", None)
+                if (
+                    not position_id
+                    or not strategy_id
+                    or not callable(is_external)
+                    or is_external()
+                    or str(getattr(position, "instrument_id", "") or "") != instrument_id
+                    or _native_position_side(position_id) != position_side
+                    or not callable(quantity_method)
+                ):
+                    continue
+                if _exact_decimal(quantity_method()) != signed_quantity:
+                    continue
+                matches.append((position_id, strategy_id))
+            if len(matches) != 1:
+                continue
+            position_id, strategy_id = matches[0]
+            matched_evidence.append({
+                "position_id": position_id,
+                "strategy_id": strategy_id,
+                "instrument_id": instrument_id,
+                "position_side": position_side,
+                "signed_quantity": signed_quantity,
+                "funding_timestamp_ns": funding_timestamp_ns,
+                "observed_at_ns": observed_at_ns,
+                "expected_leg_count": expected_leg_count,
+                "margin_type": "ISOLATED",
+                "evidence_source": "BINANCE_ACCOUNT_UPDATE_FUNDING_FEE",
+            })
+
+        for evidence in matched_evidence:
+            self._record_strategy_funding_evidence(evidence=evidence)
+
     def _on_account_event(self, event) -> None:
         """Handle AccountState — NOTIFY for dashboard balance updates."""
+        try:
+            NUIBridgeActor._record_account_funding_evidence(self, event)
+        except Exception as exc:
+            try:
+                self.log.warning(
+                    "[NUIBridge] Binance FUNDING_FEE evidence failed open: %s",
+                    exc,
+                )
+            except Exception:
+                pass
         balances = {}
         if hasattr(event, "balances") and event.balances:
             for balance in event.balances:
@@ -8911,7 +9402,7 @@ class NUIBridgeActor(Actor):
         })
 
     def on_data(self, data) -> None:
-        """AL-P3-DATA-006: Publish index price + basis for basis-trading signal visibility."""
+        """Publish Binance index/basis visibility."""
         if not _BINANCE_INDEX_PRICE_AVAILABLE or not isinstance(data, _BinanceFuturesMarkPriceUpdate):
             return
         try:
@@ -8937,7 +9428,7 @@ class NUIBridgeActor(Actor):
     # ── Dynamic Data Subscriptions (AL-P1-DATA-001/002) ────────────────
 
     def _subscribe_instrument_data(self, instrument_id) -> None:
-        """Subscribe to supported mark price, quote/trade, funding, and status streams."""
+        """Subscribe to supported mark, quote/trade, and status streams."""
         iid = instrument_id
         account_type = str(getattr(self.config, "account_type", "futures") or "futures").lower()
         supports_futures_index_data = _BINANCE_INDEX_PRICE_AVAILABLE and account_type != "spot"
@@ -9129,7 +9620,7 @@ class NUIBridgeActor(Actor):
             )
             self._reconnect_pg()
 
-    def _insert_order_event(self, row: dict[str, Any]) -> None:
+    def _insert_order_event(self, row: dict[str, Any]) -> int | None:
         """INSERT a row into order_events table (AL-P1-OEVT-001).
 
         I-4 H1: ``row["tags"]`` (the cached Order's tags, e.g.
@@ -9170,7 +9661,7 @@ class NUIBridgeActor(Actor):
         # empty list / None → historical no-tags INSERT (never a doomed attempt)
         want_tags = bool(row.get("tags"))
 
-        def _do_insert(with_tags: bool) -> None:
+        def _do_insert(with_tags: bool) -> int | None:
             cols_tail = ", tags" if with_tags else ""
             vals_tail = ", %(tags)s" if with_tags else ""
             with self._pg_conn.cursor() as cur:
@@ -9190,12 +9681,18 @@ class NUIBridgeActor(Actor):
                          %(reason)s, %(last_qty)s, %(last_px)s, %(cum_qty)s, %(avg_px)s,
                          %(commission)s, %(liquidity_side)s,
                          %(reconciliation)s, %(ts_event)s, %(ts_init)s{vals_tail})
+                    RETURNING id
                     """,
                     row,
                 )
+                # Lightweight legacy unit-test cursors predate RETURNING support.
+                # Production psycopg2 cursors always provide fetchone().
+                fetchone = getattr(cur, "fetchone", None)
+                result = fetchone() if callable(fetchone) else None
+                return int(result[0]) if result and result[0] is not None else None
 
         try:
-            _do_insert(want_tags)
+            return _do_insert(want_tags)
         except Exception as exc:
             # I-4 H1: downgrade to the no-tags INSERT ONLY when the tags column is
             # genuinely absent (SQLSTATE 42703 UndefinedColumn) — never on a
@@ -9208,7 +9705,7 @@ class NUIBridgeActor(Actor):
                         self._pg_conn.rollback()
                     except Exception:
                         pass
-                    _do_insert(False)
+                    order_event_id = _do_insert(False)
                     # getattr-guarded so a hot module reimport onto an actor
                     # constructed before this attr existed can't AttributeError.
                     if not getattr(self, "_order_events_tags_absent_logged", False):
@@ -9217,7 +9714,7 @@ class NUIBridgeActor(Actor):
                             "[NUIBridge] order_events.tags column absent — persisting "
                             "order events WITHOUT tags until migration 51 applies"
                         )
-                    return
+                    return order_event_id
                 except Exception as exc2:
                     self.log.warning(f"[NUIBridge] insert order_event no-tags retry failed: {exc2} (with-tags cause: {exc}) | error_code=PG_INSERT_FAIL table=order_events component=NUIBridgeActor severity=WARNING")
                     self._reconnect_pg()
@@ -9225,7 +9722,7 @@ class NUIBridgeActor(Actor):
             self.log.warning(f"[NUIBridge] insert order_event failed: {exc} | error_code=PG_INSERT_FAIL table=order_events error_description={str(exc)} component=NUIBridgeActor severity=WARNING")
             self._reconnect_pg()
 
-    def _insert_funding_adjustment(self, row: dict[str, Any]) -> None:
+    def _insert_funding_adjustment(self, row: dict[str, Any]) -> bool:
         """INSERT a funding/commission adjustment (AL-P1-POSADJ-001).
 
         Idempotent on the natural event identity
@@ -9245,7 +9742,7 @@ class NUIBridgeActor(Actor):
         corrected re-emit at the same key is not expected (migration 44 header).
         """
         if not self._pg_available:
-            return
+            return False
         try:
             with self._pg_conn.cursor() as cur:
                 cur.execute(
@@ -9260,9 +9757,11 @@ class NUIBridgeActor(Actor):
                     """,
                     row,
                 )
+            return True
         except Exception as exc:
             self.log.warning(f"[NUIBridge] insert funding_adjustment failed: {exc}")
             self._reconnect_pg()
+            return False
 
     def _update_live_trade_position(self, event) -> None:
         """Refresh non-authoritative live fields from PositionChanged.

@@ -508,3 +508,7 @@ SIGNAL FLOW EXTENSION - DATA AND ORDER FEEDBACK
 - Runtime sources: Binance futures live bars/mark prices, historical data loader for calibration, market-cap loader, Redis MessageBus, PG/NUI state.
 - Consumer required cadence: 6h strategy loop plus 3 minute NUI heartbeat.
 - Known boundary gaps from evidence: no live calibration-history timestamp or market-cap freshness audit was run.
+
+## Phase 3 Strategy-Accounting Hook — 2026-10-29
+
+At source commit `7de4d936`, `_submit_entry` preserves S6 calibration, leverage, readiness, and weighted-sizing checks, then runs the shared frozen-allocation comparison and records a shadow `ENTRY_INTENT` before order construction and submit. `STRATEGY_ACCOUNTING_MODE` defaults to `off`; shadow failures are diagnostic, do not block, and do not change S6's existing signal/regime weight or submitted quantity. Exits/reductions and the existing margin gate are unchanged. The shared bridge emits exact fill/fee identities and only complete isolated signed-leg funding evidence; ambiguity remains HOUSE/unattributed. The runner was not recreated at the deployment checkpoint, so no active/soaked display or enforcement is claimed.

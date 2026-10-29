@@ -493,3 +493,7 @@ SIGNAL FLOW EXTENSION - DATA AND ORDER FEEDBACK
 - Runtime sources: Binance live futures bars, SQLite cold-start preload, Redis MessageBus, PG/NUI reporting.
 - Consumer required cadence: 30m decision loop plus 3 minute NUI heartbeat.
 - Known boundary gaps from evidence: container is unhealthy; this document did not inspect logs, data timestamps, or health-file contents.
+
+## Phase 3 Strategy-Accounting Hook — 2026-10-29
+
+At source commit `7de4d936`, `_open_position` preserves existing Elliot readiness and margin checks, then runs the shared frozen-allocation comparison and records a shadow `ENTRY_INTENT` before pre-submit shadow state, pending-entry registration, and submit. `STRATEGY_ACCOUNTING_MODE` defaults to `off`; shadow is fail-open, does not block the entry, and does not change the existing `initial_equity / max_open_trades` submitted quantity. Exits/reductions are unchanged. The shared bridge supplies immutable exact fill/fee identities and complete isolated signed-leg funding evidence; unprovable evidence remains unattributed. The runner was not recreated at the deployment checkpoint, so no active/soaked display or enforcement is claimed.

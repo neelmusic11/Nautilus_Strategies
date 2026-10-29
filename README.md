@@ -258,4 +258,18 @@ All strategies follow a common validation framework:
 ---
 
 _Pairs with: [`Nautilus_Trader_V2_Dev`](https://github.com/neelmusic11/Nautilus_Trader_V2_Dev) (system repo)_
-_Last updated: 2026-04-11_
+## Phase 3 strategy-accounting integration
+
+Source checkpoint: `7de4d936a85420d04078cd6f6c29b3fb52da3048` (2026-10-29).
+
+The runner now hydrates one shared typed `capital` policy from `strategies/shared/capital_policy.py` for S3, S4, S5, S6, S8, and S11. `STRATEGY_ACCOUNTING_MODE` is `off|shadow|display` and defaults to `off` through NT-V3 settings. In `shadow`, every approved entry path records an `ENTRY_INTENT` after its existing readiness/leverage checks and before pending-entry registration/submission. Failures are diagnostic and fail open to the pre-existing entry behavior; shadow does not reject an entry, change quantity, acquire an authoritative claim, or mutate Binance.
+
+`strategies/shared/strategy_capital.py` compares each strategy's existing sizing formula with the frozen allocated budget. It does not replace submitted sizing in Phase 3. S3/S4/S5/S8 retain the existing `1/max_open_trades` formula shape, S6 retains signal weights, and S11 retains its existing fixed-stake behavior. Backtest/simulation and off-mode `initial_equity` behavior remain compatible.
+
+`strategies/shared/nui_bridge_actor.py` emits exact immutable fill evidence using client order, venue order, trade, position, instrument, and side identity. Spot/netting evidence is canonical `BOTH`. Futures funding evidence comes only from complete isolated Binance `ACCOUNT_UPDATE/FUNDING_FEE` position legs with exact signed Decimal quantities and transaction time. Missing, crossed, ambiguous, external, or incomplete evidence is left unattributed; no symbol/time ownership guess is made.
+
+The Phase 3 source is present in the active runtime checkout, but runners were intentionally not recreated at the deployment checkpoint. Therefore this document does not claim that runner-loaded Phase 3 code is active, shadow-soaked, displayed, release-approved, or ready for Phase 4.
+
+See [Strategy Architecture — Three-Layer Reference](strategies/STRATEGY_ARCHITECTURE.md#9-phase-3-strategy-accounting-shadow-integration--2026-10-29) and the six live strategy architecture documents for the exact entry hook.
+
+_Last updated: 2026-10-29_

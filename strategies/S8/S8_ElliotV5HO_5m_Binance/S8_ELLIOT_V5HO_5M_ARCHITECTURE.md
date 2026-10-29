@@ -838,3 +838,7 @@ For an authorized disable/rollback:
 These steps define controls for separately authorized operations. Preparing or
 verifying this documentation performed no signed venue action, config change,
 rebuild, restart, deployment, or live pause/resume.
+
+## Phase 3 Strategy-Accounting Hook — 2026-10-29
+
+At source commit `7de4d936`, `_open_position` completes the existing independent regime/leverage confirmation first. Only a confirmed entry then runs the shared frozen-allocation comparison and records a shadow `ENTRY_INTENT` before pending-entry registration and submit; a failed leverage confirmation creates neither intent nor pending entry. `STRATEGY_ACCOUNTING_MODE` defaults to `off`; shadow failures are diagnostic and do not change the existing `initial_equity / max_open_trades` submitted quantity. Exits/reductions remain unchanged. Exact fill/fee and complete isolated signed-leg funding evidence is emitted through the shared bridge without symbol/time guesses. The runner was not recreated and existing S8 remained unhealthy at the deployment checkpoint, so no active/soaked display or enforcement is claimed.

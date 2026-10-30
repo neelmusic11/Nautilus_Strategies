@@ -74,7 +74,6 @@ def test_reservation_mode_defaults_off_and_ignores_process_environment(
 ):
     runner = _load_runner()
     monkeypatch.setenv("CAPITAL_RESERVATION_MODE", "enforce")
-
     assert runner.resolve_capital_reservation_mode() == "off"
     _immutable_settings["reservation_mode"] = "observe"
     assert runner.resolve_capital_reservation_mode() == "observe"

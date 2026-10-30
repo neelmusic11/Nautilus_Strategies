@@ -70,6 +70,7 @@ from strategies.shared.symbol_normalization import (
 )
 from strategies.shared.capital_policy import (
     parse_capital_policy,
+    resolve_capital_reservation_mode,
     resolve_strategy_accounting_mode,
 )
 from strategies.shared.strategy_capital import configure_strategy_capital_runtime
@@ -3101,6 +3102,10 @@ def main() -> None:
     # any node construction or non-local startup work; persistence of the
     # resulting metadata remains best-effort later, but invalid mode/policy
     # must never be reduced to a warning followed by node.run().
+    # Task 4.1 validates the future reservation lane through mounted immutable
+    # NT Settings only.  No claim, sizing, reservation, or quantity behavior is
+    # activated here; later Phase 4 tasks own those changes.
+    resolve_capital_reservation_mode()
     accounting_mode, capital_policy = validate_strategy_accounting_startup(cfg)
     configure_strategy_capital_runtime(
         accounting_mode=accounting_mode,

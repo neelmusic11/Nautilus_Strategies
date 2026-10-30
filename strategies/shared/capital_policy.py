@@ -14,6 +14,7 @@ from typing import Any, Mapping
 
 
 ACCOUNTING_MODES = frozenset({"off", "shadow", "display"})
+CAPITAL_RESERVATION_MODES = frozenset({"off", "observe", "enforce"})
 SLICING_MODES = frozenset({
     "equal_max_open_trade_fraction",
     "signal_weighted",
@@ -173,6 +174,21 @@ def resolve_strategy_accounting_mode() -> str:
     mode = str(_load_nt_get_settings()().strategy_accounting_mode).strip().lower()
     if mode not in ACCOUNTING_MODES:
         raise ValueError("STRATEGY_ACCOUNTING_MODE must be one of off, shadow, display")
+    return mode
+
+
+def resolve_capital_reservation_mode() -> str:
+    """Resolve Phase 4 mode only through NT's cached immutable Settings.
+
+    Task 4.1 establishes configuration validation only.  All three accepted
+    values remain behaviorally inert until the later reservation contract and
+    compiled submit-boundary tasks are implemented.
+    """
+    mode = str(_load_nt_get_settings()().capital_reservation_mode).strip().lower()
+    if mode not in CAPITAL_RESERVATION_MODES:
+        raise ValueError(
+            "CAPITAL_RESERVATION_MODE must be one of off, observe, enforce"
+        )
     return mode
 
 

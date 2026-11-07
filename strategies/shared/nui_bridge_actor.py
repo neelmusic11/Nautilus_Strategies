@@ -5376,12 +5376,13 @@ class NUIBridgeActor(Actor):
                 INSERT INTO nt_core_portfolio_snapshots (
                     strategy_id, account_id, venue, currency, realized_pnl,
                     unrealized_pnl, total_pnl, net_exposure, mark_value, equity,
-                    missing_price_count, stale, ts_calculated
+                    missing_price_count, stale, ts_calculated, source
                 ) VALUES (
                     %(strategy_id)s, %(account_id)s, %(venue)s, %(currency)s,
                     %(realized_pnl)s, %(unrealized_pnl)s, %(total_pnl)s,
                     %(net_exposure)s, %(mark_value)s, %(equity)s,
-                    %(missing_price_count)s, %(stale)s, %(ts_calculated)s
+                    %(missing_price_count)s, %(stale)s, %(ts_calculated)s,
+                    %(source)s
                 )
                 """,
                 row,
@@ -5432,6 +5433,7 @@ class NUIBridgeActor(Actor):
                 "missing_price_count": missing_count,
                 "stale": stale,
                 "ts_calculated": ts_now,
+                "source": "nt_core_reconciled_portfolio_unscoped",
             }
             self._insert_core_portfolio_snapshot(row)
 

@@ -474,6 +474,76 @@ def test_s6_real_entry_seam_preserves_quantity_basis_and_ordering(monkeypatch):
     assert captured[0]["leverage"] == Decimal("3")
 
 
+def test_s8_real_entry_seam_preserves_submitted_quantity_with_accounting_off(monkeypatch):
+    from strategies.S8.S8_ElliotV5HO_5m_Binance import ElliotV5HO_5m_NT as module
+    from strategies.shared.strategy_capital import record_shadow_entry_intent
+
+    # Completes real-entry seam coverage for all six active runners:
+    # S3, S4, S5, S6, S8, and S11.
+    _configure(accounting_mode="off", runtime_mode="demo")
+    events, observed_quantities, observer_results, submitted = [], [], [], []
+    client = _Client({"frozen_allocated_budget": Decimal("999")})
+    order = SimpleNamespace(client_order_id=SimpleNamespace(value="S8-CID"))
+    instrument = SimpleNamespace(make_qty=lambda value: Decimal(str(value)))
+    strategy = SimpleNamespace(
+        cfg=SimpleNamespace(
+            venue="BINANCE",
+            initial_equity=400,
+            max_open_trades=10,
+            fee=0.001,
+            position_id_prefix="S8-",
+        ),
+        cache=SimpleNamespace(
+            positions_open=lambda **_: [], instrument=lambda _: instrument
+        ),
+        id="S8",
+        _nui_client=client,
+        log=_Log(),
+        _positions={},
+        _entry_ts={},
+        _entry_sequence={},
+        _confirm_regime_before_entry=lambda _: True,
+        _sl_size_mult=lambda _: 0.5,
+        order_factory=SimpleNamespace(
+            market=lambda **kwargs: (
+                events.append("order"),
+                setattr(order, "quantity", kwargs["quantity"]),
+                order,
+            )[-1]
+        ),
+        register_pending_entry=lambda *args: events.append("pending"),
+        submit_order=lambda *args, **kwargs: (
+            events.append("submit"),
+            submitted.append((args, kwargs)),
+        ),
+    )
+
+    def observe_without_enforcement(*args, **kwargs):
+        events.append("observer")
+        observed_quantities.append(kwargs["desired_quantity"])
+        result = record_shadow_entry_intent(*args, **kwargs)
+        observer_results.append(result)
+        return result
+
+    monkeypatch.setattr(module, "build_hedging_position_id", lambda *args: "PID")
+    monkeypatch.setattr(module, "record_shadow_entry_intent", observe_without_enforcement)
+
+    module.ElliotV5HO_NT._open_position(
+        strategy, "ETH", SimpleNamespace(close=100, ts_event=123)
+    )
+
+    expected_quantity = Decimal("0.1998")
+    assert events == ["order", "observer", "pending", "submit"]
+    assert observed_quantities == [expected_quantity]
+    assert observer_results == [False]
+    assert client.reads == []
+    assert client.intents == []
+    assert strategy.log.messages == []
+    assert not hasattr(strategy, "_strategy_capital_snapshot")
+    assert len(submitted) == 1
+    assert submitted[0][0][0].quantity == expected_quantity
+
+
 def test_s11_real_entry_seam_preserves_quantity_basis_and_ordering(monkeypatch):
     from strategies.S11.S11_ns4dca_Binance import Newstrategy4dcaCTL_NT as module
 

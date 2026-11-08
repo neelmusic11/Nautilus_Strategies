@@ -102,3 +102,79 @@ def test_core_portfolio_snapshot_degrades_missing_price_aggregates():
     assert actor.rows[0]["total_pnl"] == "0"
     assert actor.rows[0]["stale"] is True
     assert any("unrealized_pnls" in msg for msg in actor.log.messages)
+
+
+def test_core_portfolio_snapshot_marks_shared_aggregate_unscoped_for_each_observer():
+    class Clock:
+        def timestamp_ns(self):
+            return 123
+
+    class Config:
+        venue = "binance"
+
+    class MoneyLike:
+        currency = "USDT"
+
+        def __init__(self, value):
+            self.value = value
+
+    class Portfolio:
+        def realized_pnls(self):
+            return {"USDT": MoneyLike("1.25")}
+
+        def unrealized_pnls(self):
+            return {}
+
+        def total_pnls(self):
+            return {}
+
+        def net_exposures(self):
+            return {}
+
+    class Cursor:
+        def __init__(self, executions):
+            self.executions = executions
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, traceback):
+            return False
+
+        def execute(self, sql, payload):
+            self.executions.append((sql, dict(payload)))
+
+    class Connection:
+        def __init__(self):
+            self.executions = []
+
+        def cursor(self):
+            return Cursor(self.executions)
+
+    class ActorLike:
+        _pg_available = True
+        clock = Clock()
+        config = Config()
+        _insert_core_portfolio_snapshot = NUIBridgeActor._insert_core_portfolio_snapshot
+
+        def __init__(self, strategy_id, portfolio):
+            # strategy_id identifies this observer/publisher, not economic ownership.
+            self._strategy_id = strategy_id
+            self.portfolio = portfolio
+            self._pg_conn = Connection()
+
+    shared_portfolio = Portfolio()
+    first = ActorLike("strategy-observer-a", shared_portfolio)
+    second = ActorLike("strategy-observer-b", shared_portfolio)
+
+    NUIBridgeActor._publish_core_portfolio_snapshot(first)
+    NUIBridgeActor._publish_core_portfolio_snapshot(second)
+
+    first_sql, first_payload = first._pg_conn.executions[0]
+    second_sql, second_payload = second._pg_conn.executions[0]
+    for sql, payload in ((first_sql, first_payload), (second_sql, second_payload)):
+        assert "missing_price_count, stale, ts_calculated, source" in sql
+        assert "%(source)s" in sql
+        assert payload["source"] == "nt_core_reconciled_portfolio_unscoped"
+    assert first_payload["realized_pnl"] == second_payload["realized_pnl"]
+    assert first_payload["strategy_id"] != second_payload["strategy_id"]

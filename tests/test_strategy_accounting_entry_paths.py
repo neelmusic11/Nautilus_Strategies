@@ -349,20 +349,36 @@ def test_shadow_malformed_accounting_evidence_never_interrupts_real_s3_entry(
     assert strategy.log.messages
 
 
-def _entry_capture(events, captured):
+def _off_entry_observer(events, captured, observer_results):
+    from strategies.shared.strategy_capital import record_shadow_entry_intent
+
     def capture(*args, **kwargs):
         events.append("intent")
         captured.append(kwargs)
-        return True
+        result = record_shadow_entry_intent(*args, **kwargs)
+        observer_results.append(result)
+        return result
 
     return capture
 
 
+def _assert_no_accounting_io(strategy, client):
+    assert client.reads == []
+    assert client.intents == []
+    assert client.reservation_writes == []
+    assert client.claim_writes == []
+    assert client.lease_writes == []
+    assert not hasattr(strategy, "_strategy_capital_snapshot")
+    assert strategy.log.messages == []
+
+
 def _assert_entry_parity(
-    events, captured, submitted, *, quantity, basis, capital, multiplier
+    events, captured, observer_results, submitted, *, quantity, basis, capital,
+    multiplier,
 ):
     assert events == ["intent", "pending", "submit"]
     assert len(captured) == 1
+    assert observer_results == [False]
     assert len(submitted) == 1
     assert captured[0]["desired_quantity"] == Decimal(quantity)
     assert captured[0]["current_basis"] == Decimal(basis)
@@ -374,14 +390,18 @@ def _assert_entry_parity(
 def test_s3_real_entry_seam_preserves_quantity_basis_and_ordering(monkeypatch):
     from strategies.S3.S3_MacheteV8b_Binance import MacheteV8b_NT as module
 
-    events, captured, submitted = [], [], []
+    _configure(accounting_mode="off", runtime_mode="demo")
+    events, captured, observer_results, submitted = [], [], [], []
+    client = _Client({"frozen_allocated_budget": Decimal("999")})
     order = SimpleNamespace(client_order_id=SimpleNamespace(value="S3-CID"))
     instrument = SimpleNamespace(make_qty=lambda value: value)
     strategy = SimpleNamespace(
-        cfg=SimpleNamespace(venue="BINANCE", max_open_trades=10, initial_equity=400, position_id_prefix="S3-"),
+        cfg=SimpleNamespace(venue="BINANCE", max_open_trades=10, initial_equity=400, position_id_prefix="S3-", nui_strategy_id="strategy-a"),
         cache=SimpleNamespace(positions_open=lambda **_: [], instrument=lambda _: instrument),
         portfolio=SimpleNamespace(net_liquidation_value=lambda _: 500),
         id="S3",
+        _nui_client=client,
+        log=_Log(),
         _positions={},
         _entry_sequence={},
         _sl_size_mult=lambda _: 0.6,
@@ -392,12 +412,16 @@ def test_s3_real_entry_seam_preserves_quantity_basis_and_ordering(monkeypatch):
         submit_order=lambda *args, **kwargs: (events.append("submit"), submitted.append((args, kwargs))),
     )
     monkeypatch.setattr(module, "build_hedging_position_id", lambda *args: "PID")
-    monkeypatch.setattr(module, "record_shadow_entry_intent", _entry_capture(events, captured))
+    monkeypatch.setattr(
+        module, "record_shadow_entry_intent",
+        _off_entry_observer(events, captured, observer_results),
+    )
     module.MacheteV8b_NT._open_position(strategy, "ETH", SimpleNamespace(close=100))
     _assert_entry_parity(
-        events, captured, submitted,
+        events, captured, observer_results, submitted,
         quantity="0.3", basis="500", capital="30.00", multiplier="0.06",
     )
+    _assert_no_accounting_io(strategy, client)
     assert captured[0]["leverage"] is None and captured[0]["margin_mode"] is None
 
 
@@ -414,7 +438,9 @@ def test_s4_s5_real_entry_seams_preserve_quantity_basis_and_ordering(
     import importlib
 
     module = importlib.import_module(module_name)
-    events, captured, submitted = [], [], []
+    _configure(accounting_mode="off", runtime_mode="demo")
+    events, captured, observer_results, submitted = [], [], [], []
+    client = _Client({"frozen_allocated_budget": Decimal("999")})
     order = SimpleNamespace(client_order_id=SimpleNamespace(value="CID"))
     instrument_id = SimpleNamespace(symbol=SimpleNamespace(value="ETHUSDT-PERP"), __str__=lambda self: "ETHUSDT-PERP.BINANCE")
     instrument = SimpleNamespace(make_qty=lambda value: value)
@@ -429,10 +455,12 @@ def test_s4_s5_real_entry_seams_preserve_quantity_basis_and_ordering(
         **{bar_count_name: 12},
     )
     strategy = SimpleNamespace(
-        cfg=SimpleNamespace(paper_mode=False, dry_run=False, initial_equity=400, max_open_trades=10, fee=0.001, position_id_prefix="PX-"),
+        cfg=SimpleNamespace(paper_mode=False, dry_run=False, initial_equity=400, max_open_trades=10, fee=0.001, position_id_prefix="PX-", nui_strategy_id="strategy-a"),
         cache=SimpleNamespace(instrument=lambda _: instrument),
         clock=SimpleNamespace(timestamp_ns=lambda: 123),
         id="strategy",
+        _nui_client=client,
+        log=_Log(),
         order_factory=SimpleNamespace(
             market=lambda **kwargs: setattr(order, "quantity", kwargs["quantity"]) or order
         ),
@@ -440,27 +468,35 @@ def test_s4_s5_real_entry_seams_preserve_quantity_basis_and_ordering(
         submit_order=lambda *args, **kwargs: (events.append("submit"), submitted.append((args, kwargs))),
     )
     monkeypatch.setattr(module, "build_hedging_position_id", lambda *args: "PID")
-    monkeypatch.setattr(module, "record_shadow_entry_intent", _entry_capture(events, captured))
+    monkeypatch.setattr(
+        module, "record_shadow_entry_intent",
+        _off_entry_observer(events, captured, observer_results),
+    )
     getattr(getattr(module, class_name), "_open_position")(
         strategy, "ETH", state, entry_tag="tag", entry_price=100
     )
     _assert_entry_parity(
-        events, captured, submitted,
+        events, captured, observer_results, submitted,
         quantity=expected_quantity, basis="400", capital="39.9600", multiplier="0.0999",
     )
+    _assert_no_accounting_io(strategy, client)
     assert captured[0]["leverage"] is None and captured[0]["margin_mode"] is None
 
 
 def test_s6_real_entry_seam_preserves_quantity_basis_and_ordering(monkeypatch):
     from strategies.S6.S6_AdaptiveTrend_V11_HO_Binance import AdaptiveTrendV11_NT as module
 
-    events, captured, submitted = [], [], []
+    _configure(accounting_mode="off", runtime_mode="demo")
+    events, captured, observer_results, submitted = [], [], [], []
+    client = _Client({"frozen_allocated_budget": Decimal("999")})
     order = SimpleNamespace(client_order_id="S6-CID")
     strategy = SimpleNamespace(
         _instrument_ids={"ETH": "ETHUSDT-PERP.BINANCE"},
         _recovery_complete=True,
         cache=SimpleNamespace(instrument=lambda _: object()),
-        _cfg=SimpleNamespace(mark_price_enabled=True, margin_buffer_pct=0.05, dry_run=False, leverage_enabled=True, leverage_margin_type="ISOLATED"),
+        _cfg=SimpleNamespace(mark_price_enabled=True, margin_buffer_pct=0.05, dry_run=False, leverage_enabled=True, leverage_margin_type="ISOLATED", nui_strategy_id="strategy-a"),
+        _nui_client=client,
+        log=_Log(),
         _equity=400,
         _fr_ready=True,
         _leverage_for_regime=lambda: 3,
@@ -477,15 +513,19 @@ def test_s6_real_entry_seam_preserves_quantity_basis_and_ordering(monkeypatch):
     )
     monkeypatch.setattr(module, "get_strategy_equity", lambda _: 650)
     monkeypatch.setattr(module, "quantize_qty_to_step", lambda value, *args, **kwargs: value)
-    monkeypatch.setattr(module, "record_shadow_entry_intent", _entry_capture(events, captured))
+    monkeypatch.setattr(
+        module, "record_shadow_entry_intent",
+        _off_entry_observer(events, captured, observer_results),
+    )
     module.AdaptiveTrendV11_NTStrategy._submit_entry(
         strategy, "ETH", "long", 100, 90, 0.1, ("ETH", 1, 2, 3, True),
         __import__("pandas").Timestamp("2026-10-28T00:00:00Z"),
     )
     _assert_entry_parity(
-        events, captured, submitted,
+        events, captured, observer_results, submitted,
         quantity="0.6175", basis="650", capital="61.750", multiplier="0.095",
     )
+    _assert_no_accounting_io(strategy, client)
     assert captured[0]["leverage"] == Decimal("3")
 
 
@@ -565,11 +605,15 @@ def test_s8_real_entry_seam_preserves_submitted_quantity_with_accounting_off(mon
 def test_s11_real_entry_seam_preserves_quantity_basis_and_ordering(monkeypatch):
     from strategies.S11.S11_ns4dca_Binance import Newstrategy4dcaCTL_NT as module
 
-    events, captured, submitted = [], [], []
+    _configure(accounting_mode="off", runtime_mode="demo")
+    events, captured, observer_results, submitted = [], [], [], []
+    client = _Client({"frozen_allocated_budget": Decimal("999")})
     order = SimpleNamespace(client_order_id=SimpleNamespace(value="S11-CID"))
     strategy = SimpleNamespace(
         _recovery_complete=True,
-        _cfg=SimpleNamespace(dry_run=False, initial_equity=400, max_open_trades=4),
+        _cfg=SimpleNamespace(dry_run=False, initial_equity=400, max_open_trades=4, nui_strategy_id="strategy-a"),
+        _nui_client=client,
+        log=_Log(),
         _instrument_ids={"ETH": "ETHUSDT.BINANCE"},
         cache=SimpleNamespace(instrument=lambda _: object()),
         order_factory=SimpleNamespace(
@@ -582,12 +626,16 @@ def test_s11_real_entry_seam_preserves_quantity_basis_and_ordering(monkeypatch):
     )
     monkeypatch.setattr(module, "quantize_qty_to_step", lambda value, *args, **kwargs: value)
     monkeypatch.setattr(module, "configured_fixed_fraction", lambda: Decimal("0.25"))
-    monkeypatch.setattr(module, "record_shadow_entry_intent", _entry_capture(events, captured))
+    monkeypatch.setattr(
+        module, "record_shadow_entry_intent",
+        _off_entry_observer(events, captured, observer_results),
+    )
     module.Newstrategy4dcaCTL_NTStrategy._open_position(strategy, "ETH", 25, "tag")
     _assert_entry_parity(
-        events, captured, submitted,
+        events, captured, observer_results, submitted,
         quantity="4.0", basis="400", capital="100.0", multiplier="0.25",
     )
+    _assert_no_accounting_io(strategy, client)
 
 
 def test_futures_equity_public_api_uses_shared_snapshot_but_keeps_shadow_parity(monkeypatch):

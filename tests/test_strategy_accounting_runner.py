@@ -46,11 +46,14 @@ def _cfg(*, allocation_pct=None):
 def _immutable_settings(monkeypatch):
     from strategies.shared import capital_policy
 
-    state = {"mode": "off"}
+    state = {"mode": "off", "reservation_mode": "off"}
     monkeypatch.setattr(
         capital_policy,
         "_load_nt_get_settings",
-        lambda: lambda: SimpleNamespace(strategy_accounting_mode=state["mode"]),
+        lambda: lambda: SimpleNamespace(
+            strategy_accounting_mode=state["mode"],
+            capital_reservation_mode=state["reservation_mode"],
+        ),
     )
     return state
 
@@ -63,6 +66,21 @@ def test_accounting_mode_comes_from_nt_immutable_settings(_immutable_settings):
     _immutable_settings["mode"] = "enforce"
     with pytest.raises(ValueError, match="STRATEGY_ACCOUNTING_MODE"):
         runner.resolve_strategy_accounting_mode()
+
+
+def test_reservation_mode_defaults_off_and_ignores_process_environment(
+    monkeypatch,
+    _immutable_settings,
+):
+    runner = _load_runner()
+    monkeypatch.setenv("CAPITAL_RESERVATION_MODE", "enforce")
+
+    assert runner.resolve_capital_reservation_mode() == "off"
+    _immutable_settings["reservation_mode"] = "observe"
+    assert runner.resolve_capital_reservation_mode() == "observe"
+    _immutable_settings["reservation_mode"] = "invalid"
+    with pytest.raises(ValueError, match="CAPITAL_RESERVATION_MODE"):
+        runner.resolve_capital_reservation_mode()
 
 
 def test_runner_is_single_capital_metadata_publisher_and_labels_initial_equity(_immutable_settings):
@@ -372,6 +390,41 @@ def test_main_validation_gate_prevents_node_construction_and_run(
     with pytest.raises(ValueError, match=match):
         runner.main()
     assert reached == {"build": False, "run": False}
+
+
+def test_invalid_reservation_mode_fails_before_credentials_database_or_node(
+    tmp_path,
+    monkeypatch,
+    _immutable_settings,
+):
+    runner = _load_runner()
+    _immutable_settings["reservation_mode"] = ""
+    config_path = tmp_path / "strategy.yaml"
+    config_path.write_text(yaml.safe_dump(_cfg()))
+    reached = {"secret": False, "database": False, "build": False}
+
+    def secret(*_args, **_kwargs):
+        reached["secret"] = True
+        return "credential"
+
+    def database(*_args, **_kwargs):
+        reached["database"] = True
+
+    def build(*_args, **_kwargs):
+        reached["build"] = True
+        raise AssertionError("node construction must not be reached")
+
+    monkeypatch.setattr(runner, "_read_secret", secret)
+    monkeypatch.setattr(runner, "run_dbv3_startup_gates", database)
+    monkeypatch.setattr(runner, "build_trading_node", build)
+    monkeypatch.setattr(
+        runner.sys,
+        "argv",
+        ["run.py", "--config", str(config_path), "--demo"],
+    )
+    with pytest.raises(ValueError, match="CAPITAL_RESERVATION_MODE"):
+        runner.main()
+    assert reached == {"secret": False, "database": False, "build": False}
 
 
 def test_claim_lookup_falls_back_only_for_verified_undefined_column(monkeypatch):

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -123,3 +124,34 @@ def test_pool_totals_allow_house_remainder_but_never_exceed_one_hundred():
     policies["b"] = parse_capital_policy(_policy(allocation_pct="41"))
     with pytest.raises(ValueError, match="exceeds 100"):
         validate_pool_allocation_totals(policies)
+
+
+@pytest.mark.parametrize("mode", ["off", "observe", "enforce"])
+def test_capital_reservation_mode_uses_mounted_immutable_nt_settings(
+    monkeypatch,
+    mode,
+):
+    from strategies.shared import capital_policy
+
+    monkeypatch.setattr(
+        capital_policy,
+        "_load_nt_get_settings",
+        lambda: lambda: SimpleNamespace(capital_reservation_mode=mode),
+    )
+    assert capital_policy.resolve_capital_reservation_mode() == mode
+
+
+@pytest.mark.parametrize("mode", ["", "shadow", "active", "invalid"])
+def test_capital_reservation_mode_rejects_invalid_mounted_setting(
+    monkeypatch,
+    mode,
+):
+    from strategies.shared import capital_policy
+
+    monkeypatch.setattr(
+        capital_policy,
+        "_load_nt_get_settings",
+        lambda: lambda: SimpleNamespace(capital_reservation_mode=mode),
+    )
+    with pytest.raises(ValueError, match="CAPITAL_RESERVATION_MODE"):
+        capital_policy.resolve_capital_reservation_mode()

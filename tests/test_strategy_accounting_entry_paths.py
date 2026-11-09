@@ -31,6 +31,9 @@ class _Client:
         self.result = result
         self.reads = []
         self.intents = []
+        self.reservation_writes = []
+        self.claim_writes = []
+        self.lease_writes = []
 
     def read_strategy_capital_snapshot(self, *, pool):
         self.reads.append(pool)
@@ -39,6 +42,15 @@ class _Client:
     def record_strategy_entry_intent(self, **kwargs):
         self.intents.append(kwargs)
         return self.result
+
+    def reserve_strategy_capital(self, **kwargs):
+        self.reservation_writes.append(kwargs)
+
+    def activate_strategy_instrument_claim(self, **kwargs):
+        self.claim_writes.append(kwargs)
+
+    def authorize_symbol_risk_configuration(self, **kwargs):
+        self.lease_writes.append(kwargs)
 
 
 class _Log:
@@ -143,6 +155,9 @@ def test_off_entry_intent_skips_malformed_inputs_and_publishes_nothing():
     ) is False
     assert client.reads == []
     assert client.intents == []
+    assert client.reservation_writes == []
+    assert client.claim_writes == []
+    assert client.lease_writes == []
     assert not hasattr(strategy, "_strategy_capital_snapshot")
     assert strategy.log.messages == []
 
@@ -538,6 +553,9 @@ def test_s8_real_entry_seam_preserves_submitted_quantity_with_accounting_off(mon
     assert observer_results == [False]
     assert client.reads == []
     assert client.intents == []
+    assert client.reservation_writes == []
+    assert client.claim_writes == []
+    assert client.lease_writes == []
     assert strategy.log.messages == []
     assert not hasattr(strategy, "_strategy_capital_snapshot")
     assert len(submitted) == 1

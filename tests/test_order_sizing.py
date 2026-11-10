@@ -15,7 +15,9 @@ Invariants this suite locks in:
 from __future__ import annotations
 
 import sys
+from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -24,6 +26,59 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from strategies.shared.order_sizing import quantize_qty_to_step  # noqa: E402
+
+
+def test_decimal_quantizer_floors_without_float_conversion_or_rounding_up():
+    from strategies.shared.order_sizing import quantize_decimal_qty_to_step
+
+    class Instrument:
+        size_increment = Decimal("0.000100000000000000")
+        min_quantity = Decimal("0.000100000000000000")
+        min_notional = Decimal("5.000000000000000000")
+
+        @staticmethod
+        def make_qty(value):
+            assert isinstance(value, Decimal)
+            return value
+
+    raw = Decimal("0.123456789012345678")
+    result = quantize_decimal_qty_to_step(
+        raw,
+        Instrument(),
+        price=Decimal("100.000000000000000000"),
+    )
+    assert result == Decimal("0.123400000000000000")
+    assert result <= raw
+
+
+def test_fixed_basis_sizing_uses_decimal_budget_multiplier_and_price():
+    from strategies.shared.order_sizing import fixed_capital_quantity_to_step
+
+    instrument = SimpleNamespace(
+        size_increment=Decimal("0.001000000000000000"),
+        min_quantity=Decimal("0.001000000000000000"),
+        min_notional=Decimal("5.000000000000000000"),
+        make_qty=lambda value: value,
+    )
+    sizing = fixed_capital_quantity_to_step(
+        fixed_basis=Decimal("100.000000000000000000"),
+        multiplier=Decimal("0.250000000000000000"),
+        price=Decimal("7.000000000000000000"),
+        instrument=instrument,
+    )
+    assert sizing.desired_capital == Decimal("25.000000000000000000000000000000000000")
+    assert sizing.raw_quantity == Decimal("3.571428571428571428571428571")
+    assert sizing.quantity == Decimal("3.571000000000000000")
+    assert sizing.quantity * Decimal("7") <= sizing.desired_capital
+
+
+@pytest.mark.parametrize("value", [1.0, "1.0", Decimal("NaN"), Decimal("Infinity")])
+def test_decimal_quantizer_rejects_non_decimal_or_nonfinite_input(value):
+    from strategies.shared.order_sizing import quantize_decimal_qty_to_step
+
+    instrument = SimpleNamespace(size_increment=Decimal("0.1"), make_qty=lambda x: x)
+    with pytest.raises((TypeError, ValueError), match="Decimal"):
+        quantize_decimal_qty_to_step(value, instrument)
 
 
 # ── Test fixtures: minimal instrument stubs that mirror NT-core's API ──────

@@ -82,6 +82,20 @@ def test_reservation_mode_defaults_off_and_ignores_process_environment(
         runner.resolve_capital_reservation_mode()
 
 
+def test_runner_passes_validated_reservation_mode_into_shared_runtime(
+    _immutable_settings,
+):
+    runner = _load_runner()
+    _immutable_settings["reservation_mode"] = "observe"
+
+    # Keep this a source-level contract: runner startup has many unrelated
+    # node dependencies, but the reservation mode must be resolved once and
+    # forwarded, never discarded.
+    source = inspect.getsource(runner.main)
+    assert "reservation_mode = resolve_capital_reservation_mode()" in source
+    assert "reservation_mode=reservation_mode" in source
+
+
 def test_runner_is_single_capital_metadata_publisher_and_labels_initial_equity(_immutable_settings):
     runner = _load_runner()
     _immutable_settings["mode"] = "shadow"

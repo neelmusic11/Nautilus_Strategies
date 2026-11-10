@@ -3102,13 +3102,14 @@ def main() -> None:
     # any node construction or non-local startup work; persistence of the
     # resulting metadata remains best-effort later, but invalid mode/policy
     # must never be reduced to a warning followed by node.run().
-    # Task 4.1 validates the future reservation lane through mounted immutable
-    # NT Settings only.  No claim, sizing, reservation, or quantity behavior is
-    # activated here; later Phase 4 tasks own those changes.
-    resolve_capital_reservation_mode()
+    # Reservation mode is mounted immutable NT Settings authority. The shared
+    # entry seam remains an exact no-op in off, diagnostic in observe, and may
+    # reserve only in enforce after the later per-entry contracts are met.
+    reservation_mode = resolve_capital_reservation_mode()
     accounting_mode, capital_policy = validate_strategy_accounting_startup(cfg)
     configure_strategy_capital_runtime(
         accounting_mode=accounting_mode,
+        reservation_mode=reservation_mode,
         runtime_mode=_resolve_mode_str(dry_run, demo, testnet),
         policy=capital_policy,
     )

@@ -85,6 +85,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal
 from numbers import Number
 from typing import TYPE_CHECKING, Callable, Iterable, Optional
@@ -93,7 +94,10 @@ import requests
 from urllib3.util import Timeout as TransportTimeout
 
 from strategies.shared.signing import binance_headers, sign_query
-from strategies.shared.strategy_capital import compare_strategy_capital_basis
+from strategies.shared.strategy_capital import (
+    compare_strategy_capital_basis,
+    configured_capital_reservation_mode,
+)
 
 if TYPE_CHECKING:
     from nautilus_trader.trading.strategy import Strategy
@@ -112,6 +116,7 @@ __all__ = [
     "get_futures_risk_client",
     "get_symbol_configs",
     "ensure_symbol_config",
+    "prove_fenced_symbol_config",
     "set_symbol_leverage",
     "get_strategy_equity",
     "margin_ratio_ok",
@@ -276,6 +281,36 @@ class FuturesRiskClient:
         symbol_norm = _normalize_symbol(symbol, "ensure_symbol_config")
         leverage_norm = _normalize_leverage(leverage, "ensure_symbol_config")
         margin_norm = _normalize_margin_type(margin_type, "ensure_symbol_config")
+        if configured_capital_reservation_mode() == "enforce":
+            try:
+                observed = self.get_symbol_configs(
+                    symbol_norm,
+                    deadline_monotonic=deadline_monotonic,
+                )[0]
+            except FuturesRiskError as exc:
+                return LeverageApplyResult(
+                    symbol=symbol_norm,
+                    requested_leverage=leverage_norm,
+                    requested_margin_type=margin_norm,
+                    observed=None,
+                    confirmed=False,
+                    changed=False,
+                    error=f"enforce signed read failed: {self._safe_error(str(exc))}",
+                )
+            desired = SymbolRiskConfig(symbol_norm, leverage_norm, margin_norm)
+            return LeverageApplyResult(
+                symbol=symbol_norm,
+                requested_leverage=leverage_norm,
+                requested_margin_type=margin_norm,
+                observed=observed,
+                confirmed=observed == desired,
+                changed=False,
+                error=(
+                    None
+                    if observed == desired
+                    else "enforce requires fenced foreground mutation"
+                ),
+            )
         symbol_lock = self._get_symbol_lock(symbol_norm)
         if deadline_monotonic is None:
             symbol_lock.acquire()
@@ -512,6 +547,19 @@ class FuturesRiskClient:
                 f"set_symbol_leverage: leverage must be in [1, 125], got {leverage!r}"
             )
 
+        if configured_capital_reservation_mode() == "enforce":
+            observed = self.get_symbol_configs(symbol)[0]
+            desired = SymbolRiskConfig(
+                _normalize_symbol(symbol, "set_symbol_leverage"),
+                lev_int,
+                margin_type_norm,
+            )
+            if observed != desired:
+                raise FuturesRiskSymbolError(
+                    "set_symbol_leverage: enforce requires fenced foreground mutation"
+                )
+            return
+
         symbol_lock_key = symbol.strip().upper()
         key = (symbol, lev_int, margin_type_norm)
         with self._get_symbol_lock(symbol_lock_key):
@@ -519,6 +567,136 @@ class FuturesRiskClient:
                 if key in self._applied:
                     return
             self._set_symbol_leverage_unlocked(symbol, lev_int, margin_type_norm)
+
+    def prove_fenced_symbol_config(
+        self,
+        *,
+        sdk_client: object,
+        lease: dict[str, object],
+        owner_instance_id: str,
+        instrument_id: str,
+        symbol: str,
+        leverage: int,
+        margin_type: str,
+        deadline_monotonic: Optional[float] = None,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        """Validate every signed mutation step, then return exact readback proof."""
+        if configured_capital_reservation_mode() != "enforce":
+            raise FuturesRiskSymbolError("fenced symbol configuration requires enforce mode")
+        symbol_norm = _normalize_symbol(symbol, "prove_fenced_symbol_config")
+        leverage_norm = _normalize_leverage(leverage, "prove_fenced_symbol_config")
+        margin_norm = _normalize_margin_type(margin_type, "prove_fenced_symbol_config")
+        owner = str(owner_instance_id).strip()
+        instrument = str(instrument_id).strip()
+        lease_id = lease.get("lease_id") if isinstance(lease, dict) else None
+        generation = lease.get("fencing_generation") if isinstance(lease, dict) else None
+        if (
+            not owner
+            or owner != owner_instance_id
+            or not instrument
+            or instrument != instrument_id
+            or not isinstance(lease_id, str)
+            or not lease_id
+            or isinstance(generation, bool)
+            or not isinstance(generation, int)
+            or generation <= 0
+            or lease.get("state") != "HELD"
+        ):
+            raise FuturesRiskSymbolError("symbol risk lease evidence is invalid")
+        validate = getattr(
+            sdk_client,
+            "validate_symbol_risk_configuration_mutation",
+            None,
+        )
+        if not callable(validate):
+            raise FuturesRiskSymbolError("symbol risk validator is unavailable")
+
+        symbol_lock = self._get_symbol_lock(symbol_norm)
+        if deadline_monotonic is None:
+            symbol_lock.acquire()
+        else:
+            remaining = max(0.0, deadline_monotonic - self._monotonic())
+            if not symbol_lock.acquire(timeout=remaining):
+                raise FuturesRiskServerError("timeout waiting for fenced symbol lock")
+        try:
+            observed = self.get_symbol_configs(
+                symbol_norm,
+                deadline_monotonic=deadline_monotonic,
+            )[0]
+            steps: list[dict[str, str]] = []
+            if observed.margin_type != margin_norm:
+                steps.append({"kind": "MARGIN_TYPE", "value": margin_norm})
+            if observed.leverage != leverage_norm:
+                steps.append(
+                    {
+                        "kind": "LEVERAGE",
+                        "value": f"{leverage_norm}.000000000000000000",
+                    }
+                )
+            mutation_plan = {"steps": steps}
+            for step_index, step in enumerate(steps, start=1):
+                validation = validate(
+                    lease_id=lease_id,
+                    lease_generation=generation,
+                    owner_instance_id=owner,
+                    instrument_id=instrument,
+                    mutation_plan=mutation_plan,
+                    step_index=step_index,
+                )
+                if not isinstance(validation, dict) or validation.get("authorized") is not True:
+                    reason = (
+                        validation.get("block_reason")
+                        if isinstance(validation, dict)
+                        else None
+                    )
+                    raise FuturesRiskSymbolError(
+                        str(reason or "symbol mutation was not authorized")
+                    )
+                try:
+                    if step["kind"] == "MARGIN_TYPE":
+                        self._post_for_ensure(
+                            "/fapi/v1/marginType",
+                            {"symbol": symbol_norm, "marginType": margin_norm},
+                            deadline_monotonic,
+                        )
+                    else:
+                        self._post_for_ensure(
+                            "/fapi/v1/leverage",
+                            {"symbol": symbol_norm, "leverage": leverage_norm},
+                            deadline_monotonic,
+                        )
+                except FuturesRiskSymbolError as exc:
+                    if (
+                        step["kind"] != "MARGIN_TYPE"
+                        or _binance_code(exc) != _BINANCE_MARGIN_TYPE_NO_CHANGE
+                    ):
+                        raise
+
+            final = self.get_symbol_configs(
+                symbol_norm,
+                deadline_monotonic=deadline_monotonic,
+            )[0] if steps else observed
+            desired = SymbolRiskConfig(symbol_norm, leverage_norm, margin_norm)
+            if final != desired:
+                raise FuturesRiskSymbolError(
+                    "fenced symbol configuration readback disagrees with intent"
+                )
+            readback_at = now or datetime.now(timezone.utc)
+            if readback_at.tzinfo is None or readback_at.utcoffset() is None:
+                raise FuturesRiskSymbolError("signed readback timestamp is not aware")
+            return {
+                "lease_id": lease_id,
+                "lease_generation": generation,
+                "owner_instance_id": owner,
+                "instrument_id": instrument,
+                "desired_leverage": leverage_norm,
+                "desired_margin_type": margin_norm,
+                "recovery_required": False,
+                "signed_readback_at": readback_at,
+            }
+        finally:
+            symbol_lock.release()
 
     def _set_symbol_leverage_unlocked(
         self,
@@ -836,6 +1014,32 @@ def ensure_symbol_config(
         margin_type,
         deadline_monotonic=deadline_monotonic,
         should_continue=should_continue,
+    )
+
+
+def prove_fenced_symbol_config(
+    *,
+    sdk_client: object,
+    lease: dict[str, object],
+    owner_instance_id: str,
+    instrument_id: str,
+    symbol: str,
+    leverage: int,
+    margin_type: str,
+    deadline_monotonic: Optional[float] = None,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    """Delegate the enforce-only validated mutation/readback sequence."""
+    return _get_client().prove_fenced_symbol_config(
+        sdk_client=sdk_client,
+        lease=lease,
+        owner_instance_id=owner_instance_id,
+        instrument_id=instrument_id,
+        symbol=symbol,
+        leverage=leverage,
+        margin_type=margin_type,
+        deadline_monotonic=deadline_monotonic,
+        now=now,
     )
 
 

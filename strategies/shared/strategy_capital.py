@@ -686,6 +686,11 @@ def configured_fixed_fraction() -> Decimal | None:
     return policy.slicing.fraction
 
 
+def configured_capital_reservation_mode() -> str:
+    """Return the runner-validated immutable reservation mode."""
+    return _runtime.reservation_mode
+
+
 def compare_strategy_capital_basis(
     strategy: Any,
     *,

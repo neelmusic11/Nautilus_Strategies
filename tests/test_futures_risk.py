@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections import deque
 from decimal import Decimal
+from datetime import datetime, timezone
 import sys
 import threading
 import time
@@ -106,6 +107,38 @@ def _client(
 
 def _ok(payload: object) -> _Response:
     return _Response(200, payload)
+
+
+class _ReservationSDK:
+    def __init__(self, authorizations=None, events=None) -> None:
+        self.authorizations = deque(authorizations or [])
+        self.events = events if events is not None else []
+
+    def validate_symbol_risk_configuration_mutation(self, **kwargs):
+        self.events.append(("validate", kwargs))
+        if self.authorizations:
+            return self.authorizations.popleft()
+        return {
+            "authorized": True,
+            "lease_id": kwargs["lease_id"],
+            "fencing_generation": kwargs["lease_generation"],
+            "state": "MUTATING",
+            "last_validated_step": kwargs["step_index"],
+            "replayed": False,
+            "mutation_kind": kwargs["mutation_plan"]["steps"][
+                kwargs["step_index"] - 1
+            ]["kind"],
+        }
+
+
+def _lease():
+    return {
+        "reservation_id": "00000000-0000-0000-0000-000000000010",
+        "lease_id": "00000000-0000-0000-0000-000000000012",
+        "fencing_generation": 7,
+        "state": "HELD",
+        "replayed": False,
+    }
 
 
 # ── authoritative Binance symbol configuration ─────────────────────────────
@@ -597,6 +630,205 @@ def test_ensure_reports_malformed_venue_leverage_as_unconfirmed() -> None:
     assert result.observed is None
     assert result.changed is False
     assert "invalid response" in (result.error or "").lower()
+
+
+# ── Phase 4 fenced foreground configuration ───────────────────────────────
+
+
+def _set_reservation_mode(mode: str) -> None:
+    from strategies.shared.capital_policy import parse_capital_policy
+    from strategies.shared.strategy_capital import configure_strategy_capital_runtime
+
+    configure_strategy_capital_runtime(
+        accounting_mode="off",
+        reservation_mode=mode,
+        runtime_mode="demo",
+        policy=parse_capital_policy(
+            {
+                "pool": "binance_usdtm_futures",
+                "allocation_pct": None,
+                "compounding": "realized_only",
+                "compounding_enabled": False,
+                "safety_buffer_pct": "0.00",
+                "sizing_basis": "realized_wallet",
+                "slicing": {
+                    "mode": "equal_max_open_trade_fraction",
+                    "fraction": None,
+                },
+            }
+        ),
+    )
+
+
+@pytest.fixture
+def _reservation_mode_off():
+    _set_reservation_mode("off")
+    yield
+    _set_reservation_mode("off")
+
+
+def test_enforce_legacy_ensure_is_signed_read_only(_reservation_mode_off) -> None:
+    _set_reservation_mode("enforce")
+    session = _Session(gets=[_ok([_config(leverage=1, margin_type="ISOLATED")])])
+
+    result = _client(session).ensure_symbol_config("BTCUSDT", 3, "CROSSED")
+
+    assert result.confirmed is False
+    assert result.changed is False
+    assert "fenced" in (result.error or "")
+    assert [call[0] for call in session.calls] == ["GET"]
+
+
+@pytest.mark.parametrize("mode", ["off", "observe"])
+def test_off_and_observe_keep_legacy_mutation_behavior(
+    _reservation_mode_off,
+    mode,
+) -> None:
+    _set_reservation_mode(mode)
+    session = _Session(
+        gets=[
+            _ok([_config(leverage=1, margin_type="ISOLATED")]),
+            _ok([_config(leverage=3, margin_type="CROSSED")]),
+        ],
+        posts=[_ok({}), _ok({"leverage": 3})],
+    )
+
+    result = _client(session).ensure_symbol_config("BTCUSDT", 3, "CROSSED")
+
+    assert result.confirmed is True
+    assert [call[0] for call in session.calls] == ["GET", "POST", "POST", "GET"]
+
+
+def test_fenced_matching_configuration_uses_no_validator_and_no_post(
+    _reservation_mode_off,
+) -> None:
+    _set_reservation_mode("enforce")
+    now = datetime.now(timezone.utc)
+    session = _Session(gets=[_ok([_config()])])
+    sdk = _ReservationSDK()
+
+    proof = _client(session).prove_fenced_symbol_config(
+        sdk_client=sdk,
+        lease=_lease(),
+        owner_instance_id="runner-instance-1",
+        instrument_id="BTCUSDT-PERP.BINANCE",
+        symbol="BTCUSDT",
+        leverage=3,
+        margin_type="CROSSED",
+        now=now,
+    )
+
+    assert sdk.events == []
+    assert [call[0] for call in session.calls] == ["GET"]
+    assert proof == {
+        "lease_id": _lease()["lease_id"],
+        "lease_generation": 7,
+        "owner_instance_id": "runner-instance-1",
+        "instrument_id": "BTCUSDT-PERP.BINANCE",
+        "desired_leverage": 3,
+        "desired_margin_type": "CROSSED",
+        "recovery_required": False,
+        "signed_readback_at": now,
+    }
+
+
+def test_fenced_two_step_plan_validates_immediately_before_each_post(
+    _reservation_mode_off,
+) -> None:
+    _set_reservation_mode("enforce")
+    now = datetime.now(timezone.utc)
+    events = []
+
+    def post(name):
+        def apply(**_):
+            events.append(("post", name))
+            return _ok({})
+
+        return apply
+
+    session = _Session(
+        gets=[
+            _ok([_config(leverage=1, margin_type="ISOLATED")]),
+            _ok([_config(leverage=3, margin_type="CROSSED")]),
+        ],
+        posts=[post("MARGIN_TYPE"), post("LEVERAGE")],
+    )
+    sdk = _ReservationSDK(events=events)
+
+    proof = _client(session).prove_fenced_symbol_config(
+        sdk_client=sdk,
+        lease=_lease(),
+        owner_instance_id="runner-instance-1",
+        instrument_id="BTCUSDT-PERP.BINANCE",
+        symbol="BTCUSDT",
+        leverage=3,
+        margin_type="CROSSED",
+        now=now,
+    )
+
+    assert [event[0] for event in events] == ["validate", "post", "validate", "post"]
+    plan = events[0][1]["mutation_plan"]
+    assert plan == {
+        "steps": [
+            {"kind": "MARGIN_TYPE", "value": "CROSSED"},
+            {"kind": "LEVERAGE", "value": "3.000000000000000000"},
+        ]
+    }
+    assert events[2][1]["mutation_plan"] == plan
+    assert events[0][1]["step_index"] == 1
+    assert events[2][1]["step_index"] == 2
+    assert proof["recovery_required"] is False
+
+
+def test_fenced_loss_between_steps_issues_no_second_post(
+    _reservation_mode_off,
+) -> None:
+    _set_reservation_mode("enforce")
+    events = []
+    denied = {
+        "authorized": False,
+        "lease_id": _lease()["lease_id"],
+        "fencing_generation": 7,
+        "state": "RECOVERY_REQUIRED",
+        "replayed": False,
+        "block_reason": "lease expired",
+    }
+    sdk = _ReservationSDK(
+        authorizations=[
+            {
+                "authorized": True,
+                "lease_id": _lease()["lease_id"],
+                "fencing_generation": 7,
+                "state": "MUTATING",
+                "last_validated_step": 1,
+                "replayed": False,
+                "mutation_kind": "MARGIN_TYPE",
+            },
+            denied,
+        ],
+        events=events,
+    )
+
+    def first_post(**_):
+        events.append(("post", "MARGIN_TYPE"))
+        return _ok({})
+
+    session = _Session(
+        gets=[_ok([_config(leverage=1, margin_type="ISOLATED")])],
+        posts=[first_post],
+    )
+    with pytest.raises(futures_risk.FuturesRiskSymbolError, match="lease expired"):
+        _client(session).prove_fenced_symbol_config(
+            sdk_client=sdk,
+            lease=_lease(),
+            owner_instance_id="runner-instance-1",
+            instrument_id="BTCUSDT-PERP.BINANCE",
+            symbol="BTCUSDT",
+            leverage=3,
+            margin_type="CROSSED",
+        )
+    assert [event[0] for event in events] == ["validate", "post", "validate"]
+    assert sum(call[0] == "POST" for call in session.calls) == 1
 
 
 class _ConcurrentVenueSession:

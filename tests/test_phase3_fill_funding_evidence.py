@@ -250,10 +250,25 @@ _DURABLE_RECONCILIATION_FILL_FIELDS = (
     "pool_key",
     "epoch_id",
     "event_type",
+    "trader_id",
     "strategy_id",
     "client_order_id",
     "instrument_id",
     "venue_order_id",
+    "account_id",
+    "side",
+    "order_type",
+    "quantity",
+    "price",
+    "trigger_price",
+    "reason",
+    "last_qty",
+    "last_px",
+    "commission",
+    "liquidity_side",
+    "reconciliation",
+    "ts_event",
+    "ts_init",
     "venue_trade_id",
     "venue_fill_id",
     "venue_event_id",
@@ -266,11 +281,7 @@ _DURABLE_RECONCILIATION_FILL_FIELDS = (
     "fee_price",
     "fee_price_source",
     "fee_price_at",
-    "reconciliation",
-    "last_qty",
-    "ts_event",
 )
-
 
 def _durable_reconciliation_fill_row(event, **overrides):
     values = {
@@ -278,10 +289,25 @@ def _durable_reconciliation_fill_row(event, **overrides):
         "pool_key": "binance_usdtm_futures",
         "epoch_id": "00000000-0000-0000-0000-000000000301",
         "event_type": "FILLED",
+        "trader_id": str(event.trader_id),
         "strategy_id": str(event.strategy_id),
         "client_order_id": str(event.client_order_id),
         "instrument_id": str(event.instrument_id),
         "venue_order_id": str(event.venue_order_id),
+        "account_id": str(event.account_id),
+        "side": str(event.order_side),
+        "order_type": str(event.order_type),
+        "quantity": None,
+        "price": None,
+        "trigger_price": None,
+        "reason": None,
+        "last_qty": event.last_qty.as_decimal(),
+        "last_px": event.last_px.as_decimal(),
+        "commission": event.commission.as_decimal(),
+        "liquidity_side": str(event.liquidity_side),
+        "reconciliation": True,
+        "ts_event": event.ts_event,
+        "ts_init": event.ts_init,
         "venue_trade_id": str(event.trade_id),
         "venue_fill_id": str(event.trade_id),
         "venue_event_id": None,
@@ -294,12 +320,9 @@ def _durable_reconciliation_fill_row(event, **overrides):
         "fee_price": None,
         "fee_price_source": None,
         "fee_price_at": None,
-        "reconciliation": True,
-        "last_qty": event.last_qty.as_decimal(),
-        "ts_event": event.ts_event,
     }
     values.update(overrides)
-    return tuple(values[field] for field in _DURABLE_RECONCILIATION_FILL_FIELDS)
+    return values
 
 
 class _DurableFillCursor:
@@ -314,17 +337,36 @@ class _DurableFillCursor:
         return False
 
     def execute(self, sql, params):
-        self._sql_calls.append((" ".join(sql.split()).lower(), params))
+        normalized_sql = " ".join(sql.split()).lower()
+        self._sql_calls.append((normalized_sql, params))
 
     def fetchall(self):
-        return list(self._rows)
+        return [
+            tuple(row[field] for field in _DURABLE_RECONCILIATION_FILL_FIELDS)
+            for row in self._rows
+        ]
+
+
+class _DurableFillConnection:
+    def __init__(self, rows, sql_calls, *, autocommit=True):
+        self.autocommit = autocommit
+        self._rows = rows
+        self._sql_calls = sql_calls
+        self.commits = 0
+        self.rollbacks = 0
+
+    def cursor(self):
+        return _DurableFillCursor(self._rows, self._sql_calls)
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
 
 
 def _reconciliation_replay_actor(event, durable_rows, calls, sql_calls):
-    connection = SimpleNamespace(
-        autocommit=True,
-        cursor=lambda: _DurableFillCursor(durable_rows, sql_calls),
-    )
+    connection = _DurableFillConnection(durable_rows, sql_calls)
     order = SimpleNamespace(
         filled_qty=event.last_qty,
         avg_px=float(event.last_px),
@@ -406,6 +448,166 @@ def test_bridge_replays_exact_durable_reconciliation_fill_without_duplicate_writ
     assert calls[0][1]["event"] is event
 
 
+def test_bridge_successful_reconciliation_lookup_rolls_back_read_only_transaction(
+    monkeypatch,
+):
+    calls = []
+    sql_calls = []
+    event = make_order_filled(
+        ts_event=1_799_999_999_000_000_000,
+        ts_init=1_799_999_999_000_000_001,
+        reconciliation=True,
+    )
+    actor = _reconciliation_replay_actor(
+        event,
+        [_durable_reconciliation_fill_row(event)],
+        calls,
+        sql_calls,
+    )
+    actor._pg_conn.autocommit = False
+    monkeypatch.setattr(bridge_module, "_resolve_strategy_accounting_mode", lambda: "off")
+    monkeypatch.setattr(bridge_module, "_resolve_capital_reservation_mode", lambda: "enforce")
+    monkeypatch.setattr(
+        bridge_module,
+        "fixed_capital_lifecycle_reservation_id",
+        lambda **kwargs: "00000000-0000-0000-0000-000000000123",
+    )
+    monkeypatch.setattr(
+        bridge_module,
+        "process_fixed_capital_order_event",
+        lambda **kwargs: calls.append(("lifecycle", kwargs)) or True,
+    )
+
+    bridge_module.NUIBridgeActor._on_order_event(actor, event)
+
+    assert actor._pg_conn.rollbacks == 1
+    assert actor._pg_conn.commits == 0
+    assert [kind for kind, _ in calls] == ["lifecycle"]
+
+
+@pytest.mark.parametrize(
+    ("field", "mismatch"),
+    [
+        ("pool_key", "other_pool"),
+        ("epoch_id", None),
+        ("event_type", "ACCEPTED"),
+        ("trader_id", "OTHER-TRADER"),
+        ("strategy_id", "OTHER-STRATEGY"),
+        ("client_order_id", "ENTRY-OTHER"),
+        ("instrument_id", "ETHUSDT-PERP.BINANCE"),
+        ("venue_order_id", "venue-other"),
+        ("account_id", "BINANCE-OTHER"),
+        ("side", "SELL"),
+        ("order_type", "LIMIT"),
+        ("quantity", Decimal("1")),
+        ("price", Decimal("60000")),
+        ("trigger_price", Decimal("59900")),
+        ("reason", "unexpected"),
+        ("last_qty", Decimal("0.002")),
+        ("commission", Decimal("0.026")),
+        ("liquidity_side", "MAKER"),
+        ("reconciliation", False),
+        ("ts_event", 1_799_999_999_000_000_002),
+        ("venue_trade_id", "trade-other"),
+        ("venue_fill_id", None),
+        ("venue_event_id", "event-other"),
+        ("position_id", "BTCUSDT-PERP.BINANCE-SHORT"),
+        ("venue_position_id", "BTCUSDT-PERP.BINANCE-SHORT"),
+        ("position_side", "SHORT"),
+        ("commission_amount", Decimal("0.026")),
+        ("commission_asset", "BTC"),
+        ("commission_currency", "EUR"),
+        ("fee_price", Decimal("60000")),
+        ("fee_price_source", "OTHER_SOURCE"),
+        ("fee_price_at", "2026-01-01T00:00:00+00:00"),
+    ],
+)
+def test_bridge_reconciliation_fill_rejects_each_mismatched_immutable_field(
+    monkeypatch,
+    field,
+    mismatch,
+):
+    calls = []
+    sql_calls = []
+    event = make_order_filled(
+        ts_event=1_799_999_999_000_000_000,
+        ts_init=1_799_999_999_000_000_001,
+        reconciliation=True,
+    )
+    actor = _reconciliation_replay_actor(
+        event,
+        [_durable_reconciliation_fill_row(event, **{field: mismatch})],
+        calls,
+        sql_calls,
+    )
+    actor._pg_conn.autocommit = False
+    monkeypatch.setattr(bridge_module, "_resolve_strategy_accounting_mode", lambda: "off")
+    monkeypatch.setattr(bridge_module, "_resolve_capital_reservation_mode", lambda: "enforce")
+    monkeypatch.setattr(
+        bridge_module,
+        "fixed_capital_lifecycle_reservation_id",
+        lambda **kwargs: "00000000-0000-0000-0000-000000000123",
+    )
+    monkeypatch.setattr(
+        bridge_module,
+        "process_fixed_capital_order_event",
+        lambda **kwargs: calls.append(("lifecycle", kwargs)) or True,
+    )
+
+    bridge_module.NUIBridgeActor._on_order_event(actor, event)
+
+    assert actor._pg_conn.rollbacks == 1
+    assert actor._pg_conn.commits == 0
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("field", "mismatch"),
+    [
+        ("last_px", Decimal("60000")),
+        ("ts_init", 1_799_999_999_000_000_002),
+    ],
+)
+def test_bridge_reconciliation_fill_rejects_price_or_init_timestamp_mismatch(
+    monkeypatch,
+    field,
+    mismatch,
+):
+    calls = []
+    sql_calls = []
+    event = make_order_filled(
+        last_px=50_000,
+        ts_event=1_799_999_999_000_000_000,
+        ts_init=1_799_999_999_000_000_001,
+        reconciliation=True,
+    )
+    actor = _reconciliation_replay_actor(
+        event,
+        [_durable_reconciliation_fill_row(event, **{field: mismatch})],
+        calls,
+        sql_calls,
+    )
+    actor._pg_conn.autocommit = False
+    monkeypatch.setattr(bridge_module, "_resolve_strategy_accounting_mode", lambda: "off")
+    monkeypatch.setattr(bridge_module, "_resolve_capital_reservation_mode", lambda: "enforce")
+    monkeypatch.setattr(
+        bridge_module,
+        "fixed_capital_lifecycle_reservation_id",
+        lambda **kwargs: "00000000-0000-0000-0000-000000000123",
+    )
+    monkeypatch.setattr(
+        bridge_module,
+        "process_fixed_capital_order_event",
+        lambda **kwargs: calls.append(("lifecycle", kwargs)) or True,
+    )
+
+    bridge_module.NUIBridgeActor._on_order_event(actor, event)
+
+    assert actor._pg_conn.rollbacks == 1
+    assert actor._pg_conn.commits == 0
+    assert calls == []
+
+
 @pytest.mark.parametrize(
     "durable_rows",
     [
@@ -464,7 +666,6 @@ def test_bridge_failed_reconciliation_lookup_clears_inherited_transaction(
 ):
     calls = []
     sql_calls = []
-    rollback_calls = []
     event = make_order_filled(
         ts_event=1_799_999_999_000_000_000,
         ts_init=1_799_999_999_000_000_001,
@@ -472,7 +673,6 @@ def test_bridge_failed_reconciliation_lookup_clears_inherited_transaction(
     )
     actor = _reconciliation_replay_actor(event, [], calls, sql_calls)
     actor._pg_conn.autocommit = False
-    actor._pg_conn.rollback = lambda: rollback_calls.append("rollback")
     monkeypatch.setattr(bridge_module, "_resolve_strategy_accounting_mode", lambda: "off")
     monkeypatch.setattr(bridge_module, "_resolve_capital_reservation_mode", lambda: "enforce")
     monkeypatch.setattr(
@@ -484,7 +684,8 @@ def test_bridge_failed_reconciliation_lookup_clears_inherited_transaction(
     bridge_module.NUIBridgeActor._on_order_event(actor, event)
 
     assert len(sql_calls) == 1
-    assert rollback_calls == ["rollback"]
+    assert actor._pg_conn.rollbacks == 1
+    assert actor._pg_conn.commits == 0
     assert calls == []
 
 

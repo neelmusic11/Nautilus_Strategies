@@ -2216,6 +2216,8 @@ class NUIBridgeActor(Actor):
         """Resolve one exact pre-crash fill row without writing a duplicate."""
         if not self._pg_available or self._pg_conn is None:
             return None
+        lookup_started = False
+        lookup_close_attempted = False
         try:
             if getattr(event, "reconciliation", None) is not True:
                 return None
@@ -2237,18 +2239,22 @@ class NUIBridgeActor(Actor):
                 position_side = "BOTH"
 
             native_strategy_id = str(getattr(event, "strategy_id", "") or "")
+            trader_id = str(getattr(event, "trader_id", "") or "")
             reservation_owner = str(strategy_id or "")
             expected_reservation_id = str(reservation_id or "")
             client_order_id = str(getattr(event, "client_order_id", "") or "")
             instrument_id = str(getattr(event, "instrument_id", "") or "")
             venue_order_id = str(getattr(event, "venue_order_id", "") or "")
             venue_trade_id = str(getattr(event, "trade_id", "") or "")
+            account_id = str(getattr(event, "account_id", "") or "")
             identities = (
+                trader_id,
                 native_strategy_id,
                 client_order_id,
                 instrument_id,
                 venue_order_id,
                 venue_trade_id,
+                account_id,
                 reservation_owner,
                 expected_reservation_id,
             )
@@ -2261,18 +2267,22 @@ class NUIBridgeActor(Actor):
             ):
                 return None
 
+            lookup_started = True
             with self._pg_conn.cursor() as cur:
                 cur.execute(
                     """
                     SELECT fill.id,bootstrap.pool_key,fill.epoch_id,fill.event_type,
-                           fill.strategy_id,fill.client_order_id,fill.instrument_id,
-                           fill.venue_order_id,fill.venue_trade_id,fill.venue_fill_id,
-                           fill.venue_event_id,fill.position_id,
+                           fill.trader_id,fill.strategy_id,fill.client_order_id,
+                           fill.instrument_id,fill.venue_order_id,fill.account_id,
+                           fill.side,fill.order_type,fill.quantity,fill.price,
+                           fill.trigger_price,fill.reason,fill.last_qty,fill.last_px,
+                           fill.commission,fill.liquidity_side,fill.reconciliation,
+                           fill.ts_event,fill.ts_init,fill.venue_trade_id,
+                           fill.venue_fill_id,fill.venue_event_id,fill.position_id,
                            fill.venue_position_id,fill.position_side,
                            fill.commission_amount,fill.commission_asset,
                            fill.commission_currency,fill.fee_price,
-                           fill.fee_price_source,fill.fee_price_at,
-                           fill.reconciliation,fill.last_qty,fill.ts_event
+                           fill.fee_price_source,fill.fee_price_at
                     FROM public.read_strategy_reservation_bootstrap(%s,%s) AS bootstrap
                     JOIN public.order_events AS fill
                       ON fill.epoch_id=bootstrap.epoch_id
@@ -2294,6 +2304,9 @@ class NUIBridgeActor(Actor):
                     ),
                 )
                 rows = cur.fetchall()
+            if getattr(self._pg_conn, "autocommit", True) is False:
+                lookup_close_attempted = True
+                self._pg_conn.rollback()
             if len(rows) != 1:
                 return None
             (
@@ -2301,10 +2314,25 @@ class NUIBridgeActor(Actor):
                 row_pool_key,
                 epoch_id,
                 event_type,
+                row_trader_id,
                 row_strategy_id,
                 row_client_order_id,
                 row_instrument_id,
                 row_venue_order_id,
+                row_account_id,
+                row_side,
+                row_order_type,
+                row_quantity,
+                row_price,
+                row_trigger_price,
+                row_reason,
+                row_last_qty,
+                row_last_px,
+                row_commission,
+                row_liquidity_side,
+                reconciliation,
+                row_ts_event,
+                row_ts_init,
                 row_venue_trade_id,
                 row_venue_fill_id,
                 row_venue_event_id,
@@ -2317,20 +2345,40 @@ class NUIBridgeActor(Actor):
                 row_fee_price,
                 row_fee_price_source,
                 row_fee_price_at,
-                reconciliation,
-                row_last_qty,
-                row_ts_event,
             ) = rows[0]
             expected_commission_asset = evidence["commission_asset"]
             expected_commission_currency = evidence["commission_currency"]
+            expected_last_qty = _exact_decimal(getattr(event, "last_qty", None))
+            expected_last_px = _exact_decimal(getattr(event, "last_px", None))
+            expected_commission = _exact_decimal(getattr(event, "commission", None))
+            expected_side = str(getattr(event, "order_side", "") or "") or None
+            expected_order_type = str(getattr(event, "order_type", "") or "") or None
+            expected_liquidity_side = (
+                str(getattr(event, "liquidity_side", "") or "") or None
+            )
             immutable_evidence = (
                 row_pool_key == pool_key
                 and epoch_id is not None
                 and event_type == "FILLED"
+                and row_trader_id == trader_id
                 and row_strategy_id == native_strategy_id
                 and row_client_order_id == client_order_id
                 and row_instrument_id == instrument_id
                 and row_venue_order_id == venue_order_id
+                and row_account_id == account_id
+                and row_side == expected_side
+                and row_order_type == expected_order_type
+                and row_quantity is None
+                and row_price is None
+                and row_trigger_price is None
+                and row_reason is None
+                and row_last_qty == expected_last_qty
+                and row_last_px == expected_last_px
+                and row_commission == expected_commission
+                and row_liquidity_side == expected_liquidity_side
+                and reconciliation is True
+                and row_ts_event == getattr(event, "ts_event", None)
+                and row_ts_init == getattr(event, "ts_init", None)
                 and row_venue_trade_id == venue_trade_id
                 and row_venue_fill_id == venue_trade_id
                 and row_venue_event_id is None
@@ -2343,9 +2391,6 @@ class NUIBridgeActor(Actor):
                 and row_fee_price == evidence["fee_price"]
                 and row_fee_price_source == evidence["fee_price_source"]
                 and row_fee_price_at == evidence["fee_price_at"]
-                and reconciliation is True
-                and row_last_qty == _exact_decimal(getattr(event, "last_qty", None))
-                and row_ts_event == getattr(event, "ts_event", None)
             )
             if (
                 not immutable_evidence
@@ -2356,6 +2401,16 @@ class NUIBridgeActor(Actor):
                 return None
             return order_event_id
         except Exception as exc:
+            if (
+                lookup_started
+                and not lookup_close_attempted
+                and getattr(self._pg_conn, "autocommit", True) is False
+            ):
+                try:
+                    lookup_close_attempted = True
+                    self._pg_conn.rollback()
+                except Exception:
+                    pass
             self.log.warning(
                 "[NUIBridge] durable reconciliation fill lookup failed: %s",
                 exc,
@@ -2635,12 +2690,6 @@ class NUIBridgeActor(Actor):
                 instrument=instrument,
             )
             if order_event_id is None:
-                connection = getattr(self, "_pg_conn", None)
-                if connection is not None and getattr(connection, "autocommit", True) is False:
-                    try:
-                        connection.rollback()
-                    except Exception:
-                        pass
                 self.log.warning(
                     "[NUIBridge] fixed-capital reconciliation fill lacks one "
                     "exact durable evidence row",
@@ -2707,7 +2756,11 @@ class NUIBridgeActor(Actor):
                 # non-autocommit mode.  Make the already-inserted legacy fill
                 # durable before the protected helper can roll back its own
                 # failed enrichment.  Legacy/off never takes this branch.
-                if connection is not None and getattr(connection, "autocommit", True) is False:
+                if (
+                    not durable_reconciliation_fill
+                    and connection is not None
+                    and getattr(connection, "autocommit", True) is False
+                ):
                     try:
                         connection.commit()
                     except Exception as exc:

@@ -10,7 +10,13 @@ import pytest
 from nautilus_trader.adapters.binance.futures.types import (
     BinanceFuturesMarkPriceUpdate,
 )
-from nautilus_trader.model.enums import AccountType, OrderSide, PositionAdjustmentType
+from nautilus_trader.model.enums import (
+    AccountType,
+    LiquiditySide,
+    OrderSide,
+    OrderType,
+    PositionAdjustmentType,
+)
 from nautilus_trader.model.events.account import AccountState
 from nautilus_trader.model.events.position import PositionAdjusted
 from nautilus_trader.model.identifiers import (
@@ -245,6 +251,117 @@ def test_bridge_advances_reservation_only_after_protected_fill_evidence(monkeypa
     assert calls[1][1]["reservation_enforce"] is True
 
 
+def test_enforce_fill_protected_writers_keep_native_decimal_precision(monkeypatch):
+    class _ExactNumber:
+        def __init__(self, value):
+            self.value = Decimal(value)
+
+        def as_decimal(self):
+            return self.value
+
+        def __float__(self):
+            raise AssertionError("enforce fill must not call float")
+
+    class _ExactCommission(_ExactNumber):
+        currency = Currency.from_str("USDT")
+
+        def as_double(self):
+            raise AssertionError("enforce fill must not call as_double")
+
+    class _ExactFill:
+        pass
+
+    exact_qty = Decimal("0.123456789012345678")
+    exact_px = Decimal("61234.123456789012345678")
+    exact_commission = Decimal("0.000000000000000123")
+    event = _ExactFill()
+    event.trader_id = TraderId("TESTER-000")
+    event.strategy_id = StrategyId("S3-NT-001")
+    event.instrument_id = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+    event.client_order_id = ClientOrderId("ENTRY-S3-001")
+    event.venue_order_id = "9001"
+    event.account_id = AccountId("BINANCE-FUTURES-master")
+    event.trade_id = "fill-exact-1"
+    event.position_id = PositionId("BTCUSDT-PERP.BINANCE-LONG")
+    event.order_side = OrderSide.BUY
+    event.order_type = OrderType.MARKET
+    event.last_qty = _ExactNumber(exact_qty)
+    event.last_px = _ExactNumber(exact_px)
+    event.currency = Currency.from_str("USDT")
+    event.commission = _ExactCommission(exact_commission)
+    event.liquidity_side = LiquiditySide.TAKER
+    event.reconciliation = False
+    event.ts_event = 1_799_999_999_000_000_000
+    event.ts_init = 1_799_999_999_000_000_001
+
+    calls = []
+    evidence_calls = []
+    instrument = SimpleNamespace(
+        base_currency=Currency.from_str("BTC"),
+        quote_currency=Currency.from_str("USDT"),
+    )
+    monkeypatch.setattr(bridge_module, "OrderFilled", _ExactFill)
+    monkeypatch.setitem(bridge_module._ORDER_EVENT_TYPE_MAP, _ExactFill, "FILLED")
+    monkeypatch.setattr(bridge_module, "_resolve_strategy_accounting_mode", lambda: "off")
+    monkeypatch.setattr(bridge_module, "_resolve_capital_reservation_mode", lambda: "enforce")
+    monkeypatch.setattr(
+        bridge_module,
+        "fixed_capital_lifecycle_reservation_id",
+        lambda **kwargs: "00000000-0000-0000-0000-000000000123",
+    )
+    monkeypatch.setattr(
+        bridge_module,
+        "_import_record_order_fill_evidence",
+        lambda: lambda connection, **kwargs: evidence_calls.append(kwargs) or True,
+    )
+    monkeypatch.setattr(
+        bridge_module,
+        "process_fixed_capital_order_event",
+        lambda **kwargs: calls.append(("lifecycle", kwargs)) or True,
+    )
+    actor = SimpleNamespace(
+        _last_seen_nt_strategy_id=None,
+        _pg_available=True,
+        _pg_conn=object(),
+        _strategy_id="s3_machete_v8b_binance_nt",
+        _order_id_tag="",
+        _capture_nt_strategy_id=lambda observed: None,
+        config=SimpleNamespace(account_type="futures", oms_type="HEDGING"),
+        cache=SimpleNamespace(
+            order=lambda client_order_id: None,
+            instrument=lambda instrument_id: instrument,
+        ),
+        _insert_reservation_lifecycle_event=lambda reservation_id, row: calls.append(
+            ("protected_insert", (reservation_id, row.copy())),
+        )
+        or 888,
+        _record_order_fill_evidence=None,
+        _command_projection=None,
+        _pg_notify=lambda kind, payload: None,
+        log=SimpleNamespace(
+            info=lambda *args, **kwargs: None,
+            warning=lambda *args, **kwargs: None,
+        ),
+    )
+    actor._record_order_fill_evidence = MethodType(
+        bridge_module.NUIBridgeActor._record_order_fill_evidence,
+        actor,
+    )
+
+    bridge_module.NUIBridgeActor._on_order_event(actor, event)
+
+    assert [kind for kind, _ in calls] == ["protected_insert", "lifecycle"]
+    protected_row = calls[0][1][1]
+    assert not isinstance(protected_row["last_qty"], float)
+    assert not isinstance(protected_row["last_px"], float)
+    assert not isinstance(protected_row["commission"], float)
+    assert Decimal(str(protected_row["last_qty"])) == exact_qty
+    assert Decimal(str(protected_row["last_px"])) == exact_px
+    assert Decimal(str(protected_row["commission"])) == exact_commission
+    assert evidence_calls[0]["commission_amount"] == exact_commission
+    assert bridge_module._exact_decimal(calls[1][1]["event"].last_qty) == exact_qty
+
+
 _DURABLE_RECONCILIATION_FILL_FIELDS = (
     "id",
     "pool_key",
@@ -433,6 +550,7 @@ def test_bridge_replays_exact_durable_reconciliation_fill_without_duplicate_writ
     assert len(sql_calls) == 1
     assert "from public.read_strategy_reservation_bootstrap" in sql_calls[0][0]
     assert "join public.order_events" in sql_calls[0][0]
+    assert "fill.pool_id=bootstrap.pool_id" in sql_calls[0][0]
     assert "limit 3" in sql_calls[0][0]
     assert sql_calls[0][1] == (
         "binance_usdtm_futures",

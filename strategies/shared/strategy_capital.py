@@ -186,6 +186,8 @@ def bootstrap_fixed_capital_reservations(
         raw_rows = client.read_strategy_reservation_bootstrap(pool=expected_pool)
         if not isinstance(raw_rows, (tuple, list)):
             raise RuntimeError("bootstrap result is not a finite row sequence")
+        if len(raw_rows) > _MAX_FIXED_CAPITAL_LIFECYCLE_BINDINGS_PER_STRATEGY:
+            raise RuntimeError("fixed capital lifecycle registry is full")
         claims: list[FixedCapitalBootstrapClaim] = []
         bindings: list[_FixedCapitalLifecycleBinding] = []
         reservation_ids: set[str] = set()
@@ -265,6 +267,10 @@ def bootstrap_fixed_capital_reservations(
                 "EXPIRED_BLOCKED",
             }:
                 raise RuntimeError("bootstrap reservation lifecycle is invalid")
+            if reservation_state != "FILLED" and client_order_id is None:
+                raise RuntimeError(
+                    "bootstrap nonterminal reservation is missing client order"
+                )
             held = _nonnegative_authoritative_decimal(
                 raw.get("held_quantity"), "held_quantity"
             )
@@ -354,15 +360,24 @@ def bootstrap_fixed_capital_reservations(
                 _fixed_capital_lifecycle_bindings[
                     (binding.strategy_id, binding.client_order_id)
                 ] = binding
+        # One SDK client is shared by every ready pool domain for a strategy;
+        # callers never select a client ambiguously by pool.
         _fixed_capital_lifecycle_clients[expected_strategy] = client
         _fixed_capital_execution_ready.add(domain)
         return tuple(claims)
     except Exception:
         _fixed_capital_execution_ready.discard(domain)
-        for key in tuple(_fixed_capital_lifecycle_bindings):
-            if key[0] == expected_strategy:
+        for key, binding in tuple(_fixed_capital_lifecycle_bindings.items()):
+            if (
+                key[0] == expected_strategy
+                and binding.pool_key.lower() == expected_pool.lower()
+            ):
                 del _fixed_capital_lifecycle_bindings[key]
-        _fixed_capital_lifecycle_clients.pop(expected_strategy, None)
+        if not any(
+            owner == expected_strategy
+            for owner, _ in _fixed_capital_execution_ready
+        ):
+            _fixed_capital_lifecycle_clients.pop(expected_strategy, None)
         raise
 
 

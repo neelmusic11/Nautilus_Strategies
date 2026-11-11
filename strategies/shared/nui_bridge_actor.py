@@ -2286,6 +2286,7 @@ class NUIBridgeActor(Actor):
                     FROM public.read_strategy_reservation_bootstrap(%s,%s) AS bootstrap
                     JOIN public.order_events AS fill
                       ON fill.epoch_id=bootstrap.epoch_id
+                     AND fill.pool_id=bootstrap.pool_id
                     WHERE bootstrap.reservation_id=%s::uuid
                       AND lower(bootstrap.pool_key)=lower(%s)
                       AND fill.instrument_id=%s
@@ -2595,6 +2596,23 @@ class NUIBridgeActor(Actor):
 
         event_type = _ORDER_EVENT_TYPE_MAP.get(type(event), type(event).__name__)
 
+        lifecycle_owner = str(getattr(self, "_strategy_id", "") or "").strip()
+        reservation_mode = _resolve_capital_reservation_mode()
+        reservation_id = None
+        if lifecycle_owner and reservation_mode == "enforce":
+            try:
+                reservation_id = fixed_capital_lifecycle_reservation_id(
+                    strategy_id=lifecycle_owner,
+                    client_order_id=str(event.client_order_id),
+                    instrument_id=str(event.instrument_id),
+                )
+            except Exception as exc:
+                self.log.warning(
+                    "[NUIBridge] fixed-capital lifecycle identity is blocked: %s",
+                    exc,
+                )
+                return
+
         # Extract common fields (all optional columns default to None)
         row = {
             "event_type": event_type,
@@ -2628,9 +2646,32 @@ class NUIBridgeActor(Actor):
 
         # Fill-specific fields
         if isinstance(event, OrderFilled):
-            row["last_qty"] = float(event.last_qty)
-            row["last_px"] = float(event.last_px)
-            row["commission"] = float(event.commission.as_double()) if event.commission else None
+            if reservation_id is not None:
+                try:
+                    exact_last_qty = _exact_decimal(event.last_qty)
+                    exact_last_px = _exact_decimal(event.last_px)
+                    exact_commission = _exact_decimal(event.commission)
+                    if exact_last_qty is None or exact_last_px is None:
+                        raise ValueError(
+                            "protected fill requires exact quantity and price"
+                        )
+                    row["last_qty"] = str(exact_last_qty)
+                    row["last_px"] = str(exact_last_px)
+                    row["commission"] = (
+                        str(exact_commission) if exact_commission is not None else None
+                    )
+                except Exception as exc:
+                    self.log.warning(
+                        "[NUIBridge] fixed-capital fill precision is blocked: %s",
+                        exc,
+                    )
+                    return
+            else:
+                row["last_qty"] = float(event.last_qty)
+                row["last_px"] = float(event.last_px)
+                row["commission"] = (
+                    float(event.commission.as_double()) if event.commission else None
+                )
             row["liquidity_side"] = str(event.liquidity_side) if event.liquidity_side else None
             row["reconciliation"] = getattr(event, "reconciliation", False)
 
@@ -2652,25 +2693,6 @@ class NUIBridgeActor(Actor):
         if hasattr(event, "reason") and event.reason:
             row["reason"] = str(event.reason)
 
-        lifecycle_owner = str(getattr(self, "_strategy_id", "") or "").strip()
-        reservation_mode = _resolve_capital_reservation_mode()
-        reservation_id = None
-        if (
-            lifecycle_owner
-            and reservation_mode == "enforce"
-        ):
-            try:
-                reservation_id = fixed_capital_lifecycle_reservation_id(
-                    strategy_id=lifecycle_owner,
-                    client_order_id=str(event.client_order_id),
-                    instrument_id=str(event.instrument_id),
-                )
-            except Exception as exc:
-                self.log.warning(
-                    "[NUIBridge] fixed-capital lifecycle identity is blocked: %s",
-                    exc,
-                )
-                return
         durable_reconciliation_fill = False
         if (
             reservation_id is not None

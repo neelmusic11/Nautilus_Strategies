@@ -185,6 +185,87 @@ def test_bootstrap_registers_claim_but_does_not_retain_terminal_filled_binding()
     )
 
 
+@pytest.mark.parametrize(
+    ("reservation_state", "venue_order_id"),
+    [
+        ("HELD", None),
+        ("SUBMITTING", None),
+        ("SUBMITTED", "9001"),
+        ("PARTIALLY_FILLED", "9001"),
+        ("RELEASE_PENDING", "9001"),
+        ("EXPIRED_BLOCKED", "9001"),
+    ],
+)
+def test_bootstrap_rejects_nonterminal_binding_without_exact_client_order_id(
+    reservation_state,
+    venue_order_id,
+):
+    client = _Client([
+        _row(
+            reservation_state=reservation_state,
+            venue_order_id=venue_order_id,
+            client_order_id=None,
+        ),
+    ])
+    registered = []
+
+    with pytest.raises(RuntimeError, match="client order"):
+        strategy_capital.bootstrap_fixed_capital_reservations(
+            client=client,
+            pool=POOL,
+            strategy_id=STRATEGY,
+            register_claim=registered.append,
+        )
+
+    assert registered == []
+    assert strategy_capital.fixed_capital_execution_ready(STRATEGY, POOL) is False
+    assert strategy_capital._fixed_capital_lifecycle_bindings == {}
+    assert strategy_capital.fixed_capital_lifecycle_client(STRATEGY) is None
+
+
+def test_malformed_second_pool_preserves_first_pool_domain_and_shared_client():
+    second_pool = "binance_spot"
+    client = _Client([_row()])
+    registered = []
+    strategy_capital.bootstrap_fixed_capital_reservations(
+        client=client,
+        pool=POOL,
+        strategy_id=STRATEGY,
+        register_claim=registered.append,
+    )
+    first_binding = strategy_capital._fixed_capital_lifecycle_bindings[
+        (STRATEGY, "ENTRY-S3-001")
+    ]
+    client.rows = (
+        _row(
+            pool_key=second_pool,
+            claim_id="00000000-0000-0000-0000-000000000202",
+            reservation_id="00000000-0000-0000-0000-000000000102",
+            request_id="ENTRY-S3-002",
+            client_order_id=None,
+            instrument_id="AUDIOUSDT.BINANCE",
+            position_side="BOTH",
+            venue_position_id=None,
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="client order"):
+        strategy_capital.bootstrap_fixed_capital_reservations(
+            client=client,
+            pool=second_pool,
+            strategy_id=STRATEGY,
+            register_claim=registered.append,
+        )
+
+    assert strategy_capital.fixed_capital_execution_ready(STRATEGY, POOL) is True
+    assert strategy_capital.fixed_capital_execution_ready(STRATEGY, second_pool) is False
+    assert strategy_capital._fixed_capital_lifecycle_bindings == {
+        (STRATEGY, "ENTRY-S3-001"): first_binding,
+    }
+    assert strategy_capital.fixed_capital_lifecycle_client(STRATEGY) is client
+    assert len(registered) == 1
+
+
 def test_bridge_writer_resolves_only_the_exact_bound_reservation_identity():
     client = _Client([_row()])
     strategy_capital.bootstrap_fixed_capital_reservations(
@@ -329,6 +410,28 @@ def test_bootstrap_rejects_lifecycle_registry_overflow_before_registration(
 
     assert registered == []
     assert strategy_capital.fixed_capital_execution_ready(STRATEGY, POOL) is False
+
+
+def test_bootstrap_rejects_oversized_raw_response_before_row_validation(monkeypatch):
+    monkeypatch.setattr(
+        strategy_capital,
+        "_MAX_FIXED_CAPITAL_LIFECYCLE_BINDINGS_PER_STRATEGY",
+        1,
+    )
+    client = _Client([_row(), object()])
+    registered = []
+
+    with pytest.raises(RuntimeError, match="lifecycle registry is full"):
+        strategy_capital.bootstrap_fixed_capital_reservations(
+            client=client,
+            pool=POOL,
+            strategy_id=STRATEGY,
+            register_claim=registered.append,
+        )
+
+    assert registered == []
+    assert strategy_capital.fixed_capital_execution_ready(STRATEGY, POOL) is False
+    assert strategy_capital._fixed_capital_lifecycle_bindings == {}
 
 
 def test_runtime_route_rejects_global_lifecycle_overflow_before_activation(

@@ -2205,6 +2205,163 @@ class NUIBridgeActor(Actor):
             )
             return False
 
+    def _resolve_durable_reconciliation_fill_event(
+        self,
+        *,
+        event: OrderFilled,
+        reservation_id: str,
+        strategy_id: str,
+        instrument: Any = None,
+    ) -> int | None:
+        """Resolve one exact pre-crash fill row without writing a duplicate."""
+        if not self._pg_available or self._pg_conn is None:
+            return None
+        try:
+            if getattr(event, "reconciliation", None) is not True:
+                return None
+            account_type = str(getattr(self.config, "account_type", "") or "").lower()
+            pool_key = {
+                "futures": "binance_usdtm_futures",
+                "spot": "binance_spot",
+            }.get(account_type)
+            evidence = _order_fill_evidence(
+                event,
+                instrument,
+                reservation_enforce=True,
+            )
+            position_side = evidence["position_side"]
+            if (
+                account_type == "spot"
+                or str(getattr(self.config, "oms_type", "") or "").upper() == "NETTING"
+            ):
+                position_side = "BOTH"
+
+            native_strategy_id = str(getattr(event, "strategy_id", "") or "")
+            reservation_owner = str(strategy_id or "")
+            expected_reservation_id = str(reservation_id or "")
+            client_order_id = str(getattr(event, "client_order_id", "") or "")
+            instrument_id = str(getattr(event, "instrument_id", "") or "")
+            venue_order_id = str(getattr(event, "venue_order_id", "") or "")
+            venue_trade_id = str(getattr(event, "trade_id", "") or "")
+            identities = (
+                native_strategy_id,
+                client_order_id,
+                instrument_id,
+                venue_order_id,
+                venue_trade_id,
+                reservation_owner,
+                expected_reservation_id,
+            )
+            if (
+                not pool_key
+                or not position_side
+                or any(not value or value != value.strip() for value in identities)
+                or evidence["venue_trade_id"] != venue_trade_id
+                or evidence["venue_fill_id"] != venue_trade_id
+            ):
+                return None
+
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT fill.id,bootstrap.pool_key,fill.epoch_id,fill.event_type,
+                           fill.strategy_id,fill.client_order_id,fill.instrument_id,
+                           fill.venue_order_id,fill.venue_trade_id,fill.venue_fill_id,
+                           fill.venue_event_id,fill.position_id,
+                           fill.venue_position_id,fill.position_side,
+                           fill.commission_amount,fill.commission_asset,
+                           fill.commission_currency,fill.fee_price,
+                           fill.fee_price_source,fill.fee_price_at,
+                           fill.reconciliation,fill.last_qty,fill.ts_event
+                    FROM public.read_strategy_reservation_bootstrap(%s,%s) AS bootstrap
+                    JOIN public.order_events AS fill
+                      ON fill.epoch_id=bootstrap.epoch_id
+                    WHERE bootstrap.reservation_id=%s::uuid
+                      AND lower(bootstrap.pool_key)=lower(%s)
+                      AND fill.instrument_id=%s
+                      AND (fill.venue_trade_id=%s OR fill.venue_fill_id=%s)
+                    ORDER BY fill.id
+                    LIMIT 3
+                    """,
+                    (
+                        pool_key,
+                        reservation_owner,
+                        expected_reservation_id,
+                        pool_key,
+                        instrument_id,
+                        venue_trade_id,
+                        venue_trade_id,
+                    ),
+                )
+                rows = cur.fetchall()
+            if len(rows) != 1:
+                return None
+            (
+                order_event_id,
+                row_pool_key,
+                epoch_id,
+                event_type,
+                row_strategy_id,
+                row_client_order_id,
+                row_instrument_id,
+                row_venue_order_id,
+                row_venue_trade_id,
+                row_venue_fill_id,
+                row_venue_event_id,
+                row_position_id,
+                row_venue_position_id,
+                row_position_side,
+                row_commission_amount,
+                row_commission_asset,
+                row_commission_currency,
+                row_fee_price,
+                row_fee_price_source,
+                row_fee_price_at,
+                reconciliation,
+                row_last_qty,
+                row_ts_event,
+            ) = rows[0]
+            expected_commission_asset = evidence["commission_asset"]
+            expected_commission_currency = evidence["commission_currency"]
+            immutable_evidence = (
+                row_pool_key == pool_key
+                and epoch_id is not None
+                and event_type == "FILLED"
+                and row_strategy_id == native_strategy_id
+                and row_client_order_id == client_order_id
+                and row_instrument_id == instrument_id
+                and row_venue_order_id == venue_order_id
+                and row_venue_trade_id == venue_trade_id
+                and row_venue_fill_id == venue_trade_id
+                and row_venue_event_id is None
+                and row_position_id == evidence["position_id"]
+                and row_venue_position_id == evidence["venue_position_id"]
+                and row_position_side == position_side
+                and row_commission_amount == evidence["commission_amount"]
+                and row_commission_asset == expected_commission_asset
+                and row_commission_currency == expected_commission_currency
+                and row_fee_price == evidence["fee_price"]
+                and row_fee_price_source == evidence["fee_price_source"]
+                and row_fee_price_at == evidence["fee_price_at"]
+                and reconciliation is True
+                and row_last_qty == _exact_decimal(getattr(event, "last_qty", None))
+                and row_ts_event == getattr(event, "ts_event", None)
+            )
+            if (
+                not immutable_evidence
+                or isinstance(order_event_id, bool)
+                or not isinstance(order_event_id, int)
+                or order_event_id <= 0
+            ):
+                return None
+            return order_event_id
+        except Exception as exc:
+            self.log.warning(
+                "[NUIBridge] durable reconciliation fill lookup failed: %s",
+                exc,
+            )
+            return None
+
     def _record_order_fill_evidence(
         self,
         *,
@@ -2459,11 +2616,43 @@ class NUIBridgeActor(Actor):
                     exc,
                 )
                 return
-        order_event_id = (
-            self._insert_reservation_lifecycle_event(reservation_id, row)
-            if reservation_id is not None
-            else self._insert_order_event(row)
-        )
+        durable_reconciliation_fill = False
+        if (
+            reservation_id is not None
+            and isinstance(event, OrderFilled)
+            and getattr(event, "reconciliation", False)
+        ):
+            instrument = None
+            try:
+                instrument = self.cache.instrument(event.instrument_id)
+            except Exception:
+                pass
+            order_event_id = NUIBridgeActor._resolve_durable_reconciliation_fill_event(
+                self,
+                event=event,
+                reservation_id=reservation_id,
+                strategy_id=lifecycle_owner,
+                instrument=instrument,
+            )
+            if order_event_id is None:
+                connection = getattr(self, "_pg_conn", None)
+                if connection is not None and getattr(connection, "autocommit", True) is False:
+                    try:
+                        connection.rollback()
+                    except Exception:
+                        pass
+                self.log.warning(
+                    "[NUIBridge] fixed-capital reconciliation fill lacks one "
+                    "exact durable evidence row",
+                )
+                return
+            durable_reconciliation_fill = True
+        else:
+            order_event_id = (
+                self._insert_reservation_lifecycle_event(reservation_id, row)
+                if reservation_id is not None
+                else self._insert_order_event(row)
+            )
 
         if (
             order_event_id is not None
@@ -2531,7 +2720,7 @@ class NUIBridgeActor(Actor):
                             )
                         except Exception:
                             pass
-                if evidence_ready:
+                if evidence_ready and not durable_reconciliation_fill:
                     instrument = None
                     try:
                         instrument = self.cache.instrument(event.instrument_id)

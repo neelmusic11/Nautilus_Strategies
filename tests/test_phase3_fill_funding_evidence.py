@@ -188,11 +188,7 @@ def test_exit_fill_preserves_native_position_identity_with_distinct_client_order
     assert evidence["position_side"] == "LONG"
 
 
-@pytest.mark.parametrize("reconciliation", [False, True])
-def test_bridge_advances_reservation_only_after_protected_fill_evidence(
-    monkeypatch,
-    reconciliation,
-):
+def test_bridge_advances_reservation_only_after_protected_fill_evidence(monkeypatch):
     calls = []
     monkeypatch.setattr(
         bridge_module,
@@ -223,7 +219,7 @@ def test_bridge_advances_reservation_only_after_protected_fill_evidence(
     )
     event = make_order_filled(
         ts_event=1_799_999_999_000_000_000,
-        reconciliation=reconciliation,
+        reconciliation=False,
     )
     monkeypatch.setattr(bridge_module, "_resolve_strategy_accounting_mode", lambda: "off")
     monkeypatch.setattr(bridge_module, "_resolve_capital_reservation_mode", lambda: "enforce")
@@ -245,8 +241,251 @@ def test_bridge_advances_reservation_only_after_protected_fill_evidence(
     assert lifecycle["event"] is event
     assert lifecycle["event_type"] == "FILLED"
     assert lifecycle["durable_event_id"] == 888
-    assert lifecycle["event"].reconciliation is reconciliation
+    assert lifecycle["event"].reconciliation is False
     assert calls[1][1]["reservation_enforce"] is True
+
+
+_DURABLE_RECONCILIATION_FILL_FIELDS = (
+    "id",
+    "pool_key",
+    "epoch_id",
+    "event_type",
+    "strategy_id",
+    "client_order_id",
+    "instrument_id",
+    "venue_order_id",
+    "venue_trade_id",
+    "venue_fill_id",
+    "venue_event_id",
+    "position_id",
+    "venue_position_id",
+    "position_side",
+    "commission_amount",
+    "commission_asset",
+    "commission_currency",
+    "fee_price",
+    "fee_price_source",
+    "fee_price_at",
+    "reconciliation",
+    "last_qty",
+    "ts_event",
+)
+
+
+def _durable_reconciliation_fill_row(event, **overrides):
+    values = {
+        "id": 887,
+        "pool_key": "binance_usdtm_futures",
+        "epoch_id": "00000000-0000-0000-0000-000000000301",
+        "event_type": "FILLED",
+        "strategy_id": str(event.strategy_id),
+        "client_order_id": str(event.client_order_id),
+        "instrument_id": str(event.instrument_id),
+        "venue_order_id": str(event.venue_order_id),
+        "venue_trade_id": str(event.trade_id),
+        "venue_fill_id": str(event.trade_id),
+        "venue_event_id": None,
+        "position_id": str(event.position_id),
+        "venue_position_id": str(event.position_id),
+        "position_side": "LONG",
+        "commission_amount": event.commission.as_decimal(),
+        "commission_asset": str(event.commission.currency),
+        "commission_currency": str(event.currency),
+        "fee_price": None,
+        "fee_price_source": None,
+        "fee_price_at": None,
+        "reconciliation": True,
+        "last_qty": event.last_qty.as_decimal(),
+        "ts_event": event.ts_event,
+    }
+    values.update(overrides)
+    return tuple(values[field] for field in _DURABLE_RECONCILIATION_FILL_FIELDS)
+
+
+class _DurableFillCursor:
+    def __init__(self, rows, sql_calls):
+        self._rows = rows
+        self._sql_calls = sql_calls
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def execute(self, sql, params):
+        self._sql_calls.append((" ".join(sql.split()).lower(), params))
+
+    def fetchall(self):
+        return list(self._rows)
+
+
+def _reconciliation_replay_actor(event, durable_rows, calls, sql_calls):
+    connection = SimpleNamespace(
+        autocommit=True,
+        cursor=lambda: _DurableFillCursor(durable_rows, sql_calls),
+    )
+    order = SimpleNamespace(
+        filled_qty=event.last_qty,
+        avg_px=float(event.last_px),
+        tags=None,
+    )
+    return SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=connection,
+        _strategy_id="s3_machete_v8b_binance_nt",
+        _last_seen_nt_strategy_id=None,
+        _order_id_tag="",
+        _capture_nt_strategy_id=lambda observed: None,
+        config=SimpleNamespace(account_type="futures", oms_type="HEDGING"),
+        cache=SimpleNamespace(
+            order=lambda client_order_id: order,
+            instrument=lambda instrument_id: None,
+        ),
+        _insert_order_event=lambda row: calls.append(("legacy_insert", row)) or 778,
+        _insert_reservation_lifecycle_event=lambda reservation_id, row: calls.append(
+            ("protected_insert", (reservation_id, row)),
+        )
+        or 888,
+        _record_order_fill_evidence=lambda **kwargs: calls.append(
+            ("evidence", kwargs),
+        )
+        or False,
+        _command_projection=None,
+        _pg_notify=lambda kind, payload: None,
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+
+
+def test_bridge_replays_exact_durable_reconciliation_fill_without_duplicate_write(
+    monkeypatch,
+):
+    calls = []
+    sql_calls = []
+    event = make_order_filled(
+        ts_event=1_799_999_999_000_000_000,
+        ts_init=1_799_999_999_000_000_001,
+        reconciliation=True,
+    )
+    actor = _reconciliation_replay_actor(
+        event,
+        [_durable_reconciliation_fill_row(event)],
+        calls,
+        sql_calls,
+    )
+    monkeypatch.setattr(bridge_module, "_resolve_strategy_accounting_mode", lambda: "off")
+    monkeypatch.setattr(bridge_module, "_resolve_capital_reservation_mode", lambda: "enforce")
+    monkeypatch.setattr(
+        bridge_module,
+        "fixed_capital_lifecycle_reservation_id",
+        lambda **kwargs: "00000000-0000-0000-0000-000000000123",
+    )
+    monkeypatch.setattr(
+        bridge_module,
+        "process_fixed_capital_order_event",
+        lambda **kwargs: calls.append(("lifecycle", kwargs)) or True,
+    )
+
+    bridge_module.NUIBridgeActor._on_order_event(actor, event)
+
+    assert len(sql_calls) == 1
+    assert "from public.read_strategy_reservation_bootstrap" in sql_calls[0][0]
+    assert "join public.order_events" in sql_calls[0][0]
+    assert "limit 3" in sql_calls[0][0]
+    assert sql_calls[0][1] == (
+        "binance_usdtm_futures",
+        "s3_machete_v8b_binance_nt",
+        "00000000-0000-0000-0000-000000000123",
+        "binance_usdtm_futures",
+        str(event.instrument_id),
+        str(event.trade_id),
+        str(event.trade_id),
+    )
+    assert [kind for kind, _ in calls] == ["lifecycle"]
+    assert calls[0][1]["durable_event_id"] == 887
+    assert calls[0][1]["event"] is event
+
+
+@pytest.mark.parametrize(
+    "durable_rows",
+    [
+        [],
+        None,
+        "client-mismatch",
+        "null-fill-id",
+        "not-reconciliation",
+    ],
+    ids=["missing", "ambiguous", "mismatched", "null", "invalid-provenance"],
+)
+def test_bridge_reconciliation_fill_fails_closed_without_one_exact_durable_row(
+    monkeypatch,
+    durable_rows,
+):
+    calls = []
+    sql_calls = []
+    event = make_order_filled(
+        ts_event=1_799_999_999_000_000_000,
+        ts_init=1_799_999_999_000_000_001,
+        reconciliation=True,
+    )
+    exact = _durable_reconciliation_fill_row(event)
+    if durable_rows is None:
+        durable_rows = [exact, exact]
+    elif durable_rows == "client-mismatch":
+        durable_rows = [
+            _durable_reconciliation_fill_row(event, client_order_id="ENTRY-OTHER"),
+        ]
+    elif durable_rows == "null-fill-id":
+        durable_rows = [_durable_reconciliation_fill_row(event, venue_fill_id=None)]
+    elif durable_rows == "not-reconciliation":
+        durable_rows = [_durable_reconciliation_fill_row(event, reconciliation=False)]
+    actor = _reconciliation_replay_actor(event, durable_rows, calls, sql_calls)
+    monkeypatch.setattr(bridge_module, "_resolve_strategy_accounting_mode", lambda: "off")
+    monkeypatch.setattr(bridge_module, "_resolve_capital_reservation_mode", lambda: "enforce")
+    monkeypatch.setattr(
+        bridge_module,
+        "fixed_capital_lifecycle_reservation_id",
+        lambda **kwargs: "00000000-0000-0000-0000-000000000123",
+    )
+    monkeypatch.setattr(
+        bridge_module,
+        "process_fixed_capital_order_event",
+        lambda **kwargs: calls.append(("lifecycle", kwargs)) or True,
+    )
+
+    bridge_module.NUIBridgeActor._on_order_event(actor, event)
+
+    assert len(sql_calls) == 1
+    assert calls == []
+
+
+def test_bridge_failed_reconciliation_lookup_clears_inherited_transaction(
+    monkeypatch,
+):
+    calls = []
+    sql_calls = []
+    rollback_calls = []
+    event = make_order_filled(
+        ts_event=1_799_999_999_000_000_000,
+        ts_init=1_799_999_999_000_000_001,
+        reconciliation=True,
+    )
+    actor = _reconciliation_replay_actor(event, [], calls, sql_calls)
+    actor._pg_conn.autocommit = False
+    actor._pg_conn.rollback = lambda: rollback_calls.append("rollback")
+    monkeypatch.setattr(bridge_module, "_resolve_strategy_accounting_mode", lambda: "off")
+    monkeypatch.setattr(bridge_module, "_resolve_capital_reservation_mode", lambda: "enforce")
+    monkeypatch.setattr(
+        bridge_module,
+        "fixed_capital_lifecycle_reservation_id",
+        lambda **kwargs: "00000000-0000-0000-0000-000000000123",
+    )
+
+    bridge_module.NUIBridgeActor._on_order_event(actor, event)
+
+    assert len(sql_calls) == 1
+    assert rollback_calls == ["rollback"]
+    assert calls == []
 
 
 def test_bridge_never_consumes_reservation_when_fill_evidence_is_not_durable(

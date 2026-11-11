@@ -96,6 +96,56 @@ def test_runner_passes_validated_reservation_mode_into_shared_runtime(
     assert "reservation_mode=reservation_mode" in source
 
 
+def test_enforce_bootstrap_is_registered_after_build_before_node_run():
+    runner = _load_runner()
+    source = inspect.getsource(runner.main)
+    assert source.index("node.build()") < source.index(
+        "bootstrap_fixed_capital_runtime("
+    ) < source.rindex("node.run()")
+
+
+def test_runner_registers_every_exact_native_position_claim(monkeypatch):
+    runner = _load_runner()
+    calls = []
+    trader = SimpleNamespace(
+        register_external_order_claim=lambda strategy_id, instrument_id, position_id: calls.append(
+            (str(strategy_id), str(instrument_id), str(position_id))
+        ),
+    )
+    node = SimpleNamespace(kernel=SimpleNamespace(trader=trader))
+    claims = (
+        SimpleNamespace(
+            strategy_id="owner",
+            instrument_id="BTCUSDT-PERP.BINANCE",
+            position_side="LONG",
+            venue_position_id="BTCUSDT-PERP.BINANCE-LONG",
+        ),
+        SimpleNamespace(
+            strategy_id="owner",
+            instrument_id="AUDIOUSDT.BINANCE",
+            position_side="BOTH",
+            venue_position_id=None,
+        ),
+    )
+    runner._register_fixed_capital_bootstrap_claims(
+        node,
+        claims,
+        nt_strategy_id="MacheteV8b_NT-S3",
+    )
+    assert calls == [
+        (
+            "MacheteV8b_NT-S3",
+            "BTCUSDT-PERP.BINANCE",
+            "BTCUSDT-PERP.BINANCE-LONG",
+        ),
+        (
+            "MacheteV8b_NT-S3",
+            "AUDIOUSDT.BINANCE",
+            "AUDIOUSDT.BINANCE-BOTH",
+        ),
+    ]
+
+
 def test_runner_is_single_capital_metadata_publisher_and_labels_initial_equity(_immutable_settings):
     runner = _load_runner()
     _immutable_settings["mode"] = "shadow"

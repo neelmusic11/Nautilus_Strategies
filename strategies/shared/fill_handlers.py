@@ -55,6 +55,7 @@ from strategies.shared.entry_finalize import (
 )
 from strategies.shared.hard_floor_stop import cancel_hard_floor_stop
 from strategies.shared.structured_logging import log_event
+from strategies.shared.strategy_capital import consume_fixed_capital_fill
 from strategies.shared.trade_logging import record_open
 
 
@@ -233,6 +234,19 @@ def handle_entry_fill(strategy, event: OrderFilled) -> Optional[int]:
             component="FillHandler",
             error_code="CACHE_ORDER_MISSING",
             severity="ERROR",
+        )
+        return None
+
+    if not consume_fixed_capital_fill(strategy, event, order=order):
+        log_event(
+            strategy.log,
+            "error",
+            "entry_fill_reservation_blocked",
+            client_order_id=_log_value(event.client_order_id),
+            instrument_id=_log_value(event.instrument_id),
+            component="FillHandler",
+            error_code="RESERVATION_FILL_NOT_DURABLE",
+            severity="CRITICAL",
         )
         return None
 

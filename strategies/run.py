@@ -73,7 +73,10 @@ from strategies.shared.capital_policy import (
     resolve_capital_reservation_mode,
     resolve_strategy_accounting_mode,
 )
-from strategies.shared.strategy_capital import configure_strategy_capital_runtime
+from strategies.shared.strategy_capital import (
+    bootstrap_fixed_capital_reservations,
+    configure_strategy_capital_runtime,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -2780,6 +2783,86 @@ def build_trading_node(
     return node
 
 
+def _load_reservation_bootstrap_client_class():
+    """Load the already-mounted NT SDK without weakening missing-SDK startup."""
+    try:
+        from sdk.client import NautilusUIClient  # type: ignore[import-not-found]
+    except ImportError:
+        try:
+            from nui.sdk.client import NautilusUIClient  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError("reservation bootstrap SDK is unavailable") from exc
+    return NautilusUIClient
+
+
+def _register_fixed_capital_bootstrap_claims(
+    node: Any,
+    claims: tuple[Any, ...],
+    *,
+    nt_strategy_id: str,
+) -> None:
+    """Register exact Hedge/netting claims; never turn a side claim into a wildcard."""
+    from nautilus_trader.model.identifiers import InstrumentId, PositionId, StrategyId
+
+    owner = StrategyId(str(nt_strategy_id))
+    for claim in claims:
+        if claim.position_side not in {"LONG", "SHORT", "BOTH"}:
+            raise RuntimeError("bootstrap claim has unsupported position side")
+        instrument = InstrumentId.from_str(claim.instrument_id)
+        expected_position_id = f"{claim.instrument_id}-{claim.position_side}"
+        position_id = claim.venue_position_id or expected_position_id
+        if position_id != expected_position_id:
+            raise RuntimeError("bootstrap venue position differs from exact side")
+        node.kernel.trader.register_external_order_claim(
+            owner,
+            instrument,
+            PositionId(position_id),
+        )
+
+
+def bootstrap_fixed_capital_runtime(
+    *,
+    node: Any,
+    cfg: dict[str, Any],
+    reservation_mode: str,
+    capital_policy: Any,
+    runtime_mode: str,
+    nt_strategy_id: str,
+) -> tuple[Any, ...]:
+    """Read and install durable claims before execution reconciliation."""
+    if reservation_mode != "enforce" or runtime_mode not in {"demo", "live"}:
+        return ()
+    if capital_policy is None:
+        raise RuntimeError("enforce bootstrap requires a validated capital policy")
+    nui = cfg.get("nui", {}) or {}
+    strategy_id = str(nui.get("strategy_id", "") or "").strip()
+    if not strategy_id:
+        raise RuntimeError("enforce bootstrap requires an exact NUI strategy id")
+    client_class = _load_reservation_bootstrap_client_class()
+    client = client_class(
+        strategy_id=strategy_id,
+        display_name=str(nui.get("display_name", strategy_id) or strategy_id),
+        version=str(nui.get("version", "unknown") or "unknown"),
+        mode=runtime_mode,
+        venue="BINANCE",
+        db_path=str(nui.get("db_path", "") or ""),
+        account_type=str(cfg.get("account", "") or ""),
+    )
+    claims: list[Any] = []
+    result = bootstrap_fixed_capital_reservations(
+        client=client,
+        pool=capital_policy.pool,
+        strategy_id=strategy_id,
+        register_claim=claims.append,
+    )
+    _register_fixed_capital_bootstrap_claims(
+        node,
+        tuple(claims),
+        nt_strategy_id=nt_strategy_id,
+    )
+    return result
+
+
 # ---------------------------------------------------------------------------
 # DBV3 Startup Gates (PG-canonical, fail-closed)
 # ---------------------------------------------------------------------------
@@ -3258,6 +3341,18 @@ def main() -> None:
 
     try:
         node.build()
+        try:
+            bootstrap_fixed_capital_runtime(
+                node=node,
+                cfg=cfg,
+                reservation_mode=reservation_mode,
+                capital_policy=capital_policy,
+                runtime_mode=_resolve_mode_str(dry_run, demo, testnet),
+                nt_strategy_id=node._ntv3_expected_nt_strategy_id,
+            )
+        except Exception as exc:
+            log.error("Fixed-capital restart bootstrap blocked execution: %s", exc)
+            raise SystemExit(2) from exc
         _validate_built_node_identity(
             node,
             expected_nt_strategy_id=node._ntv3_expected_nt_strategy_id,

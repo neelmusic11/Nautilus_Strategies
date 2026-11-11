@@ -87,6 +87,12 @@ from nautilus_trader.model.events.position import (
     PositionOpened,
 )
 from strategies.shared.structured_logging import log_event
+from strategies.shared.strategy_capital import (
+    fixed_capital_lifecycle_client,
+    fixed_capital_lifecycle_reservation_id,
+    process_fixed_capital_order_event,
+    replay_fixed_capital_local_denials,
+)
 
 _NT_CLIENT_ORDER_TAG_RE = re.compile(
     r"O-[0-9]{8}-[0-9]{6}-[A-Z0-9]+-([A-Z0-9]{2,8})-[0-9]+",
@@ -418,6 +424,21 @@ def _resolve_strategy_accounting_mode() -> str:
             return "off"
     try:
         return resolve_strategy_accounting_mode()
+    except Exception:
+        return "off"
+
+
+def _resolve_capital_reservation_mode() -> str:
+    """Return the immutable reservation mode, defaulting safely to off."""
+    try:
+        from strategies.shared.capital_policy import resolve_capital_reservation_mode
+    except ImportError:
+        try:
+            from .capital_policy import resolve_capital_reservation_mode
+        except ImportError:
+            return "off"
+    try:
+        return resolve_capital_reservation_mode()
     except Exception:
         return "off"
 
@@ -840,7 +861,12 @@ def _native_position_side(position_id: Any) -> str | None:
     return None
 
 
-def _order_fill_evidence(event: Any, instrument: Any = None) -> dict[str, Any]:
+def _order_fill_evidence(
+    event: Any,
+    instrument: Any = None,
+    *,
+    reservation_enforce: bool = False,
+) -> dict[str, Any]:
     """Build exact immutable fill evidence from one native OrderFilled event."""
     commission = getattr(event, "commission", None)
     commission_amount = _exact_decimal(commission)
@@ -877,11 +903,13 @@ def _order_fill_evidence(event: Any, instrument: Any = None) -> dict[str, Any]:
     position_id_obj = getattr(event, "position_id", None)
     position_id = str(position_id_obj).strip() if position_id_obj is not None else None
     position_id = position_id or None
+    venue_trade_id = str(getattr(event, "trade_id", "") or "").strip() or None
     return {
-        "venue_trade_id": str(getattr(event, "trade_id", "") or "").strip() or None,
-        # Nautilus OrderFilled exposes no separate venue-fill/event identity.
-        # Keep these absent rather than aliasing an internal UUID or trade ID.
-        "venue_fill_id": None,
+        "venue_trade_id": venue_trade_id,
+        # Preserve historical Phase-3 evidence in reservation off/observe.  In
+        # enforce, Binance's trade ID is also the exact venue fill identity the
+        # reviewed reservation consumer binds to this durable row.
+        "venue_fill_id": venue_trade_id if reservation_enforce else None,
         "venue_event_id": None,
         "position_id": position_id,
         "venue_position_id": position_id,
@@ -1460,6 +1488,27 @@ class NUIBridgeActor(Actor):
         with self._identity_repair_observation_lock:
             self._identity_repair_observation_stopping = False
         self._connect_pg()
+        lifecycle_client = fixed_capital_lifecycle_client(self._strategy_id)
+        if lifecycle_client is not None:
+            try:
+                replayed = replay_fixed_capital_local_denials(
+                    strategy_id=self._strategy_id,
+                    client=lifecycle_client,
+                    has_durable_local_denial=self._has_durable_local_denial,
+                )
+                if replayed:
+                    self.log.info(
+                        "[NUIBridge] replayed %s proven local reservation denials",
+                        replayed,
+                    )
+            except Exception as exc:
+                # Enforce bootstrap already blocked malformed ownership.  A
+                # protected cleanup replay failure retains the durable hold and
+                # is visible; it must never be converted into a guessed release.
+                self.log.warning(
+                    "[NUIBridge] local denial replay remains blocked: %s",
+                    exc,
+                )
 
         # CONFIG-ACCOUNT 2026-04-25: write authoritative account_type into the
         # PG metadata table so the SDK's _resolve_account_type lookup wins
@@ -2120,12 +2169,49 @@ class NUIBridgeActor(Actor):
 
     # ── Order Events ────────────────────────────────────────────────────
 
+    def _has_durable_local_denial(self, binding: Any) -> bool:
+        """Prefilter restart replay; the protected function rechecks all proof."""
+        if not self._pg_available or self._pg_conn is None:
+            return False
+        nt_strategy_id = str(self._configured_nt_strategy_id or "").strip()
+        if not nt_strategy_id:
+            return False
+        try:
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT EXISTS(
+                      SELECT 1 FROM order_events denied
+                      WHERE denied.event_type='DENIED'
+                        AND denied.strategy_id=%s
+                        AND denied.instrument_id=%s
+                        AND denied.client_order_id=%s
+                        AND denied.venue_order_id IS NULL
+                        AND denied.reconciliation IS FALSE
+                    )
+                    """,
+                    (
+                        nt_strategy_id,
+                        binding.instrument_id,
+                        binding.client_order_id,
+                    ),
+                )
+                row = cur.fetchone()
+                return bool(row and row[0] is True)
+        except Exception as exc:
+            self.log.warning(
+                "[NUIBridge] local denial restart proof lookup failed: %s",
+                exc,
+            )
+            return False
+
     def _record_order_fill_evidence(
         self,
         *,
         event: OrderFilled,
         order_event_id: int,
         instrument: Any = None,
+        reservation_enforce: bool = False,
     ) -> bool:
         """Append exact fill evidence through the protected NT SDK contract."""
         if not self._pg_available or self._pg_conn is None:
@@ -2138,7 +2224,11 @@ class NUIBridgeActor(Actor):
                 "futures": "binance_usdtm_futures",
                 "spot": "binance_spot",
             }.get(account_type)
-            evidence = _order_fill_evidence(event, instrument)
+            evidence = _order_fill_evidence(
+                event,
+                instrument,
+                reservation_enforce=reservation_enforce,
+            )
             position_side = evidence["position_side"]
             if (
                 account_type == "spot"
@@ -2350,13 +2440,78 @@ class NUIBridgeActor(Actor):
         if hasattr(event, "reason") and event.reason:
             row["reason"] = str(event.reason)
 
-        order_event_id = self._insert_order_event(row)
+        lifecycle_owner = str(getattr(self, "_strategy_id", "") or "").strip()
+        reservation_mode = _resolve_capital_reservation_mode()
+        reservation_id = None
+        if (
+            lifecycle_owner
+            and reservation_mode == "enforce"
+        ):
+            try:
+                reservation_id = fixed_capital_lifecycle_reservation_id(
+                    strategy_id=lifecycle_owner,
+                    client_order_id=str(event.client_order_id),
+                    instrument_id=str(event.instrument_id),
+                )
+            except Exception as exc:
+                self.log.warning(
+                    "[NUIBridge] fixed-capital lifecycle identity is blocked: %s",
+                    exc,
+                )
+                return
+        order_event_id = (
+            self._insert_reservation_lifecycle_event(reservation_id, row)
+            if reservation_id is not None
+            else self._insert_order_event(row)
+        )
 
-        # Default-off preserves the historical path exactly.  Non-off modes
-        # only enrich immutable evidence after the legacy fill row exists.
+        if (
+            order_event_id is not None
+            and lifecycle_owner
+            and reservation_mode == "enforce"
+            and not isinstance(event, OrderFilled)
+        ):
+            lifecycle_durable = True
+            connection = getattr(self, "_pg_conn", None)
+            if connection is not None and getattr(connection, "autocommit", True) is False:
+                try:
+                    connection.commit()
+                except Exception as exc:
+                    lifecycle_durable = False
+                    self.log.warning(
+                        "[NUIBridge] fixed-capital lifecycle blocked because "
+                        "the legacy event commit failed: %s",
+                        exc,
+                    )
+            lifecycle_ok = lifecycle_durable and process_fixed_capital_order_event(
+                strategy_id=lifecycle_owner,
+                event=event,
+                event_type=event_type,
+                durable_event_id=order_event_id,
+                order=order,
+            )
+            if not lifecycle_ok and event_type in {
+                "DENIED",
+                "ACCEPTED",
+                "CANCELED",
+                "EXPIRED",
+                "REJECTED",
+            }:
+                self.log.warning(
+                    "[NUIBridge] fixed-capital lifecycle remains blocked "
+                    "event=%s client_order_id=%s",
+                    event_type,
+                    event.client_order_id,
+                )
+
+        # Default-off preserves the historical path exactly. Reservation enforce
+        # also needs the immutable fill evidence even when strategy accounting is
+        # off: consume_strategy_reservation proves the fill from that protected
+        # row. The reservation transition therefore runs only after this block.
         if isinstance(event, OrderFilled) and order_event_id is not None:
             accounting_mode = _resolve_strategy_accounting_mode()
-            if accounting_mode != "off":
+            evidence_ready = reservation_mode != "enforce"
+            if accounting_mode != "off" or reservation_mode == "enforce":
                 evidence_ready = True
                 connection = getattr(self, "_pg_conn", None)
                 # Reconciliation can temporarily leave the shared connection in
@@ -2383,12 +2538,14 @@ class NUIBridgeActor(Actor):
                     except Exception:
                         pass
                     try:
-                        self._record_order_fill_evidence(
+                        evidence_ready = bool(self._record_order_fill_evidence(
                             event=event,
                             order_event_id=order_event_id,
                             instrument=instrument,
-                        )
+                            reservation_enforce=reservation_id is not None,
+                        ))
                     except Exception as exc:
+                        evidence_ready = False
                         try:
                             self.log.warning(
                                 "[NUIBridge] Phase 3 fill evidence failed open: %s",
@@ -2396,6 +2553,22 @@ class NUIBridgeActor(Actor):
                             )
                         except Exception:
                             pass
+
+            if lifecycle_owner and reservation_mode == "enforce":
+                lifecycle_ok = evidence_ready and process_fixed_capital_order_event(
+                    strategy_id=lifecycle_owner,
+                    event=event,
+                    event_type=event_type,
+                    durable_event_id=order_event_id,
+                    order=order,
+                )
+                if not lifecycle_ok:
+                    self.log.warning(
+                        "[NUIBridge] fixed-capital lifecycle remains blocked "
+                        "event=%s client_order_id=%s",
+                        event_type,
+                        event.client_order_id,
+                    )
 
         # Phase 15 M-CL2: project this event onto the command lifecycle IFF the
         # order carries a cmd:<command_id> tag (set by the M-CL3+ executor). Orders
@@ -10036,6 +10209,35 @@ class NUIBridgeActor(Actor):
         except Exception as exc:
             self.log.warning(f"[NUIBridge] update live_trade close fields failed: {exc}")
             self._reconnect_pg()
+            return None
+
+    def _insert_reservation_lifecycle_event(
+        self,
+        reservation_id: str,
+        row: dict[str, Any],
+    ) -> int | None:
+        """Persist bound lifecycle evidence under the revision-016 pool lock."""
+        if not self._pg_available or self._pg_conn is None:
+            return None
+        try:
+            payload = json.dumps(
+                row,
+                allow_nan=False,
+                separators=(",", ":"),
+                sort_keys=True,
+            )
+            with self._pg_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT public.record_strategy_reservation_lifecycle_event(%s,%s::jsonb)",
+                    (reservation_id, payload),
+                )
+                result = cur.fetchone()
+                return int(result[0]) if result and result[0] is not None else None
+        except Exception as exc:
+            self.log.warning(
+                "[NUIBridge] protected reservation lifecycle write failed: %s",
+                exc,
+            )
             return None
 
     def _insert_component_state(self, row: dict[str, Any]) -> None:

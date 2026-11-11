@@ -1,6 +1,7 @@
 """Phase 3 bridge evidence stays exact, immutable, and fail-open."""
 from __future__ import annotations
 
+import json
 from decimal import Decimal
 from types import MethodType, SimpleNamespace
 
@@ -24,7 +25,7 @@ from nautilus_trader.model.objects import AccountBalance, Currency, Money, Price
 from nautilus_trader.core.uuid import UUID4
 
 from strategies.shared import nui_bridge_actor as bridge_module
-from strategies.shared.tests._fixtures import make_order_filled
+from strategies.shared.tests._fixtures import make_order_denied, make_order_filled
 
 
 class _LossyMoney:
@@ -99,6 +100,14 @@ def test_fill_evidence_uses_exact_ids_native_side_and_proven_base_fee_price():
     assert evidence["fee_price"] == Decimal("61234.123456789")
     assert evidence["fee_price_source"] == "ORDER_FILL_LAST_PRICE"
     assert evidence["fee_price_at"].isoformat() == "2027-01-15T07:59:59.123456+00:00"
+
+    enforce_evidence = bridge_module._order_fill_evidence(
+        event,
+        instrument,
+        reservation_enforce=True,
+    )
+    assert enforce_evidence["venue_trade_id"] == "trade-77"
+    assert enforce_evidence["venue_fill_id"] == "trade-77"
 
 
 def test_fill_evidence_never_fabricates_unrelated_fee_asset_conversion():
@@ -177,6 +186,269 @@ def test_exit_fill_preserves_native_position_identity_with_distinct_client_order
     assert evidence["position_id"] == "BTCUSDT-PERP.BINANCE-LONG"
     assert evidence["venue_position_id"] == "BTCUSDT-PERP.BINANCE-LONG"
     assert evidence["position_side"] == "LONG"
+
+
+def test_bridge_advances_reservation_only_after_protected_fill_evidence(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        bridge_module,
+        "process_fixed_capital_order_event",
+        lambda **kwargs: calls.append(("lifecycle", kwargs)) or True,
+    )
+    actor = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=SimpleNamespace(autocommit=True),
+        _strategy_id="s3_machete_v8b_binance_nt",
+        _last_seen_nt_strategy_id=None,
+        _order_id_tag="",
+        _capture_nt_strategy_id=lambda observed: None,
+        config=SimpleNamespace(account_type="futures", oms_type="HEDGING"),
+        cache=SimpleNamespace(
+            order=lambda client_order_id: None,
+            instrument=lambda instrument_id: None,
+        ),
+        _insert_order_event=lambda row: calls.append(("legacy_insert", row)) or 778,
+        _insert_reservation_lifecycle_event=lambda reservation_id, row: calls.append(
+            ("protected_insert", (reservation_id, row))
+        )
+        or 888,
+        _record_order_fill_evidence=lambda **kwargs: calls.append(("evidence", kwargs)) or True,
+        _command_projection=None,
+        _pg_notify=lambda kind, payload: None,
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+    event = make_order_filled(ts_event=1_799_999_999_000_000_000)
+    monkeypatch.setattr(bridge_module, "_resolve_strategy_accounting_mode", lambda: "off")
+    monkeypatch.setattr(bridge_module, "_resolve_capital_reservation_mode", lambda: "enforce")
+    monkeypatch.setattr(
+        bridge_module,
+        "fixed_capital_lifecycle_reservation_id",
+        lambda **kwargs: "00000000-0000-0000-0000-000000000123",
+    )
+
+    bridge_module.NUIBridgeActor._on_order_event(actor, event)
+
+    assert [kind for kind, _ in calls] == [
+        "protected_insert",
+        "evidence",
+        "lifecycle",
+    ]
+    lifecycle = calls[2][1]
+    assert lifecycle["strategy_id"] == "s3_machete_v8b_binance_nt"
+    assert lifecycle["event"] is event
+    assert lifecycle["event_type"] == "FILLED"
+    assert lifecycle["durable_event_id"] == 888
+    assert calls[1][1]["reservation_enforce"] is True
+
+
+def test_bridge_never_consumes_reservation_when_fill_evidence_is_not_durable(
+    monkeypatch,
+):
+    lifecycle_calls = []
+    evidence_calls = []
+    monkeypatch.setattr(
+        bridge_module,
+        "process_fixed_capital_order_event",
+        lambda **kwargs: lifecycle_calls.append(kwargs) or True,
+    )
+    monkeypatch.setattr(bridge_module, "_resolve_strategy_accounting_mode", lambda: "off")
+    monkeypatch.setattr(bridge_module, "_resolve_capital_reservation_mode", lambda: "enforce")
+    actor = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=SimpleNamespace(autocommit=True),
+        _strategy_id="s3_machete_v8b_binance_nt",
+        _last_seen_nt_strategy_id=None,
+        _order_id_tag="",
+        _capture_nt_strategy_id=lambda observed: None,
+        config=SimpleNamespace(account_type="futures", oms_type="HEDGING"),
+        cache=SimpleNamespace(
+            order=lambda client_order_id: None,
+            instrument=lambda instrument_id: None,
+        ),
+        _insert_order_event=lambda row: 781,
+        _record_order_fill_evidence=lambda **kwargs: evidence_calls.append(kwargs) or False,
+        _command_projection=None,
+        _pg_notify=lambda kind, payload: None,
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+
+    bridge_module.NUIBridgeActor._on_order_event(
+        actor,
+        make_order_filled(ts_event=1_799_999_999_000_000_000),
+    )
+
+    assert lifecycle_calls == []
+    assert len(evidence_calls) == 1
+    assert evidence_calls[0]["reservation_enforce"] is False
+
+
+def test_bridge_writes_bound_local_denial_through_pool_locked_capability_before_release(
+    monkeypatch,
+):
+    calls = []
+
+    class _Connection:
+        autocommit = False
+
+        def commit(self):
+            calls.append(("commit", None))
+
+    monkeypatch.setattr(
+        bridge_module,
+        "process_fixed_capital_order_event",
+        lambda **kwargs: calls.append(("lifecycle", kwargs)) or True,
+    )
+    monkeypatch.setattr(
+        bridge_module,
+        "_resolve_capital_reservation_mode",
+        lambda: "enforce",
+    )
+    monkeypatch.setattr(
+        bridge_module,
+        "fixed_capital_lifecycle_reservation_id",
+        lambda **kwargs: "00000000-0000-0000-0000-000000000123",
+        raising=False,
+    )
+    actor = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=_Connection(),
+        _strategy_id="s3_machete_v8b_binance_nt",
+        _last_seen_nt_strategy_id=None,
+        _order_id_tag="",
+        _capture_nt_strategy_id=lambda observed: None,
+        config=SimpleNamespace(account_type="futures", oms_type="HEDGING"),
+        cache=SimpleNamespace(order=lambda client_order_id: None),
+        _insert_order_event=lambda row: calls.append(("legacy_insert", row)) or 779,
+        _insert_reservation_lifecycle_event=lambda reservation_id, row: calls.append(
+            ("protected_insert", (reservation_id, row))
+        )
+        or 889,
+        _command_projection=None,
+        _pg_notify=lambda kind, payload: None,
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+
+    bridge_module.NUIBridgeActor._on_order_event(actor, make_order_denied())
+
+    assert [kind for kind, _ in calls] == [
+        "protected_insert",
+        "commit",
+        "lifecycle",
+    ]
+    assert calls[0][1][0] == "00000000-0000-0000-0000-000000000123"
+    assert calls[2][1]["durable_event_id"] == 889
+
+
+def test_bridge_protected_lifecycle_writer_calls_only_the_named_capability():
+    calls = []
+
+    class _Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params):
+            calls.append(("execute", sql, params))
+
+        def fetchone(self):
+            return (991,)
+
+    actor = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=SimpleNamespace(cursor=lambda: _Cursor()),
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+    payload = {
+        "event_type": "SUBMITTED",
+        "strategy_id": "MacheteV8b_NT-S3",
+        "instrument_id": "BTCUSDT-PERP.BINANCE",
+        "client_order_id": "ENTRY-S3-001",
+        "reconciliation": False,
+    }
+
+    assert bridge_module.NUIBridgeActor._insert_reservation_lifecycle_event(
+        actor,
+        "00000000-0000-0000-0000-000000000123",
+        payload,
+    ) == 991
+    assert len(calls) == 1
+    _, sql, params = calls[0]
+    assert "record_strategy_reservation_lifecycle_event" in sql
+    assert params[0] == "00000000-0000-0000-0000-000000000123"
+    assert json.loads(params[1]) == payload
+
+
+def test_bridge_off_mode_never_enters_fixed_capital_lifecycle(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        bridge_module,
+        "process_fixed_capital_order_event",
+        lambda **kwargs: calls.append(kwargs) or True,
+    )
+    monkeypatch.setattr(
+        bridge_module,
+        "_resolve_capital_reservation_mode",
+        lambda: "off",
+    )
+    actor = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=SimpleNamespace(autocommit=True),
+        _strategy_id="s3_machete_v8b_binance_nt",
+        _last_seen_nt_strategy_id=None,
+        _order_id_tag="",
+        _capture_nt_strategy_id=lambda observed: None,
+        config=SimpleNamespace(account_type="futures", oms_type="HEDGING"),
+        cache=SimpleNamespace(order=lambda client_order_id: None),
+        _insert_order_event=lambda row: 780,
+        _command_projection=None,
+        _pg_notify=lambda kind, payload: None,
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+
+    bridge_module.NUIBridgeActor._on_order_event(actor, make_order_denied())
+
+    assert calls == []
+
+
+def test_bridge_restart_denial_prefilter_requires_explicit_non_reconciliation():
+    calls = []
+
+    class _Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params):
+            calls.append((" ".join(sql.split()).lower(), params))
+
+        def fetchone(self):
+            return (True,)
+
+    actor = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=SimpleNamespace(cursor=lambda: _Cursor()),
+        _configured_nt_strategy_id="MacheteV8b_NT-S3",
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+    binding = SimpleNamespace(
+        instrument_id="BTCUSDT-PERP.BINANCE",
+        client_order_id="ENTRY-S3-001",
+    )
+
+    assert bridge_module.NUIBridgeActor._has_durable_local_denial(actor, binding) is True
+    assert len(calls) == 1
+    sql, params = calls[0]
+    assert "denied.reconciliation is false" in sql
+    assert "coalesce(denied.reconciliation" not in sql
+    assert params == (
+        "MacheteV8b_NT-S3",
+        "BTCUSDT-PERP.BINANCE",
+        "ENTRY-S3-001",
+    )
 
 
 @pytest.mark.parametrize(

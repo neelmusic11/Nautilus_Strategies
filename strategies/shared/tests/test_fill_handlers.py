@@ -373,6 +373,28 @@ def test_handle_entry_fill_happy_path_attaches_metadata_and_logs_to_pg(
     assert call["dry_run"] is False
 
 
+def test_handle_entry_fill_blocks_legacy_finalize_until_reservation_fill_is_durable(
+    monkeypatch,
+    hard_floor_recorder,
+    record_open_recorder,
+):
+    strategy, fill, _ = _wire_single_fill(last_qty=0.001, last_px=50_000.00)
+    calls = []
+    monkeypatch.setattr(
+        fill_handlers,
+        "consume_fixed_capital_fill",
+        lambda observed_strategy, observed_fill, *, order: calls.append(
+            (observed_strategy, observed_fill, order)
+        )
+        and False,
+    )
+
+    assert fill_handlers.handle_entry_fill(strategy, fill) is None
+    assert len(calls) == 1
+    assert record_open_recorder.calls == []
+    assert hard_floor_recorder.submit_calls == []
+
+
 def test_handle_entry_fill_no_pending_context_logs_error_and_returns_none(
     hard_floor_recorder, record_open_recorder, caplog
 ):

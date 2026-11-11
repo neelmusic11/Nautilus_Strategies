@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 from typing import Any, Callable
 from uuid import UUID
 
@@ -90,11 +90,649 @@ class FixedCapitalRouteAuthorization:
     params: dict[str, dict[str, Any]]
 
 
+@dataclass(frozen=True, slots=True)
+class FixedCapitalBootstrapClaim:
+    """One exact durable ownership identity restored before reconciliation."""
+
+    strategy_id: str
+    pool_key: str
+    claim_id: str
+    reservation_id: str
+    instrument_id: str
+    position_side: str
+    venue_position_id: str | None
+    request_id: str
+    client_order_id: str | None
+    claim_lifecycle_state: str
+    reservation_state: str
+
+
+@dataclass(slots=True)
+class _FixedCapitalLifecycleBinding:
+    strategy_id: str
+    pool_key: str
+    claim_id: str
+    reservation_id: str
+    instrument_id: str
+    position_side: str
+    venue_position_id: str | None
+    request_id: str
+    client_order_id: str | None
+    claim_lifecycle_state: str
+    reservation_state: str
+    venue_order_id: str | None
+    held_quantity: Decimal
+    committed_quantity: Decimal
+    approved_order_quantity: Decimal | None = None
+    route_strategy: Any | None = None
+    released_local_denial: bool = False
+    consumed_fill_ids: set[str] | None = None
+
+    def __post_init__(self) -> None:
+        if self.consumed_fill_ids is None:
+            self.consumed_fill_ids = set()
+
+
 class FixedCapitalAuthorizationDenied(RuntimeError):
     """Raised before route when enforce evidence is absent or contradictory."""
 
 
 _runtime = StrategyCapitalRuntime()
+_MAX_FIXED_CAPITAL_LIFECYCLE_BINDINGS_PER_STRATEGY = 1024
+_fixed_capital_bootstrapped_pools: set[tuple[str, str]] = set()
+_fixed_capital_execution_ready: set[tuple[str, str]] = set()
+_fixed_capital_lifecycle_bindings: dict[
+    tuple[str, str],
+    _FixedCapitalLifecycleBinding,
+] = {}
+_fixed_capital_lifecycle_clients: dict[str, Any] = {}
+
+
+def _reset_fixed_capital_lifecycle_for_tests() -> None:
+    """Clear process-local lifecycle state.  Tests only; never called at runtime."""
+    _fixed_capital_bootstrapped_pools.clear()
+    _fixed_capital_execution_ready.clear()
+    _fixed_capital_lifecycle_bindings.clear()
+    _fixed_capital_lifecycle_clients.clear()
+
+
+def fixed_capital_execution_ready(strategy_id: str, pool: str) -> bool:
+    """Return whether exact enforce bootstrap completed for this domain."""
+    return (_canonical_text(strategy_id, "strategy_id"), pool.strip().lower()) in (
+        _fixed_capital_execution_ready
+    )
+
+
+def bootstrap_fixed_capital_reservations(
+    *,
+    client: Any,
+    pool: str,
+    strategy_id: str,
+    register_claim: Callable[[FixedCapitalBootstrapClaim], Any],
+) -> tuple[FixedCapitalBootstrapClaim, ...]:
+    """Read once, validate completely, then register exact durable claims.
+
+    Validation is deliberately completed before the first core registration so
+    a malformed later row cannot leave a partially-authoritative registry.
+    """
+    expected_pool = _canonical_text(pool, "pool")
+    expected_strategy = _canonical_text(strategy_id, "strategy_id")
+    domain = (expected_strategy, expected_pool.lower())
+    if domain in _fixed_capital_bootstrapped_pools:
+        raise RuntimeError("fixed capital pool was already bootstrapped")
+    _fixed_capital_bootstrapped_pools.add(domain)
+
+    try:
+        raw_rows = client.read_strategy_reservation_bootstrap(pool=expected_pool)
+        if not isinstance(raw_rows, (tuple, list)):
+            raise RuntimeError("bootstrap result is not a finite row sequence")
+        claims: list[FixedCapitalBootstrapClaim] = []
+        bindings: list[_FixedCapitalLifecycleBinding] = []
+        reservation_ids: set[str] = set()
+        client_order_ids: set[str] = set()
+        claim_identities: dict[str, tuple[str, str, str, str | None]] = {}
+        for raw in raw_rows:
+            if not isinstance(raw, dict):
+                raise RuntimeError("bootstrap row is malformed")
+            row_pool = _canonical_text(raw.get("pool_key"), "pool_key")
+            row_strategy = _canonical_text(raw.get("strategy_id"), "strategy_id")
+            if row_strategy != expected_strategy:
+                raise RuntimeError("bootstrap returned a cross-strategy row")
+            if row_pool.lower() != expected_pool.lower():
+                raise RuntimeError("bootstrap returned a cross-pool row")
+            reservation_id = _uuid_text(raw.get("reservation_id"), "reservation_id")
+            claim_id = _uuid_text(raw.get("claim_id"), "claim_id")
+            if reservation_id in reservation_ids:
+                raise RuntimeError("bootstrap returned a duplicate reservation")
+            reservation_ids.add(reservation_id)
+            instrument_id = _canonical_text(raw.get("instrument_id"), "instrument_id")
+            position_side = _canonical_text(
+                raw.get("position_side"), "position_side"
+            ).upper()
+            if position_side not in {"LONG", "SHORT", "BOTH"}:
+                raise RuntimeError("bootstrap row position side is invalid")
+            venue_position_id = raw.get("venue_position_id")
+            if venue_position_id is not None:
+                venue_position_id = _canonical_text(
+                    venue_position_id, "venue_position_id"
+                )
+                if position_side not in {"LONG", "SHORT"} or venue_position_id != (
+                    f"{instrument_id}-{position_side}"
+                ):
+                    raise RuntimeError("bootstrap row venue position is not exact")
+            request_id = _canonical_text(raw.get("request_id"), "request_id")
+            claim_identity = (
+                row_pool.lower(),
+                instrument_id,
+                position_side,
+                venue_position_id,
+            )
+            existing_claim_identity = claim_identities.get(claim_id)
+            if (
+                existing_claim_identity is not None
+                and existing_claim_identity != claim_identity
+            ):
+                raise RuntimeError("bootstrap returned contradictory claim identity")
+            claim_identities[claim_id] = claim_identity
+            client_order_id = raw.get("client_order_id")
+            if client_order_id is not None:
+                client_order_id = _canonical_text(
+                    client_order_id, "client_order_id"
+                )
+                if client_order_id in client_order_ids:
+                    raise RuntimeError("bootstrap returned a duplicate client order")
+                client_order_ids.add(client_order_id)
+            claim_state = _canonical_text(
+                raw.get("claim_lifecycle_state"), "claim_lifecycle_state"
+            ).upper()
+            if claim_state not in {
+                "PROVISIONAL",
+                "ACTIVE",
+                "RELEASING",
+                "RECOVERY_REQUIRED",
+            }:
+                raise RuntimeError("bootstrap claim lifecycle is invalid")
+            reservation_state = _canonical_text(
+                raw.get("reservation_state"), "reservation_state"
+            ).upper()
+            if reservation_state not in {
+                "HELD",
+                "SUBMITTING",
+                "SUBMITTED",
+                "PARTIALLY_FILLED",
+                "FILLED",
+                "RELEASE_PENDING",
+                "EXPIRED_BLOCKED",
+            }:
+                raise RuntimeError("bootstrap reservation lifecycle is invalid")
+            held = _nonnegative_authoritative_decimal(
+                raw.get("held_quantity"), "held_quantity"
+            )
+            committed = _nonnegative_authoritative_decimal(
+                raw.get("committed_quantity"), "committed_quantity"
+            )
+            venue_order_id = raw.get("venue_order_id")
+            if venue_order_id is not None:
+                venue_order_id = _canonical_text(
+                    venue_order_id, "venue_order_id"
+                )
+                if reservation_state in {"HELD", "SUBMITTING"}:
+                    raise RuntimeError(
+                        "bootstrap venue order contradicts reservation lifecycle"
+                    )
+            elif reservation_state in {
+                "SUBMITTED",
+                "PARTIALLY_FILLED",
+                "FILLED",
+                "RELEASE_PENDING",
+            }:
+                raise RuntimeError(
+                    "bootstrap venue order is missing for routed reservation"
+                )
+            claim = FixedCapitalBootstrapClaim(
+                strategy_id=row_strategy,
+                pool_key=row_pool,
+                claim_id=claim_id,
+                reservation_id=reservation_id,
+                instrument_id=instrument_id,
+                position_side=position_side,
+                venue_position_id=venue_position_id,
+                request_id=request_id,
+                client_order_id=client_order_id,
+                claim_lifecycle_state=claim_state,
+                reservation_state=reservation_state,
+            )
+            claims.append(claim)
+            if reservation_state != "FILLED":
+                bindings.append(
+                    _FixedCapitalLifecycleBinding(
+                        strategy_id=row_strategy,
+                        pool_key=row_pool,
+                        claim_id=claim_id,
+                        reservation_id=reservation_id,
+                        instrument_id=instrument_id,
+                        position_side=position_side,
+                        venue_position_id=venue_position_id,
+                        request_id=request_id,
+                        client_order_id=client_order_id,
+                        claim_lifecycle_state=claim_state,
+                        reservation_state=reservation_state,
+                        venue_order_id=venue_order_id,
+                        held_quantity=held,
+                        committed_quantity=committed,
+                    ),
+                )
+        new_binding_keys = {
+            (binding.strategy_id, binding.client_order_id)
+            for binding in bindings
+            if binding.client_order_id is not None
+        }
+        if any(
+            key in _fixed_capital_lifecycle_bindings
+            for key in new_binding_keys
+        ):
+            raise RuntimeError("bootstrap lifecycle identity is already registered")
+        existing_binding_count = sum(
+            owner == expected_strategy
+            for owner, _ in _fixed_capital_lifecycle_bindings
+        )
+        if (
+            existing_binding_count + len(new_binding_keys)
+            > _MAX_FIXED_CAPITAL_LIFECYCLE_BINDINGS_PER_STRATEGY
+        ):
+            raise RuntimeError("fixed capital lifecycle registry is full")
+        # Multiple reservations may reuse one ACTIVE claim.  Register that
+        # exact native-position identity once, never as an instrument wildcard.
+        registered_claim_ids: set[str] = set()
+        for claim in claims:
+            if claim.claim_id in registered_claim_ids:
+                continue
+            register_claim(claim)
+            registered_claim_ids.add(claim.claim_id)
+        for binding in bindings:
+            if binding.client_order_id is not None:
+                _fixed_capital_lifecycle_bindings[
+                    (binding.strategy_id, binding.client_order_id)
+                ] = binding
+        _fixed_capital_lifecycle_clients[expected_strategy] = client
+        _fixed_capital_execution_ready.add(domain)
+        return tuple(claims)
+    except Exception:
+        _fixed_capital_execution_ready.discard(domain)
+        for key in tuple(_fixed_capital_lifecycle_bindings):
+            if key[0] == expected_strategy:
+                del _fixed_capital_lifecycle_bindings[key]
+        _fixed_capital_lifecycle_clients.pop(expected_strategy, None)
+        raise
+
+
+def replay_fixed_capital_local_denials(
+    *,
+    strategy_id: str,
+    client: Any,
+    has_durable_local_denial: Callable[[_FixedCapitalLifecycleBinding], bool],
+) -> int:
+    """Replay only rows for which the bridge can prove durable local denial."""
+    expected_strategy = _canonical_text(strategy_id, "strategy_id")
+    released = 0
+    for (owner, _), binding in tuple(_fixed_capital_lifecycle_bindings.items()):
+        if owner != expected_strategy or binding.released_local_denial:
+            continue
+        if binding.venue_order_id is not None or binding.reservation_state != "SUBMITTING":
+            continue
+        if not has_durable_local_denial(binding):
+            continue
+        if _release_fixed_capital_local_denial(binding, client):
+            released += 1
+    return released
+
+
+def process_fixed_capital_order_event(
+    *,
+    strategy_id: str,
+    event: Any,
+    event_type: str,
+    durable_event_id: int | None,
+    client: Any | None = None,
+    order: Any | None = None,
+) -> bool:
+    """Advance one registered reservation only after its event is durable."""
+    owner = _canonical_text(strategy_id, "strategy_id")
+    client_order_id = _event_identity(event, "client_order_id")
+    binding = _fixed_capital_lifecycle_bindings.get((owner, client_order_id))
+    if binding is None:
+        return True  # exits and pre-Phase-4 orders are intentionally unaffected
+    if isinstance(durable_event_id, bool) or not isinstance(durable_event_id, int):
+        return False
+    if durable_event_id <= 0:
+        return False
+    lifecycle_client = client or _fixed_capital_lifecycle_clients.get(owner)
+    if lifecycle_client is None:
+        return False
+    normalized_type = _canonical_text(event_type, "event_type").upper()
+    venue_order_id = _optional_event_identity(event, "venue_order_id")
+
+    if normalized_type == "DENIED":
+        if venue_order_id is not None:
+            return False
+        return _release_fixed_capital_local_denial(binding, lifecycle_client)
+    if normalized_type in {"REJECTED", "CANCELED", "CANCELLED", "EXPIRED"}:
+        # Venue terminal evidence is not authority for strategy-role release;
+        # the signed coordinator owns remainder finalization.  It is sufficient
+        # to retire this process-local route identity so the bounded registry
+        # cannot leak terminal entries.
+        if venue_order_id is None or binding.venue_order_id not in {
+            None,
+            venue_order_id,
+        }:
+            return False
+        binding.venue_order_id = venue_order_id
+        _clear_terminal_lifecycle_binding(binding)
+        return True
+    if normalized_type == "ACCEPTED":
+        if venue_order_id is None:
+            return False
+        if binding.reservation_state == "SUBMITTED" and binding.venue_order_id == venue_order_id:
+            return True
+        try:
+            result = lifecycle_client.mark_strategy_reservation_submitted(
+                binding.reservation_id,
+                client_order_id,
+                venue_order_id,
+            )
+        except Exception:
+            return False
+        if (
+            not isinstance(result, dict)
+            or result.get("reservation_id") != binding.reservation_id
+            or result.get("state") != "SUBMITTED"
+        ):
+            return False
+        binding.reservation_state = "SUBMITTED"
+        binding.venue_order_id = venue_order_id
+        return True
+    if normalized_type == "FILLED":
+        return _consume_fixed_capital_fill(
+            binding=binding,
+            event=event,
+            order=order,
+            client=lifecycle_client,
+        )
+    return True
+
+
+def consume_fixed_capital_fill(strategy: Any, event: Any, *, order: Any) -> bool:
+    """Idempotently consume one entry fill before legacy final-slice logic."""
+    if _runtime.reservation_mode != "enforce":
+        return True
+    owner = _strategy_id(strategy)
+    client_order_id = _event_identity(event, "client_order_id")
+    binding = _fixed_capital_lifecycle_bindings.get((owner, client_order_id))
+    if binding is None:
+        return True
+    venue_fill_id = _optional_event_identity(event, "trade_id")
+    if (
+        venue_fill_id is not None
+        and binding.consumed_fill_ids is not None
+        and venue_fill_id in binding.consumed_fill_ids
+    ):
+        return True
+    # The bridge starts before strategies and owns durable order-event writes.
+    # Never race it by calling the protected DB function without its row.
+    return False
+
+
+def fixed_capital_lifecycle_client(strategy_id: str) -> Any | None:
+    """Return the bootstrap-owned SDK client for the in-process bridge."""
+    return _fixed_capital_lifecycle_clients.get(
+        _canonical_text(strategy_id, "strategy_id")
+    )
+
+
+def fixed_capital_lifecycle_reservation_id(
+    *,
+    strategy_id: str,
+    client_order_id: str,
+    instrument_id: str,
+) -> str | None:
+    """Return the exact bound reservation for the protected bridge writer."""
+    owner = _canonical_text(strategy_id, "strategy_id")
+    client_id = _canonical_text(client_order_id, "client_order_id")
+    instrument = _canonical_text(instrument_id, "instrument_id")
+    binding = _fixed_capital_lifecycle_bindings.get((owner, client_id))
+    if binding is None:
+        return None
+    if binding.instrument_id != instrument:
+        raise FixedCapitalAuthorizationDenied(
+            "lifecycle writer identity is contradictory"
+        )
+    return binding.reservation_id
+
+
+def _release_fixed_capital_local_denial(
+    binding: _FixedCapitalLifecycleBinding,
+    client: Any,
+) -> bool:
+    if binding.released_local_denial:
+        return True
+    if not _lifecycle_route_binding_is_exact(binding):
+        return False
+    try:
+        result = client.release_proven_unsubmitted_strategy_reservation(
+            binding.reservation_id,
+        )
+    except Exception:
+        return False
+    if (
+        not isinstance(result, dict)
+        or result.get("reservation_id") != binding.reservation_id
+        or result.get("claim_id") != binding.claim_id
+        or result.get("state") != "RELEASED"
+    ):
+        return False
+    binding.released_local_denial = True
+    binding.reservation_state = "RELEASED"
+    binding.held_quantity = Decimal(0)
+    _clear_terminal_lifecycle_binding(binding)
+    return True
+
+
+def _consume_fixed_capital_fill(
+    *,
+    binding: _FixedCapitalLifecycleBinding,
+    event: Any,
+    order: Any,
+    client: Any,
+) -> bool:
+    if getattr(event, "reconciliation", False):
+        return True
+    venue_order_id = _optional_event_identity(event, "venue_order_id")
+    venue_fill_id = _optional_event_identity(event, "trade_id")
+    if venue_order_id is None or venue_fill_id is None or order is None:
+        return False
+    if binding.venue_order_id not in {None, venue_order_id}:
+        return False
+    assert binding.consumed_fill_ids is not None
+    if venue_fill_id in binding.consumed_fill_ids:
+        return True
+    if not _lifecycle_route_binding_is_exact(binding):
+        return False
+    try:
+        fill_quantity = _quantity_decimal(getattr(event, "last_qty", None), "last_qty")
+        order_quantity = _quantity_decimal(
+            getattr(order, "quantity", None),
+            "order.quantity",
+        )
+        if fill_quantity <= 0 or order_quantity <= 0 or fill_quantity > order_quantity:
+            return False
+        total_requirement = binding.held_quantity + binding.committed_quantity
+        if total_requirement <= 0:
+            return False
+        order_status = getattr(order, "status", None)
+        order_status_name = getattr(order_status, "name", None)
+        final_slice = str(order_status_name or order_status).upper() == "FILLED"
+        if final_slice:
+            transition_requirement = binding.held_quantity
+            requirement = transition_requirement
+        else:
+            cumulative_fill_quantity = _quantity_decimal(
+                getattr(order, "filled_qty", None),
+                "order.filled_qty",
+            )
+            if (
+                cumulative_fill_quantity < fill_quantity
+                or cumulative_fill_quantity > order_quantity
+            ):
+                return False
+            with localcontext() as context:
+                context.prec = 80
+                target_committed = (
+                    total_requirement * cumulative_fill_quantity / order_quantity
+                ).quantize(
+                    Decimal("0.000000000000000001"),
+                    rounding=ROUND_HALF_UP,
+                )
+                transition_requirement = (
+                    target_committed - binding.committed_quantity
+                )
+                requirement = transition_requirement
+                if requirement <= 0:
+                    # The protected writer ignores this estimate on an exact
+                    # replay, while the SDK still requires a positive Decimal.
+                    requirement = Decimal("0.000000000000000001")
+        if requirement <= 0:
+            return False
+        reflected_at = _timestamp_ns_datetime(getattr(event, "ts_event", None))
+    except Exception:
+        return False
+    try:
+        result = client.consume_strategy_reservation(
+            binding.reservation_id,
+            venue_order_id,
+            venue_fill_id,
+            requirement,
+            reflected_at,
+        )
+    except Exception:
+        return False
+    if not isinstance(result, dict) or result.get("reservation_id") != binding.reservation_id:
+        return False
+    held = result.get("held_quantity")
+    committed = result.get("committed_quantity")
+    if (
+        not isinstance(held, Decimal)
+        or not isinstance(committed, Decimal)
+        or not held.is_finite()
+        or not committed.is_finite()
+        or held < 0
+        or committed < 0
+        or held + committed != total_requirement
+    ):
+        return False
+    expected_held = binding.held_quantity - transition_requirement
+    expected_committed = binding.committed_quantity + transition_requirement
+    expected_state = "FILLED" if final_slice else "PARTIALLY_FILLED"
+    exact_transition = (
+        transition_requirement > 0
+        and result.get("state") == expected_state
+        and held == expected_held
+        and committed == expected_committed
+        and (not final_slice or held == 0)
+        and (final_slice or held > 0)
+    )
+    replayed = result.get("replayed") is True
+    if replayed:
+        exact_current = (
+            binding.reservation_state == "PARTIALLY_FILLED"
+            and result.get("state") == binding.reservation_state
+            and held == binding.held_quantity
+            and committed == binding.committed_quantity
+        )
+        if not exact_current and not exact_transition:
+            return False
+    elif not exact_transition:
+        return False
+    binding.reservation_state = result["state"]
+    binding.venue_order_id = venue_order_id
+    binding.held_quantity = held
+    binding.committed_quantity = committed
+    binding.consumed_fill_ids.add(venue_fill_id)
+    if binding.reservation_state == "FILLED":
+        _clear_terminal_lifecycle_binding(binding)
+    return True
+
+
+def _lifecycle_route_binding_is_exact(binding: _FixedCapitalLifecycleBinding) -> bool:
+    strategy = binding.route_strategy
+    if strategy is None:
+        return True
+    current = fixed_capital_route_binding(strategy, binding.client_order_id or "")
+    return (
+        current is not None
+        and current.get("reservation_id") == binding.reservation_id
+    )
+
+
+def _clear_terminal_lifecycle_binding(binding: _FixedCapitalLifecycleBinding) -> None:
+    strategy = binding.route_strategy
+    if strategy is not None and binding.client_order_id is not None:
+        clear_fixed_capital_route_binding(
+            strategy,
+            client_order_id=binding.client_order_id,
+            reservation_id=binding.reservation_id,
+        )
+    key = (binding.strategy_id, binding.client_order_id or binding.request_id)
+    if _fixed_capital_lifecycle_bindings.get(key) is binding:
+        del _fixed_capital_lifecycle_bindings[key]
+
+
+def _uuid_text(value: Any, name: str) -> str:
+    text = _canonical_text(value, name)
+    try:
+        parsed = UUID(text)
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise RuntimeError(f"bootstrap {name} is not a UUID") from exc
+    if str(parsed) != text.lower():
+        raise RuntimeError(f"bootstrap {name} is not canonical")
+    return str(parsed)
+
+
+def _event_identity(event: Any, name: str) -> str:
+    value = getattr(event, name, None)
+    raw = getattr(value, "value", value)
+    return _canonical_text(raw, name)
+
+
+def _optional_event_identity(event: Any, name: str) -> str | None:
+    value = getattr(event, name, None)
+    if value is None:
+        return None
+    raw = getattr(value, "value", value)
+    rendered = str(raw).strip()
+    if not rendered:
+        return None
+    if rendered != str(raw):
+        return None
+    return rendered
+
+
+def _quantity_decimal(value: Any, name: str) -> Decimal:
+    callback = getattr(value, "as_decimal", None)
+    if not callable(callback):
+        raise ValueError(f"{name} does not expose exact Decimal quantity")
+    result = callback()
+    if not isinstance(result, Decimal) or not result.is_finite():
+        raise ValueError(f"{name} is not exact finite Decimal")
+    return result
+
+
+def _timestamp_ns_datetime(value: Any) -> datetime:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError("event timestamp is not positive nanoseconds")
+    seconds, nanoseconds = divmod(value, 1_000_000_000)
+    return datetime.fromtimestamp(seconds, tz=timezone.utc).replace(
+        microsecond=nanoseconds // 1000,
+    )
 
 
 def configure_strategy_capital_runtime(
@@ -608,7 +1246,12 @@ def authorize_fixed_capital_route(
         or activation.get("claim_state") != "ACTIVE"
     ):
         raise FixedCapitalAuthorizationDenied("claim activation evidence is contradictory")
-    _register_fixed_capital_route_binding(strategy, request_id, accounting)
+    _register_fixed_capital_route_binding(
+        strategy,
+        request_id,
+        accounting,
+        instrument_id=normalized_instrument,
+    )
     return FixedCapitalRouteAuthorization(
         submitted_quantity=submitted,
         params={"accounting": dict(accounting)},
@@ -646,7 +1289,16 @@ def _register_fixed_capital_route_binding(
     strategy: Any,
     request_id: str,
     accounting: dict[str, Any],
+    *,
+    instrument_id: str,
 ) -> None:
+    owner = _strategy_id(strategy)
+    reservation_id = str(accounting["reservation_id"])
+    existing_lifecycle = _ensure_fixed_lifecycle_slot(
+        owner,
+        request_id,
+        reservation_id,
+    )
     bindings = getattr(strategy, "_fixed_capital_route_bindings", None)
     if bindings is None:
         bindings = {}
@@ -659,6 +1311,40 @@ def _register_fixed_capital_route_binding(
     if existing is None and len(bindings) >= 1024:
         raise FixedCapitalAuthorizationDenied("route binding registry is full")
     bindings[request_id] = dict(accounting)
+    lifecycle_key = (owner, request_id)
+    if existing_lifecycle is None:
+        requirement = _decimal(
+            accounting["approved_reservation_requirement"],
+            "approved_reservation_requirement",
+        )
+        approved_quantity = _decimal(
+            accounting["approved_order_quantity"],
+            "approved_order_quantity",
+        )
+        position_side = str(accounting["position_side"])
+        full_instrument = _canonical_text(instrument_id, "instrument_id")
+        _fixed_capital_lifecycle_bindings[lifecycle_key] = _FixedCapitalLifecycleBinding(
+            strategy_id=owner,
+            pool_key=_runtime.policy.pool if _runtime.policy is not None else "",
+            claim_id=str(accounting["claim_id"]),
+            reservation_id=reservation_id,
+            instrument_id=full_instrument,
+            position_side=position_side,
+            venue_position_id=(
+                f"{full_instrument}-{position_side}"
+                if position_side in {"LONG", "SHORT"}
+                else None
+            ),
+            request_id=request_id,
+            client_order_id=request_id,
+            claim_lifecycle_state="ACTIVE",
+            reservation_state="SUBMITTING",
+            venue_order_id=None,
+            held_quantity=requirement,
+            committed_quantity=Decimal(0),
+            approved_order_quantity=approved_quantity,
+            route_strategy=strategy,
+        )
 
 
 def _ensure_fixed_route_slot(
@@ -666,6 +1352,8 @@ def _ensure_fixed_route_slot(
     request_id: str,
     reservation_id: str,
 ) -> None:
+    owner = _strategy_id(strategy)
+    _ensure_fixed_lifecycle_slot(owner, request_id, reservation_id)
     bindings = getattr(strategy, "_fixed_capital_route_bindings", None)
     if bindings is None:
         return
@@ -676,6 +1364,27 @@ def _ensure_fixed_route_slot(
         raise FixedCapitalAuthorizationDenied("nonterminal route identity is contradictory")
     if existing is None and len(bindings) >= 1024:
         raise FixedCapitalAuthorizationDenied("route binding registry is full")
+
+
+def _ensure_fixed_lifecycle_slot(
+    owner: str,
+    request_id: str,
+    reservation_id: str,
+) -> _FixedCapitalLifecycleBinding | None:
+    lifecycle_key = (owner, request_id)
+    existing = _fixed_capital_lifecycle_bindings.get(lifecycle_key)
+    if existing is not None and existing.reservation_id != reservation_id:
+        raise FixedCapitalAuthorizationDenied(
+            "nonterminal lifecycle identity is contradictory"
+        )
+    if existing is None and sum(
+        registered_owner == owner
+        for registered_owner, _ in _fixed_capital_lifecycle_bindings
+    ) >= _MAX_FIXED_CAPITAL_LIFECYCLE_BINDINGS_PER_STRATEGY:
+        raise FixedCapitalAuthorizationDenied(
+            "fixed capital lifecycle registry is full"
+        )
+    return existing
 
 
 def configured_fixed_fraction() -> Decimal | None:

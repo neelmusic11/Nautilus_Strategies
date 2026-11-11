@@ -544,8 +544,6 @@ def _consume_fixed_capital_fill(
     order: Any,
     client: Any,
 ) -> bool:
-    if getattr(event, "reconciliation", False):
-        return True
     venue_order_id = _optional_event_identity(event, "venue_order_id")
     venue_fill_id = _optional_event_identity(event, "trade_id")
     if venue_order_id is None or venue_fill_id is None or order is None:

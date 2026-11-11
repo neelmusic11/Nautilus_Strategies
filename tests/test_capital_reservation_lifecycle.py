@@ -499,6 +499,108 @@ def test_accepted_and_each_fill_slice_update_durable_lifecycle_exactly_once():
     )
 
 
+@pytest.mark.parametrize(
+    ("order_status", "last_qty", "filled_qty", "consume_result", "requirement"),
+    [
+        (
+            "PARTIALLY_FILLED",
+            Decimal("0.25"),
+            Decimal("0.25"),
+            {
+                "reservation_id": RESERVATION,
+                "state": "PARTIALLY_FILLED",
+                "held_quantity": Decimal("7.5"),
+                "committed_quantity": Decimal("2.5"),
+                "replayed": False,
+            },
+            Decimal("2.5"),
+        ),
+        (
+            "FILLED",
+            Decimal("1"),
+            Decimal("1"),
+            {
+                "reservation_id": RESERVATION,
+                "state": "FILLED",
+                "held_quantity": Decimal("0"),
+                "committed_quantity": Decimal("10"),
+                "replayed": False,
+            },
+            Decimal("10"),
+        ),
+    ],
+    ids=["partial", "final"],
+)
+def test_reconciliation_fill_consumes_durable_reservation_exactly_once(
+    order_status,
+    last_qty,
+    filled_qty,
+    consume_result,
+    requirement,
+):
+    client = _Client(
+        [_row(reservation_state="SUBMITTED", venue_order_id="9001")],
+        consume_result=consume_result,
+    )
+    strategy_capital.bootstrap_fixed_capital_reservations(
+        client=client,
+        pool=POOL,
+        strategy_id=STRATEGY,
+        register_claim=lambda claim: None,
+    )
+    event = SimpleNamespace(
+        client_order_id="ENTRY-S3-001",
+        venue_order_id="9001",
+        trade_id="reconciliation-fill-1",
+        last_qty=SimpleNamespace(as_decimal=lambda: last_qty),
+        ts_event=1_799_999_999_000_000_000,
+        reconciliation=True,
+    )
+    order = SimpleNamespace(
+        quantity=SimpleNamespace(as_decimal=lambda: Decimal("1")),
+        filled_qty=SimpleNamespace(as_decimal=lambda: filled_qty),
+        status=order_status,
+    )
+
+    assert strategy_capital.process_fixed_capital_order_event(
+        strategy_id=STRATEGY,
+        event=event,
+        event_type="FILLED",
+        durable_event_id=102,
+        client=client,
+        order=order,
+    ) is True
+    assert client.consume_calls == [
+        (
+            RESERVATION,
+            "9001",
+            "reconciliation-fill-1",
+            requirement,
+            datetime(2027, 1, 15, 7, 59, 59, tzinfo=timezone.utc),
+        ),
+    ]
+    binding = strategy_capital._fixed_capital_lifecycle_bindings.get(
+        (STRATEGY, "ENTRY-S3-001"),
+    )
+    if order_status == "FILLED":
+        assert binding is None
+    else:
+        assert binding is not None
+        assert binding.reservation_state == "PARTIALLY_FILLED"
+        assert binding.held_quantity == Decimal("7.5")
+        assert binding.committed_quantity == Decimal("2.5")
+
+    assert strategy_capital.process_fixed_capital_order_event(
+        strategy_id=STRATEGY,
+        event=event,
+        event_type="FILLED",
+        durable_event_id=102,
+        client=client,
+        order=order,
+    ) is True
+    assert len(client.consume_calls) == 1
+
+
 def test_restart_accepts_exact_already_applied_partial_fill_replay():
     client = _Client(
         [

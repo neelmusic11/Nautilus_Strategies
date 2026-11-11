@@ -188,7 +188,11 @@ def test_exit_fill_preserves_native_position_identity_with_distinct_client_order
     assert evidence["position_side"] == "LONG"
 
 
-def test_bridge_advances_reservation_only_after_protected_fill_evidence(monkeypatch):
+@pytest.mark.parametrize("reconciliation", [False, True])
+def test_bridge_advances_reservation_only_after_protected_fill_evidence(
+    monkeypatch,
+    reconciliation,
+):
     calls = []
     monkeypatch.setattr(
         bridge_module,
@@ -217,7 +221,10 @@ def test_bridge_advances_reservation_only_after_protected_fill_evidence(monkeypa
         _pg_notify=lambda kind, payload: None,
         log=SimpleNamespace(warning=lambda *args, **kwargs: None),
     )
-    event = make_order_filled(ts_event=1_799_999_999_000_000_000)
+    event = make_order_filled(
+        ts_event=1_799_999_999_000_000_000,
+        reconciliation=reconciliation,
+    )
     monkeypatch.setattr(bridge_module, "_resolve_strategy_accounting_mode", lambda: "off")
     monkeypatch.setattr(bridge_module, "_resolve_capital_reservation_mode", lambda: "enforce")
     monkeypatch.setattr(
@@ -238,6 +245,7 @@ def test_bridge_advances_reservation_only_after_protected_fill_evidence(monkeypa
     assert lifecycle["event"] is event
     assert lifecycle["event_type"] == "FILLED"
     assert lifecycle["durable_event_id"] == 888
+    assert lifecycle["event"].reconciliation is reconciliation
     assert calls[1][1]["reservation_enforce"] is True
 
 

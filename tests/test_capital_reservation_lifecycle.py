@@ -266,6 +266,94 @@ def test_malformed_second_pool_preserves_first_pool_domain_and_shared_client():
     assert len(registered) == 1
 
 
+def test_valid_second_pool_rejects_distinct_lifecycle_client_before_registration():
+    second_pool = "binance_spot"
+    client_a = _Client([_row()])
+    registered = []
+    strategy_capital.bootstrap_fixed_capital_reservations(
+        client=client_a,
+        pool=POOL,
+        strategy_id=STRATEGY,
+        register_claim=registered.append,
+    )
+    first_binding = strategy_capital._fixed_capital_lifecycle_bindings[
+        (STRATEGY, "ENTRY-S3-001")
+    ]
+    client_b = _Client([
+        _row(
+            pool_key=second_pool,
+            claim_id="00000000-0000-0000-0000-000000000202",
+            reservation_id="00000000-0000-0000-0000-000000000102",
+            request_id="ENTRY-S3-002",
+            client_order_id="ENTRY-S3-002",
+            instrument_id="AUDIOUSDT.BINANCE",
+            position_side="BOTH",
+            venue_position_id=None,
+        ),
+    ])
+
+    with pytest.raises(RuntimeError, match="lifecycle client"):
+        strategy_capital.bootstrap_fixed_capital_reservations(
+            client=client_b,
+            pool=second_pool,
+            strategy_id=STRATEGY,
+            register_claim=registered.append,
+        )
+
+    assert client_b.bootstrap_calls == [second_pool]
+    assert len(registered) == 1
+    assert strategy_capital.fixed_capital_execution_ready(STRATEGY, POOL) is True
+    assert strategy_capital.fixed_capital_execution_ready(STRATEGY, second_pool) is False
+    assert strategy_capital._fixed_capital_lifecycle_bindings == {
+        (STRATEGY, "ENTRY-S3-001"): first_binding,
+    }
+    assert strategy_capital.fixed_capital_lifecycle_client(STRATEGY) is client_a
+
+
+def test_valid_second_pool_accepts_same_lifecycle_client_identity():
+    second_pool = "binance_spot"
+    client = _Client([_row()])
+    registered = []
+    strategy_capital.bootstrap_fixed_capital_reservations(
+        client=client,
+        pool=POOL,
+        strategy_id=STRATEGY,
+        register_claim=registered.append,
+    )
+    client.rows = (
+        _row(
+            pool_key=second_pool,
+            claim_id="00000000-0000-0000-0000-000000000202",
+            reservation_id="00000000-0000-0000-0000-000000000102",
+            request_id="ENTRY-S3-002",
+            client_order_id="ENTRY-S3-002",
+            instrument_id="AUDIOUSDT.BINANCE",
+            position_side="BOTH",
+            venue_position_id=None,
+        ),
+    )
+
+    rows = strategy_capital.bootstrap_fixed_capital_reservations(
+        client=client,
+        pool=second_pool,
+        strategy_id=STRATEGY,
+        register_claim=registered.append,
+    )
+
+    assert len(rows) == 1
+    assert [claim.client_order_id for claim in registered] == [
+        "ENTRY-S3-001",
+        "ENTRY-S3-002",
+    ]
+    assert strategy_capital.fixed_capital_execution_ready(STRATEGY, POOL) is True
+    assert strategy_capital.fixed_capital_execution_ready(STRATEGY, second_pool) is True
+    assert set(strategy_capital._fixed_capital_lifecycle_bindings) == {
+        (STRATEGY, "ENTRY-S3-001"),
+        (STRATEGY, "ENTRY-S3-002"),
+    }
+    assert strategy_capital.fixed_capital_lifecycle_client(STRATEGY) is client
+
+
 def test_bridge_writer_resolves_only_the_exact_bound_reservation_identity():
     client = _Client([_row()])
     strategy_capital.bootstrap_fixed_capital_reservations(

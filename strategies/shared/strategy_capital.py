@@ -347,6 +347,9 @@ def bootstrap_fixed_capital_reservations(
             > _MAX_FIXED_CAPITAL_LIFECYCLE_BINDINGS_PER_STRATEGY
         ):
             raise RuntimeError("fixed capital lifecycle registry is full")
+        existing_client = _fixed_capital_lifecycle_clients.get(expected_strategy)
+        if existing_client is not None and existing_client is not client:
+            raise RuntimeError("fixed capital lifecycle client identity is contradictory")
         # Multiple reservations may reuse one ACTIVE claim.  Register that
         # exact native-position identity once, never as an instrument wildcard.
         registered_claim_ids: set[str] = set()

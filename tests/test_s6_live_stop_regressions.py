@@ -7,10 +7,13 @@ from __future__ import annotations
 
 import importlib
 import sys
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.model.enums import LiquiditySide, OrderSide, OrderStatus, OrderType
 from nautilus_trader.model.events import OrderFilled
@@ -133,3 +136,279 @@ def test_s6_live_fill_handles_legacy_pending_entry_without_fabricating_metadata(
     assert strategy._pending_entries == {}
     assert strategy._entered_this_month == {"BTC"}
     assert reports[0][0][:2] == ("BTC", None)
+
+
+def test_s6_real_short_entry_config_mismatch_preserves_native_identity_and_denies(
+    monkeypatch,
+):
+    module = _load_module()
+    from strategies.shared.strategy_capital import (
+        _reset_strategy_capital_runtime_for_tests,
+        bind_fixed_capital_entry_authority,
+        configure_strategy_capital_runtime,
+    )
+    from strategies.shared.capital_policy import parse_capital_policy
+
+    policy = parse_capital_policy(
+        {
+            "pool": "binance_usdtm_futures",
+            "allocation_pct": None,
+            "compounding": "realized_only",
+            "compounding_enabled": False,
+            "safety_buffer_pct": "0.00",
+            "sizing_basis": "realized_wallet",
+            "slicing": {
+                "mode": "equal_max_open_trade_fraction",
+                "fraction": None,
+            },
+        }
+    )
+    snapshot = {
+        "pool_key": "binance_usdtm_futures",
+        "epoch_id": "00000000-0000-0000-0000-000000000001",
+        "epoch_state": "ACTIVE",
+        "pool_eligibility": "ELIGIBLE",
+        "allocation_version": 3,
+        "allocation_config_hash": "allocation-hash",
+        "activation_state": "ACTIVE",
+        "allocation_pct": Decimal("10"),
+        "opening_allocation": Decimal("100"),
+        "approved_capital_transfers": Decimal("0"),
+        "frozen_allocated_budget": Decimal("100"),
+        "allocation_basis": "FIXED_AMOUNT",
+        "capital_adjustment_version": 0,
+        "capital_adjustment_hash": "adjustment-hash",
+        "realized_wallet": Decimal("107.25"),
+        "held_quantity": Decimal("7"),
+        "committed_quantity": Decimal("3"),
+        "physical_headroom": Decimal("97.25"),
+        "max_deployable": Decimal("97.25"),
+        "source_fresh_at": datetime.now(timezone.utc) - timedelta(seconds=5),
+        "block_reason": None,
+    }
+
+    class CapitalClient:
+        def __init__(self, preparation):
+            self.preparation = preparation
+            self.events = []
+
+        def read_strategy_capital_snapshot(self, *, pool):
+            self.events.append(("snapshot", pool))
+            return snapshot
+
+        def record_strategy_entry_intent(self, **kwargs):
+            self.events.append(("intent", kwargs))
+            return True
+
+        def prepare_strategy_capital_reservation(self, **kwargs):
+            self.events.append(("prepare", kwargs))
+            return self.preparation
+
+        def authorize_symbol_risk_configuration(self, **kwargs):
+            self.events.append(("lease", kwargs))
+            return {
+                "reservation_id": kwargs["reservation_id"],
+                "lease_id": "00000000-0000-0000-0000-000000000012",
+                "fencing_generation": 7,
+                "state": "HELD",
+                "replayed": False,
+            }
+
+    _reset_strategy_capital_runtime_for_tests()
+    try:
+        configure_strategy_capital_runtime(
+            accounting_mode="off",
+            reservation_mode="enforce",
+            runtime_mode="demo",
+            policy=policy,
+        )
+        quantity = Decimal("0.095")
+        authorization = {
+            "eligible": True,
+            "block_reason": None,
+            "approved_order_quantity": quantity,
+            "approved_reservation_requirement": Decimal("1"),
+            "reservation_asset": "USDT",
+            "native_side": "SELL",
+            "capital_policy_hash": policy.policy_hash,
+            "epoch_id": snapshot["epoch_id"],
+            "reservation_id": "00000000-0000-0000-0000-000000000010",
+            "claim_id": "00000000-0000-0000-0000-000000000011",
+            "state": "HELD",
+        }
+        preparation = SimpleNamespace(
+            mode="enforce",
+            submitted_quantity=quantity,
+            authorization=authorization,
+            approved_reservation_requirement=Decimal("1"),
+            reservation_id=authorization["reservation_id"],
+            claim_id=authorization["claim_id"],
+            native_side="SELL",
+        )
+        client = CapitalClient(preparation)
+        instrument_id = InstrumentId.from_str("ETHUSDT-PERP.BINANCE")
+        submitted = []
+        strategy = SimpleNamespace(
+            _instrument_ids={"ETH": instrument_id},
+            _recovery_complete=True,
+            cache=SimpleNamespace(
+                instrument=lambda _: SimpleNamespace(
+                    make_qty=lambda value: Decimal(str(value)),
+                ),
+            ),
+            _cfg=SimpleNamespace(
+                mark_price_enabled=True,
+                margin_buffer_pct=0.05,
+                dry_run=False,
+                leverage_enabled=True,
+                leverage_margin_type="ISOLATED",
+            ),
+            _nui_client=client,
+            log=SimpleNamespace(warning=lambda *_: None),
+            _equity=400,
+            _fr_ready=True,
+            _leverage_for_regime=lambda: 3,
+            _next_hedging_position_id=lambda *args: "PID",
+            order_factory=SimpleNamespace(
+                generate_client_order_id=lambda: SimpleNamespace(value="S6-SHORT-CID"),
+                market=lambda **_: pytest.fail("config mismatch created an order"),
+            ),
+            _pending_entries={},
+            _current_month="2026-10",
+            _bar_buffers={"ETH": []},
+            register_pending_entry=lambda *args: pytest.fail(
+                "config mismatch registered pending state"
+            ),
+            submit_order=lambda *args, **kwargs: submitted.append((args, kwargs)),
+            id="S6-TEST",
+        )
+        bind_fixed_capital_entry_authority(
+            strategy=strategy,
+            owner_instance_id="4f0f0d7c-676c-4dc8-900f-f75f651111d2",
+            futures_leverages={"ETHUSDT": 3},
+            futures_margin_types={"ETHUSDT": "ISOLATED"},
+            futures_default_margin_type=None,
+        )
+        monkeypatch.setattr(module, "get_strategy_equity", lambda _: 650)
+        monkeypatch.setattr(
+            module,
+            "quantize_qty_to_step",
+            lambda value, *args, **kwargs: value,
+        )
+
+        def mismatched_risk(**kwargs):
+            lease = kwargs["lease"]
+            return {
+                "lease_id": lease["lease_id"],
+                "lease_generation": lease["fencing_generation"],
+                "owner_instance_id": kwargs["owner_instance_id"],
+                "instrument_id": kwargs["instrument_id"],
+                "desired_leverage": 99,
+                "desired_margin_type": "ISOLATED",
+                "recovery_required": False,
+                "signed_readback_at": datetime.now(timezone.utc),
+            }
+
+        monkeypatch.setattr(module, "prove_fenced_symbol_config", mismatched_risk)
+
+        module.AdaptiveTrendV11_NTStrategy._submit_entry(
+            strategy,
+            "ETH",
+            "short",
+            100,
+            110,
+            0.1,
+            ("ETH", 1, 2, 3, False),
+            pd.Timestamp("2026-10-28T00:00:00Z"),
+        )
+
+        assert [name for name, _ in client.events] == [
+            "snapshot", "intent", "prepare", "lease",
+        ]
+        intent = client.events[1][1]
+        assert intent["side"] == "SELL"
+        assert intent["position_side"] == "SHORT"
+        assert submitted == []
+        assert strategy._pending_entries == {}
+    finally:
+        _reset_strategy_capital_runtime_for_tests()
+
+
+def test_s6_short_protective_exit_submits_when_accounting_authority_is_unavailable(
+    monkeypatch,
+):
+    module = _load_module()
+    from strategies.shared.capital_policy import parse_capital_policy
+    from strategies.shared.strategy_capital import (
+        _reset_strategy_capital_runtime_for_tests,
+        configure_strategy_capital_runtime,
+    )
+
+    policy = parse_capital_policy(
+        {
+            "pool": "binance_usdtm_futures",
+            "allocation_pct": None,
+            "compounding": "realized_only",
+            "compounding_enabled": False,
+            "safety_buffer_pct": "0.00",
+            "sizing_basis": "realized_wallet",
+            "slicing": {
+                "mode": "equal_max_open_trade_fraction",
+                "fraction": None,
+            },
+        }
+    )
+    _reset_strategy_capital_runtime_for_tests()
+    try:
+        configure_strategy_capital_runtime(
+            accounting_mode="off",
+            reservation_mode="enforce",
+            runtime_mode="demo",
+            policy=policy,
+        )
+        instrument_id = InstrumentId.from_str("ETHUSDT-PERP.BINANCE")
+        position_id = PositionId("ATV11-ETH-1-SHORT")
+        nt_position = SimpleNamespace(id=position_id, quantity=Decimal("0.4"))
+        metadata = SimpleNamespace(
+            direction="short",
+            entry_qty=0.4,
+            weight=0.1,
+            entry_price=100.0,
+        )
+        order = SimpleNamespace(client_order_id=ClientOrderId("S6-EXIT"))
+        submitted = []
+        strategy = SimpleNamespace(
+            _instrument_ids={"ETH": instrument_id},
+            _cfg=SimpleNamespace(dry_run=False),
+            _get_sym_position_and_metadata=lambda sym: (nt_position, metadata),
+            _lookup_pg_open_qty=lambda sym: None,
+            cache=SimpleNamespace(
+                orders_open=lambda **kwargs: [],
+                instrument=lambda iid: object(),
+            ),
+            id=StrategyId("S6-EXIT-TEST"),
+            order_factory=SimpleNamespace(market=lambda **kwargs: order),
+            _pending_exits={},
+            submit_order=lambda *args, **kwargs: submitted.append((args, kwargs)),
+            _equity=400,
+        )
+        monkeypatch.setattr(
+            module,
+            "quantize_qty_to_step",
+            lambda raw_qty, instrument, price: Decimal(str(raw_qty)),
+        )
+
+        result = module.AdaptiveTrendV11_NTStrategy._submit_exit(
+            strategy,
+            "ETH",
+            95.0,
+            pd.Timestamp("2026-10-28T00:00:00Z"),
+            "protective_stop",
+        )
+
+        assert result is True
+        assert len(submitted) == 1
+        assert submitted[0][0][0] is order
+        assert submitted[0][1]["position_id"] == position_id
+    finally:
+        _reset_strategy_capital_runtime_for_tests()

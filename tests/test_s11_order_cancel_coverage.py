@@ -365,6 +365,146 @@ def test_close_position_gate_ignores_non_sell_orders_on_instrument():
     assert "position_id" in submitted[0][1]
 
 
+def test_spot_exit_caps_native_quantity_when_accounting_authority_is_unavailable():
+    """Protective Spot exits remain live and cannot sell above venue inventory."""
+    from strategies.shared.capital_policy import parse_capital_policy
+    from strategies.shared.strategy_capital import (
+        _reset_strategy_capital_runtime_for_tests,
+        configure_strategy_capital_runtime,
+    )
+
+    policy = parse_capital_policy(
+        {
+            "pool": "binance_spot",
+            "allocation_pct": None,
+            "compounding": "realized_only",
+            "compounding_enabled": False,
+            "safety_buffer_pct": "0.00",
+            "sizing_basis": "realized_wallet",
+            "slicing": {
+                "mode": "equal_max_open_trade_fraction",
+                "fraction": None,
+            },
+        }
+    )
+    _reset_strategy_capital_runtime_for_tests()
+    try:
+        configure_strategy_capital_runtime(
+            accounting_mode="off",
+            reservation_mode="enforce",
+            runtime_mode="demo",
+            policy=policy,
+        )
+        module = _load_module("s11_exit_inventory_cap_without_authority")
+        cache = _FakeCache()
+        iid = _InstrumentId("BTCUSDT.BINANCE")
+        cache.instrument = lambda iid_param: _FakeInstrument()
+
+        strategy = _s11_strategy(module, cache=cache)
+        strategy._instrument_ids = {"BTC": iid}
+        strategy._open_positions["BTC"] = SimpleNamespace(
+            entry_price=100.0,
+            size_usdt=1000.0,
+        )
+        strategy._lookup_spot_free_qty = lambda sym: 2.5
+        strategy._equity = 5000.0
+        strategy._peak_equity = 5000.0
+        strategy.order_factory = _FakeOrderFactory("O-INVENTORY-CAPPED")
+        submitted: list = []
+        strategy.submit_order = lambda order, **kwargs: submitted.append((order, kwargs))
+
+        result = module.Newstrategy4dcaCTL_NTStrategy._close_position(
+            strategy,
+            "BTC",
+            95.0,
+            "protective_stop",
+        )
+
+        assert result is True
+        assert len(submitted) == 1
+        assert float(submitted[0][0].quantity) == 2.5
+        assert submitted[0][0].side == module.OrderSide.SELL
+    finally:
+        _reset_strategy_capital_runtime_for_tests()
+
+
+def test_spot_entry_missing_authority_reads_once_and_submits_nothing():
+    from strategies.shared.capital_policy import parse_capital_policy
+    from strategies.shared.strategy_capital import (
+        _reset_strategy_capital_runtime_for_tests,
+        bind_fixed_capital_entry_authority,
+        configure_strategy_capital_runtime,
+    )
+
+    policy = parse_capital_policy(
+        {
+            "pool": "binance_spot",
+            "allocation_pct": None,
+            "compounding": "realized_only",
+            "compounding_enabled": False,
+            "safety_buffer_pct": "0.00",
+            "sizing_basis": "realized_wallet",
+            "slicing": {"mode": "fixed_fraction", "fraction": "0.25"},
+        }
+    )
+
+    class MissingAuthorityClient:
+        def __init__(self):
+            self.reads = []
+
+        def read_strategy_capital_snapshot(self, *, pool):
+            self.reads.append(pool)
+            return None
+
+    _reset_strategy_capital_runtime_for_tests()
+    try:
+        configure_strategy_capital_runtime(
+            accounting_mode="off",
+            reservation_mode="enforce",
+            runtime_mode="demo",
+            policy=policy,
+        )
+        module = _load_module("s11_entry_missing_authority")
+        iid = _InstrumentId("BTCUSDT.BINANCE")
+        cache = _FakeCache()
+        cache.instrument = lambda iid_param: _FakeInstrument()
+        client = MissingAuthorityClient()
+        strategy = _s11_strategy(module, cache=cache)
+        strategy._cfg.max_open_trades = 10
+        strategy._cfg.initial_equity = 400.0
+        strategy._recovery_complete = True
+        strategy._nui_client = client
+        strategy._instrument_ids = {"BTC": iid}
+        strategy.order_factory = SimpleNamespace(
+            generate_client_order_id=lambda: _FakeClientOrderId("S11-DENIED"),
+            market=lambda **kwargs: (_ for _ in ()).throw(
+                AssertionError("missing authority created an order")
+            ),
+        )
+        submitted = []
+        strategy.submit_order = lambda *args, **kwargs: submitted.append((args, kwargs))
+        bind_fixed_capital_entry_authority(
+            strategy=strategy,
+            owner_instance_id="4f0f0d7c-676c-4dc8-900f-f75f651111d2",
+            futures_leverages=None,
+            futures_margin_types=None,
+            futures_default_margin_type=None,
+        )
+
+        module.Newstrategy4dcaCTL_NTStrategy._open_position(
+            strategy,
+            "BTC",
+            100.0,
+            "signal",
+        )
+
+        assert client.reads == ["binance_spot"]
+        assert submitted == []
+        assert strategy._pending_entries == {}
+    finally:
+        _reset_strategy_capital_runtime_for_tests()
+
+
 # ── 6. source-level invariants ───────────────────────────────────────────────
 
 def test_s11_source_defines_cancel_expire_branch_and_sym_helper():

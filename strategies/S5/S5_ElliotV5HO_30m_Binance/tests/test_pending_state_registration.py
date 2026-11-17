@@ -43,6 +43,9 @@ Test boundaries:
 from __future__ import annotations
 
 import inspect
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
@@ -433,3 +436,243 @@ def test_s5_on_entry_rejected_canon_empty_warn_dedupes_per_strategy_lifetime(
         f"R2-M2 contract: S5 canon-empty WARN must dedup; got "
         f"{len(canon_warns)}"
     )
+
+
+def test_s5_real_enforce_lease_failure_submits_nothing_and_keeps_state(monkeypatch):
+    from strategies.S5.S5_ElliotV5HO_30m_Binance import ElliotV5HO_30m_NT as module
+    from strategies.shared.strategy_capital import (
+        _reset_strategy_capital_runtime_for_tests,
+        bind_fixed_capital_entry_authority,
+        configure_strategy_capital_runtime,
+    )
+    from strategies.shared.capital_policy import parse_capital_policy
+
+    policy = parse_capital_policy(
+        {
+            "pool": "binance_usdtm_futures",
+            "allocation_pct": None,
+            "compounding": "realized_only",
+            "compounding_enabled": False,
+            "safety_buffer_pct": "0.00",
+            "sizing_basis": "realized_wallet",
+            "slicing": {
+                "mode": "equal_max_open_trade_fraction",
+                "fraction": None,
+            },
+        }
+    )
+    snapshot = {
+        "pool_key": "binance_usdtm_futures",
+        "epoch_id": "00000000-0000-0000-0000-000000000001",
+        "epoch_state": "ACTIVE",
+        "pool_eligibility": "ELIGIBLE",
+        "allocation_version": 3,
+        "allocation_config_hash": "allocation-hash",
+        "activation_state": "ACTIVE",
+        "allocation_pct": Decimal("10"),
+        "opening_allocation": Decimal("100"),
+        "approved_capital_transfers": Decimal("0"),
+        "frozen_allocated_budget": Decimal("100"),
+        "allocation_basis": "FIXED_AMOUNT",
+        "capital_adjustment_version": 0,
+        "capital_adjustment_hash": "adjustment-hash",
+        "realized_wallet": Decimal("107.25"),
+        "held_quantity": Decimal("7"),
+        "committed_quantity": Decimal("3"),
+        "physical_headroom": Decimal("97.25"),
+        "max_deployable": Decimal("97.25"),
+        "source_fresh_at": datetime.now(timezone.utc) - timedelta(seconds=5),
+        "block_reason": None,
+    }
+
+    class LeaseFailureClient:
+        def __init__(self, preparation):
+            self.preparation = preparation
+            self.events = []
+
+        def read_strategy_capital_snapshot(self, *, pool):
+            self.events.append(("snapshot", pool))
+            return snapshot
+
+        def record_strategy_entry_intent(self, **kwargs):
+            self.events.append(("intent", kwargs))
+            return True
+
+        def prepare_strategy_capital_reservation(self, **kwargs):
+            self.events.append(("prepare", kwargs))
+            return self.preparation
+
+        def authorize_symbol_risk_configuration(self, **kwargs):
+            self.events.append(("lease", kwargs))
+            raise RuntimeError("lease unavailable")
+
+    _reset_strategy_capital_runtime_for_tests()
+    try:
+        configure_strategy_capital_runtime(
+            accounting_mode="off",
+            reservation_mode="enforce",
+            runtime_mode="demo",
+            policy=policy,
+        )
+        quantity = Decimal("0.0999")
+        authorization = {
+            "eligible": True,
+            "block_reason": None,
+            "approved_order_quantity": quantity,
+            "approved_reservation_requirement": Decimal("1"),
+            "reservation_asset": "USDT",
+            "native_side": "BUY",
+            "capital_policy_hash": policy.policy_hash,
+            "epoch_id": snapshot["epoch_id"],
+            "reservation_id": "00000000-0000-0000-0000-000000000010",
+            "claim_id": "00000000-0000-0000-0000-000000000011",
+            "state": "HELD",
+        }
+        preparation = SimpleNamespace(
+            mode="enforce",
+            submitted_quantity=quantity,
+            authorization=authorization,
+            approved_reservation_requirement=Decimal("1"),
+            reservation_id=authorization["reservation_id"],
+            claim_id=authorization["claim_id"],
+            native_side="BUY",
+        )
+        client = LeaseFailureClient(preparation)
+        instrument_id = SimpleNamespace(
+            symbol=SimpleNamespace(value="ETHUSDT-PERP"),
+        )
+        state = SimpleNamespace(
+            instrument_id=instrument_id,
+            entry_price=None,
+            entry_tag="",
+            peak_price=None,
+            entry_bar_count=0,
+            entry_sequence=6,
+            position_id=None,
+            bar_count_30m=12,
+        )
+        submitted = []
+        strategy = SimpleNamespace(
+            cfg=SimpleNamespace(
+                paper_mode=False,
+                dry_run=False,
+                initial_equity=400,
+                max_open_trades=10,
+                fee=0.001,
+                position_id_prefix="S5-",
+            ),
+            id="S5-TEST",
+            _nui_client=client,
+            log=SimpleNamespace(warning=lambda *_: None),
+            cache=SimpleNamespace(
+                instrument=lambda _: SimpleNamespace(
+                    make_qty=lambda value: Decimal(str(value)),
+                ),
+            ),
+            order_factory=SimpleNamespace(
+                generate_client_order_id=lambda: SimpleNamespace(value="S5-CID"),
+                market=lambda **_: pytest.fail("lease failure created an order"),
+            ),
+            submit_order=lambda *args, **kwargs: submitted.append((args, kwargs)),
+        )
+        bind_fixed_capital_entry_authority(
+            strategy=strategy,
+            owner_instance_id="4f0f0d7c-676c-4dc8-900f-f75f651111d2",
+            futures_leverages={"ETHUSDT": 5},
+            futures_margin_types={"ETHUSDT": "ISOLATED"},
+            futures_default_margin_type=None,
+        )
+        monkeypatch.setattr(module, "build_hedging_position_id", lambda *args: "PID")
+
+        ElliotV5HO_30m_NTStrategy._open_position(
+            strategy,
+            "ETH",
+            state,
+            entry_tag="tag",
+            entry_price=100,
+        )
+
+        assert [name for name, _ in client.events] == [
+            "snapshot", "intent", "prepare", "lease",
+        ]
+        assert submitted == []
+        assert state.entry_price is None
+        assert state.peak_price is None
+        assert state.entry_bar_count == 0
+        assert state.entry_sequence == 6
+        assert state.position_id is None
+    finally:
+        _reset_strategy_capital_runtime_for_tests()
+
+
+def test_s5_synchronous_submit_failure_restores_state_and_clears_pending(monkeypatch):
+    from strategies.S5.S5_ElliotV5HO_30m_Binance import ElliotV5HO_30m_NT as module
+
+    order = SimpleNamespace(
+        client_order_id=SimpleNamespace(value="S5-SYNC-DENIED"),
+        quantity=Decimal("0.0999"),
+    )
+    instrument_id = SimpleNamespace(symbol=SimpleNamespace(value="ETHUSDT-PERP"))
+    state = SimpleNamespace(
+        instrument_id=instrument_id,
+        entry_price=None,
+        entry_tag="",
+        peak_price=None,
+        entry_bar_count=0,
+        entry_sequence=6,
+        position_id=None,
+        bar_count_30m=12,
+    )
+    pending = {}
+    strategy = SimpleNamespace(
+        cfg=SimpleNamespace(
+            paper_mode=False,
+            dry_run=False,
+            initial_equity=400,
+            max_open_trades=10,
+            fee=0.001,
+            position_id_prefix="S5-",
+        ),
+        cache=SimpleNamespace(
+            instrument=lambda _: SimpleNamespace(
+                make_qty=lambda value: Decimal(str(value)),
+            ),
+        ),
+        clock=SimpleNamespace(timestamp_ns=lambda: 123),
+        _states={"ETH": state},
+        _pending_entry_ctx=pending,
+        register_pending_entry=lambda coid, meta: pending.__setitem__(coid, meta),
+        clear_pending_order=lambda coid: pending.pop(coid, None),
+        submit_order=lambda *args, **kwargs: (_ for _ in ()).throw(
+            RuntimeError("compiled local denial")
+        ),
+    )
+    strategy._on_entry_rejected = lambda coid, reason="": (
+        ElliotV5HO_30m_NTStrategy._on_entry_rejected(
+            strategy,
+            coid,
+            reason=reason,
+        )
+    )
+    monkeypatch.setattr(module, "configured_capital_reservation_mode", lambda: "enforce")
+    monkeypatch.setattr(
+        module,
+        "_prepare_accounted_entry_order",
+        lambda *args, **kwargs: (order, {"accounting": {"order_class": "ENTRY_INCREASE"}}),
+    )
+    monkeypatch.setattr(module, "build_hedging_position_id", lambda *args: "PID")
+
+    ElliotV5HO_30m_NTStrategy._open_position(
+        strategy,
+        "ETH",
+        state,
+        entry_tag="tag",
+        entry_price=100,
+    )
+
+    assert pending == {}
+    assert state.entry_price is None
+    assert state.peak_price is None
+    assert state.entry_bar_count == 0
+    assert state.entry_sequence == 7
+    assert state.position_id is None

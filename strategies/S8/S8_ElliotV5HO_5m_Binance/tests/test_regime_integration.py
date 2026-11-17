@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -737,6 +737,122 @@ def test_pre_entry_success_preserves_exact_unlevered_quantity(monkeypatch) -> No
     assert submitted[0][0][0].quantity == expected
 
 
+def test_real_enforce_reservation_refusal_reads_one_authority_and_submits_nothing(
+    monkeypatch,
+) -> None:
+    from strategies.shared.capital_policy import parse_capital_policy
+    from strategies.shared.strategy_capital import (
+        _reset_strategy_capital_runtime_for_tests,
+        bind_fixed_capital_entry_authority,
+        configure_strategy_capital_runtime,
+    )
+
+    policy = parse_capital_policy(
+        {
+            "pool": "binance_usdtm_futures",
+            "allocation_pct": None,
+            "compounding": "realized_only",
+            "compounding_enabled": False,
+            "safety_buffer_pct": "0.00",
+            "sizing_basis": "realized_wallet",
+            "slicing": {
+                "mode": "equal_max_open_trade_fraction",
+                "fraction": None,
+            },
+        }
+    )
+    snapshot = {
+        "pool_key": "binance_usdtm_futures",
+        "epoch_id": "00000000-0000-0000-0000-000000000001",
+        "epoch_state": "ACTIVE",
+        "pool_eligibility": "ELIGIBLE",
+        "allocation_version": 3,
+        "allocation_config_hash": "allocation-hash",
+        "activation_state": "ACTIVE",
+        "allocation_pct": Decimal("10"),
+        "opening_allocation": Decimal("100"),
+        "approved_capital_transfers": Decimal("0"),
+        "frozen_allocated_budget": Decimal("100"),
+        "allocation_basis": "FIXED_AMOUNT",
+        "capital_adjustment_version": 0,
+        "capital_adjustment_hash": "adjustment-hash",
+        "realized_wallet": Decimal("107.25"),
+        "held_quantity": Decimal("7"),
+        "committed_quantity": Decimal("3"),
+        "physical_headroom": Decimal("97.25"),
+        "max_deployable": Decimal("97.25"),
+        "source_fresh_at": datetime.now(timezone.utc) - timedelta(seconds=5),
+        "block_reason": None,
+    }
+
+    class RefusalNui(FakeNui):
+        def read_strategy_capital_snapshot(self, *, pool):
+            self.events.append(("snapshot", pool))
+            return snapshot
+
+        def record_strategy_entry_intent(self, **kwargs):
+            self.events.append(("intent", kwargs))
+            return True
+
+        def prepare_strategy_capital_reservation(self, **kwargs):
+            self.events.append(("prepare", kwargs))
+            return None
+
+    _reset_strategy_capital_runtime_for_tests()
+    try:
+        configure_strategy_capital_runtime(
+            accounting_mode="off",
+            reservation_mode="enforce",
+            runtime_mode="demo",
+            policy=policy,
+        )
+        strategy = _bare_strategy()
+        strategy._regime_tracker = FakeTracker()
+        strategy._regime_controller = FakeController()
+        strategy._regime_snapshot = HEALTHY
+        client = RefusalNui()
+        strategy._nui_client = client
+        strategy._fake_cache = FakeCache(
+            instrument=SimpleNamespace(
+                make_qty=lambda value: Decimal(str(value)),
+            )
+        )
+        strategy._fake_order_factory = SimpleNamespace(
+            generate_client_order_id=lambda: SimpleNamespace(value="S8-REFUSED"),
+            market=lambda **kwargs: pytest.fail("refused reservation created an order"),
+        )
+        strategy.register_pending_entry = lambda *args: pytest.fail(
+            "refused reservation registered pending state"
+        )
+        strategy.submit_order = lambda *args, **kwargs: pytest.fail(
+            "refused reservation submitted an order"
+        )
+        strategy._sl_size_mult = lambda canon: 0.5
+        bind_fixed_capital_entry_authority(
+            strategy=strategy,
+            owner_instance_id="4f0f0d7c-676c-4dc8-900f-f75f651111d2",
+            futures_leverages={"ETHUSDT": 3},
+            futures_margin_types={"ETHUSDT": "ISOLATED"},
+            futures_default_margin_type=None,
+        )
+        monkeypatch.setenv("FUTURES_DEFAULT_MARGIN_TYPE", "ISOLATED")
+        monkeypatch.setattr(s8, "build_hedging_position_id", lambda *args: "PID")
+
+        strategy._open_position("ETH", SimpleNamespace(close=100.0, ts_event=123))
+
+        capital_events = [
+            event[0]
+            for event in client.events
+            if isinstance(event, tuple)
+            and event[0] in {"snapshot", "intent", "prepare"}
+        ]
+        assert capital_events == ["snapshot", "intent", "prepare"]
+        assert strategy._positions == {}
+        assert strategy._entry_sequence == {}
+    finally:
+        _reset_strategy_capital_runtime_for_tests()
+
+
 def test_database_regime_failure_confirms_fail_safe_one_x_before_entry(
     monkeypatch,
 ) -> None:
@@ -844,25 +960,56 @@ def test_missing_tracker_and_controller_still_blocks_before_sizing(
     assert strategy._regime_snapshot.target_leverage == 1
 
 
-def test_exit_remains_callable_when_regime_is_unavailable() -> None:
-    strategy = _bare_strategy()
-    position = SimpleNamespace(quantity=2, id="POS")
-    strategy._fake_cache = SimpleNamespace(positions_open=lambda **kwargs: [position])
-    order = SimpleNamespace(client_order_id=SimpleNamespace(value="EXIT"))
-    strategy._fake_order_factory = SimpleNamespace(market=lambda **kwargs: order)
-    registered: list[object] = []
-    submitted: list[object] = []
-    strategy.register_pending_exit = lambda *args: registered.append(args)
-    strategy.submit_order = lambda *args, **kwargs: submitted.append((args, kwargs))
-    strategy._positions["ETH"] = 100.0
-    strategy._peak = {"ETH": 101.0}
-    strategy._entry_ts["ETH"] = 1
-    strategy._regime_setup_error = "missing credentials"
+def test_exit_remains_callable_when_regime_and_accounting_are_unavailable() -> None:
+    from strategies.shared.capital_policy import parse_capital_policy
+    from strategies.shared.strategy_capital import (
+        _reset_strategy_capital_runtime_for_tests,
+        configure_strategy_capital_runtime,
+    )
 
-    strategy._close_position("ETH", SimpleNamespace(), reason="test")
+    policy = parse_capital_policy(
+        {
+            "pool": "binance_usdtm_futures",
+            "allocation_pct": None,
+            "compounding": "realized_only",
+            "compounding_enabled": False,
+            "safety_buffer_pct": "0.00",
+            "sizing_basis": "realized_wallet",
+            "slicing": {
+                "mode": "equal_max_open_trade_fraction",
+                "fraction": None,
+            },
+        }
+    )
 
-    assert registered
-    assert submitted
+    _reset_strategy_capital_runtime_for_tests()
+    try:
+        configure_strategy_capital_runtime(
+            accounting_mode="off",
+            reservation_mode="enforce",
+            runtime_mode="demo",
+            policy=policy,
+        )
+        strategy = _bare_strategy()
+        position = SimpleNamespace(quantity=2, id="POS")
+        strategy._fake_cache = SimpleNamespace(positions_open=lambda **kwargs: [position])
+        order = SimpleNamespace(client_order_id=SimpleNamespace(value="EXIT"))
+        strategy._fake_order_factory = SimpleNamespace(market=lambda **kwargs: order)
+        registered: list[object] = []
+        submitted: list[object] = []
+        strategy.register_pending_exit = lambda *args: registered.append(args)
+        strategy.submit_order = lambda *args, **kwargs: submitted.append((args, kwargs))
+        strategy._positions["ETH"] = 100.0
+        strategy._peak = {"ETH": 101.0}
+        strategy._entry_ts["ETH"] = 1
+        strategy._regime_setup_error = "missing credentials"
+
+        strategy._close_position("ETH", SimpleNamespace(), reason="test")
+
+        assert registered
+        assert submitted
+    finally:
+        _reset_strategy_capital_runtime_for_tests()
 
 
 def test_on_stop_closes_controller_before_signal_queue(monkeypatch) -> None:

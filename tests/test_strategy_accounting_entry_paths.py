@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -596,6 +597,233 @@ def test_s3_observe_evaluates_observed_risk_once_and_submits_legacy_quantity(
     assert captured["margin_mode"] == "ISOLATED"
     assert order.quantity == Decimal("0.3")
     assert submitted[0][1]["params"] is None
+
+
+@pytest.mark.parametrize(
+    "snapshot",
+    (
+        None,
+        {
+            "pool_key": "binance_usdtm_futures",
+            "epoch_id": "00000000-0000-0000-0000-000000000001",
+            "epoch_state": "ACTIVE",
+            "pool_eligibility": "ELIGIBLE",
+            "allocation_version": 3,
+            "allocation_config_hash": "allocation-hash",
+            "activation_state": "ACTIVE",
+            "allocation_pct": Decimal("10.000000000000000000"),
+            "opening_allocation": Decimal("100.000000000000000000"),
+            "approved_capital_transfers": Decimal("0E-18"),
+            "frozen_allocated_budget": Decimal("100.000000000000000000"),
+            "allocation_basis": "FIXED_AMOUNT",
+            "capital_adjustment_version": 0,
+            "capital_adjustment_hash": "adjustment-hash",
+            "realized_wallet": Decimal("107.250000000000000000"),
+            "held_quantity": Decimal("7.000000000000000000"),
+            "committed_quantity": Decimal("3.000000000000000000"),
+            "physical_headroom": Decimal("97.250000000000000000"),
+            "max_deployable": Decimal("97.250000000000000000"),
+            "source_fresh_at": datetime.now(timezone.utc) - timedelta(minutes=1),
+            "block_reason": None,
+        },
+    ),
+    ids=("missing", "stale"),
+)
+def test_s3_real_enforce_missing_or_stale_authority_reads_once_and_denies(
+    monkeypatch,
+    snapshot,
+):
+    from strategies.S3.S3_MacheteV8b_Binance import MacheteV8b_NT as module
+    from strategies.shared.strategy_capital import (
+        _reset_strategy_capital_runtime_for_tests,
+        bind_fixed_capital_entry_authority,
+        configure_strategy_capital_runtime,
+    )
+
+    client = _Client(snapshot)
+    submitted = []
+    instrument = SimpleNamespace(make_qty=lambda value: Decimal(str(value)))
+    strategy = SimpleNamespace(
+        cfg=SimpleNamespace(
+            venue="BINANCE",
+            max_open_trades=10,
+            initial_equity=400,
+            position_id_prefix="S3-",
+            nui_strategy_id="strategy-a",
+        ),
+        cache=SimpleNamespace(
+            positions_open=lambda **_: [],
+            instrument=lambda _: instrument,
+        ),
+        portfolio=SimpleNamespace(net_liquidation_value=lambda _: 500),
+        id="S3",
+        _nui_client=client,
+        log=_Log(),
+        _positions={},
+        _entry_sequence={},
+        _sl_size_mult=lambda _: 0.6,
+        order_factory=SimpleNamespace(
+            generate_client_order_id=lambda: SimpleNamespace(value="S3-DENIED"),
+            market=lambda **kwargs: pytest.fail("invalid authority created an order"),
+        ),
+        register_pending_entry=lambda *args: pytest.fail(
+            "invalid authority registered pending state"
+        ),
+        submit_order=lambda *args, **kwargs: submitted.append((args, kwargs)),
+    )
+
+    _reset_strategy_capital_runtime_for_tests()
+    try:
+        configure_strategy_capital_runtime(
+            accounting_mode="off",
+            reservation_mode="enforce",
+            runtime_mode="demo",
+            policy=_capital_policy(),
+        )
+        bind_fixed_capital_entry_authority(
+            strategy=strategy,
+            owner_instance_id="4f0f0d7c-676c-4dc8-900f-f75f651111d2",
+            futures_leverages={"ETHUSDT": 7},
+            futures_margin_types={"ETHUSDT": "ISOLATED"},
+            futures_default_margin_type=None,
+        )
+        monkeypatch.setattr(module, "build_hedging_position_id", lambda *args: "PID")
+
+        module.MacheteV8b_NT._open_position(
+            strategy,
+            "ETH",
+            SimpleNamespace(close=100),
+        )
+
+        assert client.reads == ["binance_usdtm_futures"]
+        assert client.intents == []
+        assert submitted == []
+        assert strategy._positions == {}
+        assert strategy._entry_sequence == {}
+    finally:
+        _reset_strategy_capital_runtime_for_tests()
+
+
+def test_s3_forced_exit_submits_when_accounting_authority_is_unavailable():
+    from strategies.S3.S3_MacheteV8b_Binance import MacheteV8b_NT as module
+    from strategies.shared.strategy_capital import (
+        _reset_strategy_capital_runtime_for_tests,
+        configure_strategy_capital_runtime,
+    )
+
+    _reset_strategy_capital_runtime_for_tests()
+    try:
+        configure_strategy_capital_runtime(
+            accounting_mode="off",
+            reservation_mode="enforce",
+            runtime_mode="demo",
+            policy=_capital_policy(),
+        )
+        position = SimpleNamespace(quantity=Decimal("0.4"), id="S3-POS")
+        order = SimpleNamespace(client_order_id=SimpleNamespace(value="S3-EXIT"))
+        submitted = []
+        strategy = SimpleNamespace(
+            cfg=SimpleNamespace(venue="BINANCE"),
+            id="S3",
+            cache=SimpleNamespace(positions_open=lambda **kwargs: [position]),
+            order_factory=SimpleNamespace(market=lambda **kwargs: order),
+            register_pending_exit=lambda *args: None,
+            submit_order=lambda *args, **kwargs: submitted.append((args, kwargs)),
+        )
+
+        module.MacheteV8b_NT._close_position(
+            strategy,
+            "ETH",
+            SimpleNamespace(close=95),
+            reason="forced_exit",
+        )
+
+        assert len(submitted) == 1
+        assert submitted[0][0][0] is order
+        assert submitted[0][1]["position_id"] == position.id
+    finally:
+        _reset_strategy_capital_runtime_for_tests()
+
+
+@pytest.mark.parametrize(
+    "module_name,class_name,bar_count_name",
+    (
+        (
+            "strategies.S4.S4_RalliV1_Binance.RalliV1_NT",
+            "RalliV1_NTStrategy",
+            "bar_count_5m",
+        ),
+        (
+            "strategies.S5.S5_ElliotV5HO_30m_Binance.ElliotV5HO_30m_NT",
+            "ElliotV5HO_30m_NTStrategy",
+            "bar_count_30m",
+        ),
+    ),
+)
+def test_s4_s5_protective_exits_submit_when_accounting_authority_is_unavailable(
+    monkeypatch,
+    module_name,
+    class_name,
+    bar_count_name,
+):
+    import importlib
+
+    from strategies.shared.strategy_capital import (
+        _reset_strategy_capital_runtime_for_tests,
+        configure_strategy_capital_runtime,
+    )
+
+    module = importlib.import_module(module_name)
+    strategy_class = getattr(module, class_name)
+    _reset_strategy_capital_runtime_for_tests()
+    try:
+        configure_strategy_capital_runtime(
+            accounting_mode="off",
+            reservation_mode="enforce",
+            runtime_mode="demo",
+            policy=_capital_policy(),
+        )
+        instrument_id = SimpleNamespace(symbol=SimpleNamespace(value="ETHUSDT-PERP"))
+        state_values = {
+            "instrument_id": instrument_id,
+            "entry_price": 100.0,
+            "entry_bar_count": 2,
+            "position_id": "PID",
+            bar_count_name: 12,
+        }
+        if class_name == "RalliV1_NTStrategy":
+            state_values["entry_tag"] = "tag"
+        else:
+            state_values["peak_price"] = 101.0
+        state = SimpleNamespace(**state_values)
+        position = SimpleNamespace(is_closed=False, quantity=Decimal("0.4"))
+        order = SimpleNamespace(client_order_id=SimpleNamespace(value="EXIT"))
+        registered = []
+        submitted = []
+        strategy = SimpleNamespace(
+            cfg=SimpleNamespace(paper_mode=False, dry_run=False),
+            cache=SimpleNamespace(position=lambda position_id: position),
+            order_factory=SimpleNamespace(market=lambda **kwargs: order),
+            register_pending_exit=lambda *args: registered.append(args),
+            submit_order=lambda *args, **kwargs: submitted.append((args, kwargs)),
+        )
+        monkeypatch.setattr(module, "cancel_hard_floor_stop", lambda **kwargs: None)
+
+        strategy_class._close_position(
+            strategy,
+            "ETH",
+            state,
+            reason="protective_stop",
+            exit_price=95.0,
+        )
+
+        assert registered
+        assert len(submitted) == 1
+        assert submitted[0][0][0] is order
+        assert state.entry_price is None
+        assert state.position_id is None
+    finally:
+        _reset_strategy_capital_runtime_for_tests()
 
 
 @pytest.mark.parametrize(

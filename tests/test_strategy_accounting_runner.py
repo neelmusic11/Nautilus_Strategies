@@ -98,10 +98,16 @@ def test_runner_passes_validated_reservation_mode_into_shared_runtime(
 
 def test_enforce_bootstrap_is_registered_after_build_before_node_run():
     runner = _load_runner()
-    source = inspect.getsource(runner.main)
-    assert source.index("node.build()") < source.index(
+    startup_source = inspect.getsource(
+        runner._build_and_bootstrap_fixed_capital_runtime,
+    )
+    assert startup_source.index("node.build()") < startup_source.index(
         "bind_fixed_capital_entry_authority("
-    ) < source.index("bootstrap_fixed_capital_runtime(") < source.rindex("node.run()")
+    ) < startup_source.rindex("bootstrap_fixed_capital_runtime(")
+    main_source = inspect.getsource(runner.main)
+    assert main_source.index(
+        "_build_and_bootstrap_fixed_capital_runtime("
+    ) < main_source.rindex("node.run()")
 
 
 def test_runner_binds_exact_built_strategy_and_node_instance_before_bootstrap(
@@ -195,6 +201,118 @@ def test_enforce_runner_binding_requires_exactly_one_built_strategy():
             cfg=_cfg(),
             reservation_mode="enforce",
         )
+
+
+def test_build_binds_entry_authority_before_bootstrap_can_read_it(monkeypatch):
+    from strategies.shared.capital_policy import parse_capital_policy
+    from strategies.shared.strategy_capital import (
+        _reset_strategy_capital_runtime_for_tests,
+        configure_strategy_capital_runtime,
+        configured_fixed_capital_owner_instance_id,
+    )
+
+    runner = _load_runner()
+    strategy = object()
+    events = []
+
+    class FakeNode:
+        instance_id = SimpleNamespace(
+            value="4f0f0d7c-676c-4dc8-900f-f75f651111d2",
+        )
+
+        def __init__(self):
+            self._strategies = []
+            self.kernel = SimpleNamespace(
+                trader=SimpleNamespace(strategies=lambda: self._strategies),
+            )
+
+        def build(self):
+            events.append("build")
+            self._strategies.append(strategy)
+
+    cfg = _cfg()
+    policy = parse_capital_policy(cfg["capital"])
+    _reset_strategy_capital_runtime_for_tests()
+    configure_strategy_capital_runtime(
+        accounting_mode="off",
+        reservation_mode="enforce",
+        runtime_mode="demo",
+        policy=policy,
+    )
+
+    def bootstrap(**_kwargs):
+        assert configured_fixed_capital_owner_instance_id(strategy) == (
+            "4f0f0d7c-676c-4dc8-900f-f75f651111d2"
+        )
+        events.append("bootstrap")
+        return ()
+
+    monkeypatch.setattr(runner, "bootstrap_fixed_capital_runtime", bootstrap)
+    try:
+        runner._build_and_bootstrap_fixed_capital_runtime(
+            node=FakeNode(),
+            cfg=cfg,
+            reservation_mode="enforce",
+            capital_policy=policy,
+            runtime_mode="demo",
+            nt_strategy_id="MacheteV8b_NT-S3",
+        )
+    finally:
+        _reset_strategy_capital_runtime_for_tests()
+
+    assert events == ["build", "bootstrap"]
+
+
+@pytest.mark.parametrize("failure", ["build", "bind"])
+def test_build_or_bind_failure_prevents_bootstrap_and_run(monkeypatch, failure):
+    runner = _load_runner()
+    events = []
+    strategy = object()
+
+    class FakeNode:
+        instance_id = SimpleNamespace(
+            value="4f0f0d7c-676c-4dc8-900f-f75f651111d2",
+        )
+
+        def __init__(self):
+            self.kernel = SimpleNamespace(
+                trader=SimpleNamespace(strategies=lambda: [strategy]),
+            )
+
+        def build(self):
+            events.append("build")
+            if failure == "build":
+                raise RuntimeError("build failed")
+
+        def run(self):
+            events.append("run")
+
+    node = FakeNode()
+    def bind(**_kwargs):
+        if failure == "bind":
+            raise RuntimeError("bind failed")
+        events.append("bind")
+
+    monkeypatch.setattr(runner, "_bind_fixed_capital_entry_authority", bind)
+    monkeypatch.setattr(
+        runner,
+        "bootstrap_fixed_capital_runtime",
+        lambda **_kwargs: events.append("bootstrap"),
+    )
+
+    with pytest.raises(RuntimeError, match=f"{failure} failed"):
+        runner._build_and_bootstrap_fixed_capital_runtime(
+            node=node,
+            cfg=_cfg(),
+            reservation_mode="enforce",
+            capital_policy=object(),
+            runtime_mode="demo",
+            nt_strategy_id="MacheteV8b_NT-S3",
+        )
+        node.run()
+
+    assert "bootstrap" not in events
+    assert "run" not in events
 
 
 def test_runner_registers_every_exact_native_position_claim(monkeypatch):

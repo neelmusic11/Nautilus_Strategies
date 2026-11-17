@@ -773,6 +773,8 @@ def configure_strategy_capital_runtime(
 ) -> StrategyCapitalRuntime:
     """Install the runner-validated policy for this one-strategy process."""
     global _runtime
+    if _runtime.entry_strategy is not None:
+        raise RuntimeError("fixed capital entry authority is already bound")
     normalized_accounting = str(accounting_mode).strip().lower()
     normalized_reservation = str(reservation_mode).strip().lower()
     normalized_runtime = str(runtime_mode).strip().lower()
@@ -789,6 +791,12 @@ def configure_strategy_capital_runtime(
         policy=policy,
     )
     return _runtime
+
+
+def _reset_strategy_capital_runtime_for_tests() -> None:
+    """Reset process-local capital runtime. Tests only; never called at runtime."""
+    global _runtime
+    _runtime = StrategyCapitalRuntime()
 
 
 def bind_fixed_capital_entry_authority(
@@ -905,6 +913,8 @@ def _runner_target_mapping(
         raise TypeError(f"{name} targets must be a mapping")
     normalized: dict[str, Any] = {}
     for raw_symbol, raw_target in value.items():
+        if not isinstance(raw_symbol, str):
+            raise TypeError(f"{name} target symbol must be a string")
         symbol = _runner_symbol(raw_symbol)
         if symbol in normalized:
             raise ValueError(f"{name} targets contain a duplicate symbol")
@@ -913,8 +923,9 @@ def _runner_target_mapping(
 
 
 def _runner_symbol(value: Any) -> str:
-    raw = str(value)
-    normalized = raw.strip().upper()
+    if not isinstance(value, str):
+        raise TypeError("futures target symbol must be a string")
+    normalized = value.strip().upper()
     if (
         not normalized
         or not normalized.isascii()

@@ -165,9 +165,13 @@ def _prepare(
 
 @pytest.fixture(autouse=True)
 def _reset_runtime():
-    _configure(reservation_mode="off")
+    from strategies.shared.strategy_capital import (
+        _reset_strategy_capital_runtime_for_tests,
+    )
+
+    _reset_strategy_capital_runtime_for_tests()
     yield
-    _configure(reservation_mode="off")
+    _reset_strategy_capital_runtime_for_tests()
 
 
 def test_runtime_carries_immutable_reservation_mode():
@@ -332,6 +336,64 @@ def test_entry_authority_rejects_rebinding_and_cross_strategy_access():
     with pytest.raises(FixedCapitalAuthorizationDenied, match="strategy"):
         configured_fixed_capital_owner_instance_id(
             _strategy(_Client(_snapshot())),
+        )
+
+
+def test_bound_entry_authority_cannot_be_cleared_or_transferred_by_reconfigure():
+    from strategies.shared.strategy_capital import (
+        bind_fixed_capital_entry_authority,
+        configure_strategy_capital_runtime,
+        configured_fixed_capital_owner_instance_id,
+    )
+
+    _configure(reservation_mode="enforce")
+    strategy = _strategy(_Client(_snapshot()))
+    owner = "4f0f0d7c-676c-4dc8-900f-f75f651111d2"
+    bind_fixed_capital_entry_authority(
+        strategy=strategy,
+        owner_instance_id=owner,
+        futures_leverages={},
+        futures_margin_types={},
+        futures_default_margin_type=None,
+    )
+
+    for reservation_mode in ("off", "enforce"):
+        with pytest.raises(RuntimeError, match="already bound"):
+            configure_strategy_capital_runtime(
+                accounting_mode="off",
+                reservation_mode=reservation_mode,
+                runtime_mode="live",
+                policy=None if reservation_mode == "off" else _policy(),
+            )
+        assert configured_fixed_capital_owner_instance_id(strategy) == owner
+
+
+@pytest.mark.parametrize("bad_key", [None, 7, True, object()])
+def test_runner_target_mapping_rejects_non_string_symbol_keys(bad_key):
+    from strategies.shared.strategy_capital import bind_fixed_capital_entry_authority
+
+    _configure(reservation_mode="enforce")
+    with pytest.raises(TypeError, match="symbol"):
+        bind_fixed_capital_entry_authority(
+            strategy=_strategy(_Client(_snapshot())),
+            owner_instance_id="4f0f0d7c-676c-4dc8-900f-f75f651111d2",
+            futures_leverages={bad_key: 3},
+            futures_margin_types={},
+            futures_default_margin_type=None,
+        )
+
+
+def test_runner_target_mapping_rejects_normalization_collisions():
+    from strategies.shared.strategy_capital import bind_fixed_capital_entry_authority
+
+    _configure(reservation_mode="enforce")
+    with pytest.raises(ValueError, match="duplicate symbol"):
+        bind_fixed_capital_entry_authority(
+            strategy=_strategy(_Client(_snapshot())),
+            owner_instance_id="4f0f0d7c-676c-4dc8-900f-f75f651111d2",
+            futures_leverages={"BTCUSDT": 3, " btcusdt ": 4},
+            futures_margin_types={},
+            futures_default_margin_type=None,
         )
 
 

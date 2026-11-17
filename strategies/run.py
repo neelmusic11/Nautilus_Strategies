@@ -2850,6 +2850,39 @@ def _bind_fixed_capital_entry_authority(
     )
 
 
+class _FixedCapitalEntryStartupError(RuntimeError):
+    """A post-build bind/bootstrap failure which must block node execution."""
+
+
+def _build_and_bootstrap_fixed_capital_runtime(
+    *,
+    node: Any,
+    cfg: dict[str, Any],
+    reservation_mode: str,
+    capital_policy: Any,
+    runtime_mode: str,
+    nt_strategy_id: str,
+) -> tuple[Any, ...]:
+    """Build once, bind exact entry authority, then restore durable claims."""
+    node.build()
+    try:
+        _bind_fixed_capital_entry_authority(
+            node=node,
+            cfg=cfg,
+            reservation_mode=reservation_mode,
+        )
+        return bootstrap_fixed_capital_runtime(
+            node=node,
+            cfg=cfg,
+            reservation_mode=reservation_mode,
+            capital_policy=capital_policy,
+            runtime_mode=runtime_mode,
+            nt_strategy_id=nt_strategy_id,
+        )
+    except Exception as exc:
+        raise _FixedCapitalEntryStartupError(str(exc)) from exc
+
+
 def bootstrap_fixed_capital_runtime(
     *,
     node: Any,
@@ -3370,14 +3403,8 @@ def main() -> None:
     node = build_trading_node(cfg, dry_run, demo, testnet)
 
     try:
-        node.build()
-        _bind_fixed_capital_entry_authority(
-            node=node,
-            cfg=cfg,
-            reservation_mode=reservation_mode,
-        )
         try:
-            bootstrap_fixed_capital_runtime(
+            _build_and_bootstrap_fixed_capital_runtime(
                 node=node,
                 cfg=cfg,
                 reservation_mode=reservation_mode,
@@ -3385,7 +3412,7 @@ def main() -> None:
                 runtime_mode=_resolve_mode_str(dry_run, demo, testnet),
                 nt_strategy_id=node._ntv3_expected_nt_strategy_id,
             )
-        except Exception as exc:
+        except _FixedCapitalEntryStartupError as exc:
             log.error("Fixed-capital restart bootstrap blocked execution: %s", exc)
             raise SystemExit(2) from exc
         _validate_built_node_identity(

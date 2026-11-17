@@ -102,6 +102,17 @@ class _Client:
             "replayed": False,
         }
 
+    def complete_symbol_risk_configuration(self, **kwargs):
+        self.events.append(("complete", kwargs))
+        return {
+            "reservation_id": "00000000-0000-0000-0000-000000000010",
+            "lease_id": kwargs["lease_id"],
+            "fencing_generation": kwargs["lease_generation"],
+            "state": "RELEASED",
+            "confirmed_at": kwargs["signed_readback_at"],
+            "replayed": False,
+        }
+
     def activate_strategy_instrument_claim(self, reservation_id, client_order_id):
         self.events.append(
             (
@@ -740,8 +751,19 @@ def test_route_authorization_owns_opaque_ids_and_emits_exact_futures_envelope():
         "prepare",
         "lease",
         "risk",
+        "complete",
         "activate",
     ]
+    completion = next(payload for name, payload in client.events if name == "complete")
+    assert completion == {
+        "lease_id": "00000000-0000-0000-0000-000000000012",
+        "lease_generation": 7,
+        "owner_instance_id": "runner-instance-1",
+        "instrument_id": "BTCUSDT-PERP.BINANCE",
+        "observed_leverage": Decimal("3"),
+        "observed_margin_mode": "ISOLATED",
+        "signed_readback_at": now,
+    }
     accounting = route.params["accounting"]
     assert set(accounting) == {
         "classification",
@@ -799,6 +821,9 @@ def test_route_authorization_emits_exact_spot_envelope_without_futures_fields():
         position_side="BOTH",
     )
 
+    def forbidden_risk_proof(_lease):
+        raise AssertionError("Spot must not acquire or prove a symbol configuration lease")
+
     route = authorize_fixed_capital_route(
         strategy,
         prepared=prepared,
@@ -807,21 +832,117 @@ def test_route_authorization_emits_exact_spot_envelope_without_futures_fields():
         position_side="BOTH",
         owner_instance_id="runner-instance-1",
         lease_expires_at=now + timedelta(minutes=1),
-        prove_risk_configuration=lambda lease: {
-            "lease_id": lease["lease_id"],
-            "lease_generation": lease["fencing_generation"],
-            "owner_instance_id": "runner-instance-1",
-            "instrument_id": "BTCUSDT.BINANCE",
-            "recovery_required": False,
-            "signed_readback_at": now,
-        },
+        prove_risk_configuration=forbidden_risk_proof,
         now=now,
     )
+    assert [name for name, _ in client.events] == [
+        "snapshot", "intent", "prepare", "activate",
+    ]
     accounting = route.params["accounting"]
     assert accounting["symbol"] == "BTCUSDT"
     assert accounting["position_side"] == "BOTH"
     assert "desired_leverage" not in accounting
     assert "desired_margin_type" not in accounting
+    assert "owner_instance_id" not in accounting
+    assert "lease_id" not in accounting
+    assert "lease_generation" not in accounting
+    assert "recovery_required" not in accounting
+
+
+def test_route_authorization_requires_released_completion_before_activation():
+    from strategies.shared.strategy_capital import (
+        FixedCapitalAuthorizationDenied,
+        authorize_fixed_capital_route,
+    )
+
+    now = datetime.now(timezone.utc)
+    client = _Client(_snapshot(now))
+    strategy = _strategy(client)
+    prepared = _enforce_preparation(client)
+    client.complete_symbol_risk_configuration = lambda **kwargs: {
+        "reservation_id": prepared.reservation_id,
+        "lease_id": kwargs["lease_id"],
+        "fencing_generation": kwargs["lease_generation"],
+        "state": "RECOVERY_REQUIRED",
+        "block_reason": "foreground readback is stale",
+        "replayed": False,
+    }
+    with pytest.raises(FixedCapitalAuthorizationDenied, match="completion"):
+        authorize_fixed_capital_route(
+            strategy,
+            prepared=prepared,
+            client_order_id="S6-CID-1",
+            instrument_id="BTCUSDT-PERP.BINANCE",
+            position_side="LONG",
+            owner_instance_id="runner-instance-1",
+            lease_expires_at=now + timedelta(minutes=1),
+            prove_risk_configuration=lambda lease: {
+                "lease_id": lease["lease_id"],
+                "lease_generation": lease["fencing_generation"],
+                "owner_instance_id": "runner-instance-1",
+                "instrument_id": "BTCUSDT-PERP.BINANCE",
+                "desired_leverage": 3,
+                "desired_margin_type": "ISOLATED",
+                "recovery_required": False,
+                "signed_readback_at": now,
+            },
+            now=now,
+        )
+    assert "activate" not in [name for name, _ in client.events]
+
+
+@pytest.mark.parametrize(
+    "completion_override",
+    [
+        {"confirmed_at": datetime.now(timezone.utc) - timedelta(seconds=1)},
+        {"replayed": "false"},
+        {"fencing_generation": True},
+    ],
+)
+def test_route_authorization_rejects_malformed_release_completion_before_activation(
+    completion_override,
+):
+    from strategies.shared.strategy_capital import (
+        FixedCapitalAuthorizationDenied,
+        authorize_fixed_capital_route,
+    )
+
+    now = datetime.now(timezone.utc)
+    client = _Client(_snapshot(now))
+    strategy = _strategy(client)
+    prepared = _enforce_preparation(client)
+    baseline = {
+        "reservation_id": prepared.reservation_id,
+        "lease_id": "00000000-0000-0000-0000-000000000012",
+        "fencing_generation": 7,
+        "state": "RELEASED",
+        "confirmed_at": now,
+        "replayed": False,
+    }
+    baseline.update(completion_override)
+    client.complete_symbol_risk_configuration = lambda **_: baseline
+    with pytest.raises(FixedCapitalAuthorizationDenied, match="completion"):
+        authorize_fixed_capital_route(
+            strategy,
+            prepared=prepared,
+            client_order_id="S6-CID-1",
+            instrument_id="BTCUSDT-PERP.BINANCE",
+            position_side="LONG",
+            owner_instance_id="runner-instance-1",
+            lease_expires_at=now + timedelta(minutes=1),
+            prove_risk_configuration=lambda lease: {
+                "lease_id": lease["lease_id"],
+                "lease_generation": lease["fencing_generation"],
+                "owner_instance_id": "runner-instance-1",
+                "instrument_id": "BTCUSDT-PERP.BINANCE",
+                "desired_leverage": 3,
+                "desired_margin_type": "ISOLATED",
+                "recovery_required": False,
+                "signed_readback_at": now,
+            },
+            now=now,
+        )
+    assert "activate" not in [name for name, _ in client.events]
 
 
 @pytest.mark.parametrize(

@@ -1311,13 +1311,17 @@ def authorize_fixed_capital_route(
     prove_risk_configuration: Callable[[dict[str, Any]], dict[str, Any]],
     now: datetime | None = None,
 ) -> FixedCapitalRouteAuthorization:
-    """Acquire the lease, prove signed configuration, activate, then envelope."""
+    """Complete Futures risk fencing (or bypass it for Spot), then activate."""
     if prepared.mode != "enforce" or prepared.authorization is None:
         raise FixedCapitalAuthorizationDenied("route authorization requires enforce preparation")
     request_id = _adapter_identity(client_order_id, "client_order_id")
     normalized_instrument = _adapter_identity(instrument_id, "instrument_id")
     normalized_position = _adapter_identity(position_side, "position_side").upper()
-    owner_instance = _adapter_identity(owner_instance_id, "owner_instance_id")
+    pool = prepared.authority.pool_key if prepared.authority else ""
+    futures = pool != "binance_spot"
+    owner_instance = (
+        _adapter_identity(owner_instance_id, "owner_instance_id") if futures else None
+    )
     reservation_id = _adapter_identity(
         prepared.reservation_id,
         "reservation_id",
@@ -1337,74 +1341,70 @@ def authorize_fixed_capital_route(
         raise FixedCapitalAuthorizationDenied("prepared route identity is contradictory")
     _ensure_fixed_route_slot(strategy, request_id, reservation_id)
     client = getattr(strategy, "_nui_client", None)
-    if client is None or not hasattr(client, "authorize_symbol_risk_configuration"):
-        raise FixedCapitalAuthorizationDenied("symbol risk lease client is unavailable")
-    lease = client.authorize_symbol_risk_configuration(
-        reservation_id=reservation_id,
-        pool=prepared.authority.pool_key if prepared.authority else "",
-        instrument_id=normalized_instrument,
-        owner_instance_id=owner_instance,
-        expires_at=_aware_datetime(lease_expires_at, "lease_expires_at"),
-    )
-    if not isinstance(lease, dict):
-        raise FixedCapitalAuthorizationDenied("symbol risk lease evidence is missing")
-    lease_id = lease.get("lease_id")
-    lease_generation = lease.get("fencing_generation")
-    if (
-        lease.get("reservation_id") != reservation_id
-        or isinstance(lease_generation, bool)
-        or not isinstance(lease_generation, int)
-        or not 1 <= lease_generation <= (1 << 63) - 1
-        or lease.get("state") != "HELD"
-    ):
-        raise FixedCapitalAuthorizationDenied("symbol risk lease evidence is contradictory")
-    lease_id = _adapter_identity(lease_id, "lease_id", uuid_required=True)
-
-    try:
-        risk = prove_risk_configuration(dict(lease))
-    except Exception as exc:
-        raise FixedCapitalAuthorizationDenied("signed risk proof failed") from exc
-    if not isinstance(risk, dict):
-        raise FixedCapitalAuthorizationDenied("signed risk proof is missing")
-    current = _aware_datetime(now or datetime.now(timezone.utc), "now")
-    try:
-        readback_at = _aware_datetime(
-            risk.get("signed_readback_at"),
-            "signed_readback_at",
+    if client is None:
+        raise FixedCapitalAuthorizationDenied("claim activation client is unavailable")
+    lease_id: str | None = None
+    lease_generation: int | None = None
+    if futures:
+        if not hasattr(client, "authorize_symbol_risk_configuration"):
+            raise FixedCapitalAuthorizationDenied("symbol risk lease client is unavailable")
+        lease = client.authorize_symbol_risk_configuration(
+            reservation_id=reservation_id,
+            pool=pool,
+            instrument_id=normalized_instrument,
+            owner_instance_id=owner_instance,
+            expires_at=_aware_datetime(lease_expires_at, "lease_expires_at"),
         )
-    except ValueError as exc:
-        raise FixedCapitalAuthorizationDenied("signed risk proof is invalid") from exc
-    age = current - readback_at
-    if (
-        risk.get("lease_id") != lease_id
-        or isinstance(risk.get("lease_generation"), bool)
-        or not isinstance(risk.get("lease_generation"), int)
-        or risk.get("lease_generation") != lease_generation
-        or risk.get("owner_instance_id") != owner_instance
-        or risk.get("instrument_id") != normalized_instrument
-        or risk.get("recovery_required") is not False
-        or age > timedelta(seconds=30)
-        or age < -timedelta(seconds=1)
-    ):
-        raise FixedCapitalAuthorizationDenied("signed risk proof is cross-identity or stale")
-
-    pool = prepared.authority.pool_key if prepared.authority else ""
-    futures = pool != "binance_spot"
-    required_risk_fields = {
-        "lease_id",
-        "lease_generation",
-        "owner_instance_id",
-        "instrument_id",
-        "recovery_required",
-        "signed_readback_at",
-    }
-    if futures:
-        required_risk_fields.update({"desired_leverage", "desired_margin_type"})
-    if len(risk) != len(required_risk_fields) or any(
-        field not in risk for field in required_risk_fields
-    ):
-        raise FixedCapitalAuthorizationDenied("signed risk proof shape is invalid")
-    if futures:
+        if not isinstance(lease, dict):
+            raise FixedCapitalAuthorizationDenied("symbol risk lease evidence is missing")
+        lease_id = lease.get("lease_id")
+        lease_generation = lease.get("fencing_generation")
+        if (
+            lease.get("reservation_id") != reservation_id
+            or isinstance(lease_generation, bool)
+            or not isinstance(lease_generation, int)
+            or not 1 <= lease_generation <= (1 << 63) - 1
+            or lease.get("state") != "HELD"
+        ):
+            raise FixedCapitalAuthorizationDenied(
+                "symbol risk lease evidence is contradictory"
+            )
+        lease_id = _adapter_identity(lease_id, "lease_id", uuid_required=True)
+        try:
+            risk = prove_risk_configuration(dict(lease))
+        except Exception as exc:
+            raise FixedCapitalAuthorizationDenied("signed risk proof failed") from exc
+        if not isinstance(risk, dict):
+            raise FixedCapitalAuthorizationDenied("signed risk proof is missing")
+        current = _aware_datetime(now or datetime.now(timezone.utc), "now")
+        try:
+            readback_at = _aware_datetime(
+                risk.get("signed_readback_at"), "signed_readback_at",
+            )
+        except ValueError as exc:
+            raise FixedCapitalAuthorizationDenied("signed risk proof is invalid") from exc
+        age = current - readback_at
+        if (
+            risk.get("lease_id") != lease_id
+            or isinstance(risk.get("lease_generation"), bool)
+            or not isinstance(risk.get("lease_generation"), int)
+            or risk.get("lease_generation") != lease_generation
+            or risk.get("owner_instance_id") != owner_instance
+            or risk.get("instrument_id") != normalized_instrument
+            or risk.get("recovery_required") is not False
+            or age > timedelta(seconds=30)
+            or age < -timedelta(seconds=1)
+        ):
+            raise FixedCapitalAuthorizationDenied(
+                "signed risk proof is cross-identity or stale"
+            )
+        required_risk_fields = {
+            "lease_id", "lease_generation", "owner_instance_id", "instrument_id",
+            "recovery_required", "signed_readback_at", "desired_leverage",
+            "desired_margin_type",
+        }
+        if set(risk) != required_risk_fields:
+            raise FixedCapitalAuthorizationDenied("signed risk proof shape is invalid")
         leverage = prepared.desired_leverage
         margin = prepared.desired_margin_type
         if (
@@ -1415,8 +1415,46 @@ def authorize_fixed_capital_route(
             or risk.get("desired_margin_type") != _adapter_margin_mode(margin)
         ):
             raise FixedCapitalAuthorizationDenied("signed risk proof differs from intent")
-    elif "desired_leverage" in risk or "desired_margin_type" in risk:
-        raise FixedCapitalAuthorizationDenied("Spot risk proof contains Futures fields")
+        completion_method = getattr(
+            client, "complete_symbol_risk_configuration", None,
+        )
+        if not callable(completion_method):
+            raise FixedCapitalAuthorizationDenied(
+                "symbol risk completion client is unavailable"
+            )
+        completion = completion_method(
+            lease_id=lease_id,
+            lease_generation=lease_generation,
+            owner_instance_id=owner_instance,
+            instrument_id=normalized_instrument,
+            observed_leverage=leverage,
+            observed_margin_mode=_adapter_margin_mode(margin),
+            signed_readback_at=readback_at,
+        )
+        confirmed_at = completion.get("confirmed_at") if isinstance(completion, dict) else None
+        try:
+            if isinstance(confirmed_at, str):
+                confirmed_at = _aware_datetime(
+                    datetime.fromisoformat(confirmed_at.replace("Z", "+00:00")),
+                    "confirmed_at",
+                )
+            else:
+                confirmed_at = _aware_datetime(confirmed_at, "confirmed_at")
+        except (TypeError, ValueError):
+            confirmed_at = None
+        if (
+            not isinstance(completion, dict)
+            or completion.get("reservation_id") != reservation_id
+            or completion.get("lease_id") != lease_id
+            or isinstance(completion.get("fencing_generation"), bool)
+            or completion.get("fencing_generation") != lease_generation
+            or completion.get("state") != "RELEASED"
+            or not isinstance(completion.get("replayed"), bool)
+            or confirmed_at != readback_at
+        ):
+            raise FixedCapitalAuthorizationDenied(
+                "symbol risk completion evidence is contradictory"
+            )
 
     submitted = _authoritative_decimal(
         prepared.submitted_quantity,
@@ -1436,16 +1474,16 @@ def authorize_fixed_capital_route(
             str(getattr(strategy, "id", "")),
             "strategy_id",
         ),
-        "owner_instance_id": owner_instance,
         "symbol": _binance_symbol(normalized_instrument),
         "position_side": normalized_position,
         "native_side": prepared.native_side,
         "claim_id": claim_id,
-        "lease_id": lease_id,
-        "lease_generation": lease_generation,
-        "recovery_required": False,
     }
     if futures:
+        accounting["owner_instance_id"] = owner_instance
+        accounting["lease_id"] = lease_id
+        accounting["lease_generation"] = lease_generation
+        accounting["recovery_required"] = False
         accounting["desired_leverage"] = int(prepared.desired_leverage)
         accounting["desired_margin_type"] = _adapter_margin_mode(
             prepared.desired_margin_type

@@ -150,6 +150,7 @@ class FixedCapitalAuthorizationDenied(RuntimeError):
     """Raised before route when enforce evidence is absent or contradictory."""
 
 
+_FIXED_CAPITAL_AUTHORITY_UNSET = object()
 _runtime = StrategyCapitalRuntime()
 _MAX_FIXED_CAPITAL_LIFECYCLE_BINDINGS_PER_STRATEGY = 1024
 _fixed_capital_bootstrapped_pools: set[tuple[str, str]] = set()
@@ -1073,6 +1074,7 @@ def prepare_fixed_capital_entry(
     expires_at: datetime,
     order_class: str = "ENTRY_INCREASE",
     price_evidence_at: datetime | None = None,
+    authority: FixedCapitalAuthority | None | object = _FIXED_CAPITAL_AUTHORITY_UNSET,
 ) -> FixedCapitalEntryPreparation:
     """Persist immutable intent, then evaluate or reserve through one SDK path."""
     mode = _runtime.reservation_mode
@@ -1104,7 +1106,22 @@ def prepare_fixed_capital_entry(
             mode="observe",
             submitted_quantity=desired_quantity,
         )
-    authority = read_fixed_capital_authority(strategy)
+    if authority is _FIXED_CAPITAL_AUTHORITY_UNSET:
+        authority = read_fixed_capital_authority(strategy)
+    elif authority is not None and not isinstance(authority, FixedCapitalAuthority):
+        if mode == "enforce":
+            raise FixedCapitalAuthorizationDenied(
+                "fixed capital authority evidence is invalid"
+            )
+        _safe_log(
+            strategy,
+            "warning",
+            "[ACCOUNTING] observe fixed capital authority evidence is invalid",
+        )
+        return FixedCapitalEntryPreparation(
+            mode="observe",
+            submitted_quantity=quantity,
+        )
     if authority is None:
         if mode == "enforce":
             raise FixedCapitalAuthorizationDenied("fixed capital authority is unavailable")

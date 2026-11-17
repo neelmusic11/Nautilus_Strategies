@@ -516,6 +516,7 @@ def test_s3_enforce_uses_observed_risk_fixed_basis_and_exact_route(monkeypatch):
     assert captured["size"]["fixed_basis"] == Decimal("1000")
     assert captured["size"]["multiplier"] == Decimal("0.06")
     assert captured["prepare"]["desired_quantity"] == Decimal("0.6")
+    assert captured["prepare"]["authority"] is authority
     assert captured["prepare"]["leverage"] == Decimal("7")
     assert captured["prepare"]["margin_mode"] == "ISOLATED"
     assert order.created_with["client_order_id"] is order.client_order_id
@@ -590,6 +591,7 @@ def test_s3_observe_evaluates_observed_risk_once_and_submits_legacy_quantity(
 
     assert events == ["authority", "size", "risk_read", "prepare", "pending", "submit"]
     assert captured["desired_quantity"] == Decimal("0.6")
+    assert captured["authority"] is authority
     assert captured["leverage"] == Decimal("7")
     assert captured["margin_mode"] == "ISOLATED"
     assert order.quantity == Decimal("0.3")
@@ -667,7 +669,7 @@ def test_s4_s5_enforce_authorizes_before_state_and_submits_exact_route(
     import importlib
 
     module = importlib.import_module(module_name)
-    events, submitted = [], []
+    events, submitted, captured = [], [], {}
     order = SimpleNamespace(client_order_id=SimpleNamespace(value="CID"))
     instrument_id = SimpleNamespace(
         symbol=SimpleNamespace(value="ETHUSDT-PERP"),
@@ -727,10 +729,12 @@ def test_s4_s5_enforce_authorizes_before_state_and_submits_exact_route(
             desired_capital=Decimal("99.9"), quantity=Decimal("0.999"),
         ),
     )
-    monkeypatch.setattr(
-        module, "prepare_fixed_capital_entry",
-        lambda *args, **kwargs: events.append("prepare") or prepared,
-    )
+    def prepare(*args, **kwargs):
+        events.append("prepare")
+        captured.update(kwargs)
+        return prepared
+
+    monkeypatch.setattr(module, "prepare_fixed_capital_entry", prepare)
     monkeypatch.setattr(
         module, "authorize_fixed_capital_route",
         lambda *args, **kwargs: events.append("authorize") or route,
@@ -753,6 +757,7 @@ def test_s4_s5_enforce_authorizes_before_state_and_submits_exact_route(
     assert state.position_id == "PID"
     assert order.quantity == Decimal("0.999")
     assert submitted[0][1]["params"] == route.params
+    assert captured["authority"] is authority
 
 
 @pytest.mark.parametrize(
@@ -803,11 +808,10 @@ def test_s4_s5_observe_evaluates_observed_risk_once_and_submits_legacy_quantity(
             SimpleNamespace(symbol=symbol, leverage=5, margin_type="ISOLATED")
         ],
     )
+    authority = SimpleNamespace(frozen_allocated_budget=Decimal("1000"))
     monkeypatch.setattr(
         module, "read_fixed_capital_authority",
-        lambda *_: events.append("authority") or SimpleNamespace(
-            frozen_allocated_budget=Decimal("1000"),
-        ),
+        lambda *_: events.append("authority") or authority,
     )
     monkeypatch.setattr(
         module, "fixed_capital_quantity_to_step",
@@ -834,6 +838,7 @@ def test_s4_s5_observe_evaluates_observed_risk_once_and_submits_legacy_quantity(
 
     assert events == ["authority", "size", "risk_read", "prepare", "pending", "submit"]
     assert captured["desired_quantity"] == Decimal("0.999")
+    assert captured["authority"] is authority
     assert captured["leverage"] == Decimal("5")
     assert captured["margin_mode"] == "ISOLATED"
     assert order.quantity == Decimal("0.3996")
@@ -1001,7 +1006,7 @@ def test_s6_real_entry_seam_preserves_quantity_basis_and_ordering(monkeypatch):
 def test_s6_enforce_submits_fixed_quantity_and_exact_accounting_route(monkeypatch):
     from strategies.S6.S6_AdaptiveTrend_V11_HO_Binance import AdaptiveTrendV11_NT as module
 
-    events, submitted = [], []
+    events, submitted, captured = [], [], {}
     order = SimpleNamespace(client_order_id=SimpleNamespace(value="S6-CID"))
     instrument = SimpleNamespace(make_qty=lambda value: Decimal(str(value)))
     strategy = SimpleNamespace(
@@ -1050,10 +1055,12 @@ def test_s6_enforce_submits_fixed_quantity_and_exact_accounting_route(monkeypatc
             desired_capital=Decimal("95"), quantity=Decimal("0.95"),
         ),
     )
-    monkeypatch.setattr(
-        module, "prepare_fixed_capital_entry",
-        lambda *args, **kwargs: events.append("prepare") or prepared,
-    )
+    def prepare(*args, **kwargs):
+        events.append("prepare")
+        captured.update(kwargs)
+        return prepared
+
+    monkeypatch.setattr(module, "prepare_fixed_capital_entry", prepare)
     monkeypatch.setattr(
         module, "authorize_fixed_capital_route",
         lambda *args, **kwargs: events.append("authorize") or route,
@@ -1070,6 +1077,7 @@ def test_s6_enforce_submits_fixed_quantity_and_exact_accounting_route(monkeypatc
     assert events == ["authority", "size", "prepare", "authorize", "pending", "submit"]
     assert order.quantity == Decimal("0.95")
     assert submitted[0][1]["params"] == route.params
+    assert captured["authority"] is authority
 
 
 def test_s6_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
@@ -1110,11 +1118,10 @@ def test_s6_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
     monkeypatch.setattr(module, "get_strategy_equity", lambda _: 650)
     monkeypatch.setattr(module, "quantize_qty_to_step", lambda value, *args, **kwargs: value)
     monkeypatch.setattr(module, "configured_capital_reservation_mode", lambda: "observe")
+    authority = SimpleNamespace(frozen_allocated_budget=Decimal("1000"))
     monkeypatch.setattr(
         module, "read_fixed_capital_authority",
-        lambda *_: events.append("authority") or SimpleNamespace(
-            frozen_allocated_budget=Decimal("1000"),
-        ),
+        lambda *_: events.append("authority") or authority,
     )
     monkeypatch.setattr(
         module, "fixed_capital_quantity_to_step",
@@ -1142,6 +1149,7 @@ def test_s6_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
 
     assert events == ["authority", "size", "prepare", "pending", "submit"]
     assert captured["desired_quantity"] == Decimal("0.95")
+    assert captured["authority"] is authority
     assert Decimal(str(order.quantity)) == Decimal("0.6175")
     assert submitted[0][1]["params"] is None
 
@@ -1222,7 +1230,7 @@ def test_s8_real_entry_seam_preserves_submitted_quantity_with_accounting_off(mon
 def test_s8_enforce_routes_fixed_quantity_with_policy_risk_target(monkeypatch):
     from strategies.S8.S8_ElliotV5HO_5m_Binance import ElliotV5HO_5m_NT as module
 
-    events, submitted = [], []
+    events, submitted, captured = [], [], {}
     order = SimpleNamespace(client_order_id=SimpleNamespace(value="S8-CID"))
     instrument = SimpleNamespace(make_qty=lambda value: Decimal(str(value)))
     strategy = SimpleNamespace(
@@ -1269,10 +1277,12 @@ def test_s8_enforce_routes_fixed_quantity_with_policy_risk_target(monkeypatch):
             desired_capital=Decimal("499.5"), quantity=Decimal("4.995"),
         ),
     )
-    monkeypatch.setattr(
-        module, "prepare_fixed_capital_entry",
-        lambda *args, **kwargs: events.append("prepare") or prepared,
-    )
+    def prepare(*args, **kwargs):
+        events.append("prepare")
+        captured.update(kwargs)
+        return prepared
+
+    monkeypatch.setattr(module, "prepare_fixed_capital_entry", prepare)
     monkeypatch.setattr(
         module, "authorize_fixed_capital_route",
         lambda *args, **kwargs: events.append("authorize") or route,
@@ -1288,6 +1298,7 @@ def test_s8_enforce_routes_fixed_quantity_with_policy_risk_target(monkeypatch):
     assert events == ["authority", "size", "prepare", "authorize", "pending", "submit"]
     assert order.quantity == Decimal("4.995")
     assert submitted[0][1]["params"] == route.params
+    assert captured["authority"] is authority
 
 
 def test_s8_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
@@ -1323,11 +1334,10 @@ def test_s8_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
         ),
     )
     monkeypatch.setattr(module, "configured_capital_reservation_mode", lambda: "observe")
+    authority = SimpleNamespace(frozen_allocated_budget=Decimal("1000"))
     monkeypatch.setattr(
         module, "read_fixed_capital_authority",
-        lambda *_: events.append("authority") or SimpleNamespace(
-            frozen_allocated_budget=Decimal("1000"),
-        ),
+        lambda *_: events.append("authority") or authority,
     )
     monkeypatch.setattr(
         module, "fixed_capital_quantity_to_step",
@@ -1354,6 +1364,7 @@ def test_s8_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
 
     assert events == ["authority", "size", "prepare", "pending", "submit"]
     assert captured["desired_quantity"] == Decimal("4.995")
+    assert captured["authority"] is authority
     assert order.quantity == Decimal("0.1998")
     assert submitted[0][1]["params"] is None
 
@@ -1397,7 +1408,7 @@ def test_s11_real_entry_seam_preserves_quantity_basis_and_ordering(monkeypatch):
 def test_s11_enforce_submits_fixed_spot_quantity_with_both_route(monkeypatch):
     from strategies.S11.S11_ns4dca_Binance import Newstrategy4dcaCTL_NT as module
 
-    events, submitted = [], []
+    events, submitted, captured = [], [], {}
     order = SimpleNamespace(client_order_id=SimpleNamespace(value="S11-CID"))
     instrument = SimpleNamespace(make_qty=lambda value: Decimal(str(value)))
     strategy = SimpleNamespace(
@@ -1440,10 +1451,12 @@ def test_s11_enforce_submits_fixed_spot_quantity_with_both_route(monkeypatch):
             desired_capital=Decimal("200"), quantity=Decimal("8"),
         ),
     )
-    monkeypatch.setattr(
-        module, "prepare_fixed_capital_entry",
-        lambda *args, **kwargs: events.append("prepare") or prepared,
-    )
+    def prepare(*args, **kwargs):
+        events.append("prepare")
+        captured.update(kwargs)
+        return prepared
+
+    monkeypatch.setattr(module, "prepare_fixed_capital_entry", prepare)
     monkeypatch.setattr(
         module, "authorize_fixed_capital_route",
         lambda *args, **kwargs: events.append("authorize") or route,
@@ -1455,6 +1468,7 @@ def test_s11_enforce_submits_fixed_spot_quantity_with_both_route(monkeypatch):
     assert events == ["authority", "size", "prepare", "authorize", "pending", "submit"]
     assert order.quantity == Decimal("8")
     assert submitted[0][1]["params"] == route.params
+    assert captured["authority"] is authority
 
 
 def test_s11_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
@@ -1489,11 +1503,10 @@ def test_s11_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
     monkeypatch.setattr(module, "quantize_qty_to_step", lambda value, *args, **kwargs: value)
     monkeypatch.setattr(module, "configured_fixed_fraction", lambda: Decimal("0.25"))
     monkeypatch.setattr(module, "configured_capital_reservation_mode", lambda: "observe")
+    authority = SimpleNamespace(frozen_allocated_budget=Decimal("800"))
     monkeypatch.setattr(
         module, "read_fixed_capital_authority",
-        lambda *_: events.append("authority") or SimpleNamespace(
-            frozen_allocated_budget=Decimal("800"),
-        ),
+        lambda *_: events.append("authority") or authority,
     )
     monkeypatch.setattr(
         module, "fixed_capital_quantity_to_step",
@@ -1517,6 +1530,7 @@ def test_s11_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
 
     assert events == ["authority", "size", "prepare", "pending", "submit"]
     assert captured["desired_quantity"] == Decimal("8")
+    assert captured["authority"] is authority
     assert order.quantity == Decimal("4.0")
     assert submitted[0][1]["params"] is None
 

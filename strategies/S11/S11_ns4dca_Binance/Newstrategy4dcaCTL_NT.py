@@ -1253,6 +1253,7 @@ class Newstrategy4dcaCTL_NTStrategy(
                         leverage=None,
                         margin_mode=None,
                         expires_at=datetime.now(timezone.utc) + timedelta(minutes=2),
+                        authority=authority,
                     )
                     params = None
                     if reservation_mode == "enforce":

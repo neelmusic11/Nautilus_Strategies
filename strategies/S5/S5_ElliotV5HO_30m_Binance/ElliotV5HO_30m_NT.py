@@ -187,6 +187,7 @@ def _prepare_accounted_entry_order(
             leverage=leverage,
             margin_mode=margin_mode,
             expires_at=datetime.now(timezone.utc) + timedelta(minutes=2),
+            authority=authority,
         )
         params = None
         if mode == "enforce":

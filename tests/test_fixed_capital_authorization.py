@@ -118,6 +118,18 @@ class _Client:
         }
 
 
+class _SequencedClient(_Client):
+    def __init__(self, snapshots, preparation=None, *, intent_result=True):
+        super().__init__(None, preparation, intent_result=intent_result)
+        self.snapshots = list(snapshots)
+
+    def read_strategy_capital_snapshot(self, *, pool):
+        self.events.append(("snapshot", pool))
+        if not self.snapshots:
+            raise AssertionError("unexpected authority reread")
+        return self.snapshots.pop(0)
+
+
 def _strategy(client):
     return SimpleNamespace(
         _nui_client=client,
@@ -144,9 +156,13 @@ def _prepare(
     quantity=Decimal("0.001234567890123456"),
     instrument_id="BTCUSDT-PERP.BINANCE",
     position_side="LONG",
+    authority=...,
 ):
     from strategies.shared.strategy_capital import prepare_fixed_capital_entry
 
+    kwargs = {}
+    if authority is not ...:
+        kwargs["authority"] = authority
     return prepare_fixed_capital_entry(
         strategy,
         client_order_id="S6-CID-1",
@@ -160,6 +176,7 @@ def _prepare(
         leverage=Decimal("3.000000000000000000"),
         margin_mode="ISOLATED",
         expires_at=datetime.now(timezone.utc) + timedelta(minutes=2),
+        **kwargs,
     )
 
 
@@ -532,6 +549,94 @@ def test_enforce_requires_intent_then_returns_only_exact_sdk_quantity():
     assert result.authorization is authorization
     assert result.reservation_id == authorization["reservation_id"]
     assert result.claim_id == authorization["claim_id"]
+
+
+def test_explicit_authority_is_reused_without_a_second_snapshot_read():
+    from strategies.shared.strategy_capital import read_fixed_capital_authority
+
+    _configure(reservation_mode="enforce")
+    authorization = _authorization()
+    sdk_result = SimpleNamespace(
+        mode="enforce",
+        submitted_quantity=Decimal("0.001234567890123456"),
+        authorization=authorization,
+        approved_reservation_requirement=Decimal("8.100000000000000000"),
+        reservation_id=authorization["reservation_id"],
+        claim_id=authorization["claim_id"],
+        native_side="BUY",
+    )
+    client = _SequencedClient(
+        [_snapshot(), _snapshot(frozen_allocated_budget=Decimal("999"))],
+        sdk_result,
+    )
+    strategy = _strategy(client)
+    authority = read_fixed_capital_authority(strategy)
+
+    result = _prepare(strategy, authority=authority)
+
+    assert result.authority is authority
+    assert [name for name, _ in client.events] == ["snapshot", "intent", "prepare"]
+    assert len(client.snapshots) == 1
+
+
+@pytest.mark.parametrize(
+    "first_snapshot",
+    (
+        None,
+        _snapshot(source_fresh_at=datetime.now(timezone.utc) - timedelta(seconds=31)),
+    ),
+)
+def test_explicit_unavailable_authority_never_falls_through_to_a_later_valid_read(
+    first_snapshot,
+):
+    from strategies.shared.strategy_capital import (
+        FixedCapitalAuthorizationDenied,
+        read_fixed_capital_authority,
+    )
+
+    _configure(reservation_mode="enforce")
+    client = _SequencedClient([first_snapshot, _snapshot()])
+    strategy = _strategy(client)
+    authority = read_fixed_capital_authority(strategy)
+    assert authority is None
+
+    with pytest.raises(FixedCapitalAuthorizationDenied, match="authority"):
+        _prepare(strategy, authority=authority)
+
+    assert [name for name, _ in client.events] == ["snapshot"]
+    assert len(client.snapshots) == 1
+
+
+def test_explicit_authority_rejects_changed_epoch_authorization_without_reread():
+    from strategies.shared.strategy_capital import (
+        FixedCapitalAuthorizationDenied,
+        read_fixed_capital_authority,
+    )
+
+    _configure(reservation_mode="enforce")
+    changed_epoch = "00000000-0000-0000-0000-000000000099"
+    authorization = _authorization(epoch_id=changed_epoch)
+    sdk_result = SimpleNamespace(
+        mode="enforce",
+        submitted_quantity=Decimal("0.001234567890123456"),
+        authorization=authorization,
+        approved_reservation_requirement=Decimal("8.100000000000000000"),
+        reservation_id=authorization["reservation_id"],
+        claim_id=authorization["claim_id"],
+        native_side="BUY",
+    )
+    client = _SequencedClient(
+        [_snapshot(), _snapshot(epoch_id=changed_epoch)],
+        sdk_result,
+    )
+    strategy = _strategy(client)
+    authority = read_fixed_capital_authority(strategy)
+
+    with pytest.raises(FixedCapitalAuthorizationDenied, match="authorization"):
+        _prepare(strategy, authority=authority)
+
+    assert [name for name, _ in client.events] == ["snapshot", "intent", "prepare"]
+    assert len(client.snapshots) == 1
 
 
 def test_enforce_refuses_when_immutable_intent_was_not_persisted():

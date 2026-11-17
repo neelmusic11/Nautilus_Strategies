@@ -3276,6 +3276,7 @@ class AdaptiveTrendV11_NTStrategy(
                         leverage=leverage,
                         margin_mode=margin_mode,
                         expires_at=datetime.now(timezone.utc) + timedelta(minutes=2),
+                        authority=authority,
                     )
                     if reservation_mode == "enforce":
                         owner = configured_fixed_capital_owner_instance_id(self)

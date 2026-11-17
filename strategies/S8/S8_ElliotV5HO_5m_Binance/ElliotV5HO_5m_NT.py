@@ -1404,6 +1404,7 @@ class ElliotV5HO_NT(
                     leverage=leverage_evidence[0] if leverage_evidence else None,
                     margin_mode=leverage_evidence[1] if leverage_evidence else None,
                     expires_at=datetime.now(timezone.utc) + timedelta(minutes=2),
+                    authority=authority,
                 )
                 params = None
                 if reservation_mode == "enforce":

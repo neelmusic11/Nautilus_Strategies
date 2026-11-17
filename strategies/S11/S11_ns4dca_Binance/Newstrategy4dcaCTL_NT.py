@@ -1579,11 +1579,16 @@ class Newstrategy4dcaCTL_NTStrategy(
             coid = order.client_order_id.value
             self._pending_exits[coid] = sym  # backward compat
             self.register_pending_exit(coid, sym)
+            exit_params = {"accounting": {"classification": "EXIT_REDUCE"}}
             bind_position_id = bool(managed_position_id)
             if bind_position_id:
-                self.submit_order(order, position_id=PositionId(managed_position_id))
+                self.submit_order(
+                    order,
+                    position_id=PositionId(managed_position_id),
+                    params=exit_params,
+                )
             else:
-                self.submit_order(order)
+                self.submit_order(order, params=exit_params)
             if nt_pos is None:
                 log.info(
                     f"[EXIT] {sym} @ ~{price:.6g} reason={reason} "

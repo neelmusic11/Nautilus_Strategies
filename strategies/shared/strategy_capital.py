@@ -66,7 +66,7 @@ class FixedCapitalAuthority:
     frozen_allocated_budget: Decimal
     allocation_basis: str
     capital_adjustment_version: int
-    capital_adjustment_hash: str
+    capital_adjustment_hash: str | None
     realized_wallet: Decimal
     held_quantity: Decimal
     committed_quantity: Decimal
@@ -1009,6 +1009,21 @@ def read_fixed_capital_authority(
         if age > timedelta(seconds=30) or age < -timedelta(seconds=1):
             raise ValueError("fixed capital authority is stale")
 
+        capital_adjustment_version = _nonnegative_int(
+            raw.get("capital_adjustment_version"), "capital_adjustment_version"
+        )
+        raw_capital_adjustment_hash = raw.get("capital_adjustment_hash")
+        if capital_adjustment_version == 0:
+            if raw_capital_adjustment_hash is not None:
+                raise ValueError(
+                    "capital_adjustment_hash must be absent at version zero"
+                )
+            capital_adjustment_hash = None
+        else:
+            capital_adjustment_hash = _canonical_text(
+                raw_capital_adjustment_hash, "capital_adjustment_hash"
+            )
+
         return FixedCapitalAuthority(
             pool_key=pool_key,
             epoch_id=_canonical_text(raw.get("epoch_id"), "epoch_id"),
@@ -1025,12 +1040,8 @@ def read_fixed_capital_authority(
                 raw.get("frozen_allocated_budget"), "frozen_allocated_budget"
             ),
             allocation_basis="FIXED_AMOUNT",
-            capital_adjustment_version=_nonnegative_int(
-                raw.get("capital_adjustment_version"), "capital_adjustment_version"
-            ),
-            capital_adjustment_hash=_canonical_text(
-                raw.get("capital_adjustment_hash"), "capital_adjustment_hash"
-            ),
+            capital_adjustment_version=capital_adjustment_version,
+            capital_adjustment_hash=capital_adjustment_hash,
             realized_wallet=_authoritative_decimal(
                 raw.get("realized_wallet"), "realized_wallet"
             ),
@@ -1194,6 +1205,11 @@ def prepare_fixed_capital_entry(
             price_evidence_at=price_evidence_at,
             trader_id=str(getattr(strategy, "id", "") or "") or None,
             order_type="MARKET",
+            authority_allocation_version=authority.allocation_version,
+            authority_allocation_config_hash=authority.allocation_config_hash,
+            authority_capital_adjustment_version=authority.capital_adjustment_version,
+            authority_capital_adjustment_hash=authority.capital_adjustment_hash,
+            authority_frozen_allocated_budget=authority.frozen_allocated_budget,
         )
         if recorded is not True:
             raise FixedCapitalAuthorizationDenied("immutable ENTRY_INTENT was not persisted")
@@ -1208,6 +1224,11 @@ def prepare_fixed_capital_entry(
             side=normalized_side,
             desired_quantity=quantity,
             expires_at=_aware_datetime(expires_at, "expires_at"),
+            authority_allocation_version=authority.allocation_version,
+            authority_allocation_config_hash=authority.allocation_config_hash,
+            authority_capital_adjustment_version=authority.capital_adjustment_version,
+            authority_capital_adjustment_hash=authority.capital_adjustment_hash,
+            authority_frozen_allocated_budget=authority.frozen_allocated_budget,
         )
         if getattr(prepared, "mode", None) != mode:
             raise FixedCapitalAuthorizationDenied("reservation mode evidence is contradictory")

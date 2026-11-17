@@ -42,7 +42,7 @@ def _snapshot(now: datetime | None = None, **overrides):
         "frozen_allocated_budget": Decimal("100.000000000000000000"),
         "allocation_basis": "FIXED_AMOUNT",
         "capital_adjustment_version": 0,
-        "capital_adjustment_hash": "adjustment-hash",
+        "capital_adjustment_hash": None,
         "realized_wallet": Decimal("107.250000000000000000"),
         "held_quantity": Decimal("7.000000000000000000"),
         "committed_quantity": Decimal("3.000000000000000000"),
@@ -535,6 +535,16 @@ def test_observe_records_intent_then_evaluates_once_and_preserves_quantity():
     intent = client.events[1][1]
     assert intent["desired_capital"] == Decimal("25.000000000000000000")
     assert intent["desired_quantity"] == Decimal("0.001234567890123456")
+    expected_authority = {
+        "authority_allocation_version": 3,
+        "authority_allocation_config_hash": "allocation-hash",
+        "authority_capital_adjustment_version": 0,
+        "authority_capital_adjustment_hash": None,
+        "authority_frozen_allocated_budget": Decimal("100.000000000000000000"),
+    }
+    assert {key: intent[key] for key in expected_authority} == expected_authority
+    prepared = client.events[2][1]
+    assert {key: prepared[key] for key in expected_authority} == expected_authority
 
 
 def test_enforce_requires_intent_then_returns_only_exact_sdk_quantity():

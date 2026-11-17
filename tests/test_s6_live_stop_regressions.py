@@ -177,7 +177,7 @@ def test_s6_real_short_entry_config_mismatch_preserves_native_identity_and_denie
         "frozen_allocated_budget": Decimal("100"),
         "allocation_basis": "FIXED_AMOUNT",
         "capital_adjustment_version": 0,
-        "capital_adjustment_hash": "adjustment-hash",
+        "capital_adjustment_hash": None,
         "realized_wallet": Decimal("107.25"),
         "held_quantity": Decimal("7"),
         "committed_quantity": Decimal("3"),

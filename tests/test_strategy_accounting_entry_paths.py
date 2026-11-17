@@ -617,7 +617,7 @@ def test_s3_observe_evaluates_observed_risk_once_and_submits_legacy_quantity(
             "frozen_allocated_budget": Decimal("100.000000000000000000"),
             "allocation_basis": "FIXED_AMOUNT",
             "capital_adjustment_version": 0,
-            "capital_adjustment_hash": "adjustment-hash",
+            "capital_adjustment_hash": None,
             "realized_wallet": Decimal("107.250000000000000000"),
             "held_quantity": Decimal("7.000000000000000000"),
             "committed_quantity": Decimal("3.000000000000000000"),

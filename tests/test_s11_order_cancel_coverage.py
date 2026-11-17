@@ -330,6 +330,9 @@ def test_close_position_proceeds_when_no_sell_open():
     assert len(submitted) == 1
     assert submitted[0][0].side == OrderSide.SELL
     assert "position_id" in submitted[0][1]
+    assert submitted[0][1]["params"] == {
+        "accounting": {"classification": "EXIT_REDUCE"},
+    }
     assert "O-FIRST-EXIT" in strategy._pending_exits
 
 
@@ -363,6 +366,9 @@ def test_close_position_gate_ignores_non_sell_orders_on_instrument():
 
     assert len(submitted) == 1
     assert "position_id" in submitted[0][1]
+    assert submitted[0][1]["params"] == {
+        "accounting": {"classification": "EXIT_REDUCE"},
+    }
 
 
 def test_spot_exit_caps_native_quantity_when_accounting_authority_is_unavailable():
@@ -424,6 +430,9 @@ def test_spot_exit_caps_native_quantity_when_accounting_authority_is_unavailable
         assert len(submitted) == 1
         assert float(submitted[0][0].quantity) == 2.5
         assert submitted[0][0].side == module.OrderSide.SELL
+        assert submitted[0][1]["params"] == {
+            "accounting": {"classification": "EXIT_REDUCE"},
+        }
     finally:
         _reset_strategy_capital_runtime_for_tests()
 

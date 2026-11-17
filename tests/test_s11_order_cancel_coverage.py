@@ -107,11 +107,13 @@ class _CanceledEvent:
 
     def __init__(self, oid: str) -> None:
         self.client_order_id = _FakeClientOrderId(oid)
+        self.instrument_id = _InstrumentId("UNKNOWN.BINANCE")
 
 
 class _ExpiredEvent:
     def __init__(self, oid: str) -> None:
         self.client_order_id = _FakeClientOrderId(oid)
+        self.instrument_id = _InstrumentId("UNKNOWN.BINANCE")
 
 
 def _patch_event_types(monkeypatch, module) -> None:
@@ -136,7 +138,7 @@ class _FakeOrderFactory:
     def __init__(self, coid: str) -> None:
         self._coid = coid
 
-    def market(self, instrument_id, order_side, quantity, time_in_force):
+    def market(self, instrument_id, order_side, quantity, time_in_force, tags=None):
         return SimpleNamespace(
             client_order_id=_FakeClientOrderId(self._coid),
             side=order_side,
@@ -153,6 +155,7 @@ def _s11_strategy(module, *, cache=None) -> SimpleNamespace:
         risk_state_persistence_enabled=False,
     )
     strategy.id = "S11-TEST"
+    strategy.log = SimpleNamespace(info=lambda *_args, **_kwargs: None)
     strategy._pending_entries = {}
     strategy._pending_exits = {}
     strategy._open_positions = {}

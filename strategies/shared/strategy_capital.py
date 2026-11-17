@@ -7,7 +7,7 @@ or emit the exact Task-4.3 adapter envelope.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 from typing import Any, Callable
@@ -22,6 +22,19 @@ class StrategyCapitalRuntime:
     reservation_mode: str = "off"
     runtime_mode: str = "dry"
     policy: CapitalPolicy | None = None
+    entry_strategy: Any | None = None
+    owner_instance_id: str | None = None
+    futures_leverages: tuple[tuple[str, Decimal], ...] = ()
+    futures_margin_types: tuple[tuple[str, str], ...] = ()
+    futures_default_margin_type: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FixedCapitalFuturesRiskTarget:
+    """One explicit runner target; absent fields require fresh venue evidence."""
+
+    leverage: Decimal | None
+    margin_mode: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -776,6 +789,167 @@ def configure_strategy_capital_runtime(
         policy=policy,
     )
     return _runtime
+
+
+def bind_fixed_capital_entry_authority(
+    *,
+    strategy: Any,
+    owner_instance_id: Any,
+    futures_leverages: Any,
+    futures_margin_types: Any,
+    futures_default_margin_type: Any,
+) -> StrategyCapitalRuntime | None:
+    """Bind the built strategy to its node UUID and explicit runner targets.
+
+    Off and observe remain exact no-ops. Enforce binds once per configured
+    one-strategy process; identity and targets cannot be inferred later from a
+    strategy, trader, hostname, or adapter default.
+    """
+    global _runtime
+    if _runtime.reservation_mode != "enforce":
+        return None
+    if _runtime.entry_strategy is not None:
+        raise RuntimeError("fixed capital entry authority is already bound")
+    if strategy is None:
+        raise ValueError("entry strategy is required")
+    owner = _runner_owner_instance_id(owner_instance_id)
+    leverage_targets = _runner_target_mapping(
+        futures_leverages,
+        value_normalizer=_runner_leverage,
+        name="futures leverage",
+    )
+    margin_targets = _runner_target_mapping(
+        futures_margin_types,
+        value_normalizer=_runner_margin_mode,
+        name="futures margin",
+    )
+    default_margin = (
+        None
+        if futures_default_margin_type is None
+        or str(futures_default_margin_type).strip() == ""
+        else _runner_margin_mode(futures_default_margin_type)
+    )
+    _runtime = replace(
+        _runtime,
+        entry_strategy=strategy,
+        owner_instance_id=owner,
+        futures_leverages=leverage_targets,
+        futures_margin_types=margin_targets,
+        futures_default_margin_type=default_margin,
+    )
+    return _runtime
+
+
+def configured_fixed_capital_owner_instance_id(strategy: Any) -> str | None:
+    """Return only the node UUID bound to this exact built strategy."""
+    if _runtime.reservation_mode != "enforce":
+        return None
+    _require_bound_entry_strategy(strategy)
+    return _runtime.owner_instance_id
+
+
+def configured_futures_risk_target(
+    strategy: Any,
+    symbol: Any,
+) -> FixedCapitalFuturesRiskTarget | None:
+    """Return the exact explicit target, never a fabricated leverage default."""
+    if _runtime.reservation_mode != "enforce":
+        return None
+    _require_bound_entry_strategy(strategy)
+    normalized_symbol = _runner_symbol(symbol)
+    leverage = dict(_runtime.futures_leverages).get(normalized_symbol)
+    margin = dict(_runtime.futures_margin_types).get(
+        normalized_symbol,
+        _runtime.futures_default_margin_type,
+    )
+    if leverage is None and margin is None:
+        return None
+    return FixedCapitalFuturesRiskTarget(
+        leverage=leverage,
+        margin_mode=margin,
+    )
+
+
+def _require_bound_entry_strategy(strategy: Any) -> None:
+    if _runtime.entry_strategy is None or _runtime.owner_instance_id is None:
+        raise FixedCapitalAuthorizationDenied(
+            "fixed capital entry strategy is not bound",
+        )
+    if strategy is not _runtime.entry_strategy:
+        raise FixedCapitalAuthorizationDenied(
+            "fixed capital entry strategy identity is contradictory",
+        )
+
+
+def _runner_owner_instance_id(value: Any) -> str:
+    if not isinstance(value, str) or value != value.strip() or not value:
+        raise ValueError("owner instance id must be a canonical UUID")
+    try:
+        parsed = UUID(value)
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError("owner instance id must be a canonical UUID") from exc
+    if str(parsed) != value or parsed.version != 4:
+        raise ValueError("owner instance id must be a canonical UUID4")
+    return value
+
+
+def _runner_target_mapping(
+    value: Any,
+    *,
+    value_normalizer: Callable[[Any], Any],
+    name: str,
+) -> tuple[tuple[str, Any], ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, dict):
+        raise TypeError(f"{name} targets must be a mapping")
+    normalized: dict[str, Any] = {}
+    for raw_symbol, raw_target in value.items():
+        symbol = _runner_symbol(raw_symbol)
+        if symbol in normalized:
+            raise ValueError(f"{name} targets contain a duplicate symbol")
+        normalized[symbol] = value_normalizer(raw_target)
+    return tuple(sorted(normalized.items()))
+
+
+def _runner_symbol(value: Any) -> str:
+    raw = str(value)
+    normalized = raw.strip().upper()
+    if (
+        not normalized
+        or not normalized.isascii()
+        or not normalized.isalnum()
+    ):
+        raise ValueError("futures target symbol must be ASCII alphanumeric")
+    return normalized
+
+
+def _runner_leverage(value: Any) -> Decimal:
+    if isinstance(value, bool) or not isinstance(value, (int, str, Decimal)):
+        raise TypeError("futures leverage must be an exact integer")
+    try:
+        leverage = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError("futures leverage must be an exact integer") from exc
+    if (
+        not leverage.is_finite()
+        or leverage != leverage.to_integral_value()
+        or leverage < 1
+        or leverage > 125
+    ):
+        raise ValueError("futures leverage must be an integer in [1, 125]")
+    return leverage
+
+
+def _runner_margin_mode(value: Any) -> str:
+    if not isinstance(value, str):
+        raise TypeError("futures margin mode must be canonical")
+    normalized = value.strip().upper()
+    if normalized in {"CROSS", "CROSSED"}:
+        return "CROSSED"
+    if normalized == "ISOLATED":
+        return normalized
+    raise ValueError("futures margin mode must be ISOLATED or CROSSED")
 
 
 def read_fixed_capital_authority(

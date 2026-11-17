@@ -74,6 +74,7 @@ from strategies.shared.capital_policy import (
     resolve_strategy_accounting_mode,
 )
 from strategies.shared.strategy_capital import (
+    bind_fixed_capital_entry_authority,
     bootstrap_fixed_capital_reservations,
     configure_strategy_capital_runtime,
 )
@@ -2820,6 +2821,35 @@ def _register_fixed_capital_bootstrap_claims(
         )
 
 
+def _bind_fixed_capital_entry_authority(
+    *,
+    node: Any,
+    cfg: dict[str, Any],
+    reservation_mode: str,
+) -> None:
+    """Bind enforce entry authority only after the node has built its strategy."""
+    if reservation_mode != "enforce":
+        return None
+    strategies = node.kernel.trader.strategies()
+    if len(strategies) != 1:
+        raise RuntimeError(
+            "fixed capital entry authority requires exactly one built strategy",
+        )
+    instance = getattr(getattr(node, "instance_id", None), "value", None)
+    if not isinstance(instance, str) or not instance:
+        raise RuntimeError("fixed capital entry authority requires the node instance UUID")
+    nt_cfg = cfg.get("nt", {})
+    if not isinstance(nt_cfg, dict):
+        raise RuntimeError("fixed capital entry authority requires the nt mapping")
+    bind_fixed_capital_entry_authority(
+        strategy=strategies[0],
+        owner_instance_id=instance,
+        futures_leverages=nt_cfg.get("futures_leverages"),
+        futures_margin_types=nt_cfg.get("futures_margin_types"),
+        futures_default_margin_type=os.environ.get("FUTURES_DEFAULT_MARGIN_TYPE"),
+    )
+
+
 def bootstrap_fixed_capital_runtime(
     *,
     node: Any,
@@ -3341,6 +3371,11 @@ def main() -> None:
 
     try:
         node.build()
+        _bind_fixed_capital_entry_authority(
+            node=node,
+            cfg=cfg,
+            reservation_mode=reservation_mode,
+        )
         try:
             bootstrap_fixed_capital_runtime(
                 node=node,

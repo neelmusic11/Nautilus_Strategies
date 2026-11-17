@@ -100,8 +100,101 @@ def test_enforce_bootstrap_is_registered_after_build_before_node_run():
     runner = _load_runner()
     source = inspect.getsource(runner.main)
     assert source.index("node.build()") < source.index(
-        "bootstrap_fixed_capital_runtime("
-    ) < source.rindex("node.run()")
+        "bind_fixed_capital_entry_authority("
+    ) < source.index("bootstrap_fixed_capital_runtime(") < source.rindex("node.run()")
+
+
+def test_runner_binds_exact_built_strategy_and_node_instance_before_bootstrap(
+    monkeypatch,
+):
+    runner = _load_runner()
+    strategy = object()
+    calls = []
+    node = SimpleNamespace(
+        instance_id=SimpleNamespace(value="4f0f0d7c-676c-4dc8-900f-f75f651111d2"),
+        kernel=SimpleNamespace(
+            trader=SimpleNamespace(strategies=lambda: [strategy]),
+        ),
+    )
+    cfg = _cfg()
+    cfg["nt"]["futures_leverages"] = {"btcusdt": 3}
+    cfg["nt"]["futures_margin_types"] = {"btcusdt": "isolated"}
+    monkeypatch.setenv("FUTURES_DEFAULT_MARGIN_TYPE", "cross")
+    monkeypatch.setattr(
+        runner,
+        "bind_fixed_capital_entry_authority",
+        lambda **kwargs: calls.append(kwargs),
+    )
+
+    runner._bind_fixed_capital_entry_authority(
+        node=node,
+        cfg=cfg,
+        reservation_mode="enforce",
+    )
+
+    assert calls == [
+        {
+            "strategy": strategy,
+            "owner_instance_id": "4f0f0d7c-676c-4dc8-900f-f75f651111d2",
+            "futures_leverages": {"btcusdt": 3},
+            "futures_margin_types": {"btcusdt": "isolated"},
+            "futures_default_margin_type": "cross",
+        },
+    ]
+
+
+@pytest.mark.parametrize("mode", ["off", "observe"])
+def test_non_enforce_runner_binding_is_an_exact_noop(mode):
+    runner = _load_runner()
+
+    class ForbiddenNode:
+        def __getattr__(self, name):
+            raise AssertionError(f"non-enforce binding inspected node.{name}")
+
+    assert runner._bind_fixed_capital_entry_authority(
+        node=ForbiddenNode(),
+        cfg={"nt": "malformed but unreachable"},
+        reservation_mode=mode,
+    ) is None
+
+
+def test_enforce_runner_binding_never_falls_back_from_missing_node_instance(
+    monkeypatch,
+):
+    runner = _load_runner()
+    strategy = SimpleNamespace(id="strategy-fallback-must-not-be-used")
+    node = SimpleNamespace(
+        instance_id=SimpleNamespace(value=None),
+        trader_id="trader-fallback-must-not-be-used",
+        kernel=SimpleNamespace(
+            trader=SimpleNamespace(strategies=lambda: [strategy]),
+        ),
+    )
+    monkeypatch.setenv("HOSTNAME", "hostname-fallback-must-not-be-used")
+
+    with pytest.raises(RuntimeError, match="node instance"):
+        runner._bind_fixed_capital_entry_authority(
+            node=node,
+            cfg=_cfg(),
+            reservation_mode="enforce",
+        )
+
+
+def test_enforce_runner_binding_requires_exactly_one_built_strategy():
+    runner = _load_runner()
+    node = SimpleNamespace(
+        instance_id=SimpleNamespace(value="4f0f0d7c-676c-4dc8-900f-f75f651111d2"),
+        kernel=SimpleNamespace(
+            trader=SimpleNamespace(strategies=lambda: [object(), object()]),
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="exactly one"):
+        runner._bind_fixed_capital_entry_authority(
+            node=node,
+            cfg=_cfg(),
+            reservation_mode="enforce",
+        )
 
 
 def test_runner_registers_every_exact_native_position_claim(monkeypatch):

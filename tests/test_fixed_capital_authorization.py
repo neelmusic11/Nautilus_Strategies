@@ -177,6 +177,164 @@ def test_runtime_carries_immutable_reservation_mode():
         _configure(reservation_mode="shadow")
 
 
+def test_enforce_entry_authority_binds_exact_uuid_and_normalized_targets():
+    from strategies.shared.strategy_capital import (
+        bind_fixed_capital_entry_authority,
+        configured_fixed_capital_owner_instance_id,
+        configured_futures_risk_target,
+    )
+
+    _configure(reservation_mode="enforce")
+    strategy = _strategy(_Client(_snapshot()))
+    bind_fixed_capital_entry_authority(
+        strategy=strategy,
+        owner_instance_id="4f0f0d7c-676c-4dc8-900f-f75f651111d2",
+        futures_leverages={" btcusdt ": Decimal("3.000000000000000000")},
+        futures_margin_types={"BTCUSDT": "isolated"},
+        futures_default_margin_type="cross",
+    )
+
+    assert configured_fixed_capital_owner_instance_id(strategy) == (
+        "4f0f0d7c-676c-4dc8-900f-f75f651111d2"
+    )
+    target = configured_futures_risk_target(strategy, "btcusdt")
+    assert target is not None
+    assert target.leverage == Decimal("3.000000000000000000")
+    assert isinstance(target.leverage, Decimal)
+    assert target.margin_mode == "ISOLATED"
+    defaulted = configured_futures_risk_target(strategy, "ETHUSDT")
+    assert defaulted is not None
+    assert defaulted.leverage is None
+    assert defaulted.margin_mode == "CROSSED"
+
+
+def test_missing_explicit_runner_target_stays_unknown_for_observed_fallback():
+    from strategies.shared.strategy_capital import (
+        bind_fixed_capital_entry_authority,
+        configured_futures_risk_target,
+    )
+
+    _configure(reservation_mode="enforce")
+    strategy = _strategy(_Client(_snapshot()))
+    bind_fixed_capital_entry_authority(
+        strategy=strategy,
+        owner_instance_id="4f0f0d7c-676c-4dc8-900f-f75f651111d2",
+        futures_leverages={"BTCUSDT": 3},
+        futures_margin_types={},
+        futures_default_margin_type=None,
+    )
+
+    assert configured_futures_risk_target(strategy, "ETHUSDT") is None
+
+
+@pytest.mark.parametrize("mode", ["off", "observe"])
+def test_non_enforce_entry_authority_binding_preserves_default_off_behavior(mode):
+    from strategies.shared.strategy_capital import (
+        bind_fixed_capital_entry_authority,
+        configured_fixed_capital_owner_instance_id,
+        configured_futures_risk_target,
+    )
+
+    _configure(reservation_mode=mode)
+    strategy = _strategy(_Client(_snapshot()))
+    assert bind_fixed_capital_entry_authority(
+        strategy=strategy,
+        owner_instance_id="not-a-uuid",
+        futures_leverages={"BTCUSDT": True},
+        futures_margin_types={"BTCUSDT": "invalid"},
+        futures_default_margin_type="invalid",
+    ) is None
+    assert configured_fixed_capital_owner_instance_id(strategy) is None
+    assert configured_futures_risk_target(strategy, "BTCUSDT") is None
+
+
+@pytest.mark.parametrize(
+    ("owner_instance_id", "leverages", "margins", "default_margin", "error"),
+    [
+        (None, {}, {}, None, "owner instance"),
+        ("not-a-uuid", {}, {}, None, "owner instance"),
+        (
+            "4f0f0d7c-676c-4dc8-900f-f75f651111d2",
+            {"BTCUSDT": True},
+            {},
+            None,
+            "leverage",
+        ),
+        (
+            "4f0f0d7c-676c-4dc8-900f-f75f651111d2",
+            {"BTCUSDT": Decimal("3.5")},
+            {},
+            None,
+            "leverage",
+        ),
+        (
+            "4f0f0d7c-676c-4dc8-900f-f75f651111d2",
+            {"BTCUSDT": 126},
+            {},
+            None,
+            "leverage",
+        ),
+        (
+            "4f0f0d7c-676c-4dc8-900f-f75f651111d2",
+            {},
+            {"BTCUSDT": "portfolio"},
+            None,
+            "margin",
+        ),
+        (
+            "4f0f0d7c-676c-4dc8-900f-f75f651111d2",
+            {},
+            {},
+            "portfolio",
+            "margin",
+        ),
+    ],
+)
+def test_enforce_entry_authority_rejects_malformed_identity_and_targets(
+    owner_instance_id,
+    leverages,
+    margins,
+    default_margin,
+    error,
+):
+    from strategies.shared.strategy_capital import bind_fixed_capital_entry_authority
+
+    _configure(reservation_mode="enforce")
+    with pytest.raises((TypeError, ValueError), match=error):
+        bind_fixed_capital_entry_authority(
+            strategy=_strategy(_Client(_snapshot())),
+            owner_instance_id=owner_instance_id,
+            futures_leverages=leverages,
+            futures_margin_types=margins,
+            futures_default_margin_type=default_margin,
+        )
+
+
+def test_entry_authority_rejects_rebinding_and_cross_strategy_access():
+    from strategies.shared.strategy_capital import (
+        FixedCapitalAuthorizationDenied,
+        bind_fixed_capital_entry_authority,
+        configured_fixed_capital_owner_instance_id,
+    )
+
+    _configure(reservation_mode="enforce")
+    strategy = _strategy(_Client(_snapshot()))
+    kwargs = {
+        "strategy": strategy,
+        "owner_instance_id": "4f0f0d7c-676c-4dc8-900f-f75f651111d2",
+        "futures_leverages": {},
+        "futures_margin_types": {},
+        "futures_default_margin_type": None,
+    }
+    bind_fixed_capital_entry_authority(**kwargs)
+    with pytest.raises(RuntimeError, match="already bound"):
+        bind_fixed_capital_entry_authority(**kwargs)
+    with pytest.raises(FixedCapitalAuthorizationDenied, match="strategy"):
+        configured_fixed_capital_owner_instance_id(
+            _strategy(_Client(_snapshot())),
+        )
+
+
 def test_off_returns_before_conversion_snapshot_or_intent():
     _configure(reservation_mode="off")
     client = _Client(_snapshot())

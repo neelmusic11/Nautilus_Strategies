@@ -197,6 +197,7 @@ import logging
 import sys
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone  # noqa: E402
 from decimal import Decimal
 
 import numpy as np
@@ -239,6 +240,7 @@ from strategies.shared.futures_risk import (
     FuturesRiskError,
     configure as _fr_configure,
     get_strategy_equity,
+    prove_fenced_symbol_config,
     set_symbol_leverage,
 )
 from strategies.shared.hard_floor_stop import (
@@ -254,7 +256,15 @@ from strategies.shared.log_truth import (
     fetch_log_truth_keys as _fetch_log_truth_keys,
     is_strategy_owned_position as _is_strategy_owned_position,
 )
-from strategies.shared.strategy_capital import record_shadow_entry_intent
+from strategies.shared.strategy_capital import (
+    FixedCapitalAuthorizationDenied,
+    authorize_fixed_capital_route,
+    configured_capital_reservation_mode,
+    configured_fixed_capital_owner_instance_id,
+    prepare_fixed_capital_entry,
+    read_fixed_capital_authority,
+    record_shadow_entry_intent,
+)
 
 # Per-strategy prefix tokens for log-truth admission. Narrowing the fleet-wide
 # default prevents cross-strategy phantom adoption (e.g. AT-V11 admitting an
@@ -276,7 +286,10 @@ from strategies.shared.services import (
     PositionMetadataForwarder,
     PositionMetadataService,
 )
-from strategies.shared.order_sizing import quantize_qty_to_step
+from strategies.shared.order_sizing import (
+    fixed_capital_quantity_to_step,
+    quantize_qty_to_step,
+)
 from strategies.shared.position_id import build_hedging_position_id
 from strategies.shared.risk_state import (
     load_halted,
@@ -3178,13 +3191,6 @@ class AdaptiveTrendV11_NTStrategy(
             )
         else:
             # Live mode — submit via NautilusTrader
-            order = self.order_factory.market(
-                instrument_id=iid,
-                order_side=side,
-                quantity=qty,
-                time_in_force=TimeInForce.IOC,
-            )
-            coid = str(order.client_order_id)
             current_basis = Decimal(str(live_equity))
             shadow_multiplier = (
                 (Decimal("1") - Decimal(str(buffer_pct)))
@@ -3200,22 +3206,128 @@ class AdaptiveTrendV11_NTStrategy(
                 if leverage is not None
                 else None
             )
-            record_shadow_entry_intent(
-                self,
-                client_order_id=coid,
-                instrument_id=str(iid),
-                side=side.name,
-                position_side="LONG" if direction == "long" else "SHORT",
-                desired_quantity=Decimal(str(qty)),
-                price_evidence=Decimal(str(entry_price)),
-                price_evidence_source="strategy_entry_price",
-                price_evidence_at=bar_ts.to_pydatetime(),
-                current_basis=current_basis,
-                current_desired_capital=current_basis * shadow_multiplier,
-                shadow_multiplier=shadow_multiplier,
-                leverage=leverage,
-                margin_mode=margin_mode,
-            )
+            reservation_mode = configured_capital_reservation_mode()
+            params = None
+            if reservation_mode == "off":
+                order = self.order_factory.market(
+                    instrument_id=iid,
+                    order_side=side,
+                    quantity=qty,
+                    time_in_force=TimeInForce.IOC,
+                )
+                coid = str(order.client_order_id)
+                record_shadow_entry_intent(
+                    self,
+                    client_order_id=coid,
+                    instrument_id=str(iid),
+                    side=side.name,
+                    position_side="LONG" if direction == "long" else "SHORT",
+                    desired_quantity=Decimal(str(qty)),
+                    price_evidence=Decimal(str(entry_price)),
+                    price_evidence_source="strategy_entry_price",
+                    price_evidence_at=bar_ts.to_pydatetime(),
+                    current_basis=current_basis,
+                    current_desired_capital=current_basis * shadow_multiplier,
+                    shadow_multiplier=shadow_multiplier,
+                    leverage=leverage,
+                    margin_mode=margin_mode,
+                )
+            else:
+                submitted_qty = qty
+                evaluated_qty = qty
+                desired_capital = current_basis * shadow_multiplier
+                try:
+                    authority = read_fixed_capital_authority(self)
+                    if authority is not None:
+                        sizing = fixed_capital_quantity_to_step(
+                            fixed_basis=authority.frozen_allocated_budget,
+                            multiplier=shadow_multiplier,
+                            price=Decimal(str(entry_price)),
+                            instrument=instrument,
+                        )
+                        desired_capital = sizing.desired_capital
+                        if sizing.quantity is not None:
+                            evaluated_qty = sizing.quantity
+                        if reservation_mode == "enforce":
+                            if sizing.quantity is None:
+                                raise FixedCapitalAuthorizationDenied(
+                                    "fixed capital quantity is below venue filters",
+                                )
+                            submitted_qty = sizing.quantity
+                    if reservation_mode == "enforce" and (
+                        leverage is None or margin_mode is None
+                    ):
+                        raise FixedCapitalAuthorizationDenied(
+                            "S6 policy risk target is unavailable",
+                        )
+                    client_order_id = self.order_factory.generate_client_order_id()
+                    coid = getattr(client_order_id, "value", str(client_order_id))
+                    prepared = prepare_fixed_capital_entry(
+                        self,
+                        client_order_id=coid,
+                        instrument_id=str(iid),
+                        side=side.name,
+                        position_side="LONG" if direction == "long" else "SHORT",
+                        desired_quantity=Decimal(str(evaluated_qty)),
+                        desired_capital=desired_capital,
+                        price_evidence=Decimal(str(entry_price)),
+                        price_evidence_source="strategy_entry_price",
+                        price_evidence_at=bar_ts.to_pydatetime(),
+                        leverage=leverage,
+                        margin_mode=margin_mode,
+                        expires_at=datetime.now(timezone.utc) + timedelta(minutes=2),
+                    )
+                    if reservation_mode == "enforce":
+                        owner = configured_fixed_capital_owner_instance_id(self)
+                        venue_symbol = iid.symbol.value.removesuffix("-PERP")
+                        route = authorize_fixed_capital_route(
+                            self,
+                            prepared=prepared,
+                            client_order_id=coid,
+                            instrument_id=str(iid),
+                            position_side="LONG" if direction == "long" else "SHORT",
+                            owner_instance_id=owner,
+                            lease_expires_at=datetime.now(timezone.utc) + timedelta(minutes=1),
+                            prove_risk_configuration=lambda lease: prove_fenced_symbol_config(
+                                sdk_client=self._nui_client,
+                                lease=lease,
+                                owner_instance_id=owner,
+                                instrument_id=str(iid),
+                                symbol=venue_symbol,
+                                leverage=int(prepared.desired_leverage),
+                                margin_type=prepared.desired_margin_type,
+                            ),
+                        )
+                        if Decimal(str(submitted_qty)) != route.submitted_quantity:
+                            raise FixedCapitalAuthorizationDenied(
+                                "route quantity differs from fixed sizing",
+                            )
+                        params = route.params
+                    order = self.order_factory.market(
+                        instrument_id=iid,
+                        order_side=side,
+                        quantity=submitted_qty,
+                        time_in_force=TimeInForce.IOC,
+                        client_order_id=client_order_id,
+                    )
+                except Exception as exc:
+                    if reservation_mode == "enforce":
+                        log.warning(
+                            f"[NT] ENTRY DENIED: {sym} {direction} "
+                            f"fixed-capital authorization unavailable ({type(exc).__name__})"
+                        )
+                        return
+                    log.warning(
+                        f"[NT] observe accounting unavailable for {sym} "
+                        f"({type(exc).__name__}); submission unchanged"
+                    )
+                    order = self.order_factory.market(
+                        instrument_id=iid,
+                        order_side=side,
+                        quantity=qty,
+                        time_in_force=TimeInForce.IOC,
+                    )
+                    coid = str(order.client_order_id)
             self._pending_entries[coid] = {
                 "sym": sym,
                 "initial_stop": float(initial_stop),
@@ -3248,7 +3360,10 @@ class AdaptiveTrendV11_NTStrategy(
             # HEDGING OMS requires an explicit position_id; NT execution
             # raises PyCondition.not_none when HEDGING + None (see
             # nautilus_trader/adapters/binance/execution.py:744-750).
-            self.submit_order(order, position_id=pid)
+            if reservation_mode == "off":
+                self.submit_order(order, position_id=pid)
+            else:
+                self.submit_order(order, position_id=pid, params=params)
             log.info(
                 f"[NT] ENTRY SUBMITTED: {sym} {direction} "
                 f"qty={float(qty):.4f} side={side.name} coid={coid} pid={pid}"

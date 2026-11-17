@@ -50,7 +50,7 @@ Development log: Development/research/strategy_league/logs/SL-04_ElliotV5HO.md
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
@@ -74,11 +74,21 @@ from strategies.shared.hard_floor_stop import SAFETY_ORDER_TAG  # I-1 safety-ord
 from strategies.shared.futures_risk import (
     get_futures_risk_client,
     get_strategy_equity,
+    prove_fenced_symbol_config,
 )
 from strategies.shared.nui_pg_wiring import init_nui_and_pg, register_force_exit_callback
 from strategies.shared.position_recovery import load_open_positions_from_pg
 from strategies.shared.pnl_heartbeat import get_strategy_open_upnl_from_pg
-from strategies.shared.strategy_capital import record_shadow_entry_intent
+from strategies.shared.order_sizing import fixed_capital_quantity_to_step
+from strategies.shared.strategy_capital import (
+    FixedCapitalAuthorizationDenied,
+    authorize_fixed_capital_route,
+    configured_capital_reservation_mode,
+    configured_fixed_capital_owner_instance_id,
+    prepare_fixed_capital_entry,
+    read_fixed_capital_authority,
+    record_shadow_entry_intent,
+)
 from strategies.S8.S8_ElliotV5HO_5m_Binance.core.regime_leverage import (
     S8LeverageController,
 )
@@ -1275,6 +1285,20 @@ class ElliotV5HO_NT(
         venue_symbol = str(instrument_symbol).strip().upper()
         if venue_symbol.endswith("-PERP"):
             venue_symbol = venue_symbol[:-5]
+        if configured_capital_reservation_mode() == "enforce":
+            self._entry_leverage_evidence = (
+                Decimal(str(snapshot.target_leverage)),
+                "ISOLATED",
+            )
+            self._publish_regime_metadata()
+            log.info(
+                "[S8-REGIME] pre_entry symbol=%s state=%s target=%sx "
+                "fenced_confirmation=pending",
+                venue_symbol,
+                snapshot.state,
+                snapshot.target_leverage,
+            )
+            return True
         try:
             record = controller.confirm_before_entry(venue_symbol)
         except Exception as exc:
@@ -1332,6 +1356,125 @@ class ElliotV5HO_NT(
             qty = instrument.make_qty(qty_raw)
         except ValueError:
             return  # qty rounds to 0 for integer-lot instruments after VSCORE scaling
+        reservation_mode = configured_capital_reservation_mode()
+        if reservation_mode != "off":
+            multiplier = (
+                (Decimal("1") - Decimal(str(self.cfg.fee)))
+                * Decimal(str(size_mult))
+                / Decimal(str(max(self.cfg.max_open_trades, 1)))
+            )
+            submitted_qty = qty
+            evaluated_qty = qty
+            desired_capital = Decimal(str(self.cfg.initial_equity)) * multiplier
+            leverage_evidence = getattr(self, "_entry_leverage_evidence", None)
+            try:
+                authority = read_fixed_capital_authority(self)
+                if authority is not None:
+                    sizing = fixed_capital_quantity_to_step(
+                        fixed_basis=authority.frozen_allocated_budget,
+                        multiplier=multiplier,
+                        price=Decimal(str(bar.close)),
+                        instrument=instrument,
+                    )
+                    desired_capital = sizing.desired_capital
+                    if sizing.quantity is not None:
+                        evaluated_qty = sizing.quantity
+                    if reservation_mode == "enforce":
+                        if sizing.quantity is None:
+                            raise FixedCapitalAuthorizationDenied(
+                                "fixed capital quantity is below venue filters",
+                            )
+                        submitted_qty = sizing.quantity
+                if reservation_mode == "enforce" and not leverage_evidence:
+                    raise FixedCapitalAuthorizationDenied(
+                        "S8 policy risk target is unavailable",
+                    )
+                client_order_id = self.order_factory.generate_client_order_id()
+                coid = client_order_id.value
+                prepared = prepare_fixed_capital_entry(
+                    self,
+                    client_order_id=coid,
+                    instrument_id=str(inst_id),
+                    side="BUY",
+                    position_side="LONG",
+                    desired_quantity=Decimal(str(evaluated_qty)),
+                    desired_capital=desired_capital,
+                    price_evidence=Decimal(str(bar.close)),
+                    price_evidence_source="strategy_bar_close",
+                    leverage=leverage_evidence[0] if leverage_evidence else None,
+                    margin_mode=leverage_evidence[1] if leverage_evidence else None,
+                    expires_at=datetime.now(timezone.utc) + timedelta(minutes=2),
+                )
+                params = None
+                if reservation_mode == "enforce":
+                    owner = configured_fixed_capital_owner_instance_id(self)
+                    venue_symbol = inst_id.symbol.value.removesuffix("-PERP")
+                    route = authorize_fixed_capital_route(
+                        self,
+                        prepared=prepared,
+                        client_order_id=coid,
+                        instrument_id=str(inst_id),
+                        position_side="LONG",
+                        owner_instance_id=owner,
+                        lease_expires_at=datetime.now(timezone.utc) + timedelta(minutes=1),
+                        prove_risk_configuration=lambda lease: prove_fenced_symbol_config(
+                            sdk_client=self._nui_client,
+                            lease=lease,
+                            owner_instance_id=owner,
+                            instrument_id=str(inst_id),
+                            symbol=venue_symbol,
+                            leverage=int(prepared.desired_leverage),
+                            margin_type=prepared.desired_margin_type,
+                        ),
+                    )
+                    if Decimal(str(submitted_qty)) != route.submitted_quantity:
+                        raise FixedCapitalAuthorizationDenied(
+                            "route quantity differs from fixed sizing",
+                        )
+                    params = route.params
+                order = self.order_factory.market(
+                    instrument_id=inst_id,
+                    order_side=OrderSide.BUY,
+                    quantity=submitted_qty,
+                    time_in_force=TimeInForce.IOC,
+                    client_order_id=client_order_id,
+                )
+            except Exception as exc:
+                if reservation_mode == "enforce":
+                    log.warning(
+                        "[SL-04] %s fixed-capital entry denied (%s)",
+                        canon,
+                        type(exc).__name__,
+                    )
+                    return
+                log.warning(
+                    "[SL-04] %s observe accounting unavailable (%s); "
+                    "submission unchanged",
+                    canon,
+                    type(exc).__name__,
+                )
+                order = self.order_factory.market(
+                    instrument_id=inst_id,
+                    order_side=OrderSide.BUY,
+                    quantity=qty,
+                    time_in_force=TimeInForce.IOC,
+                )
+                params = None
+            self._entry_sequence[canon] = self._entry_sequence.get(canon, 0) + 1
+            pid = build_hedging_position_id(
+                self.cfg.position_id_prefix.rstrip("-"),
+                inst_id.symbol.value,
+                self._entry_sequence[canon],
+                PositionSide.LONG,
+            )
+            self.register_pending_entry(
+                order.client_order_id.value,
+                _EntryMeta(canon=canon, entry_price=float(bar.close)),
+            )
+            self.submit_order(order, position_id=pid, params=params)
+            self._positions[canon] = float(bar.close)
+            self._entry_ts[canon] = bar.ts_event
+            return
         order = self.order_factory.market(
             instrument_id=inst_id, order_side=OrderSide.BUY,
             quantity=qty, time_in_force=TimeInForce.IOC,

@@ -425,6 +425,177 @@ def test_s3_real_entry_seam_preserves_quantity_basis_and_ordering(monkeypatch):
     assert captured[0]["leverage"] is None and captured[0]["margin_mode"] is None
 
 
+def test_s3_enforce_uses_observed_risk_fixed_basis_and_exact_route(monkeypatch):
+    from strategies.S3.S3_MacheteV8b_Binance import MacheteV8b_NT as module
+
+    events, submitted = [], []
+    order = SimpleNamespace(client_order_id=SimpleNamespace(value="S3-CID"))
+    instrument = SimpleNamespace(make_qty=lambda value: Decimal(str(value)))
+    strategy = SimpleNamespace(
+        cfg=SimpleNamespace(
+            venue="BINANCE", max_open_trades=10, initial_equity=400,
+            position_id_prefix="S3-", nui_strategy_id="strategy-a",
+        ),
+        cache=SimpleNamespace(
+            positions_open=lambda **_: [], instrument=lambda _: instrument,
+        ),
+        portfolio=SimpleNamespace(net_liquidation_value=lambda _: 500),
+        id="S3",
+        _nui_client=object(),
+        log=_Log(),
+        _positions={},
+        _entry_sequence={},
+        _sl_size_mult=lambda _: 0.6,
+        order_factory=SimpleNamespace(
+            generate_client_order_id=lambda: order.client_order_id,
+            market=lambda **kwargs: (
+                setattr(order, "quantity", kwargs["quantity"]),
+                setattr(order, "created_with", kwargs),
+                order,
+            )[-1],
+        ),
+        register_pending_entry=lambda *args: events.append("pending"),
+        submit_order=lambda *args, **kwargs: (
+            events.append("submit"), submitted.append((args, kwargs)),
+        ),
+    )
+    authority = SimpleNamespace(frozen_allocated_budget=Decimal("1000"))
+    prepared = SimpleNamespace(
+        mode="enforce", submitted_quantity=Decimal("0.6"),
+        authorization={"eligible": True}, desired_leverage=Decimal("7"),
+        desired_margin_type="ISOLATED",
+    )
+    route = SimpleNamespace(
+        submitted_quantity=Decimal("0.6"),
+        params={"accounting": {"request_id": "S3-CID"}},
+    )
+    captured = {}
+
+    monkeypatch.setattr(module, "build_hedging_position_id", lambda *args: "PID")
+    monkeypatch.setattr(module, "configured_capital_reservation_mode", lambda: "enforce")
+    monkeypatch.setattr(module, "configured_futures_risk_target", lambda *_: None)
+    monkeypatch.setattr(
+        module, "get_symbol_configs",
+        lambda symbol: events.append("risk_read") or [
+            SimpleNamespace(symbol=symbol, leverage=7, margin_type="ISOLATED")
+        ],
+    )
+    monkeypatch.setattr(
+        module, "read_fixed_capital_authority",
+        lambda *_: events.append("authority") or authority,
+    )
+
+    def size(**kwargs):
+        events.append("size")
+        captured["size"] = kwargs
+        return SimpleNamespace(
+            desired_capital=Decimal("60.00"), quantity=Decimal("0.6"),
+        )
+
+    def prepare(*args, **kwargs):
+        events.append("prepare")
+        captured["prepare"] = kwargs
+        return prepared
+
+    def authorize(*args, **kwargs):
+        events.append("authorize")
+        captured["authorize"] = kwargs
+        return route
+
+    monkeypatch.setattr(module, "fixed_capital_quantity_to_step", size)
+    monkeypatch.setattr(module, "prepare_fixed_capital_entry", prepare)
+    monkeypatch.setattr(module, "authorize_fixed_capital_route", authorize)
+    monkeypatch.setattr(module, "configured_fixed_capital_owner_instance_id", lambda _: "owner-uuid")
+    monkeypatch.setattr(module, "prove_fenced_symbol_config", lambda **kwargs: kwargs)
+
+    module.MacheteV8b_NT._open_position(strategy, "ETH", SimpleNamespace(close=100))
+
+    assert events == [
+        "authority", "size", "risk_read", "prepare", "authorize", "pending", "submit",
+    ]
+    assert captured["size"]["fixed_basis"] == Decimal("1000")
+    assert captured["size"]["multiplier"] == Decimal("0.06")
+    assert captured["prepare"]["desired_quantity"] == Decimal("0.6")
+    assert captured["prepare"]["leverage"] == Decimal("7")
+    assert captured["prepare"]["margin_mode"] == "ISOLATED"
+    assert order.created_with["client_order_id"] is order.client_order_id
+    assert order.quantity == Decimal("0.6")
+    assert submitted[0][1]["params"] == route.params
+
+
+def test_s3_observe_evaluates_observed_risk_once_and_submits_legacy_quantity(
+    monkeypatch,
+):
+    from strategies.S3.S3_MacheteV8b_Binance import MacheteV8b_NT as module
+
+    events, submitted, captured = [], [], {}
+    order = SimpleNamespace(client_order_id=SimpleNamespace(value="S3-CID"))
+    instrument = SimpleNamespace(make_qty=lambda value: Decimal(str(value)))
+    strategy = SimpleNamespace(
+        cfg=SimpleNamespace(
+            venue="BINANCE", max_open_trades=10, initial_equity=400,
+            position_id_prefix="S3-", nui_strategy_id="strategy-a",
+        ),
+        cache=SimpleNamespace(
+            positions_open=lambda **_: [], instrument=lambda _: instrument,
+        ),
+        portfolio=SimpleNamespace(net_liquidation_value=lambda _: 500),
+        id="S3", _nui_client=object(), log=_Log(), _positions={},
+        _entry_sequence={}, _sl_size_mult=lambda _: 0.6,
+        order_factory=SimpleNamespace(
+            generate_client_order_id=lambda: order.client_order_id,
+            market=lambda **kwargs: (
+                setattr(order, "quantity", kwargs["quantity"]), order,
+            )[-1],
+        ),
+        register_pending_entry=lambda *args: events.append("pending"),
+        submit_order=lambda *args, **kwargs: (
+            events.append("submit"), submitted.append((args, kwargs)),
+        ),
+    )
+    authority = SimpleNamespace(frozen_allocated_budget=Decimal("1000"))
+
+    monkeypatch.setattr(module, "build_hedging_position_id", lambda *args: "PID")
+    monkeypatch.setattr(module, "configured_capital_reservation_mode", lambda: "observe")
+    monkeypatch.setattr(module, "configured_futures_risk_target", lambda *_: None)
+    monkeypatch.setattr(
+        module, "get_symbol_configs",
+        lambda symbol: events.append("risk_read") or [
+            SimpleNamespace(symbol=symbol, leverage=7, margin_type="ISOLATED")
+        ],
+    )
+    monkeypatch.setattr(
+        module, "read_fixed_capital_authority",
+        lambda *_: events.append("authority") or authority,
+    )
+    monkeypatch.setattr(
+        module, "fixed_capital_quantity_to_step",
+        lambda **_: events.append("size") or SimpleNamespace(
+            desired_capital=Decimal("60"), quantity=Decimal("0.6"),
+        ),
+    )
+
+    def prepare(*args, **kwargs):
+        events.append("prepare")
+        captured.update(kwargs)
+        return SimpleNamespace(mode="observe")
+
+    monkeypatch.setattr(module, "prepare_fixed_capital_entry", prepare)
+    monkeypatch.setattr(
+        module, "authorize_fixed_capital_route",
+        lambda *args, **kwargs: pytest.fail("observe must not authorize a route"),
+    )
+
+    module.MacheteV8b_NT._open_position(strategy, "ETH", SimpleNamespace(close=100))
+
+    assert events == ["authority", "size", "risk_read", "prepare", "pending", "submit"]
+    assert captured["desired_quantity"] == Decimal("0.6")
+    assert captured["leverage"] == Decimal("7")
+    assert captured["margin_mode"] == "ISOLATED"
+    assert order.quantity == Decimal("0.3")
+    assert submitted[0][1]["params"] is None
+
+
 @pytest.mark.parametrize(
     "module_name,class_name,bar_count_name,expected_quantity",
     (
@@ -483,6 +654,304 @@ def test_s4_s5_real_entry_seams_preserve_quantity_basis_and_ordering(
     assert captured[0]["leverage"] is None and captured[0]["margin_mode"] is None
 
 
+@pytest.mark.parametrize(
+    "module_name,class_name,bar_count_name",
+    (
+        ("strategies.S4.S4_RalliV1_Binance.RalliV1_NT", "RalliV1_NTStrategy", "bar_count_5m"),
+        ("strategies.S5.S5_ElliotV5HO_30m_Binance.ElliotV5HO_30m_NT", "ElliotV5HO_30m_NTStrategy", "bar_count_30m"),
+    ),
+)
+def test_s4_s5_enforce_authorizes_before_state_and_submits_exact_route(
+    monkeypatch, module_name, class_name, bar_count_name,
+):
+    import importlib
+
+    module = importlib.import_module(module_name)
+    events, submitted = [], []
+    order = SimpleNamespace(client_order_id=SimpleNamespace(value="CID"))
+    instrument_id = SimpleNamespace(
+        symbol=SimpleNamespace(value="ETHUSDT-PERP"),
+        __str__=lambda self: "ETHUSDT-PERP.BINANCE",
+    )
+    instrument = SimpleNamespace(make_qty=lambda value: Decimal(str(value)))
+    state = SimpleNamespace(
+        instrument_id=instrument_id, entry_price=None, entry_tag="",
+        peak_price=None, entry_bar_count=0, entry_sequence=0, position_id=None,
+        **{bar_count_name: 12},
+    )
+    strategy = SimpleNamespace(
+        cfg=SimpleNamespace(
+            paper_mode=False, dry_run=False, initial_equity=400,
+            max_open_trades=10, fee=0.001, position_id_prefix="PX-",
+        ),
+        cache=SimpleNamespace(instrument=lambda _: instrument),
+        clock=SimpleNamespace(timestamp_ns=lambda: 123),
+        id="strategy", _nui_client=object(), log=_Log(),
+        order_factory=SimpleNamespace(
+            generate_client_order_id=lambda: order.client_order_id,
+            market=lambda **kwargs: (
+                setattr(order, "quantity", kwargs["quantity"]),
+                setattr(order, "created_with", kwargs), order,
+            )[-1],
+        ),
+        register_pending_entry=lambda *args: events.append("pending"),
+        submit_order=lambda *args, **kwargs: (
+            events.append("submit"), submitted.append((args, kwargs)),
+        ),
+    )
+    authority = SimpleNamespace(frozen_allocated_budget=Decimal("1000"))
+    prepared = SimpleNamespace(
+        mode="enforce", desired_leverage=Decimal("5"),
+        desired_margin_type="ISOLATED",
+    )
+    route = SimpleNamespace(
+        submitted_quantity=Decimal("0.999"),
+        params={"accounting": {"request_id": "CID"}},
+    )
+
+    monkeypatch.setattr(module, "configured_capital_reservation_mode", lambda: "enforce")
+    monkeypatch.setattr(module, "configured_futures_risk_target", lambda *_: None)
+    monkeypatch.setattr(
+        module, "get_symbol_configs",
+        lambda symbol: events.append("risk_read") or [
+            SimpleNamespace(symbol=symbol, leverage=5, margin_type="ISOLATED")
+        ],
+    )
+    monkeypatch.setattr(
+        module, "read_fixed_capital_authority",
+        lambda *_: events.append("authority") or authority,
+    )
+    monkeypatch.setattr(
+        module, "fixed_capital_quantity_to_step",
+        lambda **_: events.append("size") or SimpleNamespace(
+            desired_capital=Decimal("99.9"), quantity=Decimal("0.999"),
+        ),
+    )
+    monkeypatch.setattr(
+        module, "prepare_fixed_capital_entry",
+        lambda *args, **kwargs: events.append("prepare") or prepared,
+    )
+    monkeypatch.setattr(
+        module, "authorize_fixed_capital_route",
+        lambda *args, **kwargs: events.append("authorize") or route,
+    )
+    monkeypatch.setattr(module, "configured_fixed_capital_owner_instance_id", lambda _: "owner")
+    monkeypatch.setattr(module, "prove_fenced_symbol_config", lambda **kwargs: kwargs)
+    monkeypatch.setattr(module, "build_hedging_position_id", lambda *args: "PID")
+
+    getattr(getattr(module, class_name), "_open_position")(
+        strategy, "ETH", state, entry_tag="tag", entry_price=100,
+    )
+
+    assert events == [
+        "authority", "size", "risk_read", "prepare", "authorize", "pending", "submit",
+    ]
+    assert state.entry_price == 100
+    if class_name == "RalliV1_NTStrategy":
+        assert state.entry_tag == "tag"
+    assert state.entry_sequence == 1
+    assert state.position_id == "PID"
+    assert order.quantity == Decimal("0.999")
+    assert submitted[0][1]["params"] == route.params
+
+
+@pytest.mark.parametrize(
+    "module_name,class_name,bar_count_name",
+    (
+        ("strategies.S4.S4_RalliV1_Binance.RalliV1_NT", "RalliV1_NTStrategy", "bar_count_5m"),
+        ("strategies.S5.S5_ElliotV5HO_30m_Binance.ElliotV5HO_30m_NT", "ElliotV5HO_30m_NTStrategy", "bar_count_30m"),
+    ),
+)
+def test_s4_s5_observe_evaluates_observed_risk_once_and_submits_legacy_quantity(
+    monkeypatch, module_name, class_name, bar_count_name,
+):
+    import importlib
+
+    module = importlib.import_module(module_name)
+    events, submitted, captured = [], [], {}
+    order = SimpleNamespace(client_order_id=SimpleNamespace(value="CID"))
+    instrument_id = SimpleNamespace(symbol=SimpleNamespace(value="ETHUSDT-PERP"))
+    instrument = SimpleNamespace(make_qty=lambda value: Decimal(str(value)))
+    state = SimpleNamespace(
+        instrument_id=instrument_id, entry_price=None, entry_tag="",
+        peak_price=None, entry_bar_count=0, entry_sequence=0, position_id=None,
+        **{bar_count_name: 12},
+    )
+    strategy = SimpleNamespace(
+        cfg=SimpleNamespace(
+            paper_mode=False, dry_run=False, initial_equity=400,
+            max_open_trades=10, fee=0.001, position_id_prefix="PX-",
+        ),
+        cache=SimpleNamespace(instrument=lambda _: instrument),
+        clock=SimpleNamespace(timestamp_ns=lambda: 123),
+        order_factory=SimpleNamespace(
+            generate_client_order_id=lambda: order.client_order_id,
+            market=lambda **kwargs: (
+                setattr(order, "quantity", kwargs["quantity"]), order,
+            )[-1],
+        ),
+        register_pending_entry=lambda *args: events.append("pending"),
+        submit_order=lambda *args, **kwargs: (
+            events.append("submit"), submitted.append((args, kwargs)),
+        ),
+    )
+    monkeypatch.setattr(module, "configured_capital_reservation_mode", lambda: "observe")
+    monkeypatch.setattr(module, "configured_futures_risk_target", lambda *_: None)
+    monkeypatch.setattr(
+        module, "get_symbol_configs",
+        lambda symbol: events.append("risk_read") or [
+            SimpleNamespace(symbol=symbol, leverage=5, margin_type="ISOLATED")
+        ],
+    )
+    monkeypatch.setattr(
+        module, "read_fixed_capital_authority",
+        lambda *_: events.append("authority") or SimpleNamespace(
+            frozen_allocated_budget=Decimal("1000"),
+        ),
+    )
+    monkeypatch.setattr(
+        module, "fixed_capital_quantity_to_step",
+        lambda **_: events.append("size") or SimpleNamespace(
+            desired_capital=Decimal("99.9"), quantity=Decimal("0.999"),
+        ),
+    )
+
+    def prepare(*args, **kwargs):
+        events.append("prepare")
+        captured.update(kwargs)
+        return SimpleNamespace(mode="observe")
+
+    monkeypatch.setattr(module, "prepare_fixed_capital_entry", prepare)
+    monkeypatch.setattr(
+        module, "authorize_fixed_capital_route",
+        lambda *args, **kwargs: pytest.fail("observe must not authorize a route"),
+    )
+    monkeypatch.setattr(module, "build_hedging_position_id", lambda *args: "PID")
+
+    getattr(getattr(module, class_name), "_open_position")(
+        strategy, "ETH", state, entry_tag="tag", entry_price=100,
+    )
+
+    assert events == ["authority", "size", "risk_read", "prepare", "pending", "submit"]
+    assert captured["desired_quantity"] == Decimal("0.999")
+    assert captured["leverage"] == Decimal("5")
+    assert captured["margin_mode"] == "ISOLATED"
+    assert order.quantity == Decimal("0.3996")
+    assert submitted[0][1]["params"] is None
+
+
+@pytest.mark.parametrize(
+    "module_name,class_name,bar_count_name",
+    (
+        ("strategies.S4.S4_RalliV1_Binance.RalliV1_NT", "RalliV1_NTStrategy", "bar_count_5m"),
+        ("strategies.S5.S5_ElliotV5HO_30m_Binance.ElliotV5HO_30m_NT", "ElliotV5HO_30m_NTStrategy", "bar_count_30m"),
+    ),
+)
+def test_s4_s5_enforce_refusal_leaves_no_ghost_state(
+    monkeypatch, module_name, class_name, bar_count_name,
+):
+    import importlib
+
+    module = importlib.import_module(module_name)
+    state = SimpleNamespace(
+        instrument_id="ETHUSDT-PERP.BINANCE",
+        entry_price=None, entry_tag="", peak_price=None,
+        entry_bar_count=0, entry_sequence=7, position_id=None,
+        **{bar_count_name: 12},
+    )
+    submitted = []
+    strategy = SimpleNamespace(
+        cfg=SimpleNamespace(
+            paper_mode=False, dry_run=False, initial_equity=400,
+            max_open_trades=10, fee=0.001, position_id_prefix="PX-",
+        ),
+        cache=SimpleNamespace(
+            instrument=lambda _: SimpleNamespace(make_qty=lambda value: value),
+        ),
+        submit_order=lambda *args, **kwargs: submitted.append((args, kwargs)),
+    )
+    monkeypatch.setattr(module, "configured_capital_reservation_mode", lambda: "enforce")
+    monkeypatch.setattr(module, "_prepare_accounted_entry_order", lambda *args, **kwargs: None)
+
+    getattr(getattr(module, class_name), "_open_position")(
+        strategy, "ETH", state, entry_tag="tag", entry_price=100,
+    )
+
+    assert submitted == []
+    assert state.entry_price is None
+    assert state.entry_tag == ""
+    assert state.peak_price is None
+    assert state.entry_bar_count == 0
+    assert state.entry_sequence == 7
+    assert state.position_id is None
+
+
+@pytest.mark.parametrize(
+    "module_name,class_name,bar_count_name",
+    (
+        ("strategies.S4.S4_RalliV1_Binance.RalliV1_NT", "RalliV1_NTStrategy", "bar_count_5m"),
+        ("strategies.S5.S5_ElliotV5HO_30m_Binance.ElliotV5HO_30m_NT", "ElliotV5HO_30m_NTStrategy", "bar_count_30m"),
+    ),
+)
+def test_s4_s5_enforce_synchronous_submit_failure_restores_state_and_pending(
+    monkeypatch, module_name, class_name, bar_count_name,
+):
+    import importlib
+
+    module = importlib.import_module(module_name)
+    strategy_class = getattr(module, class_name)
+    order = SimpleNamespace(
+        client_order_id=SimpleNamespace(value="CID"), quantity=Decimal("1"),
+    )
+    instrument_id = SimpleNamespace(symbol=SimpleNamespace(value="ETHUSDT-PERP"))
+    state = SimpleNamespace(
+        instrument_id=instrument_id,
+        entry_price=None, entry_tag="", peak_price=None,
+        entry_bar_count=0, entry_sequence=7, position_id=None,
+        **{bar_count_name: 12},
+    )
+    pending = {}
+    strategy = SimpleNamespace(
+        cfg=SimpleNamespace(
+            paper_mode=False, dry_run=False, initial_equity=400,
+            max_open_trades=10, fee=0.001, position_id_prefix="PX-",
+        ),
+        cache=SimpleNamespace(
+            instrument=lambda _: SimpleNamespace(make_qty=lambda value: value),
+        ),
+        clock=SimpleNamespace(timestamp_ns=lambda: 123),
+        _states={"ETH": state},
+        _pending_entry_ctx=pending,
+        register_pending_entry=lambda coid, meta: pending.__setitem__(coid, meta),
+        clear_pending_order=lambda coid: pending.pop(coid, None),
+        submit_order=lambda *args, **kwargs: (_ for _ in ()).throw(
+            RuntimeError("synchronous submit failure")
+        ),
+    )
+    strategy._on_entry_rejected = lambda coid, **kwargs: (
+        strategy_class._on_entry_rejected(strategy, coid, **kwargs)
+    )
+    monkeypatch.setattr(module, "configured_capital_reservation_mode", lambda: "enforce")
+    monkeypatch.setattr(
+        module,
+        "_prepare_accounted_entry_order",
+        lambda *args, **kwargs: (order, {"accounting": {"request_id": "CID"}}),
+    )
+    monkeypatch.setattr(module, "build_hedging_position_id", lambda *args: "PID")
+
+    strategy_class._open_position(
+        strategy, "ETH", state, entry_tag="tag", entry_price=100,
+    )
+
+    assert pending == {}
+    assert state.entry_price is None
+    assert state.entry_tag == ""
+    assert state.peak_price is None
+    assert state.entry_bar_count == 0
+    assert state.entry_sequence == 8
+    assert state.position_id is None
+
+
 def test_s6_real_entry_seam_preserves_quantity_basis_and_ordering(monkeypatch):
     from strategies.S6.S6_AdaptiveTrend_V11_HO_Binance import AdaptiveTrendV11_NT as module
 
@@ -527,6 +996,154 @@ def test_s6_real_entry_seam_preserves_quantity_basis_and_ordering(monkeypatch):
     )
     _assert_no_accounting_io(strategy, client)
     assert captured[0]["leverage"] == Decimal("3")
+
+
+def test_s6_enforce_submits_fixed_quantity_and_exact_accounting_route(monkeypatch):
+    from strategies.S6.S6_AdaptiveTrend_V11_HO_Binance import AdaptiveTrendV11_NT as module
+
+    events, submitted = [], []
+    order = SimpleNamespace(client_order_id=SimpleNamespace(value="S6-CID"))
+    instrument = SimpleNamespace(make_qty=lambda value: Decimal(str(value)))
+    strategy = SimpleNamespace(
+        _instrument_ids={"ETH": SimpleNamespace(symbol=SimpleNamespace(value="ETHUSDT-PERP"), __str__=lambda self: "ETHUSDT-PERP.BINANCE")},
+        _recovery_complete=True,
+        cache=SimpleNamespace(instrument=lambda _: instrument),
+        _cfg=SimpleNamespace(
+            mark_price_enabled=True, margin_buffer_pct=0.05, dry_run=False,
+            leverage_enabled=True, leverage_margin_type="ISOLATED",
+        ),
+        _nui_client=object(), log=_Log(), _equity=400, _fr_ready=True,
+        _leverage_for_regime=lambda: 3,
+        _next_hedging_position_id=lambda *args: "PID",
+        order_factory=SimpleNamespace(
+            generate_client_order_id=lambda: order.client_order_id,
+            market=lambda **kwargs: (
+                setattr(order, "quantity", kwargs["quantity"]), order,
+            )[-1],
+        ),
+        _pending_entries={}, _current_month="2026-10", _bar_buffers={"ETH": []},
+        register_pending_entry=lambda *args: events.append("pending"),
+        submit_order=lambda *args, **kwargs: (
+            events.append("submit"), submitted.append((args, kwargs)),
+        ),
+        id="S6",
+    )
+    authority = SimpleNamespace(frozen_allocated_budget=Decimal("1000"))
+    prepared = SimpleNamespace(
+        mode="enforce", desired_leverage=Decimal("3"),
+        desired_margin_type="ISOLATED",
+    )
+    route = SimpleNamespace(
+        submitted_quantity=Decimal("0.95"),
+        params={"accounting": {"request_id": "S6-CID"}},
+    )
+    monkeypatch.setattr(module, "get_strategy_equity", lambda _: 650)
+    monkeypatch.setattr(module, "quantize_qty_to_step", lambda value, *args, **kwargs: value)
+    monkeypatch.setattr(module, "configured_capital_reservation_mode", lambda: "enforce")
+    monkeypatch.setattr(
+        module, "read_fixed_capital_authority",
+        lambda *_: events.append("authority") or authority,
+    )
+    monkeypatch.setattr(
+        module, "fixed_capital_quantity_to_step",
+        lambda **_: events.append("size") or SimpleNamespace(
+            desired_capital=Decimal("95"), quantity=Decimal("0.95"),
+        ),
+    )
+    monkeypatch.setattr(
+        module, "prepare_fixed_capital_entry",
+        lambda *args, **kwargs: events.append("prepare") or prepared,
+    )
+    monkeypatch.setattr(
+        module, "authorize_fixed_capital_route",
+        lambda *args, **kwargs: events.append("authorize") or route,
+    )
+    monkeypatch.setattr(module, "configured_fixed_capital_owner_instance_id", lambda _: "owner")
+    monkeypatch.setattr(module, "prove_fenced_symbol_config", lambda **kwargs: kwargs)
+
+    module.AdaptiveTrendV11_NTStrategy._submit_entry(
+        strategy, "ETH", "long", 100, 90, 0.1,
+        ("ETH", 1, 2, 3, True),
+        __import__("pandas").Timestamp("2026-10-28T00:00:00Z"),
+    )
+
+    assert events == ["authority", "size", "prepare", "authorize", "pending", "submit"]
+    assert order.quantity == Decimal("0.95")
+    assert submitted[0][1]["params"] == route.params
+
+
+def test_s6_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
+    monkeypatch,
+):
+    from strategies.S6.S6_AdaptiveTrend_V11_HO_Binance import AdaptiveTrendV11_NT as module
+
+    events, submitted, captured = [], [], {}
+    order = SimpleNamespace(client_order_id=SimpleNamespace(value="S6-CID"))
+    instrument = SimpleNamespace(make_qty=lambda value: Decimal(str(value)))
+    strategy = SimpleNamespace(
+        _instrument_ids={"ETH": SimpleNamespace(
+            symbol=SimpleNamespace(value="ETHUSDT-PERP"),
+            __str__=lambda self: "ETHUSDT-PERP.BINANCE",
+        )},
+        _recovery_complete=True,
+        cache=SimpleNamespace(instrument=lambda _: instrument),
+        _cfg=SimpleNamespace(
+            mark_price_enabled=True, margin_buffer_pct=0.05, dry_run=False,
+            leverage_enabled=True, leverage_margin_type="ISOLATED",
+        ),
+        _nui_client=object(), log=_Log(), _equity=400, _fr_ready=True,
+        _leverage_for_regime=lambda: 3,
+        _next_hedging_position_id=lambda *args: "PID",
+        order_factory=SimpleNamespace(
+            generate_client_order_id=lambda: order.client_order_id,
+            market=lambda **kwargs: (
+                setattr(order, "quantity", kwargs["quantity"]), order,
+            )[-1],
+        ),
+        _pending_entries={}, _current_month="2026-10", _bar_buffers={"ETH": []},
+        register_pending_entry=lambda *args: events.append("pending"),
+        submit_order=lambda *args, **kwargs: (
+            events.append("submit"), submitted.append((args, kwargs)),
+        ),
+        id="S6",
+    )
+    monkeypatch.setattr(module, "get_strategy_equity", lambda _: 650)
+    monkeypatch.setattr(module, "quantize_qty_to_step", lambda value, *args, **kwargs: value)
+    monkeypatch.setattr(module, "configured_capital_reservation_mode", lambda: "observe")
+    monkeypatch.setattr(
+        module, "read_fixed_capital_authority",
+        lambda *_: events.append("authority") or SimpleNamespace(
+            frozen_allocated_budget=Decimal("1000"),
+        ),
+    )
+    monkeypatch.setattr(
+        module, "fixed_capital_quantity_to_step",
+        lambda **_: events.append("size") or SimpleNamespace(
+            desired_capital=Decimal("95"), quantity=Decimal("0.95"),
+        ),
+    )
+
+    def prepare(*args, **kwargs):
+        events.append("prepare")
+        captured.update(kwargs)
+        return SimpleNamespace(mode="observe")
+
+    monkeypatch.setattr(module, "prepare_fixed_capital_entry", prepare)
+    monkeypatch.setattr(
+        module, "authorize_fixed_capital_route",
+        lambda *args, **kwargs: pytest.fail("observe must not authorize a route"),
+    )
+
+    module.AdaptiveTrendV11_NTStrategy._submit_entry(
+        strategy, "ETH", "long", 100, 90, 0.1,
+        ("ETH", 1, 2, 3, True),
+        __import__("pandas").Timestamp("2026-10-28T00:00:00Z"),
+    )
+
+    assert events == ["authority", "size", "prepare", "pending", "submit"]
+    assert captured["desired_quantity"] == Decimal("0.95")
+    assert Decimal(str(order.quantity)) == Decimal("0.6175")
+    assert submitted[0][1]["params"] is None
 
 
 def test_s8_real_entry_seam_preserves_submitted_quantity_with_accounting_off(monkeypatch):
@@ -602,6 +1219,145 @@ def test_s8_real_entry_seam_preserves_submitted_quantity_with_accounting_off(mon
     assert submitted[0][0][0].quantity == expected_quantity
 
 
+def test_s8_enforce_routes_fixed_quantity_with_policy_risk_target(monkeypatch):
+    from strategies.S8.S8_ElliotV5HO_5m_Binance import ElliotV5HO_5m_NT as module
+
+    events, submitted = [], []
+    order = SimpleNamespace(client_order_id=SimpleNamespace(value="S8-CID"))
+    instrument = SimpleNamespace(make_qty=lambda value: Decimal(str(value)))
+    strategy = SimpleNamespace(
+        cfg=SimpleNamespace(
+            venue="BINANCE", initial_equity=400, max_open_trades=10,
+            fee=0.001, position_id_prefix="S8-",
+        ),
+        cache=SimpleNamespace(
+            positions_open=lambda **_: [], instrument=lambda _: instrument,
+        ),
+        id="S8", _nui_client=object(), log=_Log(),
+        _positions={}, _entry_ts={}, _entry_sequence={},
+        _entry_leverage_evidence=(Decimal("4"), "ISOLATED"),
+        _confirm_regime_before_entry=lambda _: True,
+        _sl_size_mult=lambda _: 0.5,
+        order_factory=SimpleNamespace(
+            generate_client_order_id=lambda: order.client_order_id,
+            market=lambda **kwargs: (
+                setattr(order, "quantity", kwargs["quantity"]), order,
+            )[-1],
+        ),
+        register_pending_entry=lambda *args: events.append("pending"),
+        submit_order=lambda *args, **kwargs: (
+            events.append("submit"), submitted.append((args, kwargs)),
+        ),
+    )
+    authority = SimpleNamespace(frozen_allocated_budget=Decimal("1000"))
+    prepared = SimpleNamespace(
+        mode="enforce", desired_leverage=Decimal("4"),
+        desired_margin_type="ISOLATED",
+    )
+    route = SimpleNamespace(
+        submitted_quantity=Decimal("4.995"),
+        params={"accounting": {"request_id": "S8-CID"}},
+    )
+    monkeypatch.setattr(module, "configured_capital_reservation_mode", lambda: "enforce")
+    monkeypatch.setattr(
+        module, "read_fixed_capital_authority",
+        lambda *_: events.append("authority") or authority,
+    )
+    monkeypatch.setattr(
+        module, "fixed_capital_quantity_to_step",
+        lambda **_: events.append("size") or SimpleNamespace(
+            desired_capital=Decimal("499.5"), quantity=Decimal("4.995"),
+        ),
+    )
+    monkeypatch.setattr(
+        module, "prepare_fixed_capital_entry",
+        lambda *args, **kwargs: events.append("prepare") or prepared,
+    )
+    monkeypatch.setattr(
+        module, "authorize_fixed_capital_route",
+        lambda *args, **kwargs: events.append("authorize") or route,
+    )
+    monkeypatch.setattr(module, "configured_fixed_capital_owner_instance_id", lambda _: "owner")
+    monkeypatch.setattr(module, "prove_fenced_symbol_config", lambda **kwargs: kwargs)
+    monkeypatch.setattr(module, "build_hedging_position_id", lambda *args: "PID")
+
+    module.ElliotV5HO_NT._open_position(
+        strategy, "ETH", SimpleNamespace(close=100, ts_event=123),
+    )
+
+    assert events == ["authority", "size", "prepare", "authorize", "pending", "submit"]
+    assert order.quantity == Decimal("4.995")
+    assert submitted[0][1]["params"] == route.params
+
+
+def test_s8_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
+    monkeypatch,
+):
+    from strategies.S8.S8_ElliotV5HO_5m_Binance import ElliotV5HO_5m_NT as module
+
+    events, submitted, captured = [], [], {}
+    order = SimpleNamespace(client_order_id=SimpleNamespace(value="S8-CID"))
+    instrument = SimpleNamespace(make_qty=lambda value: Decimal(str(value)))
+    strategy = SimpleNamespace(
+        cfg=SimpleNamespace(
+            venue="BINANCE", initial_equity=400, max_open_trades=10,
+            fee=0.001, position_id_prefix="S8-",
+        ),
+        cache=SimpleNamespace(
+            positions_open=lambda **_: [], instrument=lambda _: instrument,
+        ),
+        id="S8", _nui_client=object(), log=_Log(),
+        _positions={}, _entry_ts={}, _entry_sequence={},
+        _entry_leverage_evidence=(Decimal("4"), "ISOLATED"),
+        _confirm_regime_before_entry=lambda _: True,
+        _sl_size_mult=lambda _: 0.5,
+        order_factory=SimpleNamespace(
+            generate_client_order_id=lambda: order.client_order_id,
+            market=lambda **kwargs: (
+                setattr(order, "quantity", kwargs["quantity"]), order,
+            )[-1],
+        ),
+        register_pending_entry=lambda *args: events.append("pending"),
+        submit_order=lambda *args, **kwargs: (
+            events.append("submit"), submitted.append((args, kwargs)),
+        ),
+    )
+    monkeypatch.setattr(module, "configured_capital_reservation_mode", lambda: "observe")
+    monkeypatch.setattr(
+        module, "read_fixed_capital_authority",
+        lambda *_: events.append("authority") or SimpleNamespace(
+            frozen_allocated_budget=Decimal("1000"),
+        ),
+    )
+    monkeypatch.setattr(
+        module, "fixed_capital_quantity_to_step",
+        lambda **_: events.append("size") or SimpleNamespace(
+            desired_capital=Decimal("499.5"), quantity=Decimal("4.995"),
+        ),
+    )
+
+    def prepare(*args, **kwargs):
+        events.append("prepare")
+        captured.update(kwargs)
+        return SimpleNamespace(mode="observe")
+
+    monkeypatch.setattr(module, "prepare_fixed_capital_entry", prepare)
+    monkeypatch.setattr(
+        module, "authorize_fixed_capital_route",
+        lambda *args, **kwargs: pytest.fail("observe must not authorize a route"),
+    )
+    monkeypatch.setattr(module, "build_hedging_position_id", lambda *args: "PID")
+
+    module.ElliotV5HO_NT._open_position(
+        strategy, "ETH", SimpleNamespace(close=100, ts_event=123),
+    )
+
+    assert events == ["authority", "size", "prepare", "pending", "submit"]
+    assert captured["desired_quantity"] == Decimal("4.995")
+    assert order.quantity == Decimal("0.1998")
+    assert submitted[0][1]["params"] is None
+
+
 def test_s11_real_entry_seam_preserves_quantity_basis_and_ordering(monkeypatch):
     from strategies.S11.S11_ns4dca_Binance import Newstrategy4dcaCTL_NT as module
 
@@ -636,6 +1392,133 @@ def test_s11_real_entry_seam_preserves_quantity_basis_and_ordering(monkeypatch):
         quantity="4.0", basis="400", capital="100.0", multiplier="0.25",
     )
     _assert_no_accounting_io(strategy, client)
+
+
+def test_s11_enforce_submits_fixed_spot_quantity_with_both_route(monkeypatch):
+    from strategies.S11.S11_ns4dca_Binance import Newstrategy4dcaCTL_NT as module
+
+    events, submitted = [], []
+    order = SimpleNamespace(client_order_id=SimpleNamespace(value="S11-CID"))
+    instrument = SimpleNamespace(make_qty=lambda value: Decimal(str(value)))
+    strategy = SimpleNamespace(
+        _recovery_complete=True,
+        _cfg=SimpleNamespace(
+            dry_run=False, initial_equity=400, max_open_trades=4,
+        ),
+        _nui_client=object(), log=_Log(),
+        _instrument_ids={"ETH": "ETHUSDT.BINANCE"},
+        cache=SimpleNamespace(instrument=lambda _: instrument),
+        order_factory=SimpleNamespace(
+            generate_client_order_id=lambda: order.client_order_id,
+            market=lambda **kwargs: (
+                setattr(order, "quantity", kwargs["quantity"]), order,
+            )[-1],
+        ),
+        _pending_entries={},
+        register_pending_entry=lambda *args: events.append("pending"),
+        submit_order=lambda *args, **kwargs: (
+            events.append("submit"), submitted.append((args, kwargs)),
+        ),
+        id="S11",
+    )
+    authority = SimpleNamespace(frozen_allocated_budget=Decimal("800"))
+    prepared = SimpleNamespace(mode="enforce")
+    route = SimpleNamespace(
+        submitted_quantity=Decimal("8"),
+        params={"accounting": {"position_side": "BOTH"}},
+    )
+    monkeypatch.setattr(module, "quantize_qty_to_step", lambda value, *args, **kwargs: value)
+    monkeypatch.setattr(module, "configured_fixed_fraction", lambda: Decimal("0.25"))
+    monkeypatch.setattr(module, "configured_capital_reservation_mode", lambda: "enforce")
+    monkeypatch.setattr(
+        module, "read_fixed_capital_authority",
+        lambda *_: events.append("authority") or authority,
+    )
+    monkeypatch.setattr(
+        module, "fixed_capital_quantity_to_step",
+        lambda **_: events.append("size") or SimpleNamespace(
+            desired_capital=Decimal("200"), quantity=Decimal("8"),
+        ),
+    )
+    monkeypatch.setattr(
+        module, "prepare_fixed_capital_entry",
+        lambda *args, **kwargs: events.append("prepare") or prepared,
+    )
+    monkeypatch.setattr(
+        module, "authorize_fixed_capital_route",
+        lambda *args, **kwargs: events.append("authorize") or route,
+    )
+    monkeypatch.setattr(module, "configured_fixed_capital_owner_instance_id", lambda _: "owner")
+
+    module.Newstrategy4dcaCTL_NTStrategy._open_position(strategy, "ETH", 25, "tag")
+
+    assert events == ["authority", "size", "prepare", "authorize", "pending", "submit"]
+    assert order.quantity == Decimal("8")
+    assert submitted[0][1]["params"] == route.params
+
+
+def test_s11_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
+    monkeypatch,
+):
+    from strategies.S11.S11_ns4dca_Binance import Newstrategy4dcaCTL_NT as module
+
+    events, submitted, captured = [], [], {}
+    order = SimpleNamespace(client_order_id=SimpleNamespace(value="S11-CID"))
+    instrument = SimpleNamespace(make_qty=lambda value: Decimal(str(value)))
+    strategy = SimpleNamespace(
+        _recovery_complete=True,
+        _cfg=SimpleNamespace(
+            dry_run=False, initial_equity=400, max_open_trades=4,
+        ),
+        _nui_client=object(), log=_Log(),
+        _instrument_ids={"ETH": "ETHUSDT.BINANCE"},
+        cache=SimpleNamespace(instrument=lambda _: instrument),
+        order_factory=SimpleNamespace(
+            generate_client_order_id=lambda: order.client_order_id,
+            market=lambda **kwargs: (
+                setattr(order, "quantity", kwargs["quantity"]), order,
+            )[-1],
+        ),
+        _pending_entries={},
+        register_pending_entry=lambda *args: events.append("pending"),
+        submit_order=lambda *args, **kwargs: (
+            events.append("submit"), submitted.append((args, kwargs)),
+        ),
+        id="S11",
+    )
+    monkeypatch.setattr(module, "quantize_qty_to_step", lambda value, *args, **kwargs: value)
+    monkeypatch.setattr(module, "configured_fixed_fraction", lambda: Decimal("0.25"))
+    monkeypatch.setattr(module, "configured_capital_reservation_mode", lambda: "observe")
+    monkeypatch.setattr(
+        module, "read_fixed_capital_authority",
+        lambda *_: events.append("authority") or SimpleNamespace(
+            frozen_allocated_budget=Decimal("800"),
+        ),
+    )
+    monkeypatch.setattr(
+        module, "fixed_capital_quantity_to_step",
+        lambda **_: events.append("size") or SimpleNamespace(
+            desired_capital=Decimal("200"), quantity=Decimal("8"),
+        ),
+    )
+
+    def prepare(*args, **kwargs):
+        events.append("prepare")
+        captured.update(kwargs)
+        return SimpleNamespace(mode="observe")
+
+    monkeypatch.setattr(module, "prepare_fixed_capital_entry", prepare)
+    monkeypatch.setattr(
+        module, "authorize_fixed_capital_route",
+        lambda *args, **kwargs: pytest.fail("observe must not authorize a route"),
+    )
+
+    module.Newstrategy4dcaCTL_NTStrategy._open_position(strategy, "ETH", 25, "tag")
+
+    assert events == ["authority", "size", "prepare", "pending", "submit"]
+    assert captured["desired_quantity"] == Decimal("8")
+    assert order.quantity == Decimal("4.0")
+    assert submitted[0][1]["params"] is None
 
 
 def test_futures_equity_public_api_uses_shared_snapshot_but_keeps_shadow_parity(monkeypatch):

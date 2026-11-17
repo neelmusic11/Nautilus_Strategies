@@ -23,6 +23,7 @@ import logging
 import time as _time
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path as _Path
 from typing import Optional
@@ -49,7 +50,11 @@ from strategies.shared.boot_checks import (
     assert_bnb_burn_disabled,
 )
 from strategies.shared.daily_kill import get_strategy_realized_pnl_today
-from strategies.shared.futures_risk import get_strategy_equity
+from strategies.shared.futures_risk import (
+    get_strategy_equity,
+    get_symbol_configs,
+    prove_fenced_symbol_config,
+)
 from strategies.shared.hard_floor_stop import cancel_hard_floor_stop, SAFETY_ORDER_TAG
 from strategies.shared.indicator_health import IndicatorRegistry
 from strategies.shared.nui_pg_wiring import (
@@ -57,7 +62,17 @@ from strategies.shared.nui_pg_wiring import (
     register_force_exit_callback,
 )
 from strategies.shared.pnl_heartbeat import get_strategy_open_upnl_from_pg
-from strategies.shared.strategy_capital import record_shadow_entry_intent
+from strategies.shared.order_sizing import fixed_capital_quantity_to_step
+from strategies.shared.strategy_capital import (
+    FixedCapitalAuthorizationDenied,
+    authorize_fixed_capital_route,
+    configured_capital_reservation_mode,
+    configured_fixed_capital_owner_instance_id,
+    configured_futures_risk_target,
+    prepare_fixed_capital_entry,
+    read_fixed_capital_authority,
+    record_shadow_entry_intent,
+)
 
 # B-007 (S5, 4th fleet deletion): S5 no longer inherits the 4 shared mixins.
 # All four CARRIED BEHAVIOR in S5 (unlike S6/S1V1C/S11 where SLGate + DailyKill
@@ -100,6 +115,135 @@ from strategies.S5.S5_ElliotV5HO_30m_Binance.core.signals import (
 )
 
 log = logging.getLogger(__name__)
+
+
+def _prepare_accounted_entry_order(
+    strategy, *, instrument_id, instrument, legacy_quantity, price, multiplier,
+):
+    """Prepare one non-off long Futures entry before strategy state changes."""
+    mode = configured_capital_reservation_mode()
+    price_decimal = Decimal(str(price))
+    submitted = legacy_quantity
+    evaluated = legacy_quantity
+    desired_capital = Decimal(str(strategy.cfg.initial_equity)) * multiplier
+    try:
+        authority = read_fixed_capital_authority(strategy)
+        if authority is not None:
+            sizing = fixed_capital_quantity_to_step(
+                fixed_basis=authority.frozen_allocated_budget,
+                multiplier=multiplier,
+                price=price_decimal,
+                instrument=instrument,
+            )
+            desired_capital = sizing.desired_capital
+            if sizing.quantity is not None:
+                evaluated = sizing.quantity
+            if mode == "enforce":
+                if sizing.quantity is None:
+                    raise FixedCapitalAuthorizationDenied(
+                        "fixed capital quantity is below venue filters",
+                    )
+                submitted = sizing.quantity
+
+        leverage = None
+        margin_mode = None
+        venue_symbol = instrument_id.symbol.value.removesuffix("-PERP")
+        target = configured_futures_risk_target(strategy, venue_symbol)
+        observed = None
+        if target is None or target.leverage is None or target.margin_mode is None:
+            configs = get_symbol_configs(venue_symbol)
+            if len(configs) != 1 or configs[0].symbol != venue_symbol:
+                raise FixedCapitalAuthorizationDenied(
+                    "fresh symbol risk configuration is unavailable",
+                )
+            observed = configs[0]
+        leverage = (
+            target.leverage
+            if target is not None and target.leverage is not None
+            else Decimal(observed.leverage)
+        )
+        margin_mode = (
+            target.margin_mode
+            if target is not None and target.margin_mode is not None
+            else observed.margin_type
+        )
+        if leverage <= 0:
+            raise FixedCapitalAuthorizationDenied(
+                "observed leverage is not initialized",
+            )
+
+        client_order_id = strategy.order_factory.generate_client_order_id()
+        coid = client_order_id.value
+        prepared = prepare_fixed_capital_entry(
+            strategy,
+            client_order_id=coid,
+            instrument_id=str(instrument_id),
+            side="BUY",
+            position_side="LONG",
+            desired_quantity=Decimal(str(evaluated)),
+            desired_capital=desired_capital,
+            price_evidence=price_decimal,
+            price_evidence_source="strategy_entry_price",
+            leverage=leverage,
+            margin_mode=margin_mode,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=2),
+        )
+        params = None
+        if mode == "enforce":
+            owner = configured_fixed_capital_owner_instance_id(strategy)
+            route = authorize_fixed_capital_route(
+                strategy,
+                prepared=prepared,
+                client_order_id=coid,
+                instrument_id=str(instrument_id),
+                position_side="LONG",
+                owner_instance_id=owner,
+                lease_expires_at=datetime.now(timezone.utc) + timedelta(minutes=1),
+                prove_risk_configuration=lambda lease: prove_fenced_symbol_config(
+                    sdk_client=strategy._nui_client,
+                    lease=lease,
+                    owner_instance_id=owner,
+                    instrument_id=str(instrument_id),
+                    symbol=venue_symbol,
+                    leverage=int(prepared.desired_leverage),
+                    margin_type=prepared.desired_margin_type,
+                ),
+            )
+            if Decimal(str(submitted)) != route.submitted_quantity:
+                raise FixedCapitalAuthorizationDenied(
+                    "route quantity differs from fixed sizing",
+                )
+            params = route.params
+        order = strategy.order_factory.market(
+            instrument_id=instrument_id,
+            order_side=OrderSide.BUY,
+            quantity=submitted,
+            time_in_force=TimeInForce.IOC,
+            client_order_id=client_order_id,
+        )
+        return order, params
+    except Exception as exc:
+        if mode == "enforce":
+            log.warning(
+                "fixed-capital entry denied for %s (%s)",
+                instrument_id,
+                type(exc).__name__,
+            )
+            return None
+        log.warning(
+            "observe accounting unavailable for %s (%s); submission unchanged",
+            instrument_id,
+            type(exc).__name__,
+        )
+        return (
+            strategy.order_factory.market(
+                instrument_id=instrument_id,
+                order_side=OrderSide.BUY,
+                quantity=legacy_quantity,
+                time_in_force=TimeInForce.IOC,
+            ),
+            None,
+        )
 
 
 # Container healthcheck heartbeat — strategies.d/s5-elliot-v5ho-30m.yml reads
@@ -1179,6 +1323,78 @@ class ElliotV5HO_30m_NTStrategy(
         """Open a long position. Always updates shadow state for telemetry.
         In paper_mode or dry_run, returns without routing real orders. In
         live mode, mints a HEDGING PositionId and submits a market BUY."""
+        reservation_mode = configured_capital_reservation_mode()
+        if reservation_mode != "off" and not (self.cfg.paper_mode or self.cfg.dry_run):
+            if st.instrument_id is None:
+                log.error("[SL-11] %s OPEN aborted: instrument_id unset", canon)
+                return
+            instrument = self.cache.instrument(st.instrument_id)
+            if instrument is None:
+                log.error("[SL-11] %s OPEN aborted: instrument missing from cache", canon)
+                return
+            multiplier = (
+                (Decimal("1") - Decimal(str(self.cfg.fee)))
+                / Decimal(str(max(self.cfg.max_open_trades, 1)))
+            )
+            legacy_raw = (
+                self.cfg.initial_equity / max(self.cfg.max_open_trades, 1)
+                * (1.0 - self.cfg.fee)
+                / entry_price
+            )
+            try:
+                legacy_qty = instrument.make_qty(legacy_raw)
+            except Exception as exc:
+                log.error("[SL-11] %s OPEN qty conversion failed: %s", canon, exc)
+                return
+            accounted = _prepare_accounted_entry_order(
+                self,
+                instrument_id=st.instrument_id,
+                instrument=instrument,
+                legacy_quantity=legacy_qty,
+                price=entry_price,
+                multiplier=multiplier,
+            )
+            if accounted is None:
+                return
+            order, params = accounted
+            next_sequence = st.entry_sequence + 1
+            pid = build_hedging_position_id(
+                self.cfg.position_id_prefix.rstrip("-"),
+                st.instrument_id.symbol.value,
+                next_sequence,
+                PositionSide.LONG,
+            )
+            coid = order.client_order_id.value
+            self.register_pending_entry(coid, S5EntryMetadata(
+                entry_tag=entry_tag,
+                peak_price=entry_price,
+                size_usdt=float(order.quantity) * entry_price,
+                entry_bar_count=st.bar_count_30m,
+                direction="long",
+                entry_price=entry_price,
+                entry_time_ns=int(self.clock.timestamp_ns()),
+                canon=canon,
+            ))
+            st.entry_price = entry_price
+            st.peak_price = entry_price
+            st.entry_bar_count = st.bar_count_30m
+            st.entry_sequence = next_sequence
+            st.position_id = pid
+            try:
+                self.submit_order(order, position_id=pid, params=params)
+            except Exception as exc:
+                self._on_entry_rejected(
+                    coid,
+                    reason=f"synchronous submit failure: {type(exc).__name__}",
+                )
+                self.clear_pending_order(coid)
+                log.error(
+                    "[SL-11] %s OPEN submit failed synchronously: %s",
+                    canon,
+                    exc,
+                )
+            return
+
         st.entry_price = entry_price
         st.peak_price = entry_price
         st.entry_bar_count = st.bar_count_30m

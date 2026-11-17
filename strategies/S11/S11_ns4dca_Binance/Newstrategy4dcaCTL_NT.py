@@ -73,6 +73,7 @@ import sys
 import gc
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone  # noqa: E402
 from decimal import Decimal
 from typing import Optional
 
@@ -135,11 +136,20 @@ from strategies.shared.services.order_log_service import OrderLogService
 from strategies.shared.services.position_metadata_service import (
     PositionMetadataService,
 )
-from strategies.shared.order_sizing import quantize_qty_to_step
+from strategies.shared.order_sizing import (
+    fixed_capital_quantity_to_step,
+    quantize_qty_to_step,
+)
 from strategies.shared.risk_state import load_peak, save_peak
 from strategies.shared.trade_logging import record_open
 from strategies.shared.strategy_capital import (
+    FixedCapitalAuthorizationDenied,
+    authorize_fixed_capital_route,
+    configured_capital_reservation_mode,
+    configured_fixed_capital_owner_instance_id,
     configured_fixed_fraction,
+    prepare_fixed_capital_entry,
+    read_fixed_capital_authority,
     record_shadow_entry_intent,
 )
 
@@ -1198,6 +1208,117 @@ class Newstrategy4dcaCTL_NTStrategy(
             # then enforces min_quantity + min_notional, then make_qty.
             qty = quantize_qty_to_step(STAKE_AMOUNT / price, instrument, price=price)
             if qty is None or qty <= 0:
+                return
+
+            reservation_mode = configured_capital_reservation_mode()
+            if reservation_mode != "off":
+                multiplier = configured_fixed_fraction()
+                submitted_qty = qty
+                evaluated_qty = qty
+                desired_capital = Decimal(str(STAKE_AMOUNT))
+                try:
+                    if multiplier is None or multiplier <= 0:
+                        raise FixedCapitalAuthorizationDenied(
+                            "Spot fixed-fraction policy is unavailable",
+                        )
+                    authority = read_fixed_capital_authority(self)
+                    if authority is not None:
+                        sizing = fixed_capital_quantity_to_step(
+                            fixed_basis=authority.frozen_allocated_budget,
+                            multiplier=multiplier,
+                            price=Decimal(str(price)),
+                            instrument=instrument,
+                        )
+                        desired_capital = sizing.desired_capital
+                        if sizing.quantity is not None:
+                            evaluated_qty = sizing.quantity
+                        if reservation_mode == "enforce":
+                            if sizing.quantity is None:
+                                raise FixedCapitalAuthorizationDenied(
+                                    "fixed capital quantity is below venue filters",
+                                )
+                            submitted_qty = sizing.quantity
+                    client_order_id = self.order_factory.generate_client_order_id()
+                    coid = client_order_id.value
+                    prepared = prepare_fixed_capital_entry(
+                        self,
+                        client_order_id=coid,
+                        instrument_id=str(iid),
+                        side="BUY",
+                        position_side="BOTH",
+                        desired_quantity=Decimal(str(evaluated_qty)),
+                        desired_capital=desired_capital,
+                        price_evidence=Decimal(str(price)),
+                        price_evidence_source="strategy_entry_price",
+                        leverage=None,
+                        margin_mode=None,
+                        expires_at=datetime.now(timezone.utc) + timedelta(minutes=2),
+                    )
+                    params = None
+                    if reservation_mode == "enforce":
+                        owner = configured_fixed_capital_owner_instance_id(self)
+                        route = authorize_fixed_capital_route(
+                            self,
+                            prepared=prepared,
+                            client_order_id=coid,
+                            instrument_id=str(iid),
+                            position_side="BOTH",
+                            owner_instance_id=owner,
+                            lease_expires_at=datetime.now(timezone.utc) + timedelta(minutes=1),
+                            prove_risk_configuration=lambda lease: {
+                                "lease_id": lease["lease_id"],
+                                "lease_generation": lease["fencing_generation"],
+                                "owner_instance_id": owner,
+                                "instrument_id": str(iid),
+                                "recovery_required": False,
+                                "signed_readback_at": datetime.now(timezone.utc),
+                            },
+                        )
+                        if Decimal(str(submitted_qty)) != route.submitted_quantity:
+                            raise FixedCapitalAuthorizationDenied(
+                                "route quantity differs from fixed sizing",
+                            )
+                        params = route.params
+                    order = self.order_factory.market(
+                        instrument_id=iid,
+                        order_side=OrderSide.BUY,
+                        quantity=submitted_qty,
+                        time_in_force=TimeInForce.IOC,
+                        client_order_id=client_order_id,
+                    )
+                except Exception as exc:
+                    if reservation_mode == "enforce":
+                        log.warning(
+                            "[ENTRY] %s fixed-capital entry denied (%s)",
+                            sym,
+                            type(exc).__name__,
+                        )
+                        return
+                    log.warning(
+                        "[ENTRY] %s observe accounting unavailable (%s); "
+                        "submission unchanged",
+                        sym,
+                        type(exc).__name__,
+                    )
+                    order = self.order_factory.market(
+                        instrument_id=iid,
+                        order_side=OrderSide.BUY,
+                        quantity=qty,
+                        time_in_force=TimeInForce.IOC,
+                    )
+                    coid = order.client_order_id.value
+                    params = None
+                self._pending_entries[coid] = sym
+                self.register_pending_entry(coid, _S11EntryMetadata(
+                    entry_tag=tag,
+                    peak_price=price,
+                    size_usdt=float(order.quantity) * price,
+                ))
+                self.submit_order(order, params=params)
+                log.info(
+                    f"[ENTRY] {sym} @ ~{price:.6g} tag={tag} "
+                    f"qty={order.quantity} (order submitted)"
+                )
                 return
 
             order = self.order_factory.market(

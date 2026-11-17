@@ -37,6 +37,7 @@ import sqlite3
 import time as _time
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path as _Path
 from typing import Optional
@@ -50,12 +51,26 @@ from strategies.shared.position_id import build_hedging_position_id
 from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.trading.strategy import Strategy
 from strategies.shared.boot_checks import assert_bnb_burn_disabled
-from strategies.shared.futures_risk import get_strategy_equity
+from strategies.shared.futures_risk import (
+    get_strategy_equity,
+    get_symbol_configs,
+    prove_fenced_symbol_config,
+)
 from strategies.shared.hard_floor_stop import SAFETY_ORDER_TAG  # I-1 safety-order tag
 from strategies.shared.nui_pg_wiring import init_nui_and_pg, register_force_exit_callback
 from strategies.shared.pnl_heartbeat import get_strategy_open_upnl_from_pg
 from strategies.shared.position_recovery import load_open_positions_from_pg
-from strategies.shared.strategy_capital import record_shadow_entry_intent
+from strategies.shared.order_sizing import fixed_capital_quantity_to_step
+from strategies.shared.strategy_capital import (
+    FixedCapitalAuthorizationDenied,
+    authorize_fixed_capital_route,
+    configured_capital_reservation_mode,
+    configured_fixed_capital_owner_instance_id,
+    configured_futures_risk_target,
+    prepare_fixed_capital_entry,
+    read_fixed_capital_authority,
+    record_shadow_entry_intent,
+)
 
 # B-007 (S3, 5th fleet deletion): S3 no longer inherits the 4 shared mixins.
 # All four CARRIED BEHAVIOR in S3 (like S5, unlike S6/S1V1C/S11 where SLGate +
@@ -1539,6 +1554,149 @@ class MacheteV8b_NT(
 
         if float(qty) <= 0:
             log.warning("[SL-05] %s qty=0 after make_qty", canon)
+            return
+
+        reservation_mode = configured_capital_reservation_mode()
+        if reservation_mode != "off":
+            current_basis = Decimal(str(equity))
+            shadow_multiplier = (
+                Decimal(str(size_mult)) / Decimal(str(self.cfg.max_open_trades))
+            )
+            price_decimal = Decimal(str(price))
+            submitted_qty = qty
+            evaluated_qty = qty
+            desired_capital = current_basis * shadow_multiplier
+            try:
+                authority = read_fixed_capital_authority(self)
+                if authority is not None:
+                    sizing = fixed_capital_quantity_to_step(
+                        fixed_basis=authority.frozen_allocated_budget,
+                        multiplier=shadow_multiplier,
+                        price=price_decimal,
+                        instrument=instrument,
+                    )
+                    desired_capital = sizing.desired_capital
+                    if sizing.quantity is not None:
+                        evaluated_qty = sizing.quantity
+                    if reservation_mode == "enforce":
+                        if sizing.quantity is None:
+                            raise FixedCapitalAuthorizationDenied(
+                                "fixed capital quantity is below venue filters",
+                            )
+                        submitted_qty = sizing.quantity
+
+                leverage = None
+                margin_mode = None
+                venue_symbol = inst_id.symbol.value.removesuffix("-PERP")
+                target = configured_futures_risk_target(self, venue_symbol)
+                observed = None
+                if target is None or target.leverage is None or target.margin_mode is None:
+                    configs = get_symbol_configs(venue_symbol)
+                    if len(configs) != 1 or configs[0].symbol != venue_symbol:
+                        raise FixedCapitalAuthorizationDenied(
+                            "fresh symbol risk configuration is unavailable",
+                        )
+                    observed = configs[0]
+                leverage = (
+                    target.leverage
+                    if target is not None and target.leverage is not None
+                    else Decimal(observed.leverage)
+                )
+                margin_mode = (
+                    target.margin_mode
+                    if target is not None and target.margin_mode is not None
+                    else observed.margin_type
+                )
+                if leverage <= 0:
+                    raise FixedCapitalAuthorizationDenied(
+                        "observed leverage is not initialized",
+                    )
+
+                client_order_id = self.order_factory.generate_client_order_id()
+                coid = client_order_id.value
+                prepared = prepare_fixed_capital_entry(
+                    self,
+                    client_order_id=coid,
+                    instrument_id=str(inst_id),
+                    side="BUY",
+                    position_side="LONG",
+                    desired_quantity=Decimal(str(evaluated_qty)),
+                    desired_capital=desired_capital,
+                    price_evidence=price_decimal,
+                    price_evidence_source="strategy_bar_close",
+                    leverage=leverage,
+                    margin_mode=margin_mode,
+                    expires_at=datetime.now(timezone.utc) + timedelta(minutes=2),
+                )
+                params = None
+                if reservation_mode == "enforce":
+                    owner_instance_id = configured_fixed_capital_owner_instance_id(self)
+                    route = authorize_fixed_capital_route(
+                        self,
+                        prepared=prepared,
+                        client_order_id=coid,
+                        instrument_id=str(inst_id),
+                        position_side="LONG",
+                        owner_instance_id=owner_instance_id,
+                        lease_expires_at=datetime.now(timezone.utc) + timedelta(minutes=1),
+                        prove_risk_configuration=lambda lease: prove_fenced_symbol_config(
+                            sdk_client=self._nui_client,
+                            lease=lease,
+                            owner_instance_id=owner_instance_id,
+                            instrument_id=str(inst_id),
+                            symbol=venue_symbol,
+                            leverage=int(prepared.desired_leverage),
+                            margin_type=prepared.desired_margin_type,
+                        ),
+                    )
+                    if Decimal(str(submitted_qty)) != route.submitted_quantity:
+                        raise FixedCapitalAuthorizationDenied(
+                            "route quantity differs from fixed sizing",
+                        )
+                    params = route.params
+
+                order = self.order_factory.market(
+                    instrument_id=inst_id,
+                    order_side=OrderSide.BUY,
+                    quantity=submitted_qty,
+                    time_in_force=TimeInForce.IOC,
+                    client_order_id=client_order_id,
+                )
+            except Exception as exc:
+                if reservation_mode == "enforce":
+                    log.warning(
+                        "[SL-05] %s fixed-capital entry denied (%s)",
+                        canon,
+                        type(exc).__name__,
+                    )
+                    return
+                log.warning(
+                    "[SL-05] %s observe accounting unavailable (%s); "
+                    "submission unchanged",
+                    canon,
+                    type(exc).__name__,
+                )
+                order = self.order_factory.market(
+                    instrument_id=inst_id,
+                    order_side=OrderSide.BUY,
+                    quantity=qty,
+                    time_in_force=TimeInForce.IOC,
+                )
+                params = None
+
+            self._entry_sequence[canon] = self._entry_sequence.get(canon, 0) + 1
+            pid = build_hedging_position_id(
+                self.cfg.position_id_prefix.rstrip("-"),
+                inst_id.symbol.value,
+                self._entry_sequence[canon],
+                PositionSide.LONG,
+            )
+            self.register_pending_entry(
+                order.client_order_id.value,
+                _EntryMeta(canon=canon, entry_price=price),
+            )
+            self.submit_order(order, position_id=pid, params=params)
+            self._positions[canon] = price
             return
 
         log.info("[SL-05] submitting BUY %s qty=%s price=%.4f", canon, qty, price)

@@ -1345,6 +1345,7 @@ def authorize_fixed_capital_route(
         raise FixedCapitalAuthorizationDenied("claim activation client is unavailable")
     lease_id: str | None = None
     lease_generation: int | None = None
+    readback_at: datetime | None = None
     if futures:
         if not hasattr(client, "authorize_symbol_risk_configuration"):
             raise FixedCapitalAuthorizationDenied("symbol risk lease client is unavailable")
@@ -1464,30 +1465,27 @@ def authorize_fixed_capital_route(
         prepared.approved_reservation_requirement,
         "approved_reservation_requirement",
     )
-    accounting: dict[str, Any] = {
-        "classification": "ENTRY_INCREASE",
-        "request_id": request_id,
-        "reservation_id": reservation_id,
-        "approved_order_quantity": _canonical_fixed_point(submitted),
-        "approved_reservation_requirement": _canonical_fixed_point(requirement),
-        "owner_strategy_id": _adapter_identity(
+    accounting = _fixed_capital_adapter_envelope(
+        futures=futures,
+        request_id=request_id,
+        reservation_id=reservation_id,
+        submitted_quantity=submitted,
+        reservation_requirement=requirement,
+        owner_strategy_id=_adapter_identity(
             str(getattr(strategy, "id", "")),
             "strategy_id",
         ),
-        "symbol": _binance_symbol(normalized_instrument),
-        "position_side": normalized_position,
-        "native_side": prepared.native_side,
-        "claim_id": claim_id,
-    }
-    if futures:
-        accounting["owner_instance_id"] = owner_instance
-        accounting["lease_id"] = lease_id
-        accounting["lease_generation"] = lease_generation
-        accounting["recovery_required"] = False
-        accounting["desired_leverage"] = int(prepared.desired_leverage)
-        accounting["desired_margin_type"] = _adapter_margin_mode(
-            prepared.desired_margin_type
-        )
+        owner_instance_id=owner_instance,
+        instrument_id=normalized_instrument,
+        position_side=normalized_position,
+        native_side=prepared.native_side,
+        claim_id=claim_id,
+        lease_id=lease_id,
+        lease_generation=lease_generation,
+        desired_leverage=prepared.desired_leverage,
+        desired_margin_type=prepared.desired_margin_type,
+        signed_readback_at=readback_at,
+    )
     if not hasattr(client, "activate_strategy_instrument_claim"):
         raise FixedCapitalAuthorizationDenied("claim activation client is unavailable")
     activation = client.activate_strategy_instrument_claim(
@@ -1973,6 +1971,80 @@ def _aware_datetime(value: Any, field: str) -> datetime:
     ):
         raise ValueError(f"{field} must be timezone-aware")
     return value
+
+
+def _canonical_utc_datetime(value: datetime) -> str:
+    """Serialize exact signed evidence in one adapter-verifiable UTC shape."""
+    aware = _aware_datetime(value, "signed_readback_at").astimezone(timezone.utc)
+    return aware.isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _fixed_capital_adapter_envelope(
+    *,
+    futures: bool,
+    request_id: str,
+    reservation_id: str,
+    submitted_quantity: Decimal,
+    reservation_requirement: Decimal,
+    owner_strategy_id: str,
+    owner_instance_id: str | None,
+    instrument_id: str,
+    position_side: str,
+    native_side: str,
+    claim_id: str,
+    lease_id: str | None,
+    lease_generation: int | None,
+    desired_leverage: Decimal | None,
+    desired_margin_type: str | None,
+    signed_readback_at: datetime | None,
+) -> dict[str, Any]:
+    """Build the one exact account-specific adapter envelope after authorization."""
+    accounting: dict[str, Any] = {
+        "classification": "ENTRY_INCREASE",
+        "request_id": request_id,
+        "reservation_id": reservation_id,
+        "approved_order_quantity": _canonical_fixed_point(submitted_quantity),
+        "approved_reservation_requirement": _canonical_fixed_point(
+            reservation_requirement
+        ),
+        "owner_strategy_id": owner_strategy_id,
+        "symbol": _binance_symbol(instrument_id),
+        "position_side": position_side,
+        "native_side": native_side,
+        "claim_id": claim_id,
+    }
+    if not futures:
+        return accounting
+    if (
+        owner_instance_id is None
+        or lease_id is None
+        or lease_generation is None
+        or desired_leverage is None
+        or signed_readback_at is None
+    ):
+        raise FixedCapitalAuthorizationDenied("signed risk readback is unavailable")
+    accounting.update(
+        {
+            "owner_instance_id": owner_instance_id,
+            "lease_id": lease_id,
+            "lease_generation": lease_generation,
+            "recovery_required": False,
+            "desired_leverage": int(desired_leverage),
+            "desired_margin_type": _adapter_margin_mode(desired_margin_type),
+        }
+    )
+    accounting["signed_config_readback"] = {
+        "signed_readback_at": _canonical_utc_datetime(signed_readback_at),
+        "request_id": request_id,
+        "reservation_id": reservation_id,
+        "lease_id": lease_id,
+        "lease_generation": lease_generation,
+        "owner_instance_id": owner_instance_id,
+        "symbol": accounting["symbol"],
+        "desired_leverage": accounting["desired_leverage"],
+        "desired_margin_type": accounting["desired_margin_type"],
+    }
+    return accounting
 
 
 def _canonical_fixed_point(value: Decimal) -> str:

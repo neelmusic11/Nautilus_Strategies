@@ -782,6 +782,7 @@ def test_route_authorization_owns_opaque_ids_and_emits_exact_futures_envelope():
         "desired_leverage",
         "desired_margin_type",
         "recovery_required",
+        "signed_config_readback",
     }
     assert accounting["classification"] == "ENTRY_INCREASE"
     assert accounting["owner_strategy_id"] == "Strategy-A-001"
@@ -791,6 +792,19 @@ def test_route_authorization_owns_opaque_ids_and_emits_exact_futures_envelope():
     assert accounting["lease_generation"] == 7
     assert accounting["desired_leverage"] == 3
     assert accounting["desired_margin_type"] == "ISOLATED"
+    assert accounting["signed_config_readback"] == {
+        "signed_readback_at": now.isoformat(timespec="microseconds").replace(
+            "+00:00", "Z"
+        ),
+        "request_id": "S6-CID-1",
+        "reservation_id": "00000000-0000-0000-0000-000000000010",
+        "lease_id": "00000000-0000-0000-0000-000000000012",
+        "lease_generation": 7,
+        "owner_instance_id": "runner-instance-1",
+        "symbol": "BTCUSDT",
+        "desired_leverage": 3,
+        "desired_margin_type": "ISOLATED",
+    }
 
 
 def test_route_authorization_emits_exact_spot_envelope_without_futures_fields():

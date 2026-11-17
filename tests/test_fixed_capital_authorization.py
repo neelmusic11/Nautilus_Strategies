@@ -536,6 +536,7 @@ def test_observe_records_intent_then_evaluates_once_and_preserves_quantity():
     assert intent["desired_capital"] == Decimal("25.000000000000000000")
     assert intent["desired_quantity"] == Decimal("0.001234567890123456")
     expected_authority = {
+        "authority_epoch_id": "00000000-0000-0000-0000-000000000001",
         "authority_allocation_version": 3,
         "authority_allocation_config_hash": "allocation-hash",
         "authority_capital_adjustment_version": 0,

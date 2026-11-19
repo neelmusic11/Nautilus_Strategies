@@ -56,7 +56,8 @@ def test_pg_boot_seed_counts_existing_live_rows() -> None:
     assert "self._positions[canon]" in seed_src
     assert "self._pg_recovered_symbols.add(canon)" in seed_src
     assert "self._refresh_pg_recovered_positions()" in count_src
-    assert "max(self._cache_open_count(), len(self._effective_open_symbols()))" in count_src
+    assert "cache_and_pending = self._cache_open_count() + len(" in count_src
+    assert "max(cache_and_pending, len(self._effective_open_symbols()))" in count_src
     assert "self._positions.pop(canon, None)" in refresh_src
     assert "self._cache_has_open_symbol(canon)" in refresh_src
 

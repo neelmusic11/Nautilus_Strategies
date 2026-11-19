@@ -1537,7 +1537,7 @@ class MacheteV8b_NT(
             return
 
         try:
-            equity = float(self.portfolio.net_liquidation_value(inst_id.venue))
+            equity = float(get_strategy_equity(self))
         except Exception:
             equity = 0.0
         if equity <= 0:

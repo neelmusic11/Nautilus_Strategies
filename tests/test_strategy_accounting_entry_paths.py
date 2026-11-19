@@ -388,7 +388,9 @@ def _assert_entry_parity(
     assert Decimal(str(submitted[0][0][0].quantity)) == Decimal(quantity)
 
 
-def test_s3_real_entry_seam_preserves_quantity_basis_and_ordering(monkeypatch):
+def test_s3_real_entry_seam_uses_strategy_local_equity_not_shared_account(
+    monkeypatch,
+):
     from strategies.S3.S3_MacheteV8b_Binance import MacheteV8b_NT as module
 
     _configure(accounting_mode="off", runtime_mode="demo")
@@ -413,6 +415,7 @@ def test_s3_real_entry_seam_preserves_quantity_basis_and_ordering(monkeypatch):
         submit_order=lambda *args, **kwargs: (events.append("submit"), submitted.append((args, kwargs))),
     )
     monkeypatch.setattr(module, "build_hedging_position_id", lambda *args: "PID")
+    monkeypatch.setattr(module, "get_strategy_equity", lambda _: 400)
     monkeypatch.setattr(
         module, "record_shadow_entry_intent",
         _off_entry_observer(events, captured, observer_results),
@@ -420,7 +423,7 @@ def test_s3_real_entry_seam_preserves_quantity_basis_and_ordering(monkeypatch):
     module.MacheteV8b_NT._open_position(strategy, "ETH", SimpleNamespace(close=100))
     _assert_entry_parity(
         events, captured, observer_results, submitted,
-        quantity="0.3", basis="500", capital="30.00", multiplier="0.06",
+        quantity="0.24", basis="400", capital="24.00", multiplier="0.06",
     )
     _assert_no_accounting_io(strategy, client)
     assert captured[0]["leverage"] is None and captured[0]["margin_mode"] is None
@@ -525,7 +528,7 @@ def test_s3_enforce_uses_observed_risk_fixed_basis_and_exact_route(monkeypatch):
     assert submitted[0][1]["params"] == route.params
 
 
-def test_s3_observe_evaluates_observed_risk_once_and_submits_legacy_quantity(
+def test_s3_observe_evaluates_observed_risk_once_and_submits_local_quantity(
     monkeypatch,
 ):
     from strategies.S3.S3_MacheteV8b_Binance import MacheteV8b_NT as module
@@ -595,7 +598,7 @@ def test_s3_observe_evaluates_observed_risk_once_and_submits_legacy_quantity(
     assert captured["authority"] is authority
     assert captured["leverage"] == Decimal("7")
     assert captured["margin_mode"] == "ISOLATED"
-    assert order.quantity == Decimal("0.3")
+    assert order.quantity == Decimal("0.24")
     assert submitted[0][1]["params"] is None
 
 

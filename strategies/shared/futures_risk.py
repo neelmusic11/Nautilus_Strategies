@@ -251,14 +251,23 @@ class FuturesRiskClient:
             if not requested:
                 return []
 
-        if deadline_monotonic is None:
-            payload = self._get_signed("/fapi/v1/symbolConfig", params)
-        else:
-            payload = self._request_signed_deadline(
-                "GET", "/fapi/v1/symbolConfig", params, deadline_monotonic
+        def signed_read(read_params: dict) -> object:
+            if deadline_monotonic is None:
+                return self._get_signed("/fapi/v1/symbolConfig", read_params)
+            return self._request_signed_deadline(
+                "GET", "/fapi/v1/symbolConfig", read_params, deadline_monotonic
             )
+
+        payload = signed_read(params)
         configs = _normalize_symbol_configs(payload)
         if requested is not None:
+            if isinstance(symbol, str) and not configs:
+                # Binance demo can list a tradable symbol in the signed batch
+                # while returning an empty array for the same signed filtered
+                # request (observed for PORT3USDT after an account reset).
+                # Fall back only from an empty, otherwise-valid response; the
+                # requested symbol must still be present in signed batch data.
+                configs = _normalize_symbol_configs(signed_read({}))
             configs = [config for config in configs if config.symbol in requested]
             found = {config.symbol for config in configs}
             if found != requested:

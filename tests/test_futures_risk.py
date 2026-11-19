@@ -159,6 +159,47 @@ def test_get_symbol_configs_reads_one_symbol_and_normalizes_cross() -> None:
     assert kwargs["timeout"] == 10.0
 
 
+def test_get_symbol_configs_falls_back_to_signed_batch_when_demo_filter_is_empty() -> None:
+    session = _Session(
+        gets=[
+            _ok([]),
+            _ok(
+                [
+                    _config("BTCUSDT", 2, "ISOLATED"),
+                    _config("PORT3USDT", 0, "CROSSED"),
+                ]
+            ),
+        ]
+    )
+
+    observed = _client(session).get_symbol_configs("PORT3USDT")
+
+    assert observed == [SymbolRiskConfig("PORT3USDT", 0, "CROSSED")]
+    assert [call[1].rsplit("/", 1)[-1] for call in session.calls] == [
+        "symbolConfig",
+        "symbolConfig",
+    ]
+    first_query = parse_qs(str(session.calls[0][2]["params"]))
+    fallback_query = parse_qs(str(session.calls[1][2]["params"]))
+    assert first_query["symbol"] == ["PORT3USDT"]
+    assert "symbol" not in fallback_query
+
+
+def test_get_symbol_configs_fallback_still_rejects_missing_signed_symbol() -> None:
+    session = _Session(
+        gets=[
+            _ok([]),
+            _ok([_config("BTCUSDT", 2, "ISOLATED")]),
+        ]
+    )
+
+    with pytest.raises(
+        futures_risk.FuturesRiskServerError,
+        match="missing requested symbol.*PORT3USDT",
+    ):
+        _client(session).get_symbol_configs("PORT3USDT")
+
+
 def test_get_symbol_configs_reads_and_validates_batch() -> None:
     session = _Session(
         gets=[

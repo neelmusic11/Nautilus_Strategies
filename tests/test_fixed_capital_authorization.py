@@ -141,12 +141,23 @@ class _SequencedClient(_Client):
         return self.snapshots.pop(0)
 
 
+class _Log:
+    def __init__(self):
+        self.messages: list[str] = []
+
+    def warning(self, message):
+        self.messages.append(str(message))
+
+    def info(self, message):
+        self.messages.append(str(message))
+
+
 def _strategy(client):
     return SimpleNamespace(
         _nui_client=client,
         cfg=SimpleNamespace(nui_strategy_id="strategy-a"),
         id="Strategy-A-001",
-        log=SimpleNamespace(warning=lambda *_: None, info=lambda *_: None),
+        log=_Log(),
     )
 
 
@@ -486,7 +497,64 @@ def test_missing_stale_or_malformed_authority_is_diagnostic_in_observe(snapshot)
     assert result.mode == "observe"
     assert result.submitted_quantity == original
     assert result.authority is None
-    assert [name for name, _ in client.events] == ["snapshot"]
+    assert [name for name, _ in client.events] == ["snapshot", "intent"]
+    intent = client.events[1][1]
+    assert intent == {
+        "request_id": "S6-CID-1",
+        "pool": "binance_usdtm_futures",
+        "client_order_id": "S6-CID-1",
+        "instrument_id": "BTCUSDT-PERP.BINANCE",
+        "side": "BUY",
+        "position_side": "LONG",
+        "desired_capital": Decimal("25.000000000000000000"),
+        "desired_quantity": original,
+        "desired_notional": original * Decimal("20250.000000000000000000"),
+        "leverage": Decimal("3.000000000000000000"),
+        "margin_mode": "ISOLATED",
+        "intent_config_hash": _policy().policy_hash,
+        "price_evidence": Decimal("20250.000000000000000000"),
+        "price_evidence_source": "strategy_entry_price",
+        "price_evidence_at": None,
+        "trader_id": "Strategy-A-001",
+        "order_type": "MARKET",
+        "authority_epoch_id": None,
+        "authority_allocation_version": None,
+        "authority_allocation_config_hash": None,
+        "authority_capital_adjustment_version": None,
+        "authority_capital_adjustment_hash": None,
+        "authority_frozen_allocated_budget": None,
+    }
+
+
+def test_observe_authority_free_intent_replay_is_byte_identical_and_keeps_order_id():
+    _configure(reservation_mode="observe")
+    client = _Client(None)
+    strategy = _strategy(client)
+
+    first = _prepare(strategy, authority=None)
+    second = _prepare(strategy, authority=None)
+
+    assert first.submitted_quantity == second.submitted_quantity
+    assert [name for name, _ in client.events] == ["intent", "intent"]
+    first_intent = client.events[0][1]
+    second_intent = client.events[1][1]
+    assert first_intent == second_intent
+    assert first_intent["request_id"] == "S6-CID-1"
+    assert first_intent["client_order_id"] == "S6-CID-1"
+
+
+def test_observe_intent_write_failure_is_diagnostic_and_never_reserves():
+    _configure(reservation_mode="observe")
+    client = _Client(None, intent_result=False)
+    strategy = _strategy(client)
+    original = Decimal("0.001234567890123456")
+
+    result = _prepare(strategy, quantity=original, authority=None)
+
+    assert result.mode == "observe"
+    assert result.submitted_quantity == original
+    assert [name for name, _ in client.events] == ["intent"]
+    assert any("intent" in message.lower() for message in strategy.log.messages)
 
 
 def test_missing_authority_blocks_enforce_before_intent_or_reservation():

@@ -1069,6 +1069,126 @@ def read_fixed_capital_authority(
         return None
 
 
+def _persist_entry_intent(
+    strategy: Any,
+    *,
+    client_order_id: Any,
+    instrument_id: Any,
+    side: Any,
+    position_side: Any,
+    desired_capital: Any,
+    desired_quantity: Any,
+    price_evidence: Any,
+    price_evidence_source: Any,
+    leverage: Any,
+    margin_mode: Any,
+    price_evidence_at: datetime | None,
+    authority: FixedCapitalAuthority | None,
+) -> bool:
+    """Normalize and persist one immutable intent without authorizing a route."""
+    policy = _runtime.policy
+    client = getattr(strategy, "_nui_client", None)
+    if (
+        policy is None
+        or client is None
+        or not hasattr(client, "record_strategy_entry_intent")
+    ):
+        _safe_log(strategy, "warning", "[ACCOUNTING] entry intent client unavailable")
+        return False
+
+    try:
+        request_id = _canonical_text(client_order_id, "client_order_id")
+        normalized_instrument = _canonical_text(instrument_id, "instrument_id")
+        normalized_side = _canonical_text(side, "side").upper()
+        if normalized_side not in {"BUY", "SELL"}:
+            raise ValueError("entry side must be BUY or SELL")
+        normalized_position_side = _canonical_text(
+            position_side, "position_side"
+        ).upper()
+        capital = _decimal(desired_capital, "desired_capital")
+        quantity = _decimal(desired_quantity, "desired_quantity")
+        price = _decimal(price_evidence, "price_evidence")
+        source = _canonical_text(price_evidence_source, "price_evidence_source")
+        if price_evidence_at is not None:
+            price_evidence_at = _aware_datetime(
+                price_evidence_at, "price_evidence_at"
+            )
+        if policy.pool == "binance_spot":
+            normalized_leverage: Decimal | None = Decimal("1")
+            normalized_margin_mode: str | None = "SPOT"
+        elif leverage is None and margin_mode is None:
+            normalized_leverage = None
+            normalized_margin_mode = None
+        elif leverage is not None and str(margin_mode or "").strip():
+            normalized_leverage = _decimal(leverage, "leverage")
+            normalized_margin_mode = _canonical_text(
+                margin_mode, "margin_mode"
+            ).upper()
+        else:
+            raise ValueError("leverage and margin mode evidence must be paired")
+
+        authority_values = {
+            "authority_epoch_id": None,
+            "authority_allocation_version": None,
+            "authority_allocation_config_hash": None,
+            "authority_capital_adjustment_version": None,
+            "authority_capital_adjustment_hash": None,
+            "authority_frozen_allocated_budget": None,
+        }
+        if authority is not None:
+            authority_values = {
+                "authority_epoch_id": authority.epoch_id,
+                "authority_allocation_version": authority.allocation_version,
+                "authority_allocation_config_hash": authority.allocation_config_hash,
+                "authority_capital_adjustment_version": (
+                    authority.capital_adjustment_version
+                ),
+                "authority_capital_adjustment_hash": (
+                    authority.capital_adjustment_hash
+                ),
+                "authority_frozen_allocated_budget": (
+                    authority.frozen_allocated_budget
+                ),
+            }
+        recorded = client.record_strategy_entry_intent(
+            request_id=request_id,
+            pool=policy.pool,
+            client_order_id=request_id,
+            instrument_id=normalized_instrument,
+            side=normalized_side,
+            position_side=normalized_position_side,
+            desired_capital=capital,
+            desired_quantity=quantity,
+            desired_notional=quantity * price,
+            leverage=normalized_leverage,
+            margin_mode=normalized_margin_mode,
+            intent_config_hash=policy.policy_hash,
+            price_evidence=price,
+            price_evidence_source=source,
+            price_evidence_at=price_evidence_at,
+            trader_id=str(getattr(strategy, "id", "") or "") or None,
+            order_type="MARKET",
+            **authority_values,
+        )
+    except Exception as exc:
+        _safe_log(
+            strategy,
+            "warning",
+            "[ACCOUNTING] entry intent diagnostic failed "
+            f"({type(exc).__name__}); submission unchanged",
+        )
+        return False
+    if recorded is not True:
+        _safe_log(
+            strategy,
+            "warning",
+            "[ACCOUNTING] immutable entry intent was not persisted; "
+            "submission unchanged",
+        )
+        return False
+    return True
+
+
 def prepare_fixed_capital_entry(
     strategy: Any,
     *,
@@ -1103,15 +1223,40 @@ def prepare_fixed_capital_entry(
         quantity = _authoritative_decimal(desired_quantity, "desired_quantity")
         capital = _authoritative_decimal(desired_capital, "desired_capital")
         price = _authoritative_decimal(price_evidence, "price_evidence")
+        request_id = _canonical_text(client_order_id, "client_order_id")
+        normalized_instrument = _canonical_text(instrument_id, "instrument_id")
+        normalized_side = _canonical_text(side, "side").upper()
+        if normalized_side not in {"BUY", "SELL"}:
+            raise ValueError("entry side must be BUY or SELL")
+        normalized_position_side = _canonical_text(
+            position_side, "position_side"
+        ).upper()
+        normalized_price_source = _canonical_text(
+            price_evidence_source, "price_evidence_source"
+        )
+        pool = _runtime.policy.pool
+        if pool == "binance_spot":
+            normalized_leverage: Decimal | None = Decimal("1")
+            normalized_margin_mode: str | None = "SPOT"
+        elif leverage is None and margin_mode is None:
+            normalized_leverage = None
+            normalized_margin_mode = None
+        elif leverage is not None and str(margin_mode or "").strip():
+            normalized_leverage = _authoritative_decimal(leverage, "leverage")
+            normalized_margin_mode = _canonical_text(
+                margin_mode, "margin_mode"
+            ).upper()
+        else:
+            raise ValueError("leverage and margin mode evidence must be paired")
     except (TypeError, ValueError) as exc:
         if mode == "enforce":
             raise FixedCapitalAuthorizationDenied(
-                "fixed capital input is not exact Decimal evidence"
+                "fixed capital entry evidence is invalid"
             ) from exc
         _safe_log(
             strategy,
             "warning",
-            "[ACCOUNTING] observe fixed capital input is malformed",
+            "[ACCOUNTING] observe fixed capital entry evidence is malformed",
         )
         return FixedCapitalEntryPreparation(
             mode="observe",
@@ -1129,97 +1274,54 @@ def prepare_fixed_capital_entry(
             "warning",
             "[ACCOUNTING] observe fixed capital authority evidence is invalid",
         )
-        return FixedCapitalEntryPreparation(
-            mode="observe",
-            submitted_quantity=quantity,
-        )
+        authority = None
     if authority is None:
         if mode == "enforce":
             raise FixedCapitalAuthorizationDenied("fixed capital authority is unavailable")
+    recorded = _persist_entry_intent(
+        strategy,
+        client_order_id=request_id,
+        instrument_id=normalized_instrument,
+        side=normalized_side,
+        position_side=normalized_position_side,
+        desired_capital=capital,
+        desired_quantity=quantity,
+        price_evidence=price,
+        price_evidence_source=normalized_price_source,
+        leverage=normalized_leverage,
+        margin_mode=normalized_margin_mode,
+        price_evidence_at=price_evidence_at,
+        authority=authority,
+    )
+    if not recorded:
+        if mode == "enforce":
+            raise FixedCapitalAuthorizationDenied(
+                "immutable ENTRY_INTENT was not persisted"
+            )
         return FixedCapitalEntryPreparation(
             mode="observe",
             submitted_quantity=quantity,
+            authority=authority,
+        )
+    if authority is None:
+        return FixedCapitalEntryPreparation(
+            mode="observe",
+            submitted_quantity=quantity,
+            request_id=request_id,
+            instrument_id=normalized_instrument,
+            position_side=normalized_position_side,
+            desired_leverage=normalized_leverage,
+            desired_margin_type=normalized_margin_mode,
         )
 
     client = getattr(strategy, "_nui_client", None)
-    if client is None or not hasattr(client, "record_strategy_entry_intent"):
-        if mode == "enforce":
-            raise FixedCapitalAuthorizationDenied("ENTRY_INTENT client is unavailable")
-        return FixedCapitalEntryPreparation(
-            mode="observe",
-            submitted_quantity=quantity,
-            authority=authority,
-        )
     try:
-        request_id = _canonical_text(client_order_id, "client_order_id")
-        normalized_side = _canonical_text(side, "side").upper()
-        if normalized_side not in {"BUY", "SELL"}:
-            raise ValueError("entry side must be BUY or SELL")
-        normalized_position_side = _canonical_text(
-            position_side, "position_side"
-        ).upper()
-        pool = _runtime.policy.pool
-        if pool == "binance_spot":
-            normalized_leverage: Decimal | None = Decimal("1")
-            normalized_margin_mode: str | None = "SPOT"
-        elif leverage is not None and str(margin_mode or "").strip():
-            normalized_leverage = _authoritative_decimal(leverage, "leverage")
-            normalized_margin_mode = str(margin_mode).strip().upper()
-        else:
-            normalized_leverage = None
-            normalized_margin_mode = None
-    except (TypeError, ValueError) as exc:
-        if mode == "enforce":
-            raise FixedCapitalAuthorizationDenied(
-                "fixed capital entry identity is invalid"
-            ) from exc
-        _safe_log(
-            strategy,
-            "warning",
-            "[ACCOUNTING] observe fixed capital entry identity is malformed",
-        )
-        return FixedCapitalEntryPreparation(
-            mode="observe",
-            submitted_quantity=quantity,
-            authority=authority,
-        )
-
-    try:
-        recorded = client.record_strategy_entry_intent(
-            request_id=request_id,
-            pool=pool,
-            client_order_id=request_id,
-            instrument_id=_canonical_text(instrument_id, "instrument_id"),
-            side=normalized_side,
-            position_side=normalized_position_side,
-            desired_capital=capital,
-            desired_quantity=quantity,
-            desired_notional=quantity * price,
-            leverage=normalized_leverage,
-            margin_mode=normalized_margin_mode,
-            intent_config_hash=_runtime.policy.policy_hash,
-            price_evidence=price,
-            price_evidence_source=_canonical_text(
-                price_evidence_source, "price_evidence_source"
-            ),
-            price_evidence_at=price_evidence_at,
-            trader_id=str(getattr(strategy, "id", "") or "") or None,
-            order_type="MARKET",
-            authority_epoch_id=authority.epoch_id,
-            authority_allocation_version=authority.allocation_version,
-            authority_allocation_config_hash=authority.allocation_config_hash,
-            authority_capital_adjustment_version=authority.capital_adjustment_version,
-            authority_capital_adjustment_hash=authority.capital_adjustment_hash,
-            authority_frozen_allocated_budget=authority.frozen_allocated_budget,
-        )
-        if recorded is not True:
-            raise FixedCapitalAuthorizationDenied("immutable ENTRY_INTENT was not persisted")
         if not hasattr(client, "prepare_strategy_capital_reservation"):
             raise FixedCapitalAuthorizationDenied("reservation client is unavailable")
         prepared = client.prepare_strategy_capital_reservation(
             pool=pool,
             request_id=request_id,
-            instrument_id=_canonical_text(instrument_id, "instrument_id"),
+            instrument_id=normalized_instrument,
             position_side=normalized_position_side,
             order_class=_canonical_text(order_class, "order_class").upper(),
             side=normalized_side,
@@ -1247,7 +1349,7 @@ def prepare_fixed_capital_entry(
                 observation=getattr(prepared, "observation", None),
                 native_side=getattr(prepared, "native_side", None),
                 request_id=request_id,
-                instrument_id=_canonical_text(instrument_id, "instrument_id"),
+                instrument_id=normalized_instrument,
                 position_side=normalized_position_side,
                 desired_leverage=normalized_leverage,
                 desired_margin_type=normalized_margin_mode,
@@ -1292,7 +1394,7 @@ def prepare_fixed_capital_entry(
             claim_id=claim_id,
             native_side=native_side,
             request_id=request_id,
-            instrument_id=_canonical_text(instrument_id, "instrument_id"),
+            instrument_id=normalized_instrument,
             position_side=normalized_position_side,
             desired_leverage=normalized_leverage,
             desired_margin_type=normalized_margin_mode,
@@ -1822,57 +1924,20 @@ def record_shadow_entry_intent(
             current_desired_capital=current_desired_capital,
             shadow_multiplier=shadow_multiplier,
         )
-        client = getattr(strategy, "_nui_client", None)
-        if client is None or not hasattr(client, "record_strategy_entry_intent"):
-            _safe_log(strategy, "warning", "[ACCOUNTING] entry intent client unavailable")
-            return False
-
-        quantity = _decimal(desired_quantity, "desired_quantity")
-        price = _decimal(price_evidence, "price_evidence")
-        desired = comparison.current_desired_capital
-        if policy.pool == "binance_spot":
-            normalized_leverage: Decimal | None = Decimal("1")
-            normalized_margin_mode: str | None = "SPOT"
-        elif leverage is None and margin_mode is None:
-            normalized_leverage = None
-            normalized_margin_mode = None
-        elif leverage is not None and str(margin_mode or "").strip():
-            normalized_leverage = _decimal(leverage, "leverage")
-            normalized_margin_mode = str(margin_mode).strip().upper()
-        else:
-            _safe_log(
-                strategy,
-                "warning",
-                "[ACCOUNTING] entry intent omitted: incomplete leverage/margin evidence",
-            )
-            return False
-        coid = str(client_order_id).strip()
-        if not coid:
-            _safe_log(
-                strategy,
-                "warning",
-                "[ACCOUNTING] entry intent omitted: client order ID missing",
-            )
-            return False
-
-        recorded = client.record_strategy_entry_intent(
-            request_id=coid,
-            pool=policy.pool,
-            client_order_id=coid,
-            instrument_id=str(instrument_id),
-            side=str(side).upper(),
-            position_side=str(position_side).upper(),
-            desired_capital=desired,
-            desired_quantity=quantity,
-            desired_notional=quantity * price,
-            leverage=normalized_leverage,
-            margin_mode=normalized_margin_mode,
-            intent_config_hash=policy.policy_hash,
-            price_evidence=price,
-            price_evidence_source=str(price_evidence_source),
+        recorded = _persist_entry_intent(
+            strategy,
+            client_order_id=client_order_id,
+            instrument_id=instrument_id,
+            side=side,
+            position_side=position_side,
+            desired_capital=comparison.current_desired_capital,
+            desired_quantity=desired_quantity,
+            price_evidence=price_evidence,
+            price_evidence_source=price_evidence_source,
+            leverage=leverage,
+            margin_mode=margin_mode,
             price_evidence_at=price_evidence_at,
-            trader_id=str(getattr(strategy, "id", "") or "") or None,
-            order_type="MARKET",
+            authority=None,
         )
 
         if comparison.delta is not None:
@@ -1883,7 +1948,7 @@ def record_shadow_entry_intent(
                 f"current={comparison.current_desired_capital} "
                 f"frozen={comparison.shadow_desired_capital} delta={comparison.delta}",
             )
-        return bool(recorded)
+        return recorded
     except Exception as exc:
         _safe_log(
             strategy,

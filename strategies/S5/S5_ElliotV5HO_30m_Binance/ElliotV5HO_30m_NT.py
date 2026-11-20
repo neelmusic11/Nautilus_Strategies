@@ -127,6 +127,10 @@ def _prepare_accounted_entry_order(
     desired_capital = Decimal(str(strategy.cfg.initial_equity)) * multiplier
     client_order_id = strategy.order_factory.generate_client_order_id()
     coid = client_order_id.value
+    authority = None
+    leverage = None
+    margin_mode = None
+    params = None
     try:
         authority = read_fixed_capital_authority(strategy)
         if authority is not None:
@@ -170,7 +174,26 @@ def _prepare_accounted_entry_order(
             raise FixedCapitalAuthorizationDenied(
                 "observed leverage is not initialized",
             )
+    except Exception as exc:
+        if mode == "enforce":
+            log.warning(
+                "fixed-capital entry denied for %s (%s)",
+                instrument_id,
+                type(exc).__name__,
+            )
+            return None
+        log.warning(
+            "observe accounting unavailable for %s (%s); submission unchanged",
+            instrument_id,
+            type(exc).__name__,
+        )
+        submitted = legacy_quantity
+        desired_capital = Decimal(str(strategy.cfg.initial_equity)) * multiplier
+        authority = None
+        leverage = None
+        margin_mode = None
 
+    try:
         prepared = prepare_fixed_capital_entry(
             strategy,
             client_order_id=coid,
@@ -186,7 +209,6 @@ def _prepare_accounted_entry_order(
             expires_at=datetime.now(timezone.utc) + timedelta(minutes=2),
             authority=authority,
         )
-        params = None
         if mode == "enforce":
             owner = configured_fixed_capital_owner_instance_id(strategy)
             route = authorize_fixed_capital_route(
@@ -221,7 +243,7 @@ def _prepare_accounted_entry_order(
             )
             return None
         log.warning(
-            "observe accounting unavailable for %s (%s); submission unchanged",
+            "observe intent persistence unavailable for %s (%s); submission unchanged",
             instrument_id,
             type(exc).__name__,
         )

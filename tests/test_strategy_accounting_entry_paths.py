@@ -28,9 +28,10 @@ def _capital_policy(pool: str = "binance_usdtm_futures", mode: str = "signal_wei
 
 
 class _Client:
-    def __init__(self, snapshot=None, *, result=True):
+    def __init__(self, snapshot=None, *, result=True, intent_error=None):
         self.snapshot = snapshot
         self.result = result
+        self.intent_error = intent_error
         self.reads = []
         self.intents = []
         self.reservation_writes = []
@@ -43,6 +44,8 @@ class _Client:
 
     def record_strategy_entry_intent(self, **kwargs):
         self.intents.append(kwargs)
+        if self.intent_error is not None:
+            raise self.intent_error
         return self.result
 
     def reserve_strategy_capital(self, **kwargs):
@@ -72,13 +75,17 @@ def _strategy(client):
     )
 
 
-def _configure(*, accounting_mode="shadow", runtime_mode="demo", policy=None):
+def _configure(
+    *, accounting_mode="shadow", runtime_mode="demo", policy=None,
+    reservation_mode="off",
+):
     from strategies.shared.strategy_capital import configure_strategy_capital_runtime
 
     configure_strategy_capital_runtime(
         accounting_mode=accounting_mode,
         runtime_mode=runtime_mode,
         policy=policy or _capital_policy(),
+        reservation_mode=reservation_mode,
     )
 
 
@@ -585,7 +592,10 @@ def test_s3_enforce_uses_observed_risk_fixed_basis_and_exact_route(monkeypatch):
     assert submitted[0][1]["params"] == route.params
 
 
-@pytest.mark.parametrize("failure_phase", ("none", "before_seam", "after_seam"))
+@pytest.mark.parametrize(
+    "failure_phase",
+    ("none", "before_seam", "after_seam", "intent_false", "intent_raise"),
+)
 def test_s3_observe_evaluates_observed_risk_once_and_submits_local_quantity(
     monkeypatch,
     failure_phase,
@@ -593,6 +603,7 @@ def test_s3_observe_evaluates_observed_risk_once_and_submits_local_quantity(
     from strategies.S3.S3_MacheteV8b_Binance import MacheteV8b_NT as module
 
     events, submitted, captured = [], [], {}
+    real_prepare = module.prepare_fixed_capital_entry
     order = SimpleNamespace(client_order_id=SimpleNamespace(value="S3-CID"))
     instrument = SimpleNamespace(make_qty=lambda value: Decimal(str(value)))
     strategy = SimpleNamespace(
@@ -620,6 +631,17 @@ def test_s3_observe_evaluates_observed_risk_once_and_submits_local_quantity(
         ),
     )
     authority = SimpleNamespace(frozen_allocated_budget=Decimal("1000"))
+    intent_client = None
+    if failure_phase in {"before_seam", "intent_false", "intent_raise"}:
+        _configure(reservation_mode="observe")
+        intent_client = _Client(
+            result=failure_phase != "intent_false",
+            intent_error=(
+                RuntimeError("intent persistence unavailable")
+                if failure_phase == "intent_raise" else None
+            ),
+        )
+        strategy._nui_client = intent_client
 
     monkeypatch.setattr(module, "build_hedging_position_id", lambda *args: "PID")
     monkeypatch.setattr(module, "configured_capital_reservation_mode", lambda: "observe")
@@ -647,6 +669,8 @@ def test_s3_observe_evaluates_observed_risk_once_and_submits_local_quantity(
     def prepare(*args, **kwargs):
         events.append("prepare")
         captured.update(kwargs)
+        if intent_client is not None:
+            return real_prepare(*args, **kwargs)
         if failure_phase == "after_seam":
             raise RuntimeError("post-intent evidence unavailable")
         return SimpleNamespace(mode="observe")
@@ -661,19 +685,32 @@ def test_s3_observe_evaluates_observed_risk_once_and_submits_local_quantity(
 
     expected = ["authority"]
     if failure_phase != "before_seam":
-        expected += ["size", "risk_read", "prepare"]
+        expected += ["size", "risk_read"]
+    expected += ["prepare"]
     expected += ["pending", "submit"]
     assert events == expected
-    if failure_phase != "before_seam":
-        assert captured["client_order_id"] == order.client_order_id.value
-        assert captured["desired_quantity"] == Decimal("0.24")
-        assert captured["desired_capital"] == Decimal("24.00")
-        assert captured["desired_quantity"] * captured["price_evidence"] == (
-            Decimal(str(order.quantity)) * Decimal("100")
-        )
-        assert captured["authority"] is authority
-        assert captured["leverage"] == Decimal("7")
-        assert captured["margin_mode"] == "ISOLATED"
+    assert captured["client_order_id"] == order.client_order_id.value
+    assert captured["desired_quantity"] == Decimal("0.24")
+    assert captured["desired_capital"] == Decimal("24.00")
+    assert captured["desired_quantity"] * captured["price_evidence"] == (
+        Decimal(str(order.quantity)) * Decimal("100")
+    )
+    assert captured["authority"] is (
+        None if failure_phase == "before_seam" else authority
+    )
+    assert captured["leverage"] == (
+        None if failure_phase == "before_seam" else Decimal("7")
+    )
+    assert captured["margin_mode"] == (
+        None if failure_phase == "before_seam" else "ISOLATED"
+    )
+    if intent_client is not None:
+        assert len(intent_client.intents) == 1
+        intent = intent_client.intents[0]
+        assert intent["client_order_id"] == order.client_order_id.value
+        assert intent["desired_quantity"] == Decimal("0.24")
+        assert intent["desired_notional"] == Decimal("24.00")
+        assert intent["authority_epoch_id"] is None
     assert order.created_with["client_order_id"] is order.client_order_id
     assert order.quantity == Decimal("0.24")
     assert submitted[0][1]["params"] is None
@@ -1075,7 +1112,10 @@ def test_s4_s5_enforce_authorizes_before_state_and_submits_exact_route(
         ("strategies.S5.S5_ElliotV5HO_30m_Binance.ElliotV5HO_30m_NT", "ElliotV5HO_30m_NTStrategy", "bar_count_30m"),
     ),
 )
-@pytest.mark.parametrize("failure_phase", ("none", "before_seam", "after_seam"))
+@pytest.mark.parametrize(
+    "failure_phase",
+    ("none", "before_seam", "after_seam", "intent_false", "intent_raise"),
+)
 def test_s4_s5_observe_evaluates_observed_risk_once_and_submits_legacy_quantity(
     monkeypatch, module_name, class_name, bar_count_name, failure_phase,
 ):
@@ -1083,6 +1123,7 @@ def test_s4_s5_observe_evaluates_observed_risk_once_and_submits_legacy_quantity(
 
     module = importlib.import_module(module_name)
     events, submitted, captured = [], [], {}
+    real_prepare = module.prepare_fixed_capital_entry
     order = SimpleNamespace(client_order_id=SimpleNamespace(value="CID"))
     instrument_id = SimpleNamespace(symbol=SimpleNamespace(value="ETHUSDT-PERP"))
     instrument = SimpleNamespace(make_qty=lambda value: Decimal(str(value)))
@@ -1111,6 +1152,17 @@ def test_s4_s5_observe_evaluates_observed_risk_once_and_submits_legacy_quantity(
             events.append("submit"), submitted.append((args, kwargs)),
         ),
     )
+    intent_client = None
+    if failure_phase in {"before_seam", "intent_false", "intent_raise"}:
+        _configure(reservation_mode="observe")
+        intent_client = _Client(
+            result=failure_phase != "intent_false",
+            intent_error=(
+                RuntimeError("intent persistence unavailable")
+                if failure_phase == "intent_raise" else None
+            ),
+        )
+        strategy._nui_client = intent_client
     monkeypatch.setattr(module, "configured_capital_reservation_mode", lambda: "observe")
     monkeypatch.setattr(module, "configured_futures_risk_target", lambda *_: None)
     monkeypatch.setattr(
@@ -1137,6 +1189,8 @@ def test_s4_s5_observe_evaluates_observed_risk_once_and_submits_legacy_quantity(
     def prepare(*args, **kwargs):
         events.append("prepare")
         captured.update(kwargs)
+        if intent_client is not None:
+            return real_prepare(*args, **kwargs)
         if failure_phase == "after_seam":
             raise RuntimeError("post-intent evidence unavailable")
         return SimpleNamespace(mode="observe")
@@ -1154,19 +1208,32 @@ def test_s4_s5_observe_evaluates_observed_risk_once_and_submits_legacy_quantity(
 
     expected = ["authority"]
     if failure_phase != "before_seam":
-        expected += ["size", "risk_read", "prepare"]
+        expected += ["size", "risk_read"]
+    expected += ["prepare"]
     expected += ["pending", "submit"]
     assert events == expected
-    if failure_phase != "before_seam":
-        assert captured["client_order_id"] == order.client_order_id.value
-        assert captured["desired_quantity"] == Decimal("0.3996")
-        assert captured["desired_capital"] == Decimal("39.9600")
-        assert captured["desired_quantity"] * captured["price_evidence"] == (
-            Decimal(str(order.quantity)) * Decimal("100")
-        )
-        assert captured["authority"] is authority
-        assert captured["leverage"] == Decimal("5")
-        assert captured["margin_mode"] == "ISOLATED"
+    assert captured["client_order_id"] == order.client_order_id.value
+    assert captured["desired_quantity"] == Decimal("0.3996")
+    assert captured["desired_capital"] == Decimal("39.9600")
+    assert captured["desired_quantity"] * captured["price_evidence"] == (
+        Decimal(str(order.quantity)) * Decimal("100")
+    )
+    assert captured["authority"] is (
+        None if failure_phase == "before_seam" else authority
+    )
+    assert captured["leverage"] == (
+        None if failure_phase == "before_seam" else Decimal("5")
+    )
+    assert captured["margin_mode"] == (
+        None if failure_phase == "before_seam" else "ISOLATED"
+    )
+    if intent_client is not None:
+        assert len(intent_client.intents) == 1
+        intent = intent_client.intents[0]
+        assert intent["client_order_id"] == order.client_order_id.value
+        assert intent["desired_quantity"] == Decimal("0.3996")
+        assert intent["desired_notional"] == Decimal("39.9600")
+        assert intent["authority_epoch_id"] is None
     assert order.created_with["client_order_id"] is order.client_order_id
     assert order.quantity == Decimal("0.3996")
     assert submitted[0][1]["params"] is None
@@ -1463,7 +1530,10 @@ def test_s6_enforce_submits_fixed_quantity_and_exact_accounting_route(monkeypatc
     assert captured["authority"] is authority
 
 
-@pytest.mark.parametrize("failure_phase", ("none", "before_seam", "after_seam"))
+@pytest.mark.parametrize(
+    "failure_phase",
+    ("none", "before_seam", "after_seam", "intent_false", "intent_raise"),
+)
 def test_s6_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
     monkeypatch,
     failure_phase,
@@ -1471,6 +1541,7 @@ def test_s6_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
     from strategies.S6.S6_AdaptiveTrend_V11_HO_Binance import AdaptiveTrendV11_NT as module
 
     events, submitted, captured = [], [], {}
+    real_prepare = module.prepare_fixed_capital_entry
     order = SimpleNamespace(client_order_id=SimpleNamespace(value="S6-CID"))
     instrument = SimpleNamespace(make_qty=lambda value: Decimal(str(value)))
     strategy = SimpleNamespace(
@@ -1502,6 +1573,17 @@ def test_s6_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
         ),
         id="S6",
     )
+    intent_client = None
+    if failure_phase in {"before_seam", "intent_false", "intent_raise"}:
+        _configure(reservation_mode="observe")
+        intent_client = _Client(
+            result=failure_phase != "intent_false",
+            intent_error=(
+                RuntimeError("intent persistence unavailable")
+                if failure_phase == "intent_raise" else None
+            ),
+        )
+        strategy._nui_client = intent_client
     monkeypatch.setattr(module, "get_strategy_equity", lambda _: 650)
     monkeypatch.setattr(module, "quantize_qty_to_step", lambda value, *args, **kwargs: value)
     monkeypatch.setattr(module, "configured_capital_reservation_mode", lambda: "observe")
@@ -1523,6 +1605,8 @@ def test_s6_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
     def prepare(*args, **kwargs):
         events.append("prepare")
         captured.update(kwargs)
+        if intent_client is not None:
+            return real_prepare(*args, **kwargs)
         if failure_phase == "after_seam":
             raise RuntimeError("post-intent evidence unavailable")
         return SimpleNamespace(mode="observe")
@@ -1541,17 +1625,26 @@ def test_s6_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
 
     expected = ["authority"]
     if failure_phase != "before_seam":
-        expected += ["size", "prepare"]
+        expected += ["size"]
+    expected += ["prepare"]
     expected += ["pending", "submit"]
     assert events == expected
-    if failure_phase != "before_seam":
-        assert captured["client_order_id"] == order.client_order_id.value
-        assert captured["desired_quantity"] == Decimal("0.6175")
-        assert captured["desired_capital"] == Decimal("61.75")
-        assert captured["desired_quantity"] * captured["price_evidence"] == (
-            Decimal(str(order.quantity)) * Decimal("100")
-        )
-        assert captured["authority"] is authority
+    assert captured["client_order_id"] == order.client_order_id.value
+    assert captured["desired_quantity"] == Decimal("0.6175")
+    assert captured["desired_capital"] == Decimal("61.75")
+    assert captured["desired_quantity"] * captured["price_evidence"] == (
+        Decimal(str(order.quantity)) * Decimal("100")
+    )
+    assert captured["authority"] is (
+        None if failure_phase == "before_seam" else authority
+    )
+    if intent_client is not None:
+        assert len(intent_client.intents) == 1
+        intent = intent_client.intents[0]
+        assert intent["client_order_id"] == order.client_order_id.value
+        assert intent["desired_quantity"] == Decimal("0.6175")
+        assert intent["desired_notional"] == Decimal("61.7500")
+        assert intent["authority_epoch_id"] is None
     assert order.created_with["client_order_id"] is order.client_order_id
     assert Decimal(str(order.quantity)) == Decimal("0.6175")
     assert submitted[0][1]["params"] is None
@@ -1704,7 +1797,10 @@ def test_s8_enforce_routes_fixed_quantity_with_policy_risk_target(monkeypatch):
     assert captured["authority"] is authority
 
 
-@pytest.mark.parametrize("failure_phase", ("none", "before_seam", "after_seam"))
+@pytest.mark.parametrize(
+    "failure_phase",
+    ("none", "before_seam", "after_seam", "intent_false", "intent_raise"),
+)
 def test_s8_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
     monkeypatch,
     failure_phase,
@@ -1712,6 +1808,7 @@ def test_s8_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
     from strategies.S8.S8_ElliotV5HO_5m_Binance import ElliotV5HO_5m_NT as module
 
     events, submitted, captured = [], [], {}
+    real_prepare = module.prepare_fixed_capital_entry
     order = SimpleNamespace(client_order_id=SimpleNamespace(value="S8-CID"))
     instrument = SimpleNamespace(make_qty=lambda value: Decimal(str(value)))
     strategy = SimpleNamespace(
@@ -1740,6 +1837,17 @@ def test_s8_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
             events.append("submit"), submitted.append((args, kwargs)),
         ),
     )
+    intent_client = None
+    if failure_phase in {"before_seam", "intent_false", "intent_raise"}:
+        _configure(reservation_mode="observe")
+        intent_client = _Client(
+            result=failure_phase != "intent_false",
+            intent_error=(
+                RuntimeError("intent persistence unavailable")
+                if failure_phase == "intent_raise" else None
+            ),
+        )
+        strategy._nui_client = intent_client
     monkeypatch.setattr(module, "configured_capital_reservation_mode", lambda: "observe")
     authority = SimpleNamespace(frozen_allocated_budget=Decimal("1000"))
     def read_authority(*_):
@@ -1759,6 +1867,8 @@ def test_s8_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
     def prepare(*args, **kwargs):
         events.append("prepare")
         captured.update(kwargs)
+        if intent_client is not None:
+            return real_prepare(*args, **kwargs)
         if failure_phase == "after_seam":
             raise RuntimeError("post-intent evidence unavailable")
         return SimpleNamespace(mode="observe")
@@ -1776,17 +1886,26 @@ def test_s8_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
 
     expected = ["authority"]
     if failure_phase != "before_seam":
-        expected += ["size", "prepare"]
+        expected += ["size"]
+    expected += ["prepare"]
     expected += ["pending", "submit"]
     assert events == expected
-    if failure_phase != "before_seam":
-        assert captured["client_order_id"] == order.client_order_id.value
-        assert captured["desired_quantity"] == Decimal("0.1998")
-        assert captured["desired_capital"] == Decimal("19.9800")
-        assert captured["desired_quantity"] * captured["price_evidence"] == (
-            Decimal(str(order.quantity)) * Decimal("100")
-        )
-        assert captured["authority"] is authority
+    assert captured["client_order_id"] == order.client_order_id.value
+    assert captured["desired_quantity"] == Decimal("0.1998")
+    assert captured["desired_capital"] == Decimal("19.9800")
+    assert captured["desired_quantity"] * captured["price_evidence"] == (
+        Decimal(str(order.quantity)) * Decimal("100")
+    )
+    assert captured["authority"] is (
+        None if failure_phase == "before_seam" else authority
+    )
+    if intent_client is not None:
+        assert len(intent_client.intents) == 1
+        intent = intent_client.intents[0]
+        assert intent["client_order_id"] == order.client_order_id.value
+        assert intent["desired_quantity"] == Decimal("0.1998")
+        assert intent["desired_notional"] == Decimal("19.9800")
+        assert intent["authority_epoch_id"] is None
     assert order.created_with["client_order_id"] is order.client_order_id
     assert order.quantity == Decimal("0.1998")
     assert submitted[0][1]["params"] is None
@@ -1894,7 +2013,10 @@ def test_s11_enforce_submits_fixed_spot_quantity_with_both_route(monkeypatch):
     assert captured["authority"] is authority
 
 
-@pytest.mark.parametrize("failure_phase", ("none", "before_seam", "after_seam"))
+@pytest.mark.parametrize(
+    "failure_phase",
+    ("none", "before_seam", "after_seam", "intent_false", "intent_raise"),
+)
 def test_s11_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
     monkeypatch,
     failure_phase,
@@ -1902,6 +2024,7 @@ def test_s11_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
     from strategies.S11.S11_ns4dca_Binance import Newstrategy4dcaCTL_NT as module
 
     events, submitted, captured = [], [], {}
+    real_prepare = module.prepare_fixed_capital_entry
     order = SimpleNamespace(client_order_id=SimpleNamespace(value="S11-CID"))
     instrument = SimpleNamespace(make_qty=lambda value: Decimal(str(value)))
     strategy = SimpleNamespace(
@@ -1927,6 +2050,20 @@ def test_s11_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
         ),
         id="S11",
     )
+    intent_client = None
+    if failure_phase in {"before_seam", "intent_false", "intent_raise"}:
+        _configure(
+            policy=_capital_policy(pool="binance_spot", mode="fixed_fraction"),
+            reservation_mode="observe",
+        )
+        intent_client = _Client(
+            result=failure_phase != "intent_false",
+            intent_error=(
+                RuntimeError("intent persistence unavailable")
+                if failure_phase == "intent_raise" else None
+            ),
+        )
+        strategy._nui_client = intent_client
     monkeypatch.setattr(module, "quantize_qty_to_step", lambda value, *args, **kwargs: value)
     monkeypatch.setattr(module, "configured_fixed_fraction", lambda: Decimal("0.25"))
     monkeypatch.setattr(module, "configured_capital_reservation_mode", lambda: "observe")
@@ -1948,6 +2085,8 @@ def test_s11_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
     def prepare(*args, **kwargs):
         events.append("prepare")
         captured.update(kwargs)
+        if intent_client is not None:
+            return real_prepare(*args, **kwargs)
         if failure_phase == "after_seam":
             raise RuntimeError("post-intent evidence unavailable")
         return SimpleNamespace(mode="observe")
@@ -1962,17 +2101,26 @@ def test_s11_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
 
     expected = ["authority"]
     if failure_phase != "before_seam":
-        expected += ["size", "prepare"]
+        expected += ["size"]
+    expected += ["prepare"]
     expected += ["pending", "submit"]
     assert events == expected
-    if failure_phase != "before_seam":
-        assert captured["client_order_id"] == order.client_order_id.value
-        assert captured["desired_quantity"] == Decimal("4.0")
-        assert captured["desired_capital"] == Decimal("100")
-        assert captured["desired_quantity"] * captured["price_evidence"] == (
-            Decimal(str(order.quantity)) * Decimal("25")
-        )
-        assert captured["authority"] is authority
+    assert captured["client_order_id"] == order.client_order_id.value
+    assert captured["desired_quantity"] == Decimal("4.0")
+    assert captured["desired_capital"] == Decimal("100")
+    assert captured["desired_quantity"] * captured["price_evidence"] == (
+        Decimal(str(order.quantity)) * Decimal("25")
+    )
+    assert captured["authority"] is (
+        None if failure_phase == "before_seam" else authority
+    )
+    if intent_client is not None:
+        assert len(intent_client.intents) == 1
+        intent = intent_client.intents[0]
+        assert intent["client_order_id"] == order.client_order_id.value
+        assert intent["desired_quantity"] == Decimal("4.0")
+        assert intent["desired_notional"] == Decimal("100.0")
+        assert intent["authority_epoch_id"] is None
     assert order.created_with["client_order_id"] is order.client_order_id
     assert order.quantity == Decimal("4.0")
     assert submitted[0][1]["params"] is None

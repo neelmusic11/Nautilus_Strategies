@@ -3237,6 +3237,7 @@ class AdaptiveTrendV11_NTStrategy(
                 desired_capital = current_basis * shadow_multiplier
                 client_order_id = self.order_factory.generate_client_order_id()
                 coid = getattr(client_order_id, "value", str(client_order_id))
+                authority = None
                 try:
                     authority = read_fixed_capital_authority(self)
                     if authority is not None:
@@ -3259,6 +3260,22 @@ class AdaptiveTrendV11_NTStrategy(
                         raise FixedCapitalAuthorizationDenied(
                             "S6 policy risk target is unavailable",
                         )
+                except Exception as exc:
+                    if reservation_mode == "enforce":
+                        log.warning(
+                            f"[NT] ENTRY DENIED: {sym} {direction} "
+                            f"fixed-capital authorization unavailable ({type(exc).__name__})"
+                        )
+                        return
+                    log.warning(
+                        f"[NT] observe accounting unavailable for {sym} "
+                        f"({type(exc).__name__}); submission unchanged"
+                    )
+                    submitted_qty = qty
+                    desired_capital = current_basis * shadow_multiplier
+                    authority = None
+
+                try:
                     prepared = prepare_fixed_capital_entry(
                         self,
                         client_order_id=coid,
@@ -3305,11 +3322,12 @@ class AdaptiveTrendV11_NTStrategy(
                     if reservation_mode == "enforce":
                         log.warning(
                             f"[NT] ENTRY DENIED: {sym} {direction} "
-                            f"fixed-capital authorization unavailable ({type(exc).__name__})"
+                            "fixed-capital intent unavailable "
+                            f"({type(exc).__name__})"
                         )
                         return
                     log.warning(
-                        f"[NT] observe accounting unavailable for {sym} "
+                        f"[NT] observe intent persistence unavailable for {sym} "
                         f"({type(exc).__name__}); submission unchanged"
                     )
                     submitted_qty = qty

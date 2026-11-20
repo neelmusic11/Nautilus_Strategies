@@ -1368,6 +1368,8 @@ class ElliotV5HO_NT(
             leverage_evidence = getattr(self, "_entry_leverage_evidence", None)
             client_order_id = self.order_factory.generate_client_order_id()
             coid = client_order_id.value
+            authority = None
+            params = None
             try:
                 authority = read_fixed_capital_authority(self)
                 if authority is not None:
@@ -1388,6 +1390,25 @@ class ElliotV5HO_NT(
                     raise FixedCapitalAuthorizationDenied(
                         "S8 policy risk target is unavailable",
                     )
+            except Exception as exc:
+                if reservation_mode == "enforce":
+                    log.warning(
+                        "[SL-04] %s fixed-capital entry denied (%s)",
+                        canon,
+                        type(exc).__name__,
+                    )
+                    return
+                log.warning(
+                    "[SL-04] %s observe accounting unavailable (%s); "
+                    "submission unchanged",
+                    canon,
+                    type(exc).__name__,
+                )
+                submitted_qty = qty
+                desired_capital = Decimal(str(self.cfg.initial_equity)) * multiplier
+                authority = None
+
+            try:
                 prepared = prepare_fixed_capital_entry(
                     self,
                     client_order_id=coid,
@@ -1403,7 +1424,6 @@ class ElliotV5HO_NT(
                     expires_at=datetime.now(timezone.utc) + timedelta(minutes=2),
                     authority=authority,
                 )
-                params = None
                 if reservation_mode == "enforce":
                     owner = configured_fixed_capital_owner_instance_id(self)
                     venue_symbol = inst_id.symbol.value.removesuffix("-PERP")
@@ -1439,7 +1459,7 @@ class ElliotV5HO_NT(
                     )
                     return
                 log.warning(
-                    "[SL-04] %s observe accounting unavailable (%s); "
+                    "[SL-04] %s observe intent persistence unavailable (%s); "
                     "submission unchanged",
                     canon,
                     type(exc).__name__,

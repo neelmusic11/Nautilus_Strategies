@@ -1217,6 +1217,8 @@ class Newstrategy4dcaCTL_NTStrategy(
                 desired_capital = Decimal(str(STAKE_AMOUNT))
                 client_order_id = self.order_factory.generate_client_order_id()
                 coid = client_order_id.value
+                authority = None
+                params = None
                 try:
                     if multiplier is None or multiplier <= 0:
                         raise FixedCapitalAuthorizationDenied(
@@ -1237,6 +1239,25 @@ class Newstrategy4dcaCTL_NTStrategy(
                                 )
                             submitted_qty = sizing.quantity
                             desired_capital = sizing.desired_capital
+                except Exception as exc:
+                    if reservation_mode == "enforce":
+                        log.warning(
+                            "[ENTRY] %s fixed-capital entry denied (%s)",
+                            sym,
+                            type(exc).__name__,
+                        )
+                        return
+                    log.warning(
+                        "[ENTRY] %s observe accounting unavailable (%s); "
+                        "submission unchanged",
+                        sym,
+                        type(exc).__name__,
+                    )
+                    submitted_qty = qty
+                    desired_capital = Decimal(str(STAKE_AMOUNT))
+                    authority = None
+
+                try:
                     prepared = prepare_fixed_capital_entry(
                         self,
                         client_order_id=coid,
@@ -1252,7 +1273,6 @@ class Newstrategy4dcaCTL_NTStrategy(
                         expires_at=datetime.now(timezone.utc) + timedelta(minutes=2),
                         authority=authority,
                     )
-                    params = None
                     if reservation_mode == "enforce":
                         owner = configured_fixed_capital_owner_instance_id(self)
                         route = authorize_fixed_capital_route(
@@ -1286,7 +1306,7 @@ class Newstrategy4dcaCTL_NTStrategy(
                         )
                         return
                     log.warning(
-                        "[ENTRY] %s observe accounting unavailable (%s); "
+                        "[ENTRY] %s observe intent persistence unavailable (%s); "
                         "submission unchanged",
                         sym,
                         type(exc).__name__,

@@ -1567,6 +1567,10 @@ class MacheteV8b_NT(
             desired_capital = current_basis * shadow_multiplier
             client_order_id = self.order_factory.generate_client_order_id()
             coid = client_order_id.value
+            authority = None
+            leverage = None
+            margin_mode = None
+            params = None
             try:
                 authority = read_fixed_capital_authority(self)
                 if authority is not None:
@@ -1610,7 +1614,27 @@ class MacheteV8b_NT(
                     raise FixedCapitalAuthorizationDenied(
                         "observed leverage is not initialized",
                     )
+            except Exception as exc:
+                if reservation_mode == "enforce":
+                    log.warning(
+                        "[SL-05] %s fixed-capital entry denied (%s)",
+                        canon,
+                        type(exc).__name__,
+                    )
+                    return
+                log.warning(
+                    "[SL-05] %s observe accounting unavailable (%s); "
+                    "submission unchanged",
+                    canon,
+                    type(exc).__name__,
+                )
+                submitted_qty = qty
+                desired_capital = current_basis * shadow_multiplier
+                authority = None
+                leverage = None
+                margin_mode = None
 
+            try:
                 prepared = prepare_fixed_capital_entry(
                     self,
                     client_order_id=coid,
@@ -1626,7 +1650,6 @@ class MacheteV8b_NT(
                     expires_at=datetime.now(timezone.utc) + timedelta(minutes=2),
                     authority=authority,
                 )
-                params = None
                 if reservation_mode == "enforce":
                     owner_instance_id = configured_fixed_capital_owner_instance_id(self)
                     route = authorize_fixed_capital_route(
@@ -1652,7 +1675,6 @@ class MacheteV8b_NT(
                             "route quantity differs from fixed sizing",
                         )
                     params = route.params
-
             except Exception as exc:
                 if reservation_mode == "enforce":
                     log.warning(
@@ -1662,7 +1684,7 @@ class MacheteV8b_NT(
                     )
                     return
                 log.warning(
-                    "[SL-05] %s observe accounting unavailable (%s); "
+                    "[SL-05] %s observe intent persistence unavailable (%s); "
                     "submission unchanged",
                     canon,
                     type(exc).__name__,

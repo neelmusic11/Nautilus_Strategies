@@ -1430,13 +1430,6 @@ class ElliotV5HO_NT(
                             "route quantity differs from fixed sizing",
                         )
                     params = route.params
-                order = self.order_factory.market(
-                    instrument_id=inst_id,
-                    order_side=OrderSide.BUY,
-                    quantity=submitted_qty,
-                    time_in_force=TimeInForce.IOC,
-                    client_order_id=client_order_id,
-                )
             except Exception as exc:
                 if reservation_mode == "enforce":
                     log.warning(
@@ -1451,14 +1444,15 @@ class ElliotV5HO_NT(
                     canon,
                     type(exc).__name__,
                 )
-                order = self.order_factory.market(
-                    instrument_id=inst_id,
-                    order_side=OrderSide.BUY,
-                    quantity=qty,
-                    time_in_force=TimeInForce.IOC,
-                    client_order_id=client_order_id,
-                )
+                submitted_qty = qty
                 params = None
+            order = self.order_factory.market(
+                instrument_id=inst_id,
+                order_side=OrderSide.BUY,
+                quantity=submitted_qty,
+                time_in_force=TimeInForce.IOC,
+                client_order_id=client_order_id,
+            )
             self._entry_sequence[canon] = self._entry_sequence.get(canon, 0) + 1
             pid = build_hedging_position_id(
                 self.cfg.position_id_prefix.rstrip("-"),

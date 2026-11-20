@@ -1277,13 +1277,6 @@ class Newstrategy4dcaCTL_NTStrategy(
                                 "route quantity differs from fixed sizing",
                             )
                         params = route.params
-                    order = self.order_factory.market(
-                        instrument_id=iid,
-                        order_side=OrderSide.BUY,
-                        quantity=submitted_qty,
-                        time_in_force=TimeInForce.IOC,
-                        client_order_id=client_order_id,
-                    )
                 except Exception as exc:
                     if reservation_mode == "enforce":
                         log.warning(
@@ -1298,14 +1291,15 @@ class Newstrategy4dcaCTL_NTStrategy(
                         sym,
                         type(exc).__name__,
                     )
-                    order = self.order_factory.market(
-                        instrument_id=iid,
-                        order_side=OrderSide.BUY,
-                        quantity=qty,
-                        time_in_force=TimeInForce.IOC,
-                        client_order_id=client_order_id,
-                    )
+                    submitted_qty = qty
                     params = None
+                order = self.order_factory.market(
+                    instrument_id=iid,
+                    order_side=OrderSide.BUY,
+                    quantity=submitted_qty,
+                    time_in_force=TimeInForce.IOC,
+                    client_order_id=client_order_id,
+                )
                 self._pending_entries[coid] = sym
                 self.register_pending_entry(coid, _S11EntryMetadata(
                     entry_tag=tag,

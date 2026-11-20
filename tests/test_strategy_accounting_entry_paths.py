@@ -440,7 +440,7 @@ def test_task47_entry_paths_bind_one_pre_evidence_id_to_intent_and_fallback(
     assert reservation_source.index("generate_client_order_id()") < (
         reservation_source.index("read_fixed_capital_authority(")
     )
-    assert reservation_source.count("client_order_id=client_order_id") >= 2
+    assert reservation_source.count("client_order_id=client_order_id") == 1
     assert "desired_quantity=Decimal(str(submitted" in reservation_source
     assert "evaluated_qty" not in reservation_source
 
@@ -585,8 +585,10 @@ def test_s3_enforce_uses_observed_risk_fixed_basis_and_exact_route(monkeypatch):
     assert submitted[0][1]["params"] == route.params
 
 
+@pytest.mark.parametrize("failure_phase", ("none", "before_seam", "after_seam"))
 def test_s3_observe_evaluates_observed_risk_once_and_submits_local_quantity(
     monkeypatch,
+    failure_phase,
 ):
     from strategies.S3.S3_MacheteV8b_Binance import MacheteV8b_NT as module
 
@@ -607,7 +609,9 @@ def test_s3_observe_evaluates_observed_risk_once_and_submits_local_quantity(
         order_factory=SimpleNamespace(
             generate_client_order_id=lambda: order.client_order_id,
             market=lambda **kwargs: (
-                setattr(order, "quantity", kwargs["quantity"]), order,
+                setattr(order, "quantity", kwargs["quantity"]),
+                setattr(order, "created_with", kwargs),
+                order,
             )[-1],
         ),
         register_pending_entry=lambda *args: events.append("pending"),
@@ -626,10 +630,13 @@ def test_s3_observe_evaluates_observed_risk_once_and_submits_local_quantity(
             SimpleNamespace(symbol=symbol, leverage=7, margin_type="ISOLATED")
         ],
     )
-    monkeypatch.setattr(
-        module, "read_fixed_capital_authority",
-        lambda *_: events.append("authority") or authority,
-    )
+    def read_authority(*_):
+        events.append("authority")
+        if failure_phase == "before_seam":
+            raise RuntimeError("authority read unavailable")
+        return authority
+
+    monkeypatch.setattr(module, "read_fixed_capital_authority", read_authority)
     monkeypatch.setattr(
         module, "fixed_capital_quantity_to_step",
         lambda **_: events.append("size") or SimpleNamespace(
@@ -640,6 +647,8 @@ def test_s3_observe_evaluates_observed_risk_once_and_submits_local_quantity(
     def prepare(*args, **kwargs):
         events.append("prepare")
         captured.update(kwargs)
+        if failure_phase == "after_seam":
+            raise RuntimeError("post-intent evidence unavailable")
         return SimpleNamespace(mode="observe")
 
     monkeypatch.setattr(module, "prepare_fixed_capital_entry", prepare)
@@ -650,16 +659,22 @@ def test_s3_observe_evaluates_observed_risk_once_and_submits_local_quantity(
 
     module.MacheteV8b_NT._open_position(strategy, "ETH", SimpleNamespace(close=100))
 
-    assert events == ["authority", "size", "risk_read", "prepare", "pending", "submit"]
-    assert captured["client_order_id"] == order.client_order_id.value
-    assert captured["desired_quantity"] == Decimal("0.24")
-    assert captured["desired_capital"] == Decimal("24.00")
-    assert captured["desired_quantity"] * captured["price_evidence"] == (
-        Decimal(str(order.quantity)) * Decimal("100")
-    )
-    assert captured["authority"] is authority
-    assert captured["leverage"] == Decimal("7")
-    assert captured["margin_mode"] == "ISOLATED"
+    expected = ["authority"]
+    if failure_phase != "before_seam":
+        expected += ["size", "risk_read", "prepare"]
+    expected += ["pending", "submit"]
+    assert events == expected
+    if failure_phase != "before_seam":
+        assert captured["client_order_id"] == order.client_order_id.value
+        assert captured["desired_quantity"] == Decimal("0.24")
+        assert captured["desired_capital"] == Decimal("24.00")
+        assert captured["desired_quantity"] * captured["price_evidence"] == (
+            Decimal(str(order.quantity)) * Decimal("100")
+        )
+        assert captured["authority"] is authority
+        assert captured["leverage"] == Decimal("7")
+        assert captured["margin_mode"] == "ISOLATED"
+    assert order.created_with["client_order_id"] is order.client_order_id
     assert order.quantity == Decimal("0.24")
     assert submitted[0][1]["params"] is None
 
@@ -1060,8 +1075,9 @@ def test_s4_s5_enforce_authorizes_before_state_and_submits_exact_route(
         ("strategies.S5.S5_ElliotV5HO_30m_Binance.ElliotV5HO_30m_NT", "ElliotV5HO_30m_NTStrategy", "bar_count_30m"),
     ),
 )
+@pytest.mark.parametrize("failure_phase", ("none", "before_seam", "after_seam"))
 def test_s4_s5_observe_evaluates_observed_risk_once_and_submits_legacy_quantity(
-    monkeypatch, module_name, class_name, bar_count_name,
+    monkeypatch, module_name, class_name, bar_count_name, failure_phase,
 ):
     import importlib
 
@@ -1085,7 +1101,9 @@ def test_s4_s5_observe_evaluates_observed_risk_once_and_submits_legacy_quantity(
         order_factory=SimpleNamespace(
             generate_client_order_id=lambda: order.client_order_id,
             market=lambda **kwargs: (
-                setattr(order, "quantity", kwargs["quantity"]), order,
+                setattr(order, "quantity", kwargs["quantity"]),
+                setattr(order, "created_with", kwargs),
+                order,
             )[-1],
         ),
         register_pending_entry=lambda *args: events.append("pending"),
@@ -1102,10 +1120,13 @@ def test_s4_s5_observe_evaluates_observed_risk_once_and_submits_legacy_quantity(
         ],
     )
     authority = SimpleNamespace(frozen_allocated_budget=Decimal("1000"))
-    monkeypatch.setattr(
-        module, "read_fixed_capital_authority",
-        lambda *_: events.append("authority") or authority,
-    )
+    def read_authority(*_):
+        events.append("authority")
+        if failure_phase == "before_seam":
+            raise RuntimeError("authority read unavailable")
+        return authority
+
+    monkeypatch.setattr(module, "read_fixed_capital_authority", read_authority)
     monkeypatch.setattr(
         module, "fixed_capital_quantity_to_step",
         lambda **_: events.append("size") or SimpleNamespace(
@@ -1116,6 +1137,8 @@ def test_s4_s5_observe_evaluates_observed_risk_once_and_submits_legacy_quantity(
     def prepare(*args, **kwargs):
         events.append("prepare")
         captured.update(kwargs)
+        if failure_phase == "after_seam":
+            raise RuntimeError("post-intent evidence unavailable")
         return SimpleNamespace(mode="observe")
 
     monkeypatch.setattr(module, "prepare_fixed_capital_entry", prepare)
@@ -1129,18 +1152,80 @@ def test_s4_s5_observe_evaluates_observed_risk_once_and_submits_legacy_quantity(
         strategy, "ETH", state, entry_tag="tag", entry_price=100,
     )
 
-    assert events == ["authority", "size", "risk_read", "prepare", "pending", "submit"]
-    assert captured["client_order_id"] == order.client_order_id.value
-    assert captured["desired_quantity"] == Decimal("0.3996")
-    assert captured["desired_capital"] == Decimal("39.9600")
-    assert captured["desired_quantity"] * captured["price_evidence"] == (
-        Decimal(str(order.quantity)) * Decimal("100")
-    )
-    assert captured["authority"] is authority
-    assert captured["leverage"] == Decimal("5")
-    assert captured["margin_mode"] == "ISOLATED"
+    expected = ["authority"]
+    if failure_phase != "before_seam":
+        expected += ["size", "risk_read", "prepare"]
+    expected += ["pending", "submit"]
+    assert events == expected
+    if failure_phase != "before_seam":
+        assert captured["client_order_id"] == order.client_order_id.value
+        assert captured["desired_quantity"] == Decimal("0.3996")
+        assert captured["desired_capital"] == Decimal("39.9600")
+        assert captured["desired_quantity"] * captured["price_evidence"] == (
+            Decimal(str(order.quantity)) * Decimal("100")
+        )
+        assert captured["authority"] is authority
+        assert captured["leverage"] == Decimal("5")
+        assert captured["margin_mode"] == "ISOLATED"
+    assert order.created_with["client_order_id"] is order.client_order_id
     assert order.quantity == Decimal("0.3996")
     assert submitted[0][1]["params"] is None
+
+
+@pytest.mark.parametrize(
+    "module_name",
+    (
+        "strategies.S4.S4_RalliV1_Binance.RalliV1_NT",
+        "strategies.S5.S5_ElliotV5HO_30m_Binance.ElliotV5HO_30m_NT",
+    ),
+)
+def test_s4_s5_order_construction_failure_is_not_retried(monkeypatch, module_name):
+    import importlib
+
+    module = importlib.import_module(module_name)
+    client_order_id = SimpleNamespace(value="STABLE-CID")
+    market_calls = []
+
+    def market(**kwargs):
+        market_calls.append(kwargs)
+        raise RuntimeError("order factory unavailable")
+
+    strategy = SimpleNamespace(
+        cfg=SimpleNamespace(initial_equity=400),
+        _nui_client=object(),
+        order_factory=SimpleNamespace(
+            generate_client_order_id=lambda: client_order_id,
+            market=market,
+        ),
+    )
+    instrument_id = SimpleNamespace(symbol=SimpleNamespace(value="ETHUSDT-PERP"))
+    instrument = SimpleNamespace(make_qty=lambda value: Decimal(str(value)))
+
+    monkeypatch.setattr(module, "configured_capital_reservation_mode", lambda: "observe")
+    monkeypatch.setattr(module, "read_fixed_capital_authority", lambda *_: None)
+    monkeypatch.setattr(
+        module,
+        "configured_futures_risk_target",
+        lambda *_: SimpleNamespace(leverage=Decimal("3"), margin_mode="ISOLATED"),
+    )
+    monkeypatch.setattr(
+        module,
+        "prepare_fixed_capital_entry",
+        lambda *args, **kwargs: SimpleNamespace(mode="observe"),
+    )
+
+    with pytest.raises(RuntimeError, match="order factory unavailable"):
+        module._prepare_accounted_entry_order(
+            strategy,
+            instrument_id=instrument_id,
+            instrument=instrument,
+            legacy_quantity=Decimal("0.4"),
+            price=100,
+            multiplier=Decimal("0.1"),
+        )
+
+    assert len(market_calls) == 1
+    assert market_calls[0]["client_order_id"] is client_order_id
 
 
 @pytest.mark.parametrize(
@@ -1378,8 +1463,10 @@ def test_s6_enforce_submits_fixed_quantity_and_exact_accounting_route(monkeypatc
     assert captured["authority"] is authority
 
 
+@pytest.mark.parametrize("failure_phase", ("none", "before_seam", "after_seam"))
 def test_s6_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
     monkeypatch,
+    failure_phase,
 ):
     from strategies.S6.S6_AdaptiveTrend_V11_HO_Binance import AdaptiveTrendV11_NT as module
 
@@ -1403,7 +1490,9 @@ def test_s6_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
         order_factory=SimpleNamespace(
             generate_client_order_id=lambda: order.client_order_id,
             market=lambda **kwargs: (
-                setattr(order, "quantity", kwargs["quantity"]), order,
+                setattr(order, "quantity", kwargs["quantity"]),
+                setattr(order, "created_with", kwargs),
+                order,
             )[-1],
         ),
         _pending_entries={}, _current_month="2026-10", _bar_buffers={"ETH": []},
@@ -1417,10 +1506,13 @@ def test_s6_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
     monkeypatch.setattr(module, "quantize_qty_to_step", lambda value, *args, **kwargs: value)
     monkeypatch.setattr(module, "configured_capital_reservation_mode", lambda: "observe")
     authority = SimpleNamespace(frozen_allocated_budget=Decimal("1000"))
-    monkeypatch.setattr(
-        module, "read_fixed_capital_authority",
-        lambda *_: events.append("authority") or authority,
-    )
+    def read_authority(*_):
+        events.append("authority")
+        if failure_phase == "before_seam":
+            raise RuntimeError("authority read unavailable")
+        return authority
+
+    monkeypatch.setattr(module, "read_fixed_capital_authority", read_authority)
     monkeypatch.setattr(
         module, "fixed_capital_quantity_to_step",
         lambda **_: events.append("size") or SimpleNamespace(
@@ -1431,6 +1523,8 @@ def test_s6_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
     def prepare(*args, **kwargs):
         events.append("prepare")
         captured.update(kwargs)
+        if failure_phase == "after_seam":
+            raise RuntimeError("post-intent evidence unavailable")
         return SimpleNamespace(mode="observe")
 
     monkeypatch.setattr(module, "prepare_fixed_capital_entry", prepare)
@@ -1445,14 +1539,20 @@ def test_s6_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
         __import__("pandas").Timestamp("2026-10-28T00:00:00Z"),
     )
 
-    assert events == ["authority", "size", "prepare", "pending", "submit"]
-    assert captured["client_order_id"] == order.client_order_id.value
-    assert captured["desired_quantity"] == Decimal("0.6175")
-    assert captured["desired_capital"] == Decimal("61.75")
-    assert captured["desired_quantity"] * captured["price_evidence"] == (
-        Decimal(str(order.quantity)) * Decimal("100")
-    )
-    assert captured["authority"] is authority
+    expected = ["authority"]
+    if failure_phase != "before_seam":
+        expected += ["size", "prepare"]
+    expected += ["pending", "submit"]
+    assert events == expected
+    if failure_phase != "before_seam":
+        assert captured["client_order_id"] == order.client_order_id.value
+        assert captured["desired_quantity"] == Decimal("0.6175")
+        assert captured["desired_capital"] == Decimal("61.75")
+        assert captured["desired_quantity"] * captured["price_evidence"] == (
+            Decimal(str(order.quantity)) * Decimal("100")
+        )
+        assert captured["authority"] is authority
+    assert order.created_with["client_order_id"] is order.client_order_id
     assert Decimal(str(order.quantity)) == Decimal("0.6175")
     assert submitted[0][1]["params"] is None
 
@@ -1604,8 +1704,10 @@ def test_s8_enforce_routes_fixed_quantity_with_policy_risk_target(monkeypatch):
     assert captured["authority"] is authority
 
 
+@pytest.mark.parametrize("failure_phase", ("none", "before_seam", "after_seam"))
 def test_s8_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
     monkeypatch,
+    failure_phase,
 ):
     from strategies.S8.S8_ElliotV5HO_5m_Binance import ElliotV5HO_5m_NT as module
 
@@ -1628,7 +1730,9 @@ def test_s8_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
         order_factory=SimpleNamespace(
             generate_client_order_id=lambda: order.client_order_id,
             market=lambda **kwargs: (
-                setattr(order, "quantity", kwargs["quantity"]), order,
+                setattr(order, "quantity", kwargs["quantity"]),
+                setattr(order, "created_with", kwargs),
+                order,
             )[-1],
         ),
         register_pending_entry=lambda *args: events.append("pending"),
@@ -1638,10 +1742,13 @@ def test_s8_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
     )
     monkeypatch.setattr(module, "configured_capital_reservation_mode", lambda: "observe")
     authority = SimpleNamespace(frozen_allocated_budget=Decimal("1000"))
-    monkeypatch.setattr(
-        module, "read_fixed_capital_authority",
-        lambda *_: events.append("authority") or authority,
-    )
+    def read_authority(*_):
+        events.append("authority")
+        if failure_phase == "before_seam":
+            raise RuntimeError("authority read unavailable")
+        return authority
+
+    monkeypatch.setattr(module, "read_fixed_capital_authority", read_authority)
     monkeypatch.setattr(
         module, "fixed_capital_quantity_to_step",
         lambda **_: events.append("size") or SimpleNamespace(
@@ -1652,6 +1759,8 @@ def test_s8_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
     def prepare(*args, **kwargs):
         events.append("prepare")
         captured.update(kwargs)
+        if failure_phase == "after_seam":
+            raise RuntimeError("post-intent evidence unavailable")
         return SimpleNamespace(mode="observe")
 
     monkeypatch.setattr(module, "prepare_fixed_capital_entry", prepare)
@@ -1665,14 +1774,20 @@ def test_s8_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
         strategy, "ETH", SimpleNamespace(close=100, ts_event=123),
     )
 
-    assert events == ["authority", "size", "prepare", "pending", "submit"]
-    assert captured["client_order_id"] == order.client_order_id.value
-    assert captured["desired_quantity"] == Decimal("0.1998")
-    assert captured["desired_capital"] == Decimal("19.9800")
-    assert captured["desired_quantity"] * captured["price_evidence"] == (
-        Decimal(str(order.quantity)) * Decimal("100")
-    )
-    assert captured["authority"] is authority
+    expected = ["authority"]
+    if failure_phase != "before_seam":
+        expected += ["size", "prepare"]
+    expected += ["pending", "submit"]
+    assert events == expected
+    if failure_phase != "before_seam":
+        assert captured["client_order_id"] == order.client_order_id.value
+        assert captured["desired_quantity"] == Decimal("0.1998")
+        assert captured["desired_capital"] == Decimal("19.9800")
+        assert captured["desired_quantity"] * captured["price_evidence"] == (
+            Decimal(str(order.quantity)) * Decimal("100")
+        )
+        assert captured["authority"] is authority
+    assert order.created_with["client_order_id"] is order.client_order_id
     assert order.quantity == Decimal("0.1998")
     assert submitted[0][1]["params"] is None
 
@@ -1779,8 +1894,10 @@ def test_s11_enforce_submits_fixed_spot_quantity_with_both_route(monkeypatch):
     assert captured["authority"] is authority
 
 
+@pytest.mark.parametrize("failure_phase", ("none", "before_seam", "after_seam"))
 def test_s11_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
     monkeypatch,
+    failure_phase,
 ):
     from strategies.S11.S11_ns4dca_Binance import Newstrategy4dcaCTL_NT as module
 
@@ -1798,7 +1915,9 @@ def test_s11_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
         order_factory=SimpleNamespace(
             generate_client_order_id=lambda: order.client_order_id,
             market=lambda **kwargs: (
-                setattr(order, "quantity", kwargs["quantity"]), order,
+                setattr(order, "quantity", kwargs["quantity"]),
+                setattr(order, "created_with", kwargs),
+                order,
             )[-1],
         ),
         _pending_entries={},
@@ -1812,10 +1931,13 @@ def test_s11_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
     monkeypatch.setattr(module, "configured_fixed_fraction", lambda: Decimal("0.25"))
     monkeypatch.setattr(module, "configured_capital_reservation_mode", lambda: "observe")
     authority = SimpleNamespace(frozen_allocated_budget=Decimal("800"))
-    monkeypatch.setattr(
-        module, "read_fixed_capital_authority",
-        lambda *_: events.append("authority") or authority,
-    )
+    def read_authority(*_):
+        events.append("authority")
+        if failure_phase == "before_seam":
+            raise RuntimeError("authority read unavailable")
+        return authority
+
+    monkeypatch.setattr(module, "read_fixed_capital_authority", read_authority)
     monkeypatch.setattr(
         module, "fixed_capital_quantity_to_step",
         lambda **_: events.append("size") or SimpleNamespace(
@@ -1826,6 +1948,8 @@ def test_s11_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
     def prepare(*args, **kwargs):
         events.append("prepare")
         captured.update(kwargs)
+        if failure_phase == "after_seam":
+            raise RuntimeError("post-intent evidence unavailable")
         return SimpleNamespace(mode="observe")
 
     monkeypatch.setattr(module, "prepare_fixed_capital_entry", prepare)
@@ -1836,14 +1960,20 @@ def test_s11_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
 
     module.Newstrategy4dcaCTL_NTStrategy._open_position(strategy, "ETH", 25, "tag")
 
-    assert events == ["authority", "size", "prepare", "pending", "submit"]
-    assert captured["client_order_id"] == order.client_order_id.value
-    assert captured["desired_quantity"] == Decimal("4.0")
-    assert captured["desired_capital"] == Decimal("100")
-    assert captured["desired_quantity"] * captured["price_evidence"] == (
-        Decimal(str(order.quantity)) * Decimal("25")
-    )
-    assert captured["authority"] is authority
+    expected = ["authority"]
+    if failure_phase != "before_seam":
+        expected += ["size", "prepare"]
+    expected += ["pending", "submit"]
+    assert events == expected
+    if failure_phase != "before_seam":
+        assert captured["client_order_id"] == order.client_order_id.value
+        assert captured["desired_quantity"] == Decimal("4.0")
+        assert captured["desired_capital"] == Decimal("100")
+        assert captured["desired_quantity"] * captured["price_evidence"] == (
+            Decimal(str(order.quantity)) * Decimal("25")
+        )
+        assert captured["authority"] is authority
+    assert order.created_with["client_order_id"] is order.client_order_id
     assert order.quantity == Decimal("4.0")
     assert submitted[0][1]["params"] is None
 

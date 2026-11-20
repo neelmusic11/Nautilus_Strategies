@@ -3301,13 +3301,6 @@ class AdaptiveTrendV11_NTStrategy(
                                 "route quantity differs from fixed sizing",
                             )
                         params = route.params
-                    order = self.order_factory.market(
-                        instrument_id=iid,
-                        order_side=side,
-                        quantity=submitted_qty,
-                        time_in_force=TimeInForce.IOC,
-                        client_order_id=client_order_id,
-                    )
                 except Exception as exc:
                     if reservation_mode == "enforce":
                         log.warning(
@@ -3319,13 +3312,15 @@ class AdaptiveTrendV11_NTStrategy(
                         f"[NT] observe accounting unavailable for {sym} "
                         f"({type(exc).__name__}); submission unchanged"
                     )
-                    order = self.order_factory.market(
-                        instrument_id=iid,
-                        order_side=side,
-                        quantity=qty,
-                        time_in_force=TimeInForce.IOC,
-                        client_order_id=client_order_id,
-                    )
+                    submitted_qty = qty
+                    params = None
+                order = self.order_factory.market(
+                    instrument_id=iid,
+                    order_side=side,
+                    quantity=submitted_qty,
+                    time_in_force=TimeInForce.IOC,
+                    client_order_id=client_order_id,
+                )
             self._pending_entries[coid] = {
                 "sym": sym,
                 "initial_stop": float(initial_stop),

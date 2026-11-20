@@ -209,14 +209,6 @@ def _prepare_accounted_entry_order(
                     "route quantity differs from fixed sizing",
                 )
             params = route.params
-        order = strategy.order_factory.market(
-            instrument_id=instrument_id,
-            order_side=OrderSide.BUY,
-            quantity=submitted,
-            time_in_force=TimeInForce.IOC,
-            client_order_id=client_order_id,
-        )
-        return order, params
     except Exception as exc:
         if mode == "enforce":
             log.warning(
@@ -230,16 +222,16 @@ def _prepare_accounted_entry_order(
             instrument_id,
             type(exc).__name__,
         )
-        return (
-            strategy.order_factory.market(
-                instrument_id=instrument_id,
-                order_side=OrderSide.BUY,
-                quantity=legacy_quantity,
-                time_in_force=TimeInForce.IOC,
-                client_order_id=client_order_id,
-            ),
-            None,
-        )
+        submitted = legacy_quantity
+        params = None
+    order = strategy.order_factory.market(
+        instrument_id=instrument_id,
+        order_side=OrderSide.BUY,
+        quantity=submitted,
+        time_in_force=TimeInForce.IOC,
+        client_order_id=client_order_id,
+    )
+    return order, params
 
 
 # Container healthcheck heartbeat.

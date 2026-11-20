@@ -3234,8 +3234,9 @@ class AdaptiveTrendV11_NTStrategy(
                 )
             else:
                 submitted_qty = qty
-                evaluated_qty = qty
                 desired_capital = current_basis * shadow_multiplier
+                client_order_id = self.order_factory.generate_client_order_id()
+                coid = getattr(client_order_id, "value", str(client_order_id))
                 try:
                     authority = read_fixed_capital_authority(self)
                     if authority is not None:
@@ -3245,30 +3246,26 @@ class AdaptiveTrendV11_NTStrategy(
                             price=Decimal(str(entry_price)),
                             instrument=instrument,
                         )
-                        desired_capital = sizing.desired_capital
-                        if sizing.quantity is not None:
-                            evaluated_qty = sizing.quantity
                         if reservation_mode == "enforce":
                             if sizing.quantity is None:
                                 raise FixedCapitalAuthorizationDenied(
                                     "fixed capital quantity is below venue filters",
                                 )
                             submitted_qty = sizing.quantity
+                            desired_capital = sizing.desired_capital
                     if reservation_mode == "enforce" and (
                         leverage is None or margin_mode is None
                     ):
                         raise FixedCapitalAuthorizationDenied(
                             "S6 policy risk target is unavailable",
                         )
-                    client_order_id = self.order_factory.generate_client_order_id()
-                    coid = getattr(client_order_id, "value", str(client_order_id))
                     prepared = prepare_fixed_capital_entry(
                         self,
                         client_order_id=coid,
                         instrument_id=str(iid),
                         side=side.name,
                         position_side="LONG" if direction == "long" else "SHORT",
-                        desired_quantity=Decimal(str(evaluated_qty)),
+                        desired_quantity=Decimal(str(submitted_qty)),
                         desired_capital=desired_capital,
                         price_evidence=Decimal(str(entry_price)),
                         price_evidence_source="strategy_entry_price",
@@ -3327,8 +3324,8 @@ class AdaptiveTrendV11_NTStrategy(
                         order_side=side,
                         quantity=qty,
                         time_in_force=TimeInForce.IOC,
+                        client_order_id=client_order_id,
                     )
-                    coid = str(order.client_order_id)
             self._pending_entries[coid] = {
                 "sym": sym,
                 "initial_stop": float(initial_stop),

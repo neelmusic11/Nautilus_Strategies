@@ -1364,9 +1364,10 @@ class ElliotV5HO_NT(
                 / Decimal(str(max(self.cfg.max_open_trades, 1)))
             )
             submitted_qty = qty
-            evaluated_qty = qty
             desired_capital = Decimal(str(self.cfg.initial_equity)) * multiplier
             leverage_evidence = getattr(self, "_entry_leverage_evidence", None)
+            client_order_id = self.order_factory.generate_client_order_id()
+            coid = client_order_id.value
             try:
                 authority = read_fixed_capital_authority(self)
                 if authority is not None:
@@ -1376,28 +1377,24 @@ class ElliotV5HO_NT(
                         price=Decimal(str(bar.close)),
                         instrument=instrument,
                     )
-                    desired_capital = sizing.desired_capital
-                    if sizing.quantity is not None:
-                        evaluated_qty = sizing.quantity
                     if reservation_mode == "enforce":
                         if sizing.quantity is None:
                             raise FixedCapitalAuthorizationDenied(
                                 "fixed capital quantity is below venue filters",
                             )
                         submitted_qty = sizing.quantity
+                        desired_capital = sizing.desired_capital
                 if reservation_mode == "enforce" and not leverage_evidence:
                     raise FixedCapitalAuthorizationDenied(
                         "S8 policy risk target is unavailable",
                     )
-                client_order_id = self.order_factory.generate_client_order_id()
-                coid = client_order_id.value
                 prepared = prepare_fixed_capital_entry(
                     self,
                     client_order_id=coid,
                     instrument_id=str(inst_id),
                     side="BUY",
                     position_side="LONG",
-                    desired_quantity=Decimal(str(evaluated_qty)),
+                    desired_quantity=Decimal(str(submitted_qty)),
                     desired_capital=desired_capital,
                     price_evidence=Decimal(str(bar.close)),
                     price_evidence_source="strategy_bar_close",
@@ -1459,6 +1456,7 @@ class ElliotV5HO_NT(
                     order_side=OrderSide.BUY,
                     quantity=qty,
                     time_in_force=TimeInForce.IOC,
+                    client_order_id=client_order_id,
                 )
                 params = None
             self._entry_sequence[canon] = self._entry_sequence.get(canon, 0) + 1

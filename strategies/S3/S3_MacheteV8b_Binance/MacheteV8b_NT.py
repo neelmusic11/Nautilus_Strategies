@@ -1564,8 +1564,9 @@ class MacheteV8b_NT(
             )
             price_decimal = Decimal(str(price))
             submitted_qty = qty
-            evaluated_qty = qty
             desired_capital = current_basis * shadow_multiplier
+            client_order_id = self.order_factory.generate_client_order_id()
+            coid = client_order_id.value
             try:
                 authority = read_fixed_capital_authority(self)
                 if authority is not None:
@@ -1575,15 +1576,13 @@ class MacheteV8b_NT(
                         price=price_decimal,
                         instrument=instrument,
                     )
-                    desired_capital = sizing.desired_capital
-                    if sizing.quantity is not None:
-                        evaluated_qty = sizing.quantity
                     if reservation_mode == "enforce":
                         if sizing.quantity is None:
                             raise FixedCapitalAuthorizationDenied(
                                 "fixed capital quantity is below venue filters",
                             )
                         submitted_qty = sizing.quantity
+                        desired_capital = sizing.desired_capital
 
                 leverage = None
                 margin_mode = None
@@ -1612,15 +1611,13 @@ class MacheteV8b_NT(
                         "observed leverage is not initialized",
                     )
 
-                client_order_id = self.order_factory.generate_client_order_id()
-                coid = client_order_id.value
                 prepared = prepare_fixed_capital_entry(
                     self,
                     client_order_id=coid,
                     instrument_id=str(inst_id),
                     side="BUY",
                     position_side="LONG",
-                    desired_quantity=Decimal(str(evaluated_qty)),
+                    desired_quantity=Decimal(str(submitted_qty)),
                     desired_capital=desired_capital,
                     price_evidence=price_decimal,
                     price_evidence_source="strategy_bar_close",
@@ -1682,6 +1679,7 @@ class MacheteV8b_NT(
                     order_side=OrderSide.BUY,
                     quantity=qty,
                     time_in_force=TimeInForce.IOC,
+                    client_order_id=client_order_id,
                 )
                 params = None
 

@@ -124,8 +124,9 @@ def _prepare_accounted_entry_order(
     mode = configured_capital_reservation_mode()
     price_decimal = Decimal(str(price))
     submitted = legacy_quantity
-    evaluated = legacy_quantity
     desired_capital = Decimal(str(strategy.cfg.initial_equity)) * multiplier
+    client_order_id = strategy.order_factory.generate_client_order_id()
+    coid = client_order_id.value
     try:
         authority = read_fixed_capital_authority(strategy)
         if authority is not None:
@@ -135,15 +136,13 @@ def _prepare_accounted_entry_order(
                 price=price_decimal,
                 instrument=instrument,
             )
-            desired_capital = sizing.desired_capital
-            if sizing.quantity is not None:
-                evaluated = sizing.quantity
             if mode == "enforce":
                 if sizing.quantity is None:
                     raise FixedCapitalAuthorizationDenied(
                         "fixed capital quantity is below venue filters",
                     )
                 submitted = sizing.quantity
+                desired_capital = sizing.desired_capital
 
         leverage = None
         margin_mode = None
@@ -172,15 +171,13 @@ def _prepare_accounted_entry_order(
                 "observed leverage is not initialized",
             )
 
-        client_order_id = strategy.order_factory.generate_client_order_id()
-        coid = client_order_id.value
         prepared = prepare_fixed_capital_entry(
             strategy,
             client_order_id=coid,
             instrument_id=str(instrument_id),
             side="BUY",
             position_side="LONG",
-            desired_quantity=Decimal(str(evaluated)),
+            desired_quantity=Decimal(str(submitted)),
             desired_capital=desired_capital,
             price_evidence=price_decimal,
             price_evidence_source="strategy_entry_price",
@@ -242,6 +239,7 @@ def _prepare_accounted_entry_order(
                 order_side=OrderSide.BUY,
                 quantity=legacy_quantity,
                 time_in_force=TimeInForce.IOC,
+                client_order_id=client_order_id,
             ),
             None,
         )

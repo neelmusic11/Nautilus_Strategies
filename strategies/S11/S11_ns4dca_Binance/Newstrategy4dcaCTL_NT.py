@@ -1214,8 +1214,9 @@ class Newstrategy4dcaCTL_NTStrategy(
             if reservation_mode != "off":
                 multiplier = configured_fixed_fraction()
                 submitted_qty = qty
-                evaluated_qty = qty
                 desired_capital = Decimal(str(STAKE_AMOUNT))
+                client_order_id = self.order_factory.generate_client_order_id()
+                coid = client_order_id.value
                 try:
                     if multiplier is None or multiplier <= 0:
                         raise FixedCapitalAuthorizationDenied(
@@ -1229,24 +1230,20 @@ class Newstrategy4dcaCTL_NTStrategy(
                             price=Decimal(str(price)),
                             instrument=instrument,
                         )
-                        desired_capital = sizing.desired_capital
-                        if sizing.quantity is not None:
-                            evaluated_qty = sizing.quantity
                         if reservation_mode == "enforce":
                             if sizing.quantity is None:
                                 raise FixedCapitalAuthorizationDenied(
                                     "fixed capital quantity is below venue filters",
                                 )
                             submitted_qty = sizing.quantity
-                    client_order_id = self.order_factory.generate_client_order_id()
-                    coid = client_order_id.value
+                            desired_capital = sizing.desired_capital
                     prepared = prepare_fixed_capital_entry(
                         self,
                         client_order_id=coid,
                         instrument_id=str(iid),
                         side="BUY",
                         position_side="BOTH",
-                        desired_quantity=Decimal(str(evaluated_qty)),
+                        desired_quantity=Decimal(str(submitted_qty)),
                         desired_capital=desired_capital,
                         price_evidence=Decimal(str(price)),
                         price_evidence_source="strategy_entry_price",
@@ -1306,8 +1303,8 @@ class Newstrategy4dcaCTL_NTStrategy(
                         order_side=OrderSide.BUY,
                         quantity=qty,
                         time_in_force=TimeInForce.IOC,
+                        client_order_id=client_order_id,
                     )
-                    coid = order.client_order_id.value
                     params = None
                 self._pending_entries[coid] = sym
                 self.register_pending_entry(coid, _S11EntryMetadata(

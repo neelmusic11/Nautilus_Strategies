@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
@@ -388,6 +389,62 @@ def _assert_entry_parity(
     assert Decimal(str(submitted[0][0][0].quantity)) == Decimal(quantity)
 
 
+@pytest.mark.parametrize(
+    "module_name,owner_name,entry_name",
+    (
+        (
+            "strategies.S3.S3_MacheteV8b_Binance.MacheteV8b_NT",
+            "MacheteV8b_NT",
+            "_open_position",
+        ),
+        (
+            "strategies.S4.S4_RalliV1_Binance.RalliV1_NT",
+            None,
+            "_prepare_accounted_entry_order",
+        ),
+        (
+            "strategies.S5.S5_ElliotV5HO_30m_Binance.ElliotV5HO_30m_NT",
+            None,
+            "_prepare_accounted_entry_order",
+        ),
+        (
+            "strategies.S6.S6_AdaptiveTrend_V11_HO_Binance.AdaptiveTrendV11_NT",
+            "AdaptiveTrendV11_NTStrategy",
+            "_submit_entry",
+        ),
+        (
+            "strategies.S8.S8_ElliotV5HO_5m_Binance.ElliotV5HO_5m_NT",
+            "ElliotV5HO_NT",
+            "_open_position",
+        ),
+        (
+            "strategies.S11.S11_ns4dca_Binance.Newstrategy4dcaCTL_NT",
+            "Newstrategy4dcaCTL_NTStrategy",
+            "_open_position",
+        ),
+    ),
+)
+def test_task47_entry_paths_bind_one_pre_evidence_id_to_intent_and_fallback(
+    module_name,
+    owner_name,
+    entry_name,
+):
+    import importlib
+
+    module = importlib.import_module(module_name)
+    owner = module if owner_name is None else getattr(module, owner_name)
+    source = inspect.getsource(getattr(owner, entry_name))
+    reservation_source = source[source.index("configured_capital_reservation_mode()") :]
+
+    assert reservation_source.count("generate_client_order_id()") == 1
+    assert reservation_source.index("generate_client_order_id()") < (
+        reservation_source.index("read_fixed_capital_authority(")
+    )
+    assert reservation_source.count("client_order_id=client_order_id") >= 2
+    assert "desired_quantity=Decimal(str(submitted" in reservation_source
+    assert "evaluated_qty" not in reservation_source
+
+
 def test_s3_real_entry_seam_uses_strategy_local_equity_not_shared_account(
     monkeypatch,
 ):
@@ -594,7 +651,12 @@ def test_s3_observe_evaluates_observed_risk_once_and_submits_local_quantity(
     module.MacheteV8b_NT._open_position(strategy, "ETH", SimpleNamespace(close=100))
 
     assert events == ["authority", "size", "risk_read", "prepare", "pending", "submit"]
-    assert captured["desired_quantity"] == Decimal("0.6")
+    assert captured["client_order_id"] == order.client_order_id.value
+    assert captured["desired_quantity"] == Decimal("0.24")
+    assert captured["desired_capital"] == Decimal("24.00")
+    assert captured["desired_quantity"] * captured["price_evidence"] == (
+        Decimal(str(order.quantity)) * Decimal("100")
+    )
     assert captured["authority"] is authority
     assert captured["leverage"] == Decimal("7")
     assert captured["margin_mode"] == "ISOLATED"
@@ -1068,7 +1130,12 @@ def test_s4_s5_observe_evaluates_observed_risk_once_and_submits_legacy_quantity(
     )
 
     assert events == ["authority", "size", "risk_read", "prepare", "pending", "submit"]
-    assert captured["desired_quantity"] == Decimal("0.999")
+    assert captured["client_order_id"] == order.client_order_id.value
+    assert captured["desired_quantity"] == Decimal("0.3996")
+    assert captured["desired_capital"] == Decimal("39.9600")
+    assert captured["desired_quantity"] * captured["price_evidence"] == (
+        Decimal(str(order.quantity)) * Decimal("100")
+    )
     assert captured["authority"] is authority
     assert captured["leverage"] == Decimal("5")
     assert captured["margin_mode"] == "ISOLATED"
@@ -1379,7 +1446,12 @@ def test_s6_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
     )
 
     assert events == ["authority", "size", "prepare", "pending", "submit"]
-    assert captured["desired_quantity"] == Decimal("0.95")
+    assert captured["client_order_id"] == order.client_order_id.value
+    assert captured["desired_quantity"] == Decimal("0.6175")
+    assert captured["desired_capital"] == Decimal("61.75")
+    assert captured["desired_quantity"] * captured["price_evidence"] == (
+        Decimal(str(order.quantity)) * Decimal("100")
+    )
     assert captured["authority"] is authority
     assert Decimal(str(order.quantity)) == Decimal("0.6175")
     assert submitted[0][1]["params"] is None
@@ -1594,7 +1666,12 @@ def test_s8_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
     )
 
     assert events == ["authority", "size", "prepare", "pending", "submit"]
-    assert captured["desired_quantity"] == Decimal("4.995")
+    assert captured["client_order_id"] == order.client_order_id.value
+    assert captured["desired_quantity"] == Decimal("0.1998")
+    assert captured["desired_capital"] == Decimal("19.9800")
+    assert captured["desired_quantity"] * captured["price_evidence"] == (
+        Decimal(str(order.quantity)) * Decimal("100")
+    )
     assert captured["authority"] is authority
     assert order.quantity == Decimal("0.1998")
     assert submitted[0][1]["params"] is None
@@ -1760,7 +1837,12 @@ def test_s11_observe_evaluates_fixed_quantity_once_and_submits_legacy_quantity(
     module.Newstrategy4dcaCTL_NTStrategy._open_position(strategy, "ETH", 25, "tag")
 
     assert events == ["authority", "size", "prepare", "pending", "submit"]
-    assert captured["desired_quantity"] == Decimal("8")
+    assert captured["client_order_id"] == order.client_order_id.value
+    assert captured["desired_quantity"] == Decimal("4.0")
+    assert captured["desired_capital"] == Decimal("100")
+    assert captured["desired_quantity"] * captured["price_evidence"] == (
+        Decimal(str(order.quantity)) * Decimal("25")
+    )
     assert captured["authority"] is authority
     assert order.quantity == Decimal("4.0")
     assert submitted[0][1]["params"] is None

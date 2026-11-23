@@ -309,7 +309,9 @@ class Doomed_NT(
         # on_start once the real strategy id is available.
         self._pos_meta = PositionMetadataService(self, _EntryMeta)
         self._sl_gate = SLGateService(strategy=self, cfg=config)
-        self._daily_kill = DailyPnLKillService(threshold=config.daily_kill_threshold)
+        # Preserve the legacy mixin's effective class-level threshold. S99 did not
+        # assign config.daily_kill_threshold to the retired mixin instance.
+        self._daily_kill = DailyPnLKillService(threshold=0.08)
         self._order_log = OrderLogService(strategy_id="")
 
         # ── Per-symbol state ─────────────────────────────────────────────────
@@ -777,6 +779,7 @@ class Doomed_NT(
         super().on_order_denied(event)
 
     def on_order_filled(self, event) -> None:
+        self._order_log.log_event(event, "FILLED")
         super().on_order_filled(event)
         from strategies.shared import fill_handlers
         coid = event.client_order_id.value
@@ -786,16 +789,19 @@ class Doomed_NT(
             fill_handlers.handle_exit_fill(self, event)
 
     def on_order_rejected(self, event) -> None:
+        self._order_log.log_denial(event, "REJECTED", str(event.reason))
         super().on_order_rejected(event)
         from strategies.shared import fill_handlers
         fill_handlers.handle_rejection(self, event)
 
     def on_order_canceled(self, event) -> None:
+        self._order_log.log_event(event, "CANCELED")
         super().on_order_canceled(event)
         from strategies.shared import fill_handlers
         fill_handlers.handle_cancel_or_expire(self, event)
 
     def on_order_expired(self, event) -> None:
+        self._order_log.log_event(event, "EXPIRED")
         super().on_order_expired(event)
         from strategies.shared import fill_handlers
         fill_handlers.handle_cancel_or_expire(self, event)

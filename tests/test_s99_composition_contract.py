@@ -62,10 +62,6 @@ UNCHANGED_AST_SHA256 = {
     "_preload_from_db": "42d14e66584b91ebd9527c9e43d04c850acde686583e41b295afd58212eae5e6",
     "_process_bar": "48f844a1fd78ea89f02391d9a9584fefab3374ed9f4a92fbcbfb95443c0fc446",
     "on_bar": "49a5a158323789491acedea60f7c17b3201ee3166ee81b0b40bdbeb0bccf1f26",
-    "on_order_canceled": "188d696d12f3d08384872816b470ebb1f5e44c600f2556ebc9c58a954a9a6440",
-    "on_order_expired": "33f2cbb675688ad539b837b2dddd42b6d9dfbdb7853fcf263bcf2d6438696727",
-    "on_order_filled": "17163e1ce01628713ac0aae5a8cce94e296abdfff0241a0c9e2e533c4830fc16",
-    "on_order_rejected": "15ad450234138ba716e40951d5e5e5fa83a82b23eb894ad93931b4fbe6a708cc",
 }
 
 
@@ -146,7 +142,7 @@ def test_s99_uses_the_canonical_four_service_composition() -> None:
     for statement in (
         "self._pos_meta = PositionMetadataService(self, _EntryMeta)",
         "self._sl_gate = SLGateService(strategy=self, cfg=config)",
-        "self._daily_kill = DailyPnLKillService(threshold=config.daily_kill_threshold)",
+        "self._daily_kill = DailyPnLKillService(threshold=0.08)",
         "self._order_log = OrderLogService(strategy_id='')",
     ):
         assert statement in init_statements
@@ -169,15 +165,37 @@ def test_s99_keeps_the_local_event_dispatch_contract() -> None:
     ]
 
     expected_handlers = {
-        "on_order_filled": "handle_entry_fill",
-        "on_order_rejected": "handle_rejection",
-        "on_order_canceled": "handle_cancel_or_expire",
-        "on_order_expired": "handle_cancel_or_expire",
+        "on_order_filled": [
+            "self._order_log.log_event(event, 'FILLED')",
+            "super().on_order_filled(event)",
+            "from strategies.shared import fill_handlers",
+            "coid = event.client_order_id.value",
+            "if coid in self._pending_entry_ctx:\n"
+            "    fill_handlers.handle_entry_fill(self, event)\n"
+            "elif coid in self._pending_exit_ctx:\n"
+            "    fill_handlers.handle_exit_fill(self, event)",
+        ],
+        "on_order_rejected": [
+            "self._order_log.log_denial(event, 'REJECTED', str(event.reason))",
+            "super().on_order_rejected(event)",
+            "from strategies.shared import fill_handlers",
+            "fill_handlers.handle_rejection(self, event)",
+        ],
+        "on_order_canceled": [
+            "self._order_log.log_event(event, 'CANCELED')",
+            "super().on_order_canceled(event)",
+            "from strategies.shared import fill_handlers",
+            "fill_handlers.handle_cancel_or_expire(self, event)",
+        ],
+        "on_order_expired": [
+            "self._order_log.log_event(event, 'EXPIRED')",
+            "super().on_order_expired(event)",
+            "from strategies.shared import fill_handlers",
+            "fill_handlers.handle_cancel_or_expire(self, event)",
+        ],
     }
-    for method_name, delegated_name in expected_handlers.items():
-        statements = "\n".join(_statement_source(_method(strategy, method_name)))
-        assert f"super().{method_name}(event)" in statements
-        assert delegated_name in statements
+    for method_name, expected_statements in expected_handlers.items():
+        assert _statement_source(_method(strategy, method_name)) == expected_statements
 
 
 def test_s99_runtime_ast_outside_the_composition_seam_is_unchanged() -> None:

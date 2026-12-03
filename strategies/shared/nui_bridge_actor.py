@@ -752,6 +752,7 @@ class NUIBridgeActor(Actor):
         self._native_position_reports: dict[tuple[str, str], dict[str, Any]] = {}
         self._native_position_reports_ts_ns: int = 0
         self._native_mass_status_ts_ns: int = 0
+        self._native_report_health: dict[str, Any] = {}
         self._recon_empty_snapshot_count: int = 0
         # Durable orphan-close (2026-07-02): per-instrument venue-truth confirmation.
         # `_venue_flat_confirmed_ns[instrument_id]` = ts_ns of the last EXPLICIT
@@ -963,6 +964,7 @@ class NUIBridgeActor(Actor):
             interval=timedelta(minutes=stats_interval),
             callback=self._calc_portfolio_stats,
         )
+        self._publish_rate_stats()
 
         # AL-P2-DATA-005: subscribe to custom signal data from strategies
         self._msgbus.subscribe(
@@ -3537,6 +3539,10 @@ class NUIBridgeActor(Actor):
         ts_ns = self.clock.timestamp_ns()
         self._native_mass_status_ts_ns = ts_ns
         self._native_position_reports_ts_ns = ts_ns
+        try:
+            self._native_report_health = dict(getattr(report, "report_health", {}) or {})
+        except Exception:
+            self._native_report_health = {}
 
         for position_reports in report.position_reports.values():
             for position_report in position_reports:
@@ -5575,6 +5581,9 @@ class NUIBridgeActor(Actor):
 
     def _insert_reconciliation_log(self, cur, cycle_id: str, action: Any) -> None:
         row = action.to_log_row(cycle_id)
+        if self._native_report_health:
+            nt_state = row["nt_state"] if isinstance(row.get("nt_state"), dict) else {}
+            row["nt_state"] = {**nt_state, "report_health": self._native_report_health}
         cur.execute(
             """
             INSERT INTO reconciliation_log

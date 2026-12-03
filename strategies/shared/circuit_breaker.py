@@ -353,6 +353,14 @@ def get_max_notionals() -> dict:
         return {}
 
 
+def _interval_seconds(interval: Any) -> float:
+    """Return seconds for NT rate intervals, including datetime.timedelta."""
+    total_seconds = getattr(interval, "total_seconds", None)
+    if callable(total_seconds):
+        return float(total_seconds())
+    return float(interval)
+
+
 def get_rate_stats() -> dict:
     """Return RiskEngine order-rate throttler stats.
 
@@ -370,7 +378,7 @@ def get_rate_stats() -> dict:
         return {
             "submit": {
                 "limit": int(submit_limit),
-                "interval_secs": float(submit_interval),
+                "interval_secs": _interval_seconds(submit_interval),
                 "recv_count": int(throttler_s.recv_count),
                 "sent_count": int(throttler_s.sent_count),
                 "qsize": int(throttler_s.qsize),
@@ -378,7 +386,7 @@ def get_rate_stats() -> dict:
             },
             "modify": {
                 "limit": int(modify_limit),
-                "interval_secs": float(modify_interval),
+                "interval_secs": _interval_seconds(modify_interval),
                 "recv_count": int(throttler_m.recv_count),
                 "sent_count": int(throttler_m.sent_count),
                 "qsize": int(throttler_m.qsize),

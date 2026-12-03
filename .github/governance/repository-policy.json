@@ -1,0 +1,326 @@
+{
+  "actions": {
+    "allowed_actions": "selected",
+    "can_approve_pull_request_reviews": false,
+    "default_workflow_permissions": "read",
+    "github_owned_allowed": false,
+    "patterns_allowed": [
+      "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+      "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065"
+    ],
+    "sha_pinning_required": true,
+    "verified_allowed": false
+  },
+  "bootstrap": {
+    "activation_state": "authorized_pending_prerequisites",
+    "ordered_prerequisites": [
+      {
+        "designated_deployer_actor_id": 212898828,
+        "designated_deployer_login": "neelmusic11",
+        "independent_reviewer_actor_id": 360517431,
+        "independent_reviewer_login": "msaineelesh",
+        "kind": "identity_and_access",
+        "minimum_reviewer_access": "write",
+        "order": 1
+      },
+      {
+        "kind": "final_governance_candidate_commit",
+        "order": 2,
+        "payload_state": "identities_materialized",
+        "ref_source": "governance_change_branch"
+      },
+      {
+        "commit_relation": "same_exact_final_governance_candidate_commit",
+        "context": "source-config-security",
+        "integration_id": 15368,
+        "kind": "required_check",
+        "order": 3,
+        "ref_source": "same_governance_change_branch"
+      },
+      {
+        "do_not_enforce_on_create": false,
+        "existing_ref_head_sha": "dabda68f268b997dcb3030ca798c12eb4735370b",
+        "kind": "bootstrap_ref_protection",
+        "order": 4,
+        "ref": "refs/heads/maintenance/v3",
+        "required_before": "any_governance_backport_or_update"
+      },
+      {
+        "endpoint": "/repos/neelmusic11/Nautilus_Strategies/git/ref/heads/maintenance/v3",
+        "json_pointer": "/object/sha",
+        "kind": "verify_protected_ref_unchanged",
+        "method": "GET",
+        "must_equal": "dabda68f268b997dcb3030ca798c12eb4735370b",
+        "must_equal_policy_json_pointer": "/bootstrap/source_ref_provenance/head_sha",
+        "order": 5,
+        "required_before": "any_governance_backport_or_update"
+      },
+      {
+        "kind": "protected_governance_backport",
+        "order": 6,
+        "source_commit_relation": "same_exact_final_governance_candidate_commit",
+        "target_ref": "refs/heads/maintenance/v3"
+      }
+    ],
+    "source_ref_provenance": {
+      "created_before_protection": true,
+      "creation_timestamp": null,
+      "creation_timestamp_evidence": "not_returned_in_current_public_repository_event_window",
+      "current_live_rulesets": "absent",
+      "current_protection_state": "unprotected",
+      "head_sha": "dabda68f268b997dcb3030ca798c12eb4735370b",
+      "ref": "refs/heads/maintenance/v3",
+      "required_disposition": "protect_before_any_backport",
+      "state": "existing"
+    }
+  },
+  "branch_bypass_actors": [],
+  "deletion_allowed": false,
+  "enforcement_blockers": [],
+  "force_push_allowed": false,
+  "governance_application": {
+    "application_status": "not_applied",
+    "authorization_condition": "bootstrap.ordered_prerequisites_satisfied_in_order",
+    "authorized": true,
+    "candidate_check": {
+      "commit_relation": "same_exact_final_governance_candidate_commit",
+      "context": "source-config-security",
+      "integration_id": 15368
+    },
+    "post_check_evidence": {
+      "candidate_commit_mutation_allowed": false,
+      "recording_location": "external_handoff"
+    },
+    "release_eligibility_independent": true
+  },
+  "governance_drill": {
+    "claims": [
+      "unauthorized_unverified_target_commit_creation_denied",
+      "resolved_designated_user_created_ref_to_verified_target_commit",
+      "recorded_temporary_ruleset_and_ref_removed"
+    ],
+    "modifies_permanent_rulesets": false,
+    "ordered_steps": [
+      {
+        "action": "resolve_designated_user",
+        "actor_id_source": "tag_creation_authority.actor_id",
+        "order": 1
+      },
+      {
+        "action": "resolve_non_bypass_write_actor",
+        "actor_id_source": "independent_reviewer.actor_id",
+        "minimum_repository_access": "write",
+        "must_differ_from_actor_id_source": "tag_creation_authority.actor_id",
+        "order": 2
+      },
+      {
+        "action": "record_exact_drill_ref",
+        "namespace": "refs/tags/governance-drill/*",
+        "order": 3
+      },
+      {
+        "action": "materialize_temporary_ruleset_request",
+        "materialization_source": "temporary_ruleset_materialization",
+        "order": 4
+      },
+      {
+        "action": "create_temporary_ruleset",
+        "order": 5,
+        "record_returned_ruleset_id": true,
+        "request_source": "materialized_temporary_ruleset_request"
+      },
+      {
+        "action": "attempt_unauthorized_unverified_target_commit_creation",
+        "actor_id_source": "independent_reviewer.actor_id",
+        "expected": "denied",
+        "order": 6,
+        "required_repository_access": "write",
+        "must_not_be_in_temporary_ruleset_bypass_actors": true
+      },
+      {
+        "action": "create_authorized_ref_to_verified_target_commit",
+        "actor_id_source": "tag_creation_authority.actor_id",
+        "expected": "created",
+        "order": 7
+      },
+      {
+        "action": "delete_recorded_ref_with_designated_user_bypass",
+        "actor_id_source": "tag_creation_authority.actor_id",
+        "must_match_sole_temporary_bypass_actor": true,
+        "order": 8,
+        "ref_source": "recorded_exact_drill_ref"
+      },
+      {
+        "action": "delete_recorded_ruleset_only",
+        "order": 9,
+        "ruleset_id_source": "recorded_temporary_ruleset_id"
+      },
+      {
+        "action": "verify_cleanup",
+        "expected_ref_absent": true,
+        "expected_ruleset_absent": true,
+        "order": 10
+      }
+    ],
+    "ref_namespace": "refs/tags/governance-drill/*",
+    "release_tag_namespaces_excluded": [
+      "refs/tags/v3.*",
+      "refs/tags/v4.*"
+    ],
+    "temporary_ruleset_materialization": {
+      "forbid_unresolved_actor_id_in_output": true,
+      "operation": "replace",
+      "output": "materialized_temporary_ruleset_request",
+      "source": "tag_creation_authority.actor_id",
+      "source_requirements": {
+        "minimum": 1,
+        "resolved_flag_source": "tag_creation_authority.resolved",
+        "resolved_value": true,
+        "type": "integer"
+      },
+      "target_json_pointer": "/bypass_actors/0/actor_id",
+      "template": "temporary_ruleset_template"
+    },
+    "temporary_ruleset_template": {
+      "bypass_actors": [
+        {
+          "actor_id": 212898828,
+          "actor_type": "User",
+          "bypass_mode": "always"
+        }
+      ],
+      "conditions": {
+        "ref_name": {
+          "exclude": [],
+          "include": [
+            "refs/tags/governance-drill/*"
+          ]
+        }
+      },
+      "enforcement": "active",
+      "name": "Temporary governance drill tag controls",
+      "rules": [
+        {
+          "type": "creation"
+        },
+        {
+          "parameters": {
+            "update_allows_fetch_and_merge": false
+          },
+          "type": "update"
+        },
+        {
+          "type": "deletion"
+        },
+        {
+          "type": "required_signatures"
+        }
+      ],
+      "target": "tag"
+    }
+  },
+  "independent_reviewer": {
+    "actor_id": 360517431,
+    "login": "msaineelesh",
+    "minimum_repository_access": "write",
+    "resolved": true
+  },
+  "live_application_authorized": true,
+  "protected_branches": [
+    "main",
+    "maintenance/v3",
+    "release/v3.*",
+    "release/v4.*"
+  ],
+  "protected_tags": [
+    "v3.*",
+    "v4.*"
+  ],
+  "pull_request": {
+    "code_owner_review_required": true,
+    "dismiss_stale_reviews": true,
+    "last_push_approval_required": true,
+    "required_approvals": 1,
+    "required_review_thread_resolution": true
+  },
+  "repository": "neelmusic11/Nautilus_Strategies",
+  "repository_settings": {
+    "allow_merge_commit": true,
+    "allow_rebase_merge": false,
+    "allow_squash_merge": false,
+    "delete_branch_on_merge": true
+  },
+  "required_status_checks": [
+    {
+      "context": "source-config-security",
+      "integration_id": 15368
+    }
+  ],
+  "release_tag_trust": {
+    "annotated_tag_object_signature_enforced": false,
+    "blockers": [
+      "Annotated tag object signature enforcement is not proven",
+      "Release tag target ancestry is not proven",
+      "Independent review of release tag creation is not proven"
+    ],
+    "full_unreviewed_tag_denial_proven": false,
+    "immutable_ref_enforced": true,
+    "release_eligible": false,
+    "target_ancestry_enforced": false,
+    "verified_target_commit_required": true
+  },
+  "schema_version": 3,
+  "security_and_analysis": {
+    "secret_scanning": {
+      "status": "enabled"
+    },
+    "secret_scanning_push_protection": {
+      "status": "enabled"
+    }
+  },
+  "standalone_ci_scope": {
+    "claim": "selected_source_config_security_gate",
+    "compile_all_tracked_python": true,
+    "full_repository_suite": false,
+    "pytest_files": [
+      "tests/test_forbid_unknown_fields_coverage.py",
+      "tests/test_yaml_typo_loud_fail.py",
+      "tests/test_no_dsn_mirror.py",
+      "tests/test_no_legacy_log_trade_open.py",
+      "tests/test_shared_trade_logging.py",
+      "tests/test_signing.py",
+      "tests/test_structured_logging.py",
+      "tests/test_strategy_pause_entry_guards.py",
+      "tests/test_s3_health_startup_regression.py",
+      "tests/test_s5_health_startup_regression.py",
+      "tests/test_s8_health_startup_regression.py",
+      "tests/test_s6_module_pointer_regressions.py"
+    ],
+    "ruff_select": [
+      "E9",
+      "F63",
+      "F7",
+      "F82"
+    ],
+    "strict_shipping_configs": [
+      "strategies/S1/S1_VisionDonchian_Binance/s1_vd_nt_config.yaml",
+      "strategies/S1/S1_VisionDonchian_Binance/s1_vd_v12_config.yaml",
+      "strategies/S3/S3_MacheteV8b_Binance/strategy_config.yaml",
+      "strategies/S4/S4_RalliV1_Binance/strategy_config.yaml",
+      "strategies/S5/S5_ElliotV5HO_30m_Binance/strategy_config.yaml",
+      "strategies/S6/S6_AdaptiveTrend_V11_HO_Binance/at_v11_ho_nt_config.yaml",
+      "strategies/S8/S8_ElliotV5HO_5m_Binance/strategy_config.yaml",
+      "strategies/S11/S11_ns4dca_Binance/ns4dca_ctl_nt_config.yaml"
+    ]
+  },
+  "strict_required_status_checks_policy": true,
+  "tag_creation_authority": {
+    "actor_id": 212898828,
+    "actor_login": "neelmusic11",
+    "actor_type": "User",
+    "bypass_mode": "always",
+    "resolved": true
+  },
+  "tag_integrity_bypass_actors": [],
+  "visibility": "public"
+}

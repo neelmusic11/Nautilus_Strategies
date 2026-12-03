@@ -1,0 +1,32 @@
+{
+  "bypass_actors": [],
+  "conditions": {
+    "ref_name": {
+      "exclude": [],
+      "include": [
+        "refs/tags/v3.*",
+        "refs/tags/v4.*"
+      ]
+    }
+  },
+  "enforcement": "active",
+  "name": "Protect immutable release refs and verified target commits",
+  "rules": [
+    {
+      "parameters": {
+        "update_allows_fetch_and_merge": false
+      },
+      "type": "update"
+    },
+    {
+      "type": "deletion"
+    },
+    {
+      "type": "non_fast_forward"
+    },
+    {
+      "type": "required_signatures"
+    }
+  ],
+  "target": "tag"
+}

@@ -431,6 +431,23 @@ def test_finalize_entry_uses_event_position_id_for_nt_position_id_field(
     assert record_open_recorder.calls[0]["nt_position_id"] == fill.position_id.value
 
 
+def test_finalize_entry_forwards_exact_core_identity_tuple(
+    hard_floor_recorder, record_open_recorder
+):
+    strategy, fill, order, _ = _wire_finalize_setup()
+    strategy.config.oms_type = "HEDGING"
+
+    entry_finalize.finalize_entry(strategy, event=fill, order=order)
+
+    call = record_open_recorder.calls[0]
+    assert call["opening_order_id"] == fill.client_order_id.value
+    assert call["account_id"] == str(fill.account_id)
+    assert call["declared_position_mode"] == "HEDGING"
+    assert call["position_mode_source"] == "runner_config"
+    assert call["instrument_id"] == str(fill.instrument_id)
+    assert call["nt_strategy_id"] == str(strategy.id)
+
+
 def test_finalize_entry_uses_order_filled_qty_as_double_for_qty_field(
     hard_floor_recorder, record_open_recorder
 ):
@@ -534,6 +551,25 @@ def test_finalize_partial_zero_filled_qty_returns_none_early(
     assert result is None
     assert record_open_recorder.calls == []
     assert hard_floor_recorder.submit_calls == []
+
+
+def test_finalize_partial_forwards_exact_core_identity_tuple(
+    hard_floor_recorder, record_open_recorder
+):
+    strategy, event, order, _ = _wire_partial_finalize_setup()
+    strategy.config.oms_type = "HEDGING"
+
+    entry_finalize.finalize_partial_on_terminal(
+        strategy, event=event, order=order,
+    )
+
+    call = record_open_recorder.calls[0]
+    assert call["opening_order_id"] == order.client_order_id.value
+    assert call["account_id"] == str(event.account_id)
+    assert call["declared_position_mode"] == "HEDGING"
+    assert call["position_mode_source"] == "runner_config"
+    assert call["instrument_id"] == str(order.instrument_id)
+    assert call["nt_strategy_id"] == str(strategy.id)
 
 
 def test_finalize_partial_order_position_id_none_logs_error_returns_none(

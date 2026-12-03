@@ -78,6 +78,17 @@ nt:
 symbol_map:
   PEPE: 1000PEPE
 
+capital:
+  pool: binance_usdtm_futures
+  allocation_pct: null
+  compounding: realized_only
+  compounding_enabled: false
+  safety_buffer_pct: "0.00"
+  sizing_basis: realized_wallet
+  slicing:
+    mode: equal_max_open_trade_fraction
+    fraction: null
+
 # ── Strategy config ───────────────────────────────────────────────────────
 strategy:
   universe: []   # dynamic: PG-discovered via shared/universe_discovery.py (G9 $5M filter)
@@ -129,6 +140,8 @@ strategy:
   g2_enabled: false
   g9_liq_enabled: false
   reg_v11_enabled: false   # DISABLED 2026-06-08 (reverts drift from the canonical deployment plan, which kept REG-V11 OFF). It needs ~365d BTC 1h history + boot-seeding; ON + unseeded it reported size x0 and silently blocked ALL entries for ~a year. Re-enable only after the 365d BTC backfill + REG-V11 seeding land.
+  regime_leverage_enabled: true
+  regime_leverage_stale_grace_s: 900
   g7_volume_sort: true
   g2_ho_enabled: false
   s13_enabled: false

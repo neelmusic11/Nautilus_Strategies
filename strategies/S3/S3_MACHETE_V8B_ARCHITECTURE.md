@@ -512,3 +512,7 @@ SIGNAL FLOW EXTENSION - ORDER FEEDBACK
 - Runtime data sources: Binance futures live bars, SQLite cold-start preload, PG universe discovery, Redis MessageBus, PG/NUI reporting.
 - Consumer required cadence: 15m strategy loop plus 3 minute NUI heartbeat.
 - Known boundary gaps from evidence: container health is unhealthy; this doc did not inspect logs or DB timestamps to identify the health failure cause.
+
+## Phase 3 Strategy-Accounting Hook — 2026-10-29
+
+At source commit `7de4d936`, `_open_position` keeps the existing S3 readiness and margin checks first, then runs the shared frozen-allocation comparison and records a shadow `ENTRY_INTENT` before pending-entry registration and submit. `STRATEGY_ACCOUNTING_MODE` defaults to `off`; shadow failures are diagnostic and do not block the entry or change its `initial_equity / max_open_trades` submitted quantity. Exits/reductions are unchanged. Exact fills are published by the shared bridge using native client-order, venue-order, trade, position, instrument, side, and commission identity; complete isolated signed-leg funding evidence is published separately. The runner was not recreated at the deployment checkpoint, so this is source behavior, not a claim of active/soaked display or enforcement.

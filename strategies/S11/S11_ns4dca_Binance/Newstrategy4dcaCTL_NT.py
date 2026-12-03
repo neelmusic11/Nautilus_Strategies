@@ -73,6 +73,7 @@ import sys
 import gc
 from collections import deque
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Optional
 
 import numpy as np
@@ -137,6 +138,10 @@ from strategies.shared.services.position_metadata_service import (
 from strategies.shared.order_sizing import quantize_qty_to_step
 from strategies.shared.risk_state import load_peak, save_peak
 from strategies.shared.trade_logging import record_open
+from strategies.shared.strategy_capital import (
+    configured_fixed_fraction,
+    record_shadow_entry_intent,
+)
 
 # Strategy-specific imports (core/ is a sibling directory)
 _S13_DIR = _Path(__file__).parent
@@ -237,7 +242,7 @@ class Newstrategy4dcaCTL_NTConfig(StrategyConfig, frozen=True, forbid_unknown_fi
     # ── Execution ────────────────────────────────────────────────────────
     initial_equity: float = 4097.0
     dry_run:        bool  = True
-    max_open_trades: int  = 15
+    max_open_trades: int  = 10
     fee:            float = 0.001   # 0.10% per side (Binance spot)
 
     # ── Risk-state persistence (P02 / G4) ────────────────────────────────
@@ -472,14 +477,16 @@ class Newstrategy4dcaCTL_NTStrategy(
         return not self.portfolio.is_flat(iid)
 
     def _get_open_count(self) -> int:
-        """Count open positions.
+        """Count filled positions and entries awaiting a terminal event.
 
         Dry-run: len(_open_positions).
-        Live: NT cache positions_open count.
+        Live: NT cache positions_open count plus pending entries.
         """
         if self._cfg.dry_run:
             return len(self._open_positions)
-        return self.open_position_count()
+        return self.open_position_count() + len(
+            getattr(self, "_pending_entry_ctx", {})
+        )
 
     def _get_sym_metadata(self, sym: str) -> _S11EntryMetadata | None:
         """Get metadata for a symbol's position.
@@ -1202,6 +1209,23 @@ class Newstrategy4dcaCTL_NTStrategy(
 
             # RR-W1-001: Register pending entry context with metadata
             coid = order.client_order_id.value
+            current_basis = Decimal(str(self._cfg.initial_equity))
+            shadow_multiplier = configured_fixed_fraction() or Decimal("0")
+            record_shadow_entry_intent(
+                self,
+                client_order_id=coid,
+                instrument_id=str(iid),
+                side="BUY",
+                position_side="BOTH",
+                desired_quantity=Decimal(str(qty)),
+                price_evidence=Decimal(str(price)),
+                price_evidence_source="strategy_entry_price",
+                current_basis=current_basis,
+                current_desired_capital=Decimal(str(STAKE_AMOUNT)),
+                shadow_multiplier=shadow_multiplier,
+                leverage=None,
+                margin_mode=None,
+            )
             self._pending_entries[coid] = sym  # backward compat for symbol lookup
             self.register_pending_entry(coid, _S11EntryMetadata(
                 entry_tag=tag,
@@ -2025,6 +2049,7 @@ class Newstrategy4dcaCTL_NTStrategy(
         try:
             sys.path.insert(0, "/app/sdk")
             from client import NautilusUIClient
+            from strategies.shared.capital_policy import legacy_initial_equity_client_kwargs
             self._nui_client = NautilusUIClient(
                 strategy_id=self._cfg.nui_strategy_id,
                 display_name=self._cfg.nui_display_name,
@@ -2034,11 +2059,7 @@ class Newstrategy4dcaCTL_NTStrategy(
                 trades_db_path=self._cfg.trades_db_path,
                 venue="BINANCE",
                 poll_interval_s=self._cfg.nui_heartbeat_interval_m * 60,
-                # Capital truth source: pass config-declared initial_equity so
-                # SDK.register() can detect mid-session capital edits and
-                # atomically reset equity_peak + peak_seeded_at. See
-                # ops/docs/system/CAPITAL_TRUTH_SOURCE.md.
-                initial_equity=float(self._cfg.initial_equity),
+                **legacy_initial_equity_client_kwargs(self._cfg),
             )
             # actor=self auto-wires SDK default handlers for force_exit,
             # reduce_position, and resubmit_order via NT primitives so the
@@ -2206,8 +2227,8 @@ class Newstrategy4dcaCTL_NTStrategy(
         """Backfill missing open-row fields (entry_price/direction/upnl_usdt)."""
         if self._cfg.dry_run or self._pg is None or not self._pg.connected:
             return
-        rows: list[tuple[str, str, str, float, float, float | None]] = []
-        updates: list[tuple[str, float, float, str, str]] = []
+        rows: list[dict[str, object]] = []
+        updates: list[dict[str, object]] = []
         try:
             for pos in self.cache.positions_open(strategy_id=self.id):
                 pid = str(getattr(pos, "id", "") or "")
@@ -2216,7 +2237,6 @@ class Newstrategy4dcaCTL_NTStrategy(
                 sym = self._sym_from_instrument_id(pos.instrument_id)
                 if not sym:
                     continue
-                direction = "long"
                 entry_price = float(getattr(pos, "avg_px_open", 0.0) or 0.0)
                 qty_obj = getattr(pos, "quantity", None)
                 qty = float(qty_obj.as_double()) if hasattr(qty_obj, "as_double") else float(qty_obj or 0.0)
@@ -2231,9 +2251,39 @@ class Newstrategy4dcaCTL_NTStrategy(
                     except Exception:
                         mark_px = None
                         upnl_val = None
-                rows.append((pid, sym, direction, entry_price, qty, upnl_val))
+                account_id = str(getattr(pos, "account_id", "") or "")
+                position_mode = str(
+                    getattr(self.config, "oms_type", "") or "",
+                ).strip().upper()
+                instrument_id = str(pos.instrument_id)
+                nt_strategy_id = str(getattr(pos, "strategy_id", "") or "")
+                opening_order_id = str(
+                    getattr(pos, "opening_order_id", "") or "",
+                ).strip()
+                rows.append({
+                    "nt_position_id": pid,
+                    "entry_price": entry_price,
+                    "qty": qty,
+                    "upnl_usdt": upnl_val,
+                    "account_id": account_id,
+                    "declared_position_mode": position_mode,
+                    "position_mode_source": "runner_config",
+                    "instrument_id": instrument_id,
+                    "nt_strategy_id": nt_strategy_id,
+                    "opening_order_id": opening_order_id,
+                })
                 if mark_px is not None and np.isfinite(mark_px) and mark_px > 0.0 and upnl_val is not None:
-                    updates.append((pid, mark_px, upnl_val, sym, direction))
+                    updates.append({
+                        "nt_position_id": pid,
+                        "current_price": mark_px,
+                        "upnl_usdt": upnl_val,
+                        "account_id": account_id,
+                        "declared_position_mode": position_mode,
+                        "position_mode_source": "runner_config",
+                        "instrument_id": instrument_id,
+                        "nt_strategy_id": nt_strategy_id,
+                        "opening_order_id": opening_order_id,
+                    })
         except Exception:
             return
 

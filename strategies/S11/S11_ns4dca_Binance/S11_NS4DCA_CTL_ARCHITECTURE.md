@@ -662,3 +662,7 @@ SIGNAL FLOW EXTENSION - DATA AND ORDER FEEDBACK
 - Runtime sources: Binance spot live bars/quote ticks, static YAML universe, optional dynamic discovery path, Redis MessageBus, PG/NUI state.
 - Consumer required cadence: 5m strategy loop, quote-tick UPNL updates, 3 minute NUI heartbeat.
 - Known boundary gaps from evidence: no max timestamp query or quote-tick stream freshness audit was run.
+
+## Phase 3 Strategy-Accounting Hook — 2026-10-29
+
+At source commit `7de4d936`, `_open_position` preserves S11 Spot readiness and ownership checks, then runs the shared frozen-allocation comparison and records a shadow `ENTRY_INTENT` before pending-rung/order submit. `STRATEGY_ACCOUNTING_MODE` defaults to `off`; shadow failures are diagnostic, do not block, and do not change the current fixed-stake submitted quantity. Exits/reductions are unchanged. The shared bridge records exact Spot fill/fee evidence with canonical `position_side=BOTH`, including exits whose native position ID has a directional suffix; it does not infer ownership from symbol/time. The runner was not recreated at the deployment checkpoint, so no active/soaked display or enforcement is claimed.

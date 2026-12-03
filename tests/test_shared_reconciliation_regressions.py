@@ -13,8 +13,13 @@ import pytest
 
 from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.execution.reports import ExecutionMassStatus
+from nautilus_trader.execution.reports import PositionStatusReport
+from nautilus_trader.model.identifiers import AccountId
 from nautilus_trader.model.identifiers import ClientId
+from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.model.identifiers import Venue
+from nautilus_trader.model.enums import PositionSide
+from nautilus_trader.model.objects import Quantity
 from nautilus_trader.test_kit.stubs.identifiers import TestIdStubs
 
 
@@ -451,15 +456,20 @@ def test_bridge_positionchange_does_not_mutate_qty():
         _pg_available=True,
         _pg_conn=SimpleNamespace(cursor=lambda: cursor),
         _reconnect_pg=lambda: None,
+        _strategy_id="ns4dca_ctl_binance_nt",
+        config=SimpleNamespace(oms_type="NETTING"),
         log=SimpleNamespace(warning=lambda *args, **kwargs: None),
     )
     event = SimpleNamespace(
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-N4",
+        account_id="BINANCE-SPOT-master",
         side="SHORT",
         instrument_id="AUDIOUSDT.BINANCE",
         quantity=41888.2,
         avg_px_open=0.0201,
         unrealized_pnl=0.0,
         position_id="AUDIOUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        opening_order_id="O-20261017-000000-N4-1",
     )
 
     bridge.NUIBridgeActor._update_live_trade_position(stub, event)
@@ -468,10 +478,88 @@ def test_bridge_positionchange_does_not_mutate_qty():
     sql, params = cursor.calls[0]
     assert "qty" not in sql.lower()
     assert "entry_price" not in sql.lower()
+    assert "strategy_id = %(manager_strategy_id)s" in sql
+    assert "nt_strategy_id = %(nt_strategy_id)s" in sql
+    assert "venue = %(venue)s" in sql
+    assert "account_id = %(account_id)s" in sql
+    assert "declared_position_mode = %(position_mode)s" in sql
+    assert "instrument_id = %(instrument_id)s" in sql
+    assert "opening_order_id = %(opening_order_id)s" in sql
+    assert "HAVING count(*) = 1" in sql
     assert params == {
+        "manager_strategy_id": "ns4dca_ctl_binance_nt",
+        "nt_strategy_id": "Newstrategy4dcaCTL_NTStrategy-N4",
+        "venue": "BINANCE",
+        "account_id": "BINANCE-SPOT-master",
+        "position_mode": "NETTING",
+        "instrument_id": "AUDIOUSDT.BINANCE",
         "nt_position_id": "AUDIOUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        "opening_order_id": "O-20261017-000000-N4-1",
         "upnl": 0.0,
     }
+
+
+def test_bridge_positionchange_without_complete_route_is_quarantined():
+    bridge = _load_bridge()
+
+    class _Cursor:
+        def __init__(self):
+            self.calls = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params):
+            self.calls.append((sql, params))
+
+    cursor = _Cursor()
+    stub = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=SimpleNamespace(cursor=lambda: cursor),
+        _reconnect_pg=lambda: None,
+        _strategy_id="ns4dca_ctl_binance_nt",
+        config=SimpleNamespace(oms_type="NETTING"),
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+    event = SimpleNamespace(
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-N4",
+        account_id=None,
+        instrument_id="AUDIOUSDT.BINANCE",
+        unrealized_pnl=0.0,
+        position_id="PID-COLLIDES-ACROSS-ACCOUNTS",
+    )
+
+    bridge.NUIBridgeActor._update_live_trade_position(stub, event)
+
+    assert cursor.calls == []
+
+
+def test_bridge_positionchange_without_opening_order_is_quarantined():
+    bridge = _load_bridge()
+    cursor = SimpleNamespace(calls=[])
+    stub = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=SimpleNamespace(cursor=lambda: cursor),
+        _reconnect_pg=lambda: None,
+        _strategy_id="ns4dca_ctl_binance_nt",
+        config=SimpleNamespace(oms_type="NETTING"),
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+    event = SimpleNamespace(
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-N4",
+        account_id="BINANCE-SPOT-master",
+        instrument_id="AUDIOUSDT.BINANCE",
+        unrealized_pnl=0.0,
+        position_id="AUDIOUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        opening_order_id=None,
+    )
+
+    bridge.NUIBridgeActor._update_live_trade_position(stub, event)
+
+    assert cursor.calls == []
 
 
 def test_bridge_position_report_mutates_qty_from_native_truth():
@@ -493,7 +581,11 @@ def test_bridge_position_report_mutates_qty_from_native_truth():
             self.rowcount = 1
 
     cursor = _Cursor()
-    pos = SimpleNamespace(id="API3USDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000")
+    pos = SimpleNamespace(
+        id="API3USDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-N4",
+        opening_order_id="O-20261016-120000-NT-N4-1",
+    )
     stub = SimpleNamespace(
         _pg_available=True,
         _pg_conn=SimpleNamespace(cursor=lambda: cursor),
@@ -504,7 +596,7 @@ def test_bridge_position_report_mutates_qty_from_native_truth():
         ),
         _strategy_id="ns4dca_ctl_binance_nt",
         _last_seen_nt_strategy_id=None,
-        config=SimpleNamespace(account_type="spot"),
+        config=SimpleNamespace(account_type="spot", oms_type="NETTING"),
         log=SimpleNamespace(warning=lambda *args, **kwargs: None),
     )
     stub._position_status_report_to_row = lambda current_report: bridge.NUIBridgeActor._position_status_report_to_row(stub, current_report)
@@ -515,6 +607,8 @@ def test_bridge_position_report_mutates_qty_from_native_truth():
         signed_decimal_qty=Decimal("1822.35767"),
         avg_px_open=Decimal("0.3498"),
         venue_position_id=None,
+        account_id="BINANCE-SPOT-master",
+        opening_order_id="O-20261017-000000-N4-2",
         ts_last=123,
         ts_init=123,
     )
@@ -525,14 +619,16 @@ def test_bridge_position_report_mutates_qty_from_native_truth():
     sql, params = cursor.calls[0]
     assert "set qty" in sql.lower()
     assert params["nt_position_id"] == "API3USDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000"
+    assert params["nt_strategy_id"] == "Newstrategy4dcaCTL_NTStrategy-N4"
+    assert params["opening_order_id"] == "O-20261016-120000-NT-N4-1"
     assert params["qty"] == 1822.35767
     assert params["entry_price"] == Decimal("0.3498")
-    assert params["direction"] == "long"
-    assert params["side"] == "buy"
     assert params["pos_dir"] == 1
+    assert "direction =" not in sql.lower()
+    assert "side =" not in sql.lower()
 
 
-def test_bridge_position_report_reclaims_recently_reconciled_closed_strategy_position():
+def test_bridge_position_report_never_reclaims_identity_from_recent_closure_hint():
     bridge = _load_bridge()
 
     class _Cursor:
@@ -608,15 +704,7 @@ def test_bridge_position_report_reclaims_recently_reconciled_closed_strategy_pos
 
     bridge.NUIBridgeActor._update_live_trade_from_position_report(stub, report)
 
-    assert len(cursor.calls) == 3
-    insert_sql, insert_params = cursor.calls[-1]
-    assert "insert into live_trades" in insert_sql.lower()
-    assert insert_params[1] == "AAVE"
-    assert insert_params[4] == Decimal("95.47")
-    assert insert_params[5] == Decimal("95.47")
-    assert insert_params[6] == 2.95708
-    assert insert_params[7] == 2.95708
-    assert insert_params[9] == "AAVEUSDT.BINANCE-EXTERNAL"
+    assert cursor.calls == []
 
 
 def test_bridge_position_report_does_not_claim_unhinted_external_position():
@@ -680,8 +768,7 @@ def test_bridge_position_report_does_not_claim_unhinted_external_position():
 
     bridge.NUIBridgeActor._update_live_trade_from_position_report(stub, report)
 
-    assert len(cursor.calls) == 2
-    assert all("insert into live_trades" not in sql.lower() for sql, _ in cursor.calls)
+    assert cursor.calls == []
 
 
 def test_native_row_updates_exchange_mark_and_upnl_truth():
@@ -712,6 +799,9 @@ def test_native_row_updates_exchange_mark_and_upnl_truth():
     )
     row = {
         "instrument_id": "ETHUSDT-PERP.BINANCE",
+        "venue": "BINANCE",
+        "account_id": "BINANCE-FUTURES-master",
+        "position_mode": "HEDGING",
         "venue_symbol": "ETHUSDT",
         "logical_symbol": "ETH",
         "direction": "long",
@@ -729,14 +819,55 @@ def test_native_row_updates_exchange_mark_and_upnl_truth():
         stub,
         row,
         nt_position_id="S3-MACHETE-ETHUSDT-PERP-1-LONG",
+        nt_strategy_id="MacheteV8b_NT-S3",
+        opening_order_id="O-20261016-120000-NT-S3-1",
     )
 
     assert len(cursor.calls) == 1
     sql, params = cursor.calls[0]
     assert "current_price = coalesce(%(mark_price)s, current_price)" in sql.lower()
     assert "upnl_usdt = coalesce(%(unrealized_pnl)s, upnl_usdt)" in sql.lower()
+    assert "account_id = %(account_id)s" in sql
+    assert "instrument_id = %(instrument_id)s" in sql
+    assert "nt_strategy_id = %(nt_strategy_id)s" in sql
+    assert "opening_order_id = %(opening_order_id)s" in sql
+    assert "position_mode_source = 'runner_config'" in sql
+    assert "having count(*) = 1" in sql.lower()
+    assert "direction =" not in sql.lower()
+    assert "side =" not in sql.lower()
     assert params["mark_price"] == Decimal("1922.93131783")
     assert params["unrealized_pnl"] == Decimal("0.12014767")
+    assert params["nt_strategy_id"] == "MacheteV8b_NT-S3"
+    assert params["opening_order_id"] == "O-20261016-120000-NT-S3-1"
+
+
+def test_native_row_update_rejects_unknown_cache_owner_identity():
+    bridge = _load_bridge()
+    cursor = SimpleNamespace(calls=[])
+    stub = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=SimpleNamespace(cursor=lambda: cursor),
+        _strategy_id="s3_machete_v8b_binance_nt",
+        _reconnect_pg=lambda: None,
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+    row = {
+        "instrument_id": "ETHUSDT-PERP.BINANCE",
+        "venue": "BINANCE",
+        "account_id": "BINANCE-FUTURES-master",
+        "position_mode": "HEDGING",
+        "direction": "long",
+        "quantity": "0.021",
+        "entry_price": "1917.21",
+    }
+
+    bridge.NUIBridgeActor._update_live_trade_from_native_row(
+        stub,
+        row,
+        nt_position_id="S3-MACHETE-ETHUSDT-PERP-1-LONG",
+    )
+
+    assert cursor.calls == []
 
 
 def test_venue_mark_upnl_sync_requires_matching_qty_and_entry_basis():
@@ -766,6 +897,13 @@ def test_venue_mark_upnl_sync_requires_matching_qty_and_entry_basis():
         log=SimpleNamespace(info=lambda *args, **kwargs: None, warning=lambda *args, **kwargs: None),
     )
     row = {
+        "instrument_id": "ETHUSDT-PERP.BINANCE",
+        "venue": "BINANCE",
+        "account_id": "BINANCE-FUTURES-master",
+        "position_mode": "HEDGING",
+        "nt_position_id": "S3-MACHETE-ETHUSDT-PERP-1-LONG",
+        "nt_strategy_id": "MacheteV8b_NT-S3",
+        "opening_order_id": "O-20261016-120000-NT-S3-1",
         "logical_symbol": "ETH",
         "direction": "long",
         "quantity": Decimal("0.021"),
@@ -782,14 +920,70 @@ def test_venue_mark_upnl_sync_requires_matching_qty_and_entry_basis():
     assert "upnl_usdt = %(unrealized_pnl)s" in sql_l
     assert "abs(coalesce(qty_num, qty, 0)::numeric - %(qty)s)" in sql_l
     assert "abs(coalesce(entry_price_num, entry_price, 0)::numeric - %(entry_price)s)" in sql_l
-    assert params["symbol"] == "ETH"
+    assert "strategy_id = %(strategy_id)s" in sql
+    assert "venue = %(venue)s" in sql
+    assert "account_id = %(account_id)s" in sql
+    assert "declared_position_mode = %(position_mode)s" in sql
+    assert "instrument_id = %(instrument_id)s" in sql
+    assert "nt_position_id = %(nt_position_id)s" in sql
+    assert "opening_order_id = %(opening_order_id)s" in sql
+    assert "nt_strategy_id = %(nt_strategy_id)s" in sql
+    assert "opening_order_id = %(opening_order_id)s" in sql
+    assert "having count(*) = 1" in sql_l
+    assert params["venue"] == "BINANCE"
+    assert params["account_id"] == "BINANCE-FUTURES-master"
+    assert params["position_mode"] == "HEDGING"
+    assert params["instrument_id"] == "ETHUSDT-PERP.BINANCE"
+    assert params["nt_position_id"] == "S3-MACHETE-ETHUSDT-PERP-1-LONG"
+    assert params["nt_strategy_id"] == "MacheteV8b_NT-S3"
+    assert params["opening_order_id"] == "O-20261016-120000-NT-S3-1"
     assert params["qty"] == Decimal("0.021")
     assert params["entry_price"] == Decimal("1917.21")
     assert params["mark_price"] == Decimal("1923.41")
     assert params["unrealized_pnl"] == Decimal("0.1302")
 
 
-def test_venue_absent_snapshot_closes_broker_flat_pg_rows():
+def test_venue_mark_upnl_sync_rejects_broker_row_without_exact_identity():
+    bridge = _load_bridge()
+
+    class _Cursor:
+        def __init__(self):
+            self.calls = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params):
+            self.calls.append((sql, params))
+
+    cursor = _Cursor()
+    stub = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=SimpleNamespace(cursor=lambda: cursor),
+        _strategy_id="s3_machete_v8b_binance_nt",
+        _reconnect_pg=lambda: None,
+        log=SimpleNamespace(info=lambda *args, **kwargs: None, warning=lambda *args, **kwargs: None),
+    )
+    unsigned_rest_row = {
+        "logical_symbol": "ETH",
+        "direction": "long",
+        "quantity": Decimal("0.021"),
+        "entry_price": Decimal("1917.21"),
+        "mark_price": Decimal("1923.41"),
+        "unrealized_pnl": Decimal("0.1302"),
+    }
+
+    assert bridge.NUIBridgeActor._sync_venue_mark_upnl_from_row(
+        stub,
+        unsigned_rest_row,
+    ) == 0
+    assert cursor.calls == []
+
+
+def test_venue_absent_snapshot_cannot_close_without_exact_account_scope():
     bridge = _load_bridge()
 
     class _Cursor:
@@ -835,13 +1029,8 @@ def test_venue_absent_snapshot_closes_broker_flat_pg_rows():
         snapshot_ts_ns=1_780_000_000_000_000_000,
     )
 
-    assert closed == 1
-    updates = [call for call in cursor.calls if "UPDATE live_trades" in call[0]]
-    assert len(updates) == 1
-    sql, params = updates[0]
-    assert "venue_absent_closed" in sql
-    assert "upnl_usdt = 0" in sql
-    assert params == (2,)
+    assert closed == 0
+    assert cursor.calls == []
 
 
 def test_venue_absent_snapshot_keeps_account_present_rows_open():
@@ -955,15 +1144,7 @@ def test_bridge_projects_recovered_managed_positions_into_pg_from_cache():
 
     bridge.NUIBridgeActor._project_recovered_managed_positions_to_pg(stub)
 
-    assert len(cursor.calls) == 3
-    insert_sql, insert_params = cursor.calls[-1]
-    assert "insert into live_trades" in insert_sql.lower()
-    assert insert_params[1] == "AAVE"
-    assert insert_params[4] == Decimal("95.47")
-    assert insert_params[5] == Decimal("95.47")
-    assert insert_params[6] == 2.956983
-    assert insert_params[7] == 2.956983
-    assert insert_params[9] == "AAVEUSDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000"
+    assert cursor.calls == []
 
 
 def test_bridge_no_longer_has_prune_unmanaged_external_pg_rows():
@@ -1023,8 +1204,45 @@ def test_bridge_prunes_unproven_managed_rows():
     bridge.NUIBridgeActor._prune_unproven_managed_pg_rows(stub)
 
     update_calls = [call for call in cursor.calls if "update live_trades" in call[0].lower()]
-    assert len(update_calls) == 1
-    assert update_calls[0][1] == (439,)
+    assert update_calls == [], "incomplete legacy identity is quarantine-only"
+
+
+def test_reconciliation_dedupe_partitions_by_the_complete_identity_tuple():
+    bridge = _load_bridge()
+
+    class _Cursor:
+        def __init__(self):
+            self.calls = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params):
+            self.calls.append((" ".join(sql.split()), params))
+
+    cursor = _Cursor()
+    stub = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=SimpleNamespace(cursor=lambda: cursor),
+        log=SimpleNamespace(exception=lambda *args, **kwargs: None),
+    )
+
+    bridge.NUIBridgeActor._prepare_reconciliation_open_rows(stub, "S8")
+
+    assert len(cursor.calls) == 1
+    sql, params = cursor.calls[0]
+    partition = sql.split("PARTITION BY", 1)[1].split("ORDER BY", 1)[0]
+    for field in (
+        "venue", "account_id", "declared_position_mode",
+        "position_mode_source", "nt_strategy_id", "instrument_id",
+        "nt_position_id", "opening_order_id",
+    ):
+        assert field in partition
+    assert "position_mode_source = 'runner_config'" in sql
+    assert params == ("S8",)
 
 
 def test_bridge_mark_price_persistence_does_not_backfill_qty():
@@ -1048,7 +1266,9 @@ def test_bridge_mark_price_persistence_does_not_backfill_qty():
     cursor = _Cursor()
     pos = SimpleNamespace(
         id="API3USDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
-        strategy_id="ns4dca_ctl_binance_nt",
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-N4",
+        account_id="BINANCE-SPOT-master",
+        opening_order_id="O-20261017-000000-N4-2",
         side="LONG",
         quantity=2301.44,
         unrealized_pnl=lambda _price: 12.34,
@@ -1057,6 +1277,8 @@ def test_bridge_mark_price_persistence_does_not_backfill_qty():
         cache=SimpleNamespace(positions_open=lambda instrument_id=None: [pos]),
         _pg_available=True,
         _pg_conn=SimpleNamespace(cursor=lambda: cursor),
+        _strategy_id="ns4dca_ctl_binance_nt",
+        config=SimpleNamespace(oms_type="NETTING"),
         _reconnect_pg=lambda: None,
         _persist_mark_price_to_pg=lambda *args, **kwargs: None,
         _pg_notify=lambda *args, **kwargs: None,
@@ -1074,7 +1296,197 @@ def test_bridge_mark_price_persistence_does_not_backfill_qty():
     assert len(cursor.calls) == 1
     sql, params = cursor.calls[0]
     assert "qty" not in sql.lower()
-    assert params == (0.3498, 12.34, "API3USDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000")
+    assert "strategy_id = %(manager_strategy_id)s" in sql
+    assert "nt_strategy_id = %(nt_strategy_id)s" in sql
+    assert "venue = %(venue)s" in sql
+    assert "account_id = %(account_id)s" in sql
+    assert "declared_position_mode = %(position_mode)s" in sql
+    assert "instrument_id = %(instrument_id)s" in sql
+    assert "nt_position_id = %(nt_position_id)s" in sql
+    assert "HAVING count(*) = 1" in sql
+    assert params == {
+        "price": 0.3498,
+        "upnl": 12.34,
+        "manager_strategy_id": "ns4dca_ctl_binance_nt",
+        "nt_strategy_id": "Newstrategy4dcaCTL_NTStrategy-N4",
+        "venue": "BINANCE",
+        "account_id": "BINANCE-SPOT-master",
+        "position_mode": "NETTING",
+        "instrument_id": "API3USDT.BINANCE",
+        "nt_position_id": "API3USDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        "opening_order_id": "O-20261017-000000-N4-2",
+    }
+
+
+def test_bridge_mark_price_without_opening_order_is_quarantined():
+    bridge = _load_bridge()
+    cursor = SimpleNamespace(calls=[])
+    pos = SimpleNamespace(
+        id="API3USDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-N4",
+        account_id="BINANCE-SPOT-master",
+        opening_order_id=None,
+        side="LONG",
+        quantity=1,
+        unrealized_pnl=lambda _price: 12.34,
+    )
+    fallback_calls = []
+    stub = SimpleNamespace(
+        cache=SimpleNamespace(positions_open=lambda instrument_id=None: [pos]),
+        _pg_available=True,
+        _pg_conn=SimpleNamespace(cursor=lambda: cursor),
+        _strategy_id="ns4dca_ctl_binance_nt",
+        config=SimpleNamespace(oms_type="NETTING"),
+        _reconnect_pg=lambda: None,
+        _persist_mark_price_to_pg=lambda *args: fallback_calls.append(args),
+        _pg_notify=lambda *args, **kwargs: None,
+        _last_upnl_persist_ts=0.0,
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+
+    bridge.NUIBridgeActor.on_mark_price(
+        stub,
+        SimpleNamespace(
+            instrument_id="API3USDT.BINANCE",
+            value=0.3498,
+            ts_event=10_000_000_000,
+        ),
+    )
+
+    assert cursor.calls == []
+    assert fallback_calls == []
+
+
+def test_bridge_mark_price_exact_miss_does_not_fall_back_to_instrument_write():
+    bridge = _load_bridge()
+
+    class _Cursor:
+        rowcount = 0
+
+        def __init__(self):
+            self.calls = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params):
+            self.calls.append((sql, params))
+            self.rowcount = 0
+
+    cursor = _Cursor()
+    pos = SimpleNamespace(
+        id="API3USDT.BINANCE-Newstrategy4dcaCTL_NTStrategy-000",
+        strategy_id="Newstrategy4dcaCTL_NTStrategy-N4",
+        account_id="BINANCE-SPOT-master",
+        opening_order_id="O-20261017-000000-N4-2",
+        side="LONG",
+        quantity=1,
+        unrealized_pnl=lambda _price: 12.34,
+    )
+    fallback_calls = []
+    stub = SimpleNamespace(
+        cache=SimpleNamespace(positions_open=lambda instrument_id=None: [pos]),
+        _pg_available=True,
+        _pg_conn=SimpleNamespace(cursor=lambda: cursor),
+        _strategy_id="ns4dca_ctl_binance_nt",
+        config=SimpleNamespace(oms_type="NETTING"),
+        _reconnect_pg=lambda: None,
+        _persist_mark_price_to_pg=lambda *args: fallback_calls.append(args),
+        _pg_notify=lambda *args, **kwargs: None,
+        _last_upnl_persist_ts=0.0,
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+
+    bridge.NUIBridgeActor.on_mark_price(
+        stub,
+        SimpleNamespace(
+            instrument_id="API3USDT.BINANCE",
+            value=0.3498,
+            ts_event=10_000_000_000,
+        ),
+    )
+
+    assert len(cursor.calls) == 1
+    assert fallback_calls == []
+
+
+def test_mark_price_fallback_without_exact_cache_identity_is_noop():
+    bridge = _load_bridge()
+
+    class _Cursor:
+        def __init__(self):
+            self.calls = []
+            self.rowcount = 1
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params):
+            self.calls.append((sql, params))
+
+    cursor = _Cursor()
+    stub = SimpleNamespace(
+        _strategy_id="s3_machete_v8b_binance_nt",
+        config=SimpleNamespace(
+            nt_strategy_id="MacheteV8b_NT-S3",
+            oms_type="HEDGING",
+        ),
+        cache=SimpleNamespace(
+            accounts=lambda: [SimpleNamespace(id="BINANCE-FUTURES-master")],
+        ),
+        _fallback_price_persist_ts={},
+        _ensure_pg_available=lambda: True,
+        _pg_conn=SimpleNamespace(cursor=lambda: cursor),
+        _pg_notify=lambda *args, **kwargs: None,
+        _reconnect_pg=lambda: None,
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+
+    bridge.NUIBridgeActor._persist_mark_price_to_pg(
+        stub,
+        "ETHUSDT-PERP.BINANCE",
+        1923.41,
+        10_000_000_000,
+    )
+
+    assert cursor.calls == []
+
+
+def test_mark_price_fallback_with_ambiguous_accounts_is_noop():
+    bridge = _load_bridge()
+    cursor = SimpleNamespace(calls=[])
+    stub = SimpleNamespace(
+        _strategy_id="s3_machete_v8b_binance_nt",
+        config=SimpleNamespace(nt_strategy_id="MacheteV8b_NT-S3", oms_type="HEDGING"),
+        cache=SimpleNamespace(
+            accounts=lambda: [
+                SimpleNamespace(id="BINANCE-FUTURES-A"),
+                SimpleNamespace(id="BINANCE-FUTURES-B"),
+            ],
+        ),
+        _fallback_price_persist_ts={},
+        _ensure_pg_available=lambda: True,
+        _pg_conn=SimpleNamespace(cursor=lambda: cursor),
+        _pg_notify=lambda *args, **kwargs: None,
+        _reconnect_pg=lambda: None,
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+
+    bridge.NUIBridgeActor._persist_mark_price_to_pg(
+        stub,
+        "ETHUSDT-PERP.BINANCE",
+        1923.41,
+        10_000_000_000,
+    )
+
+    assert cursor.calls == []
+    assert stub._fallback_price_persist_ts == {}
 
 
 def test_bridge_empty_native_mass_status_is_treated_as_fresh_snapshot():
@@ -1082,16 +1494,27 @@ def test_bridge_empty_native_mass_status_is_treated_as_fresh_snapshot():
 
     now_ns = 5_000_000_000
     notifications = []
+    account_id = TestIdStubs.account_id()
     mass_status = ExecutionMassStatus(
         client_id=ClientId("BINANCE"),
         venue=Venue("BINANCE"),
-        account_id=TestIdStubs.account_id(),
+        account_id=account_id,
         report_id=UUID4(),
         ts_init=0,
     )
     stub = SimpleNamespace(
-        _native_position_reports={"STALE": {"logical_symbol": "AUDIO"}},
-        _venue_present_confirmed_ns={},
+        _native_position_reports={
+            ("BINANCE", str(account_id), "NETTING", "AUDIOUSDT.BINANCE", "long"): {
+                "logical_symbol": "AUDIO",
+                "venue": "BINANCE",
+                "account_id": str(account_id),
+                "position_mode": "NETTING",
+            },
+        },
+        _venue_present_confirmed_ns={
+            ("BINANCE", str(account_id), "NETTING", "AUDIOUSDT.BINANCE", "long"): 1,
+        },
+        _native_mass_status_ts_by_scope={},
         _native_position_reports_ts_ns=0,
         _native_mass_status_ts_ns=0,
         _native_recon_waiting=False,
@@ -1100,6 +1523,7 @@ def test_bridge_empty_native_mass_status_is_treated_as_fresh_snapshot():
             recon_native_snapshot_max_age_secs=120,
             venue="binance",
             account_type="spot",
+            oms_type="NETTING",
         ),
         clock=SimpleNamespace(timestamp_ns=lambda: now_ns),
         _publish_venue_positions_snapshot=lambda rows: notifications.append(rows),
@@ -1109,6 +1533,7 @@ def test_bridge_empty_native_mass_status_is_treated_as_fresh_snapshot():
     stub._snapshot_native_venue_positions = lambda: bridge.NUIBridgeActor._snapshot_native_venue_positions(stub)
     stub._capture_native_position_report = lambda report: bridge.NUIBridgeActor._capture_native_position_report(stub, report)
     stub._capture_native_mass_status = lambda report: bridge.NUIBridgeActor._capture_native_mass_status(stub, report)
+    stub._native_snapshot_is_fresh = lambda rows: bridge.NUIBridgeActor._native_snapshot_is_fresh(stub, rows)
 
     bridge.NUIBridgeActor._on_execution_report(stub, mass_status)
 
@@ -1116,6 +1541,224 @@ def test_bridge_empty_native_mass_status_is_treated_as_fresh_snapshot():
     assert stub._native_mass_status_ts_ns == now_ns
     assert bridge.NUIBridgeActor._native_snapshot_is_fresh(stub, []) is True
     assert notifications == [[]]
+
+
+def test_native_mass_status_replaces_only_its_exact_client_account_scope():
+    bridge = _load_bridge()
+    now_ns = 6_000_000_000
+    a_key = (
+        "BINANCE",
+        "BINANCE-A",
+        "HEDGING",
+        "ETHUSDT-PERP.BINANCE",
+        "long",
+    )
+    a_scope = ("BINANCE-A-CLIENT", "BINANCE", "BINANCE-A", "HEDGING")
+    a_row = {
+        "venue": "BINANCE",
+        "account_id": "BINANCE-A",
+        "position_mode": "HEDGING",
+        "instrument_id": "ETHUSDT-PERP.BINANCE",
+        "direction": "long",
+        "quantity": "1",
+        "_native_mass_scope": a_scope,
+    }
+    stub = SimpleNamespace(
+        _native_position_reports={a_key: a_row},
+        _venue_present_confirmed_ns={a_key: 5_000_000_000},
+        _native_mass_status_ts_by_scope={a_scope: 5_000_000_000},
+        _native_position_reports_ts_ns=5_000_000_000,
+        _native_mass_status_ts_ns=5_000_000_000,
+        config=SimpleNamespace(oms_type="HEDGING"),
+        clock=SimpleNamespace(timestamp_ns=lambda: now_ns),
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+    report = ExecutionMassStatus(
+        client_id=ClientId("BINANCE-B-CLIENT"),
+        venue=Venue("BINANCE"),
+        account_id=AccountId("BINANCE-B"),
+        report_id=UUID4(),
+        ts_init=0,
+    )
+
+    assert bridge.NUIBridgeActor._capture_native_mass_status(stub, report) is True
+    assert stub._native_position_reports == {a_key: a_row}
+    assert stub._venue_present_confirmed_ns == {a_key: 5_000_000_000}
+    assert stub._native_mass_status_ts_by_scope[
+        ("BINANCE-B-CLIENT", "BINANCE", "BINANCE-B", "HEDGING")
+    ] == now_ns
+
+
+def test_native_mass_status_with_ambiguous_mode_is_non_destructive():
+    bridge = _load_bridge()
+    existing = {"sentinel": {"account_id": "BINANCE-A"}}
+    stub = SimpleNamespace(
+        _native_position_reports=dict(existing),
+        _venue_present_confirmed_ns={"sentinel": 1},
+        _native_mass_status_ts_by_scope={},
+        _native_position_reports_ts_ns=1,
+        _native_mass_status_ts_ns=1,
+        config=SimpleNamespace(oms_type=""),
+        clock=SimpleNamespace(timestamp_ns=lambda: 2),
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+    report = ExecutionMassStatus(
+        client_id=ClientId("BINANCE"),
+        venue=Venue("BINANCE"),
+        account_id=AccountId("BINANCE-A"),
+        report_id=UUID4(),
+        ts_init=0,
+    )
+
+    assert bridge.NUIBridgeActor._capture_native_mass_status(stub, report) is False
+    assert stub._native_position_reports == existing
+    assert stub._venue_present_confirmed_ns == {"sentinel": 1}
+
+
+def test_native_mass_status_rejects_cross_account_child_atomically():
+    bridge = _load_bridge()
+    existing = {"sentinel": {"account_id": "BINANCE-B"}}
+    stub = SimpleNamespace(
+        _native_position_reports=dict(existing),
+        _venue_present_confirmed_ns={"sentinel": 1},
+        _venue_flat_confirmed_ns={"old-flat": 1},
+        _native_mass_status_ts_by_scope={},
+        _native_position_reports_ts_ns=1,
+        _native_mass_status_ts_ns=1,
+        config=SimpleNamespace(oms_type="HEDGING", account_type="futures"),
+        clock=SimpleNamespace(timestamp_ns=lambda: 2),
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+    report = ExecutionMassStatus(
+        client_id=ClientId("BINANCE-B-CLIENT"),
+        venue=Venue("BINANCE"),
+        account_id=AccountId("BINANCE-B"),
+        report_id=UUID4(),
+        ts_init=0,
+    )
+    child = PositionStatusReport(
+        account_id=AccountId("BINANCE-A"),
+        instrument_id=InstrumentId.from_str("ETHUSDT-PERP.BINANCE"),
+        position_side=PositionSide.LONG,
+        quantity=Quantity.from_str("1"),
+        report_id=UUID4(),
+        ts_last=1,
+        ts_init=1,
+    )
+    report.add_position_reports([child])
+
+    assert bridge.NUIBridgeActor._capture_native_mass_status(stub, report) is False
+    assert stub._native_position_reports == existing
+    assert stub._venue_present_confirmed_ns == {"sentinel": 1}
+    assert stub._venue_flat_confirmed_ns == {"old-flat": 1}
+    assert stub._native_mass_status_ts_by_scope == {}
+    assert stub._native_mass_status_ts_ns == 1
+
+
+def test_native_mass_status_restores_prior_state_if_staged_capture_raises(monkeypatch):
+    bridge = _load_bridge()
+    existing = {"sentinel": {"account_id": "BINANCE-B"}}
+    stub = SimpleNamespace(
+        _native_position_reports=dict(existing),
+        _venue_present_confirmed_ns={"sentinel": 1},
+        _venue_flat_confirmed_ns={"old-flat": 1},
+        _native_mass_status_ts_by_scope={},
+        _native_position_reports_ts_ns=1,
+        _native_mass_status_ts_ns=1,
+        config=SimpleNamespace(oms_type="HEDGING", account_type="futures"),
+        clock=SimpleNamespace(timestamp_ns=lambda: 2),
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+    report = ExecutionMassStatus(
+        client_id=ClientId("BINANCE-B-CLIENT"),
+        venue=Venue("BINANCE"),
+        account_id=AccountId("BINANCE-B"),
+        report_id=UUID4(),
+        ts_init=0,
+    )
+    children = [
+        PositionStatusReport(
+            account_id=AccountId("BINANCE-B"),
+            instrument_id=InstrumentId.from_str(instrument_id),
+            position_side=PositionSide.LONG,
+            quantity=Quantity.from_str("1"),
+            report_id=UUID4(),
+            ts_last=1,
+            ts_init=1,
+        )
+        for instrument_id in ("ETHUSDT-PERP.BINANCE", "BTCUSDT-PERP.BINANCE")
+    ]
+    report.add_position_reports(children)
+    calls = []
+
+    def _capture(self, position_report, *, mass_scope=None):
+        calls.append(position_report.instrument_id)
+        self._native_position_reports[str(position_report.instrument_id)] = {"new": True}
+        if len(calls) == 2:
+            raise RuntimeError("second child failed")
+
+    monkeypatch.setattr(bridge.NUIBridgeActor, "_capture_native_position_report", _capture)
+
+    assert bridge.NUIBridgeActor._capture_native_mass_status(stub, report) is False
+    assert stub._native_position_reports == existing
+    assert stub._venue_present_confirmed_ns == {"sentinel": 1}
+    assert stub._venue_flat_confirmed_ns == {"old-flat": 1}
+    assert stub._native_mass_status_ts_by_scope == {}
+    assert stub._native_position_reports_ts_ns == 1
+    assert stub._native_mass_status_ts_ns == 1
+
+
+def test_cached_native_replay_retains_exact_cache_position_id(monkeypatch):
+    bridge = _load_bridge()
+    calls = []
+    row = {
+        "venue": "BINANCE",
+        "account_id": "BINANCE-FUTURES-master",
+        "position_mode": "HEDGING",
+        "instrument_id": "ETHUSDT-PERP.BINANCE",
+        "direction": "long",
+        "nt_position_id": "S3-MACHETE-ETHUSDT-PERP-1-LONG",
+        "nt_strategy_id": "MacheteV8b_NT-S3",
+        "opening_order_id": "O-20261016-120000-NT-S3-1",
+    }
+    stub = SimpleNamespace(
+        _pg_available=True,
+        _native_position_reports={
+            (
+                "BINANCE",
+                "BINANCE-FUTURES-master",
+                "HEDGING",
+                "ETHUSDT-PERP.BINANCE",
+                "long",
+            ): row,
+        },
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
+
+    def _record(
+        _self,
+        current_row,
+        *,
+        nt_position_id="",
+        nt_strategy_id="",
+        opening_order_id="",
+    ):
+        calls.append((current_row, nt_position_id, nt_strategy_id, opening_order_id))
+
+    monkeypatch.setattr(
+        bridge.NUIBridgeActor,
+        "_update_live_trade_from_native_row",
+        _record,
+    )
+
+    bridge.NUIBridgeActor._replay_cached_native_positions_to_pg(stub)
+
+    assert calls == [(
+        row,
+        "S3-MACHETE-ETHUSDT-PERP-1-LONG",
+        "MacheteV8b_NT-S3",
+        "O-20261016-120000-NT-S3-1",
+    )]
 
 
 def test_bridge_flat_snapshot_is_published_as_available():
@@ -1184,6 +1827,12 @@ def _stablecoin_guard_stub(bridge, row_dict):
     """Build a stub for _capture_native_position_report that records what
     ends up in `_native_position_reports`."""
     captured = {}
+    row_dict = {
+        "venue": "BINANCE",
+        "account_id": "BINANCE-SPOT-master",
+        "position_mode": "NETTING",
+        **row_dict,
+    }
     stub = SimpleNamespace(
         _native_position_reports=captured,
         _native_position_reports_ts_ns=0,
@@ -1274,8 +1923,15 @@ def test_capture_native_position_report_keeps_normal_asset():
 
     bridge.NUIBridgeActor._capture_native_position_report(stub, SimpleNamespace())
 
-    assert "AAVEUSDT.BINANCE" in captured, "AAVE must be captured as a real position"
-    assert captured["AAVEUSDT.BINANCE"]["logical_symbol"] == "AAVE"
+    key = (
+        "BINANCE",
+        "BINANCE-SPOT-master",
+        "NETTING",
+        "AAVEUSDT.BINANCE",
+        "long",
+    )
+    assert key in captured, "AAVE must be captured as a real position"
+    assert captured[key]["logical_symbol"] == "AAVE"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1346,6 +2002,43 @@ def _make_projection_stub(
         the cold-start race scenario where cache is empty AND we have
         never observed it populated.
     """
+    configured_nt_strategy_id = next(
+        (
+            str(getattr(position, "strategy_id", "") or "")
+            for position in cache_positions
+            if str(getattr(position, "strategy_id", "") or "")
+        ),
+        "Newstrategy4dcaCTL_NTStrategy-000",
+    )
+    for position in cache_positions:
+        if not hasattr(position, "strategy_id"):
+            position.strategy_id = configured_nt_strategy_id
+        if not hasattr(position, "account_id"):
+            position.account_id = "BINANCE-SPOT-master"
+        if not hasattr(position, "opening_order_id"):
+            position.opening_order_id = "O-20261014-000000-NT-LOCAL-1"
+    for row in pg_open_rows:
+        matching_position = next(
+            (
+                position
+                for position in cache_positions
+                if str(getattr(position, "id", "") or "")
+                == str(row.get("nt_position_id") or "")
+            ),
+            None,
+        )
+        row.setdefault("strategy_id", "ns4dca_ctl_binance_nt")
+        row.setdefault("venue", "BINANCE")
+        row.setdefault("account_id", "BINANCE-SPOT-master")
+        row.setdefault("declared_position_mode", "NETTING")
+        row.setdefault("position_mode_source", "runner_config")
+        row.setdefault(
+            "instrument_id",
+            str(getattr(getattr(matching_position, "instrument_id", None), "value", "") or "")
+            or f"{str(row.get('symbol') or '').upper()}USDT.BINANCE",
+        )
+        row.setdefault("nt_strategy_id", configured_nt_strategy_id)
+        row.setdefault("opening_order_id", "O-20261014-000000-NT-LOCAL-1")
     cursor = _ProjectionCursor(fetch_pg_open=[])
     _flat_report_requests: list = []
     stub = SimpleNamespace(
@@ -1360,6 +2053,8 @@ def _make_projection_stub(
         ),
         _strategy_id="ns4dca_ctl_binance_nt",
         _last_seen_nt_strategy_id="Newstrategy4dcaCTL_NTStrategy-000",
+        _configured_nt_strategy_id=configured_nt_strategy_id,
+        _order_id_tag="LOCAL",
         _fetch_pg_open_trades=lambda strategy_id: list(pg_open_rows),
         _fetch_other_strategy_open_trade_ranks=lambda strategy_id: dict(other_strategy_open_ranks or {}),
         # _project_cache_to_pg now calls the dedupe pre-pass INSIDE its
@@ -1374,13 +2069,16 @@ def _make_projection_stub(
         # test_orphan_close_venue_flat_gate.py). Default = venue confirmed flat so the
         # close proceeds; pass venue_confirmed_flat=False to exercise deferral.
         _resolve_instrument_id_for_symbol=lambda symbol: f"{symbol}-PERP.BINANCE",
+        _resolve_instrument_id_exact=lambda instrument_id: instrument_id or None,
         _venue_confirmed_flat_recent=lambda iid: bool(venue_confirmed_flat),
         # Option A (Layer 2): default False → the venue-present branch never fires, so
         # every existing orphan-close test behaves exactly as before. Pass
         # venue_present_confirmed=True to exercise the venue_present stamp path.
         _venue_present_confirmed_recent=lambda iid, direction: bool(venue_present_confirmed),
-        _request_venue_position_report=_flat_report_requests.append,
-        config=SimpleNamespace(account_type="spot"),
+        _request_venue_position_report=lambda instrument_id, *, expected_route=None: (
+            _flat_report_requests.append((instrument_id, expected_route))
+        ),
+        config=SimpleNamespace(account_type="spot", oms_type="NETTING"),
         clock=SimpleNamespace(timestamp_ns=lambda: 1234567890),
         log=SimpleNamespace(
             info=lambda *args, **kwargs: None,
@@ -1417,6 +2115,308 @@ def test_project_cache_to_pg_inserts_when_cache_has_position_pg_empty():
     assert "AAVE" in repr(params), f"INSERT params should contain symbol AAVE: {params}"
 
 
+def test_project_cache_to_pg_inserts_uniform_identity_without_conflict_mutation():
+    bridge = _load_bridge()
+    position = SimpleNamespace(
+        id="ElliotV5HO_NT-S8-ETH-LONG",
+        instrument_id=SimpleNamespace(
+            value="ETHUSDT-PERP.BINANCE",
+            symbol=SimpleNamespace(value="ETHUSDT-PERP"),
+        ),
+        account_id="BINANCE-001",
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("1.25"),
+        avg_px_open=Decimal("2500"),
+        strategy_id="ElliotV5HO_NT-S8",
+        opening_order_id="O-20261012-120000-NT-S8-1",
+    )
+    stub, cursor = _make_projection_stub(bridge, [position], pg_open_rows=[])
+    stub._strategy_id = "s8_elliotv5ho_5m_binance_nt"
+    stub._configured_nt_strategy_id = "ElliotV5HO_NT-S8"
+    stub._last_seen_nt_strategy_id = "ElliotV5HO_NT-S8"
+    stub._order_id_tag = "S8"
+    stub.config = SimpleNamespace(account_type="futures", oms_type="HEDGING")
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    sql, params = next(
+        call for call in cursor.calls
+        if "insert into live_trades" in call[0].lower()
+    )
+    for column in (
+        "account_id",
+        "declared_position_mode",
+        "position_mode_source",
+        "instrument_id",
+        "nt_strategy_id",
+        "nt_position_id",
+        "opening_order_id",
+    ):
+        assert column in sql
+    assert "ON CONFLICT DO NOTHING" in sql
+    assert "DO UPDATE" not in sql
+    for value in (
+        "BINANCE-001",
+        "HEDGING",
+        "runner_config",
+        "ETHUSDT-PERP.BINANCE",
+        "ElliotV5HO_NT-S8",
+        "ElliotV5HO_NT-S8-ETH-LONG",
+        "O-20261012-120000-NT-S8-1",
+    ):
+        assert value in params
+
+
+def test_project_cache_to_pg_conflict_rereads_and_syncs_only_exact_winner():
+    bridge = _load_bridge()
+    position = SimpleNamespace(
+        id="ElliotV5HO_NT-S8-ETH-LONG",
+        instrument_id=SimpleNamespace(
+            value="ETHUSDT-PERP.BINANCE",
+            symbol=SimpleNamespace(value="ETHUSDT-PERP"),
+            venue=SimpleNamespace(value="BINANCE"),
+        ),
+        account_id="BINANCE-001",
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("1.25"),
+        avg_px_open=Decimal("2500"),
+        strategy_id="ElliotV5HO_NT-S8",
+        opening_order_id="O-20261012-120000-NT-S8-1",
+    )
+    stub, _cursor = _make_projection_stub(bridge, [position], pg_open_rows=[])
+    stub._strategy_id = "s8_elliotv5ho_5m_binance_nt"
+    stub._configured_nt_strategy_id = "ElliotV5HO_NT-S8"
+    stub._last_seen_nt_strategy_id = "ElliotV5HO_NT-S8"
+    stub._order_id_tag = "S8"
+    stub.config = SimpleNamespace(account_type="futures", oms_type="HEDGING")
+
+    class _ConflictCursor(_ProjectionCursor):
+        def __init__(self):
+            super().__init__()
+            self._next = None
+
+        def execute(self, sql, params=None):
+            self.calls.append((sql.strip(), params))
+            sql_l = sql.lower()
+            if "insert into live_trades" in sql_l:
+                self.rowcount = 0
+                self._next = None
+            elif "select min(id) as id" in sql_l:
+                self.rowcount = 1
+                self._next = (909,)
+            elif "cache_race_recovered" in sql_l:
+                self.rowcount = 1
+                self._next = None
+            else:
+                self.rowcount = 0
+                self._next = None
+
+        def fetchone(self):
+            return self._next
+
+    cursor = _ConflictCursor()
+    stub._pg_conn = SimpleNamespace(cursor=lambda: cursor)
+
+    summary = bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    rereads = [call for call in cursor.calls if "select min(id) as id" in call[0].lower()]
+    assert len(rereads) == 1
+    for predicate in (
+        "strategy_id = %s",
+        "nt_strategy_id = %s",
+        "venue = %s",
+        "account_id = %s",
+        "declared_position_mode = %s",
+        "position_mode_source = %s",
+        "instrument_id = %s",
+        "nt_position_id = %s",
+        "opening_order_id = %s",
+        "HAVING count(*) = 1",
+    ):
+        assert predicate in rereads[0][0]
+    recovery = [call for call in cursor.calls if "cache_race_recovered" in call[0].lower()]
+    assert len(recovery) == 1
+    assert recovery[0][1][-1] == 909
+    assert summary["race_recovered"] == 1
+
+
+def test_project_cache_to_pg_uses_instrument_venue_without_broker_hardcoding():
+    bridge = _load_bridge()
+    position = SimpleNamespace(
+        id="S8-ELLIOT-BYBIT-POSITION-LONG",
+        instrument_id=SimpleNamespace(
+            value="ETHUSDT-PERP.BYBIT",
+            symbol=SimpleNamespace(value="ETHUSDT-PERP"),
+            venue=SimpleNamespace(value="BYBIT"),
+        ),
+        account_id="BYBIT-UNIFIED-master",
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("1.25"),
+        avg_px_open=Decimal("2500"),
+        strategy_id="FutureBybitStrategy-001",
+        opening_order_id="O-20261014-120000-NT-BYB1-1",
+    )
+    stub, cursor = _make_projection_stub(bridge, [position], pg_open_rows=[])
+    stub._strategy_id = "future_bybit_strategy"
+    stub._configured_nt_strategy_id = "FutureBybitStrategy-001"
+    stub._last_seen_nt_strategy_id = "FutureBybitStrategy-001"
+    stub._order_id_tag = "BYB1"
+    stub.config = SimpleNamespace(account_type="futures", oms_type="HEDGING")
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    sql, params = next(
+        call for call in cursor.calls
+        if "insert into live_trades" in call[0].lower()
+    )
+    assert "'BINANCE'" not in sql
+    assert "BYBIT" in params
+    assert "BYBIT-UNIFIED-master" in params
+
+
+def test_project_cache_to_pg_matches_same_symbol_by_exact_account_and_position():
+    bridge = _load_bridge()
+    position = SimpleNamespace(
+        id="S8-ELLIOT-ETH-LONG-B",
+        instrument_id=SimpleNamespace(
+            value="ETHUSDT-PERP.BINANCE",
+            symbol=SimpleNamespace(value="ETHUSDT-PERP"),
+            venue=SimpleNamespace(value="BINANCE"),
+        ),
+        account_id="BINANCE-B",
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("2"),
+        avg_px_open=Decimal("2500"),
+        strategy_id="ElliotV5HO_NT-S8",
+        opening_order_id="O-20261014-120000-NT-S8-1",
+    )
+    common = {
+        "strategy_id": "s8_elliotv5ho_5m_binance_nt",
+        "symbol": "ETH",
+        "pos_dir": 1,
+        "qty": "1",
+        "entry_price": "2500",
+        "status": "open",
+        "venue": "BINANCE",
+        "declared_position_mode": "HEDGING",
+        "position_mode_source": "runner_config",
+        "instrument_id": "ETHUSDT-PERP.BINANCE",
+        "nt_strategy_id": "ElliotV5HO_NT-S8",
+        "opening_order_id": "O-20261014-120000-NT-S8-1",
+    }
+    pg_a = dict(common, id=101, account_id="BINANCE-A", nt_position_id="S8-ELLIOT-ETH-LONG-A")
+    pg_b = dict(common, id=202, account_id="BINANCE-B", nt_position_id="S8-ELLIOT-ETH-LONG-B")
+    stub, cursor = _make_projection_stub(bridge, [position], [pg_a, pg_b])
+    stub._strategy_id = "s8_elliotv5ho_5m_binance_nt"
+    stub._configured_nt_strategy_id = "ElliotV5HO_NT-S8"
+    stub._last_seen_nt_strategy_id = "ElliotV5HO_NT-S8"
+    stub._order_id_tag = "S8"
+    stub.config = SimpleNamespace(account_type="futures", oms_type="HEDGING")
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    syncs = [
+        call for call in cursor.calls
+        if "cache_qty_synced" in call[0].lower()
+    ]
+    assert len(syncs) == 1
+    assert syncs[0][1][-1] == 202
+
+
+def test_project_cache_to_pg_quarantines_incomplete_existing_journal_scope():
+    bridge = _load_bridge()
+    position = SimpleNamespace(
+        id="S8-ELLIOT-ETH-LONG",
+        instrument_id=SimpleNamespace(
+            value="ETHUSDT-PERP.BINANCE",
+            symbol=SimpleNamespace(value="ETHUSDT-PERP"),
+            venue=SimpleNamespace(value="BINANCE"),
+        ),
+        account_id="BINANCE-B",
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("2"),
+        avg_px_open=Decimal("2500"),
+        strategy_id="ElliotV5HO_NT-S8",
+        opening_order_id="O-20261014-120000-NT-S8-1",
+    )
+    incomplete = {
+        "id": 101,
+        "strategy_id": "s8_elliotv5ho_5m_binance_nt",
+        "symbol": "ETH",
+        "pos_dir": 1,
+        "qty": "1",
+        "entry_price": "2500",
+        "status": "open",
+        "nt_position_id": "S8-ELLIOT-ETH-LONG",
+        "venue": "BINANCE",
+        "account_id": None,
+        "declared_position_mode": None,
+        "position_mode_source": None,
+        "instrument_id": None,
+        "nt_strategy_id": None,
+        "opening_order_id": None,
+    }
+    stub, cursor = _make_projection_stub(bridge, [position], [incomplete])
+    stub._strategy_id = "s8_elliotv5ho_5m_binance_nt"
+    stub._configured_nt_strategy_id = "ElliotV5HO_NT-S8"
+    stub._last_seen_nt_strategy_id = "ElliotV5HO_NT-S8"
+    stub._order_id_tag = "S8"
+    stub.config = SimpleNamespace(account_type="futures", oms_type="HEDGING")
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    assert not any("insert into live_trades" in call[0].lower() for call in cursor.calls)
+    assert not any("cache_qty_synced" in call[0].lower() for call in cursor.calls)
+
+
+def test_project_cache_to_pg_quarantines_mismatched_opening_identity():
+    """A matching PositionId cannot hide a different immutable opening order."""
+    bridge = _load_bridge()
+    position = SimpleNamespace(
+        id="S8-ELLIOT-ETH-LONG",
+        instrument_id=SimpleNamespace(
+            value="ETHUSDT-PERP.BINANCE",
+            symbol=SimpleNamespace(value="ETHUSDT-PERP"),
+            venue=SimpleNamespace(value="BINANCE"),
+        ),
+        account_id="BINANCE-B",
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("2"),
+        avg_px_open=Decimal("2500"),
+        strategy_id="ElliotV5HO_NT-S8",
+        opening_order_id="O-20261014-120000-NT-S8-2",
+    )
+    existing = {
+        "id": 101,
+        "strategy_id": "s8_elliotv5ho_5m_binance_nt",
+        "symbol": "ETH",
+        "pos_dir": 1,
+        "qty": "1",
+        "entry_price": "2500",
+        "status": "open",
+        "nt_position_id": "S8-ELLIOT-ETH-LONG",
+        "venue": "BINANCE",
+        "account_id": "BINANCE-B",
+        "declared_position_mode": "HEDGING",
+        "position_mode_source": "runner_config",
+        "instrument_id": "ETHUSDT-PERP.BINANCE",
+        "nt_strategy_id": "ElliotV5HO_NT-S8",
+        "opening_order_id": "O-20261014-120000-NT-S8-1",
+    }
+    stub, cursor = _make_projection_stub(bridge, [position], [existing])
+    stub._strategy_id = "s8_elliotv5ho_5m_binance_nt"
+    stub._configured_nt_strategy_id = "ElliotV5HO_NT-S8"
+    stub._last_seen_nt_strategy_id = "ElliotV5HO_NT-S8"
+    stub._order_id_tag = "S8"
+    stub.config = SimpleNamespace(account_type="futures", oms_type="HEDGING")
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    assert not any("insert into live_trades" in sql.lower() for sql, _ in cursor.calls)
+    assert not any("cache_qty_synced" in sql.lower() for sql, _ in cursor.calls)
+    assert not any("cache_says_closed" in sql.lower() for sql, _ in cursor.calls)
+
+
 def test_project_cache_to_pg_skips_foreign_opening_order_cache_position():
     """S8 must not project an NT cache position built from an S5 client order."""
     bridge = _load_bridge()
@@ -1439,6 +2439,7 @@ def test_project_cache_to_pg_skips_foreign_opening_order_cache_position():
     )
     stub._strategy_id = "s8_elliotv5ho_5m_binance_nt"
     stub._last_seen_nt_strategy_id = "ElliotV5HO_NT-S8"
+    stub._order_id_tag = "S8"
 
     bridge.NUIBridgeActor._project_cache_to_pg(stub)
 
@@ -1461,11 +2462,24 @@ def test_project_cache_to_pg_closes_stale_duplicate_owner_before_venue_present()
         "entry_ts": "2026-07-21 04:35:00+00",
     }
     newer_s5_owner = {
-        ("TRUMP", "long"): {
+        (
+            "BINANCE",
+            "BINANCE-SPOT-master",
+            "NETTING",
+            "TRUMPUSDT.BINANCE",
+            "S8-ELLIOT-TRUMPUSDT-PERP-1-LONG",
+            "O-20261014-000000-NT-LOCAL-1",
+        ): {
             "id": 328,
             "strategy_id": "s5_elliotv5ho_30m_binance_nt",
-            "symbol": "TRUMP",
-            "pos_dir": 1,
+            "nt_strategy_id": "ElliotV5HO_30m_NTStrategy-S5",
+            "venue": "BINANCE",
+            "account_id": "BINANCE-SPOT-master",
+            "declared_position_mode": "NETTING",
+            "position_mode_source": "runner_config",
+            "instrument_id": "TRUMPUSDT.BINANCE",
+            "nt_position_id": "S8-ELLIOT-TRUMPUSDT-PERP-1-LONG",
+            "opening_order_id": "O-20261014-000000-NT-LOCAL-1",
             "rank_ts": "2026-07-22 16:40:00+00",
         },
     }
@@ -1495,6 +2509,147 @@ def test_project_cache_to_pg_closes_stale_duplicate_owner_before_venue_present()
     assert venue_present_stamps == []
 
 
+def test_project_cache_to_pg_cache_present_skips_stale_duplicate_owner_sync():
+    bridge = _load_bridge()
+    opening_order_id = "O-20261014-000000-NT-LOCAL-1"
+    position = SimpleNamespace(
+        id="SHARED-PID",
+        instrument_id=InstrumentId.from_str("TRUMPUSDT.BINANCE"),
+        account_id=AccountId("BINANCE-SPOT-master"),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("2"),
+        avg_px_open=Decimal("2"),
+        strategy_id="LocalStrategy-LOCAL",
+        opening_order_id=opening_order_id,
+    )
+    local = {
+        "id": 268,
+        "strategy_id": "ns4dca_ctl_binance_nt",
+        "symbol": "TRUMP",
+        "pos_dir": 1,
+        "qty": "1",
+        "entry_price": "1",
+        "status": "open",
+        "nt_position_id": "SHARED-PID",
+        "nt_strategy_id": "LocalStrategy-LOCAL",
+        "venue": "BINANCE",
+        "account_id": "BINANCE-SPOT-master",
+        "declared_position_mode": "NETTING",
+        "position_mode_source": "runner_config",
+        "instrument_id": "TRUMPUSDT.BINANCE",
+        "opening_order_id": opening_order_id,
+        "entry_ts": "2026-07-21 04:35:00+00",
+    }
+    peer_key = (
+        "BINANCE", "BINANCE-SPOT-master", "NETTING", "TRUMPUSDT.BINANCE",
+        "SHARED-PID", opening_order_id,
+    )
+    peer = {**local, "id": 328, "strategy_id": "peer", "rank_ts": "2026-07-22 04:35:00+00"}
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[position],
+        pg_open_rows=[local],
+        other_strategy_open_ranks={peer_key: peer},
+    )
+    stub._configured_nt_strategy_id = "LocalStrategy-LOCAL"
+    stub._last_seen_nt_strategy_id = "LocalStrategy-LOCAL"
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    assert not any(
+        state in sql.lower()
+        for sql, _params in cursor.calls
+        for state in ("cache_qty_synced", "cache_verified")
+    )
+
+
+def test_project_cache_to_pg_cache_present_different_opening_is_not_same_owner():
+    bridge = _load_bridge()
+    local_opening = "O-20261014-000000-NT-LOCAL-1"
+    position = SimpleNamespace(
+        id="SHARED-PID",
+        instrument_id=InstrumentId.from_str("TRUMPUSDT.BINANCE"),
+        account_id=AccountId("BINANCE-SPOT-master"),
+        side="LONG",
+        signed_decimal_qty=lambda: Decimal("2"),
+        avg_px_open=Decimal("2"),
+        strategy_id="LocalStrategy-LOCAL",
+        opening_order_id=local_opening,
+    )
+    local = {
+        "id": 268,
+        "strategy_id": "ns4dca_ctl_binance_nt",
+        "symbol": "TRUMP",
+        "pos_dir": 1,
+        "qty": "1",
+        "entry_price": "1",
+        "status": "open",
+        "nt_position_id": "SHARED-PID",
+        "nt_strategy_id": "LocalStrategy-LOCAL",
+        "venue": "BINANCE",
+        "account_id": "BINANCE-SPOT-master",
+        "declared_position_mode": "NETTING",
+        "position_mode_source": "runner_config",
+        "instrument_id": "TRUMPUSDT.BINANCE",
+        "opening_order_id": local_opening,
+        "entry_ts": "2026-07-21 04:35:00+00",
+    }
+    peer_opening = "O-20261014-000000-NT-PEER-2"
+    peer_key = (
+        "BINANCE", "BINANCE-SPOT-master", "NETTING", "TRUMPUSDT.BINANCE",
+        "SHARED-PID", peer_opening,
+    )
+    peer = {
+        **local,
+        "id": 328,
+        "strategy_id": "peer",
+        "opening_order_id": peer_opening,
+        "rank_ts": "2026-07-22 04:35:00+00",
+    }
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[position],
+        pg_open_rows=[local],
+        other_strategy_open_ranks={peer_key: peer},
+    )
+    stub._configured_nt_strategy_id = "LocalStrategy-LOCAL"
+    stub._last_seen_nt_strategy_id = "LocalStrategy-LOCAL"
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    assert any("cache_qty_synced" in sql.lower() for sql, _params in cursor.calls)
+
+
+def test_native_reconciliation_without_explicit_client_route_is_disabled():
+    bridge = _load_bridge()
+    published = []
+    stub = SimpleNamespace(
+        clock=SimpleNamespace(timestamp_ns=lambda: 10),
+        _last_native_recon_request_ns=0,
+        trader_id=TestIdStubs.trader_id(),
+        _msgbus=SimpleNamespace(
+            topics=lambda: [],
+            publish=lambda **kwargs: published.append(kwargs),
+        ),
+        cache=SimpleNamespace(instruments=lambda: []),
+        config=SimpleNamespace(
+            recon_native_trigger_cooldown_ms=0,
+            venue="BINANCE",
+        ),
+        log=SimpleNamespace(
+            info=lambda *args, **kwargs: None,
+            warning=lambda *args, **kwargs: None,
+        ),
+    )
+
+    assert bridge.NUIBridgeActor._request_native_execution_reconciliation(
+        stub,
+        force=True,
+        reason="test",
+    ) is False
+    assert published == []
+
+
 def test_project_cache_to_pg_closes_duplicate_owner_during_cold_start_guard():
     """Duplicate-owner proof is stronger than cache-readiness cold-start deferral."""
     bridge = _load_bridge()
@@ -1510,11 +2665,24 @@ def test_project_cache_to_pg_closes_duplicate_owner_during_cold_start_guard():
         "entry_ts": "2026-07-21 04:35:00+00",
     }
     newer_s5_owner = {
-        ("TRUMP", "long"): {
+        (
+            "BINANCE",
+            "BINANCE-SPOT-master",
+            "NETTING",
+            "TRUMPUSDT.BINANCE",
+            "S8-ELLIOT-TRUMPUSDT-PERP-1-LONG",
+            "O-20261014-000000-NT-LOCAL-1",
+        ): {
             "id": 328,
             "strategy_id": "s5_elliotv5ho_30m_binance_nt",
-            "symbol": "TRUMP",
-            "pos_dir": 1,
+            "nt_strategy_id": "ElliotV5HO_30m_NTStrategy-S5",
+            "venue": "BINANCE",
+            "account_id": "BINANCE-SPOT-master",
+            "declared_position_mode": "NETTING",
+            "position_mode_source": "runner_config",
+            "instrument_id": "TRUMPUSDT.BINANCE",
+            "nt_position_id": "S8-ELLIOT-TRUMPUSDT-PERP-1-LONG",
+            "opening_order_id": "O-20261014-000000-NT-LOCAL-1",
             "rank_ts": "2026-07-22 16:40:00+00",
         },
     }
@@ -1541,6 +2709,126 @@ def test_project_cache_to_pg_closes_duplicate_owner_during_cold_start_guard():
     assert duplicate_closes[0][1] == (268,)
 
 
+@pytest.mark.parametrize(
+    ("local_override", "peer_override", "peer_opening"),
+    [
+        ({"opening_order_id": None}, {}, "O-20261014-000000-NT-LOCAL-1"),
+        ({}, {"position_mode_source": None}, "O-20261014-000000-NT-LOCAL-1"),
+        ({}, {}, "O-20261014-000000-NT-OTHER-9"),
+    ],
+)
+def test_duplicate_owner_close_requires_complete_matching_opening_identity(
+    local_override,
+    peer_override,
+    peer_opening,
+):
+    bridge = _load_bridge()
+    local = {
+        "id": 268,
+        "strategy_id": "s8_elliotv5ho_5m_binance_nt",
+        "symbol": "TRUMP",
+        "pos_dir": 1,
+        "qty": "24.96",
+        "entry_price": "1.60",
+        "status": "open",
+        "nt_position_id": "SHARED-PID",
+        "entry_ts": "2026-07-21 04:35:00+00",
+        **local_override,
+    }
+    peer = {
+        "id": 328,
+        "strategy_id": "s5_elliotv5ho_30m_binance_nt",
+        "nt_strategy_id": "ElliotV5HO_30m_NTStrategy-S5",
+        "venue": "BINANCE",
+        "account_id": "BINANCE-SPOT-master",
+        "declared_position_mode": "NETTING",
+        "position_mode_source": "runner_config",
+        "instrument_id": "TRUMPUSDT.BINANCE",
+        "nt_position_id": "SHARED-PID",
+        "opening_order_id": peer_opening,
+        "rank_ts": "2026-07-22 16:40:00+00",
+        **peer_override,
+    }
+    peer_key = (
+        "BINANCE",
+        "BINANCE-SPOT-master",
+        "NETTING",
+        "TRUMPUSDT.BINANCE",
+        "SHARED-PID",
+        peer_opening,
+    )
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[],
+        pg_open_rows=[local],
+        venue_confirmed_flat=False,
+        venue_present_confirmed=True,
+        other_strategy_open_ranks={peer_key: peer},
+    )
+    stub._has_observed_populated_cache = True
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    assert not any(
+        "cross_strategy_duplicate_owner" in sql.lower()
+        for sql, _params in cursor.calls
+    )
+
+
+def test_project_cache_to_pg_does_not_close_peer_symbol_from_another_account():
+    """A newer peer symbol/direction is not ownership proof across accounts."""
+    bridge = _load_bridge()
+    pg_trump = {
+        "id": 268,
+        "strategy_id": "s8_elliotv5ho_5m_binance_nt",
+        "symbol": "TRUMP",
+        "pos_dir": 1,
+        "qty": "24.96",
+        "entry_price": "1.604873798076923",
+        "status": "open",
+        "nt_position_id": "S8-ELLIOT-TRUMPUSDT-PERP-1-LONG",
+        "entry_ts": "2026-07-21 04:35:00+00",
+    }
+    different_account_owner = {
+        (
+            "BINANCE",
+            "BINANCE-FUTURES-other",
+            "NETTING",
+            "TRUMPUSDT.BINANCE",
+            "S8-ELLIOT-TRUMPUSDT-PERP-1-LONG",
+            "O-20261014-000000-NT-LOCAL-1",
+        ): {
+            "id": 328,
+            "strategy_id": "s5_elliotv5ho_30m_binance_nt",
+            "nt_strategy_id": "ElliotV5HO_30m_NTStrategy-S5",
+            "venue": "BINANCE",
+            "account_id": "BINANCE-FUTURES-other",
+            "declared_position_mode": "NETTING",
+            "position_mode_source": "runner_config",
+            "instrument_id": "TRUMPUSDT.BINANCE",
+            "nt_position_id": "S8-ELLIOT-TRUMPUSDT-PERP-1-LONG",
+            "opening_order_id": "O-20261014-000000-NT-LOCAL-1",
+            "rank_ts": "2026-07-22 16:40:00+00",
+        },
+    }
+    stub, cursor = _make_projection_stub(
+        bridge,
+        cache_positions=[],
+        pg_open_rows=[pg_trump],
+        venue_confirmed_flat=False,
+        venue_present_confirmed=True,
+        other_strategy_open_ranks=different_account_owner,
+    )
+
+    bridge.NUIBridgeActor._project_cache_to_pg(stub)
+
+    assert not any(
+        "cross_strategy_duplicate_owner" in sql.lower()
+        for sql, _params in cursor.calls
+    )
+    assert not any("status = 'closed'" in sql.lower() for sql, _params in cursor.calls)
+
+
 def test_project_cache_to_pg_does_not_re_insert_when_cache_flat_pg_closed():
     """Regression for 2026-04-30 re-latch bug: cache says flat (empty), and PG
     has a `reconciled_closed` row from a prior cycle. Bridge must NOT re-INSERT
@@ -1559,9 +2847,8 @@ def test_project_cache_to_pg_does_not_re_insert_when_cache_flat_pg_closed():
     assert inserts == [], f"must not re-INSERT when cache is flat: {cursor.calls}"
 
 
-def test_project_cache_to_pg_closes_pg_row_when_cache_says_flat():
-    """PG has 1 open row; cache says strategy is flat. Bridge must UPDATE
-    status='closed' on the PG row (cache is the truth)."""
+def test_project_cache_to_pg_quarantines_pg_row_when_cache_says_flat():
+    """Cache absence alone cannot close an exact journal identity."""
     bridge = _load_bridge()
     pg_aave = {
         "id": 100,
@@ -1581,12 +2868,8 @@ def test_project_cache_to_pg_closes_pg_row_when_cache_says_flat():
         c for c in cursor.calls
         if "update live_trades" in c[0].lower() and "status" in c[0].lower()
     ]
-    assert len(closes) >= 1, (
-        f"expected at least one UPDATE status=closed, got {cursor.calls}"
-    )
-    # First close should reference the orphan PG row id 100
-    sql, params = closes[0]
-    assert 100 in (params or ()), f"close UPDATE should target id=100: {params}"
+    assert closes == []
+    assert stub._test_flat_report_requests
 
 
 def test_project_cache_to_pg_defers_close_without_recent_venue_flat():
@@ -1655,9 +2938,7 @@ def _close_updates(cursor):
     ]
 
 
-def test_venue_present_stamps_and_does_not_close_when_venue_holds_it():
-    """VP1: cache-invisible open row + venue RECENTLY holds (instrument,direction)
-    → exactly one venue_present stamp, and NO close (positive-only)."""
+def test_legacy_venue_present_is_non_destructive_without_account_route():
     bridge = _load_bridge()
     stub, cursor = _make_projection_stub(
         bridge, [], [_pg_orphan_row()],
@@ -1667,10 +2948,7 @@ def test_venue_present_stamps_and_does_not_close_when_venue_holds_it():
     bridge.NUIBridgeActor._project_cache_to_pg(stub)
 
     stamps = _venue_present_updates(cursor)
-    assert len(stamps) == 1, f"expected 1 venue_present stamp, got {stamps}"
-    sql, params = stamps[0]
-    assert "recon_status = 'venue_present'" in sql.lower(), sql
-    assert params == (100,), params
+    assert stamps == []
     assert _close_updates(cursor) == [], "venue-present row must NEVER be closed"
 
 
@@ -1691,9 +2969,7 @@ def test_venue_present_not_stamped_when_venue_not_recently_present():
     assert stub._test_flat_report_requests, "expected a per-instrument report request (defer)"
 
 
-def test_venue_flat_still_closes_and_is_not_venue_present():
-    """VP3: venue confirmed FLAT (and not present) → the row is closed exactly as
-    before, and is NOT stamped venue_present (flat wins; presence didn't fire)."""
+def test_legacy_venue_flat_is_non_destructive_without_account_route():
     bridge = _load_bridge()
     stub, cursor = _make_projection_stub(
         bridge, [], [_pg_orphan_row()],
@@ -1703,7 +2979,7 @@ def test_venue_flat_still_closes_and_is_not_venue_present():
     bridge.NUIBridgeActor._project_cache_to_pg(stub)
 
     assert _venue_present_updates(cursor) == [], "flat row must not be venue_present"
-    assert len(_close_updates(cursor)) == 1, "flat-confirmed orphan must still close"
+    assert _close_updates(cursor) == []
 
 
 def test_venue_present_predicate_precedence():
@@ -1717,12 +2993,12 @@ def test_venue_present_predicate_precedence():
         assert allowed in predicate, f"{allowed} must be upgradable: {predicate}"
     for protected in ("'confirmed'", "'incomplete_basis'", "'reconciliation_inserted'", "'venue_present'"):
         assert protected not in predicate, f"{protected} must NOT be in allowlist: {predicate}"
-    # and the live stamp UPDATE interpolates that exact constant (no drift)
+    # Legacy evidence cannot apply this predicate to an identity-bearing row.
     stub, cursor = _make_projection_stub(
         bridge, [], [_pg_orphan_row()], venue_present_confirmed=True, venue_confirmed_flat=False,
     )
     bridge.NUIBridgeActor._project_cache_to_pg(stub)
-    assert predicate in _venue_present_updates(cursor)[0][0].lower()
+    assert _venue_present_updates(cursor) == []
 
 
 @pytest.mark.skipif(not _pg_available(), reason="postgres container not reachable")
@@ -1764,9 +3040,22 @@ def test_venue_present_confirmed_recent_freshness_gate():
     MAX_AGE_SECS = 30
     max_age_ns = MAX_AGE_SECS * 1_000_000_000
     IID, DIR = "BCH-PERP.BINANCE", "long"
+    route = {
+        "venue": "BINANCE",
+        "account_id": "BINANCE-FUTURES-master",
+        "position_mode": "HEDGING",
+        "instrument_id": IID,
+    }
 
     def _stub(now_ns, present_ts_ns):
-        ns = {(IID, DIR): present_ts_ns} if present_ts_ns is not None else {}
+        key = (
+            route["venue"],
+            route["account_id"],
+            route["position_mode"],
+            IID,
+            DIR,
+        )
+        ns = {key: present_ts_ns} if present_ts_ns is not None else {}
         return SimpleNamespace(
             _venue_present_confirmed_ns=ns,
             # _venue_present_confirmed_recent calls self._orphan_flat_max_age_ns();
@@ -1777,14 +3066,14 @@ def test_venue_present_confirmed_recent_freshness_gate():
         )
 
     recent = bridge.NUIBridgeActor._venue_present_confirmed_recent
-    assert recent(_stub(1000, None), IID, DIR) is False, "absent → not recent"
-    assert recent(_stub(1000, 0), IID, DIR) is False, "ts<=0 → not recent"
-    assert recent(_stub(max_age_ns, max_age_ns - 5), IID, DIR) is True, "fresh → recent"
+    assert recent(_stub(1000, None), **route, direction=DIR) is False, "absent → not recent"
+    assert recent(_stub(1000, 0), **route, direction=DIR) is False, "ts<=0 → not recent"
+    assert recent(_stub(max_age_ns, max_age_ns - 5), **route, direction=DIR) is True, "fresh → recent"
     # boundary: age == window exactly (ts>0 so it clears the ts<=0 guard) → recent
-    assert recent(_stub(max_age_ns + 100, 100), IID, DIR) is True, "at boundary (age==window) → recent"
+    assert recent(_stub(max_age_ns + 100, 100), **route, direction=DIR) is True, "at boundary (age==window) → recent"
     # over-stale: age == window+1 → not recent
-    assert recent(_stub(max_age_ns + 101, 100), IID, DIR) is False, "over-stale (age>window) → not recent"
-    assert recent(_stub(1000, 999), IID, "short") is False, "wrong direction key → not recent"
+    assert recent(_stub(max_age_ns + 101, 100), **route, direction=DIR) is False, "over-stale (age>window) → not recent"
+    assert recent(_stub(1000, 999), **route, direction="short") is False, "wrong direction key → not recent"
 
 
 def test_project_cache_to_pg_drops_stablecoin_cache_positions():
@@ -2409,7 +3698,7 @@ def test_project_cache_to_pg_log_truth_skips_foreign_netting_default_position():
     )
 
 
-def test_project_cache_to_pg_closes_existing_phantom_with_cross_strategy_orphan():
+def test_project_cache_to_pg_quarantines_existing_phantom_without_exact_terminal_proof():
     """Orphan-cleanup pass (unchanged by WS-2.1): a PG row whose
     nt_position_id matches the NETTING-default pattern AND has no cache
     counterpart must be closed with recon_status='cross_strategy_orphan'.
@@ -2461,11 +3750,8 @@ def test_project_cache_to_pg_closes_existing_phantom_with_cross_strategy_orphan(
         if "update live_trades" in c[0].lower()
         and "cross_strategy_orphan" in c[0].lower()
     ]
-    assert len(cross_strategy_closes) >= 1, (
-        f"phantom row 478 (DOGE-PERP NETTING-default) must be closed with "
-        f"recon_status='cross_strategy_orphan': "
-        f"{[c[0] for c in cursor.calls if 'update' in c[0].lower()]}"
-    )
+    assert cross_strategy_closes == []
+    assert stub._test_flat_report_requests
     # AAVE must NOT be closed (legitimate strategy-prefixed PositionId,
     # cache and PG agree).
     aave_orphan_closes = [
@@ -2517,10 +3803,8 @@ def test_project_cache_to_pg_does_not_misclassify_legitimate_positions():
         if "update live_trades" in c[0].lower()
         and "cache_says_closed" in c[0].lower()
     ]
-    assert len(legit_closes) >= 1, (
-        f"legitimate ATV11 row whose cache is gone should still be closed "
-        f"with cache_says_closed: {[c[0] for c in cursor.calls]}"
-    )
+    assert legit_closes == []
+    assert stub._test_flat_report_requests
 
 
 def test_project_cache_to_pg_log_truth_includes_netting_default_when_log_has_entry():
@@ -2731,7 +4015,7 @@ def test_project_cache_to_pg_cache_empty_guard_skips_orphan_close():
     )
 
 
-def test_project_cache_to_pg_genuinely_flat_after_observed_populated_does_close():
+def test_project_cache_to_pg_genuinely_flat_after_observed_populated_still_quarantines():
     """Audit complement: after the bridge has observed a populated cache,
     a subsequent empty-cache observation IS treated as genuine flat state
     (e.g., user manually closed all positions on venue while strategy was
@@ -2758,12 +4042,8 @@ def test_project_cache_to_pg_genuinely_flat_after_observed_populated_does_close(
         if "update live_trades" in c[0].lower()
         and "cache_says_closed" in c[0].lower()
     ]
-    assert len(cache_says_closed) >= 1, (
-        f"genuinely flat case (cache previously populated, now empty): "
-        f"orphan-close MUST fire to clean up the stale PG row. Otherwise "
-        f"PG rows would persist forever after a strategy goes flat. Got: "
-        f"{[(c[0][:60], c[1]) for c in cursor.calls if 'update' in c[0].lower()]}"
-    )
+    assert cache_says_closed == []
+    assert stub._test_flat_report_requests
 
 
 def test_project_cache_to_pg_cold_start_guard_uses_admitted_not_raw_cache():
@@ -2877,7 +4157,7 @@ def test_project_cache_to_pg_flag_flips_when_first_admitted_position_appears():
     )
 
 
-def test_project_cache_to_pg_runtime_close_still_works_after_prune_removal():
+def test_project_cache_to_pg_runtime_absence_is_non_destructive_after_prune_removal():
     """Audit failure mode 2 (legitimate runtime closure): user manually
     closes a position on the venue while strategy is running. NT-core
     drops the position from cache. Bridge's next cycle MUST close the
@@ -2922,11 +4202,8 @@ def test_project_cache_to_pg_runtime_close_still_works_after_prune_removal():
         and "cache_says_closed" in c[0].lower()
         and c[1] and 485 in c[1]
     ]
-    assert len(cache_says_closed) >= 1, (
-        f"runtime closure case: AXL (cache gone, PG open) MUST be orphan-"
-        f"closed with cache_says_closed; got UPDATEs: "
-        f"{[(c[0][:60], c[1]) for c in cursor.calls if 'update' in c[0].lower()]}"
-    )
+    assert cache_says_closed == []
+    assert stub._test_flat_report_requests
     # AAVE row 438 must NOT be closed (cache and PG agree)
     aave_closes = [
         c for c in cursor.calls
@@ -2986,11 +4263,8 @@ def test_project_cache_to_pg_stale_external_after_strategy_off_period():
         and "cache_says_closed" in c[0].lower()
         and c[1] and 485 in c[1]
     ]
-    assert len(axl_closes) >= 1, (
-        f"stale AXL row (sold by user during strategy-off period) MUST be "
-        f"closed with cache_says_closed; got UPDATEs: "
-        f"{[(c[0][:60], c[1]) for c in cursor.calls if 'update' in c[0].lower()]}"
-    )
+    assert axl_closes == []
+    assert stub._test_flat_report_requests
 
 
 def test_project_cache_to_pg_no_external_row_churn_in_steady_state():
@@ -3056,25 +4330,7 @@ def test_project_cache_to_pg_no_external_row_churn_in_steady_state():
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def test_missed_inserted_normalises_symbol_to_logical_form():
-    """Regression for the 2026-06-01 S4 ralli-v1 doubling incident.
-
-    The MISSED_INSERTED reconciler action carries ``action.symbol`` in the
-    venue's instrument form (e.g. "VICUSDT-PERP"). The cache projector and
-    the native-position-report writer both store the bare logical symbol
-    (e.g. "VIC"). Pre-fix, the MISSED_INSERTED branch inserted the venue
-    form directly into ``live_trades.symbol``, so the next projection
-    cycle saw the row as foreign-to-the-cache, closed it as "live engine
-    no longer holds it", and re-emitted a fresh row under the logical
-    form. Every position reconciled this way was logged TWICE under two
-    different symbol strings that never coalesced. See PG `live_trades`
-    rows 18-49 for strategy_id='s4_ralli_v1_binance_nt' on 2026-06-01.
-
-    The fix wraps ``action.symbol`` in ``_to_logical(...)`` at the
-    MISSED_INSERTED INSERT call site. This test asserts the canonical
-    pattern is present in the source so a future refactor cannot silently
-    reintroduce the bug.
-    """
+def test_missed_inserted_is_audit_only_and_never_creates_identity_row():
     bridge_module = _load_bridge()
     src = Path(bridge_module.__file__).read_text(encoding="utf-8")
     missed_inserted_idx = src.find('"MISSED_INSERTED"')
@@ -3082,22 +4338,6 @@ def test_missed_inserted_normalises_symbol_to_logical_form():
         "test fixture out of date: MISSED_INSERTED branch not found in "
         "nui_bridge_actor.py — the regression-lock test cannot run"
     )
-    # Look ahead within the MISSED_INSERTED branch (next ~5 KB) for the
-    # canonical _to_logical(action.symbol) wrap. The bare `action.symbol`
-    # form, used without normalisation, is the bug signature.
-    window = src[missed_inserted_idx:missed_inserted_idx + 5000]
-    assert "_to_logical(action.symbol)" in window, (
-        "MISSED_INSERTED INSERT must normalise action.symbol via "
-        "_to_logical(...) so the row's symbol column matches the bare "
-        "logical form used by the cache projector and the native-"
-        "position-report writer. Without normalisation the symbol-"
-        "doubling regression (S4 ralli-v1 2026-06-01) returns."
-    )
-    # Also assert the raw `, action.symbol,` pattern is absent in the
-    # same window — defence-in-depth in case _to_logical is renamed.
-    assert ", action.symbol," not in window, (
-        "MISSED_INSERTED INSERT params must not pass action.symbol raw "
-        "into the SQL — it carries the venue form (e.g. VICUSDT-PERP) "
-        "which collides with the bare-logical-symbol form used elsewhere "
-        "and splits one logical position into two PG rows."
-    )
+    window = src[missed_inserted_idx:missed_inserted_idx + 1200]
+    assert "INSERT INTO live_trades" not in window
+    assert "alerts.append(action)" in window

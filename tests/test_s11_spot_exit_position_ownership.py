@@ -39,13 +39,14 @@ class _FakeInstrumentId:
 
 
 class _FakeOrderFactory:
-    def market(self, instrument_id, order_side, quantity, time_in_force):
+    def market(self, instrument_id, order_side, quantity, time_in_force, tags=None):
         return SimpleNamespace(
             client_order_id=SimpleNamespace(value="O-S11-EXIT-1"),
             instrument_id=instrument_id,
             side=order_side,
             quantity=quantity,
             time_in_force=time_in_force,
+            tags=tags,
         )
 
 

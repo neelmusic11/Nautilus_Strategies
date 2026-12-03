@@ -37,7 +37,10 @@ class _PositionClosed:
     avg_px_open = "2.042"
     avg_px_close = "2.041"
     realized_pnl = "-0.01 USDT"
+    realized_return = -0.001
+    duration_ns = 1000
     ts_event = 1
+    opening_order_id = "O-20260714-141500-NT-S8-1"
 
 
 class _PnlChange:
@@ -58,8 +61,10 @@ class _PositionAdjusted:
 class _Bridge:
     def __init__(self):
         self._strategy_id = "s8_elliotv5ho_5m_binance_nt"
+        self._order_id_tag = "S8"
         self._pg_available = False
         self._pg_conn = None
+        self.config = SimpleNamespace(oms_type="HEDGING")
         self.notifications = []
         self.funding_rows = []
         self.external_echoes = 0
@@ -77,6 +82,9 @@ class _Bridge:
     def _subscribe_instrument_data(self, _instrument_id):
         return None
 
+    def _maybe_unsubscribe_instrument_data(self, _instrument_id):
+        return None
+
     def _update_live_trade_close_fields(self, _event):
         return None
 
@@ -88,6 +96,12 @@ class _Bridge:
 
     def _note_external_position_echo(self, _event):
         self.external_echoes += 1
+
+    def _core_closed_position_row(self, _event):
+        return {}
+
+    def _insert_core_closed_position_ledger(self, _row):
+        return None
 
 
 def test_external_position_opened_does_not_emit_trade_entry(monkeypatch):
@@ -142,3 +156,39 @@ def test_owned_position_opened_still_emits_trade_entry(monkeypatch):
 
     assert [event_type for event_type, _payload in bridge.notifications] == ["TRADE_ENTRY"]
     assert bridge.external_echoes == 0
+
+
+def test_owned_position_closed_projects_only_with_exact_runtime_route(monkeypatch):
+    class OwnedClosed(_PositionClosed):
+        strategy_id = _StrategyId("ElliotV5HO_NT-S8", external=False)
+        account_id = "BINANCE-FUTURES-master"
+
+    class _Projection:
+        def __init__(self):
+            self.calls = []
+
+        def project_position_event(self, **kwargs):
+            self.calls.append(kwargs)
+            return []
+
+    monkeypatch.setattr(nba, "PositionOpened", _PositionOpened)
+    monkeypatch.setattr(nba, "PositionClosed", OwnedClosed)
+    monkeypatch.setattr(nba, "PositionAdjusted", _PositionAdjusted)
+    bridge = _Bridge()
+    bridge._command_projection = _Projection()
+    bridge._pg_conn = SimpleNamespace(commit=lambda: None)
+
+    nba.NUIBridgeActor._on_position_event(bridge, OwnedClosed())
+
+    assert bridge._command_projection.calls == [{
+        "nt_position_id": "NEARUSDT-PERP.BINANCE-LONG",
+        "event_type": "PositionClosed",
+        "ts": 1e-9,
+        "manager_strategy_id": "s8_elliotv5ho_5m_binance_nt",
+        "nt_strategy_id": "ElliotV5HO_NT-S8",
+        "venue": "BINANCE",
+        "account_id": "BINANCE-FUTURES-master",
+        "position_mode": "HEDGING",
+        "instrument_id": "NEARUSDT-PERP.BINANCE",
+        "opening_order_id": "O-20260714-141500-NT-S8-1",
+    }]

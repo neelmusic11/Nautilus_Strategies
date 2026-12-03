@@ -61,12 +61,18 @@ import time
 from collections import deque
 from pathlib import Path
 from typing import Any
+from typing import NamedTuple
 
 import yaml
 from strategies.shared.symbol_normalization import (
     normalize_logical_symbol,
     to_futures_ticker,
 )
+from strategies.shared.capital_policy import (
+    parse_capital_policy,
+    resolve_strategy_accounting_mode,
+)
+from strategies.shared.strategy_capital import configure_strategy_capital_runtime
 
 
 # ---------------------------------------------------------------------------
@@ -303,6 +309,26 @@ _DUAL_ACCOUNT_OMS_TYPES = {
     "BINANCE_SPOT": "NETTING",
     "BINANCE_FUTURES": "HEDGING",
 }
+# Readiness is admitted only for strategy implementations whose order-ID path
+# has been audited to use the standard core generator. Configuration flags are
+# necessary but not sufficient because a custom strategy can mint IDs itself.
+_POSITION_READINESS_V1_APPROVED_NUI_STRATEGIES = frozenset({
+    "at_v11_ho_binance_nt",
+    "ns4dca_ctl_binance_nt",
+    "s3_machete_v8b_binance_nt",
+    "s4_ralli_v1_binance_nt",
+    "s5_elliotv5ho_30m_binance_nt",
+    "s8_elliotv5ho_5m_binance_nt",
+})
+
+
+class _PositionReadinessDecision(NamedTuple):
+    """Immutable runner decision for the public readiness-v1 route."""
+
+    enabled: bool
+    client_id: str | None
+    contract_version: int | None
+    disabled_reason: str | None
 
 
 def _resolve_mode_str(dry_run: bool, demo: bool, testnet: bool) -> str:
@@ -894,86 +920,201 @@ def _build_external_order_claims(cfg: dict, *, include_universe: bool = False) -
     # Source 2: PG live_trades (authoritative per-strategy ownership ledger)
     nui_strategy_id = str((cfg.get("nui", {}) or {}).get("strategy_id", "") or "")
     if nui_strategy_id:
-        for instrument_id in _pg_explicit_claim_instrument_ids_for_strategy(nui_strategy_id):
+        durable_snapshot = _pg_strategy_claim_snapshot_for_strategy(nui_strategy_id)
+        for instrument_id in _pg_explicit_claim_instrument_ids_for_strategy(
+            nui_strategy_id, snapshot=durable_snapshot
+        ):
             claims.add(instrument_id)
+        if not durable_snapshot.lookup_available:
+            log.error(
+                "Durable strategy claim lookup unavailable for %s; refusing to "
+                "synthesize wildcard ownership from live_trades",
+                nui_strategy_id,
+            )
+            return sorted(claims)
+        exact_instrument_ids = {
+            instrument_id
+            for instrument_id, side, _venue_id, _state, _owner in durable_snapshot.rows
+            if side in {"LONG", "SHORT"}
+        }
         for sym in _pg_claim_symbols_for_strategy(nui_strategy_id):
             base = _resolve_base(sym, "PG live_trades")
             if base is None:
                 continue
-            claims.add(f"{base}{suffix}.{venue}")
+            instrument_id = f"{base}{suffix}.{venue}"
+            if instrument_id in exact_instrument_ids:
+                log.warning(
+                    "Skipping live_trades wildcard claim for %s because exact-side "
+                    "durable ownership evidence exists; Phase 3 does not broaden it",
+                    instrument_id,
+                )
+                continue
+            claims.add(instrument_id)
 
     return sorted(claims)
 
 
-def _pg_explicit_claim_instrument_ids_for_strategy(strategy_id: str) -> list[str]:
-    """Return operator-declared durable external-order claims for a strategy.
+class _StrategyClaimSnapshot(NamedTuple):
+    rows: tuple[tuple[str, str, str | None, str, str], ...]
+    strategy_id: str
+    lookup_available: bool = True
 
-    The `strategy_instrument_claims` table is the explicit ownership ledger for
-    dynamic-universe strategies. It is intentionally full-InstrumentId shaped
-    (`BTCUSDT-PERP.BINANCE`) so the runner does not broaden a claim by applying
-    current symbol-map logic to historical operator intent.
 
-    Missing table/DSN returns [] for rolling upgrades. Active duplicate claims
-    for the same instrument across strategies raise RuntimeError and stop boot:
-    shared-account reconciliation must fail closed rather than allowing two
-    strategies to claim the same venue position.
+def _is_pre014_undefined_claim_column(exc: Exception) -> bool:
+    sqlstate = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
+    if sqlstate != "42703":
+        return False
+    diag = getattr(exc, "diag", None)
+    column_name = str(getattr(diag, "column_name", "") or "").lower().rsplit(".", 1)[-1]
+    expected_columns = {"position_side", "venue_position_id", "lifecycle_state"}
+    if column_name:
+        return column_name in expected_columns
+    message = str(exc).lower()
+    return any(column in message for column in expected_columns)
+
+
+def _pg_strategy_claim_snapshot_for_strategy(strategy_id: str) -> _StrategyClaimSnapshot:
+    """Read wildcard and exact-side claim evidence in one durable lookup.
+
+    The returned evidence is diagnostic in Phase 3.  Only legacy ``BOTH`` rows
+    continue into NT's existing instrument-wildcard registry.  Exact claims are
+    resolved by the extended core registry and are never broadened here.
     """
     dsn, _src = _read_dsn_from_file_env("POSTGRES_DSN_FILE", "pg_strategy_dsn")
     if not dsn:
-        return []
+        return _StrategyClaimSnapshot((), strategy_id, False)
     try:
         conn = _pg_connect(dsn)
     except Exception:
-        return []
+        return _StrategyClaimSnapshot((), strategy_id, False)
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT DISTINCT instrument_id
-                FROM strategy_instrument_claims
-                WHERE strategy_id = %s
-                  AND active IS TRUE
-                ORDER BY instrument_id
-                """,
-                (strategy_id,),
-            )
-            rows = cur.fetchall() or []
-            instrument_ids = [str(r[0]) for r in rows if r and r[0]]
-            if not instrument_ids:
-                return []
-            cur.execute(
-                """
-                SELECT mine.instrument_id, other.strategy_id
-                FROM strategy_instrument_claims AS mine
-                JOIN strategy_instrument_claims AS other
-                  ON other.instrument_id = mine.instrument_id
-                 AND other.active IS TRUE
-                 AND other.strategy_id <> mine.strategy_id
-                WHERE mine.strategy_id = %s
-                  AND mine.active IS TRUE
-                ORDER BY mine.instrument_id, other.strategy_id
-                """,
-                (strategy_id,),
-            )
-            conflicts = cur.fetchall() or []
-            if conflicts:
-                detail = ", ".join(f"{r[0]} owned by {r[1]}" for r in conflicts[:10])
-                raise RuntimeError(
-                    "conflicting active external_order_claims in "
-                    f"strategy_instrument_claims for {strategy_id}: {detail}"
+            try:
+                cur.execute(
+                    """
+                    SELECT claims.instrument_id,
+                           claims.position_side,
+                           claims.venue_position_id,
+                           claims.lifecycle_state,
+                           claims.strategy_id
+                    FROM strategy_instrument_claims AS claims
+                    WHERE claims.active IS TRUE
+                      AND claims.lifecycle_state <> 'RELEASED'
+                    ORDER BY claims.instrument_id, claims.position_side, claims.strategy_id
+                    """,
+                    (),
                 )
-            return instrument_ids
-    except RuntimeError:
-        raise
+                raw_rows = cur.fetchall() or []
+                rows = tuple(
+                    (
+                        str(row[0]),
+                        str(row[1]).upper(),
+                        str(row[2]) if row[2] else None,
+                        str(row[3]).upper(),
+                        str(row[4]),
+                    )
+                    for row in raw_rows
+                    if row and row[0]
+                )
+            except Exception as exc:
+                if not _is_pre014_undefined_claim_column(exc):
+                    raise
+                # Rolling compatibility with the pre-014 table.  PostgreSQL
+                # aborts the transaction after an undefined-column error.
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                cur.execute(
+                    """
+                    SELECT DISTINCT instrument_id
+                    FROM strategy_instrument_claims
+                    WHERE strategy_id = %s AND active IS TRUE
+                    ORDER BY instrument_id
+                    """,
+                    (strategy_id,),
+                )
+                rows = tuple(
+                    (str(row[0]), "BOTH", None, "ACTIVE", strategy_id)
+                    for row in (cur.fetchall() or [])
+                    if row and row[0]
+                )
+            return _StrategyClaimSnapshot(rows, strategy_id, True)
     except Exception as exc:
         if "strategy_instrument_claims" not in str(exc):
             log.warning("[runner] explicit external_order_claims lookup failed: %s", exc)
-        return []
+        return _StrategyClaimSnapshot((), strategy_id, False)
     finally:
         try:
             conn.close()
         except Exception:
             pass
+
+
+def _pg_explicit_claim_instrument_ids_for_strategy(
+    strategy_id: str,
+    *,
+    snapshot: _StrategyClaimSnapshot | None = None,
+) -> list[str]:
+    """Return only legacy ``BOTH`` wildcard claims for NT compatibility."""
+    evidence = snapshot or _pg_strategy_claim_snapshot_for_strategy(strategy_id)
+    own_wildcards = {
+        instrument_id
+        for instrument_id, side, _venue_position_id, _state, owner in evidence.rows
+        if owner == strategy_id and side == "BOTH"
+    }
+    conflicting_wildcards = sorted({
+        instrument_id
+        for instrument_id, side, _venue_position_id, _state, owner in evidence.rows
+        if owner != strategy_id and side == "BOTH" and instrument_id in own_wildcards
+    })
+    if conflicting_wildcards:
+        raise RuntimeError(
+            "conflicting active external_order_claims in strategy_instrument_claims "
+            f"for {strategy_id}: {', '.join(conflicting_wildcards)}"
+        )
+    return sorted(own_wildcards)
+
+
+def _pg_exact_claim_diagnostics_for_strategy(
+    strategy_id: str,
+    *,
+    snapshot: _StrategyClaimSnapshot | None = None,
+) -> dict[str, Any]:
+    """Classify exact ownership conflicts without any trading side effect."""
+    evidence = snapshot or _pg_strategy_claim_snapshot_for_strategy(strategy_id)
+    own = [row for row in evidence.rows if row[4] == strategy_id]
+    others = [row for row in evidence.rows if row[4] != strategy_id]
+    exact_claims = sorted({
+        venue_position_id
+        for _instrument, side, venue_position_id, _state, _owner in own
+        if side in {"LONG", "SHORT"} and venue_position_id
+    })
+    conflicts: list[dict[str, str]] = []
+    for instrument, side, venue_position_id, _state, _owner in own:
+        for other_instrument, other_side, other_venue_id, _other_state, other_owner in others:
+            if instrument != other_instrument:
+                continue
+            conflict_involves_exact = side in {"LONG", "SHORT"} or other_side in {
+                "LONG", "SHORT"
+            }
+            if conflict_involves_exact and (
+                side == "BOTH" or other_side == "BOTH" or side == other_side
+            ):
+                conflicts.append({
+                    "instrument_id": instrument,
+                    "position_side": side,
+                    "venue_position_id": venue_position_id or "",
+                    "conflicting_strategy_id": other_owner,
+                    "conflicting_position_side": other_side,
+                    "conflicting_venue_position_id": other_venue_id or "",
+                })
+    return {
+        "exact_claims": exact_claims,
+        "conflicts": conflicts,
+        "lookup_available": evidence.lookup_available,
+        "display_blocked": bool(conflicts) or not evidence.lookup_available,
+    }
 
 
 def _pg_claim_symbols_for_strategy(strategy_id: str) -> list[str]:
@@ -1400,6 +1541,29 @@ def _build_cache_config(nt_cfg: dict):
         return None
 
 
+def validate_strategy_accounting_startup(cfg: dict) -> tuple[str, Any | None]:
+    """Validate immutable Phase 3 mode/policy before any node can run."""
+    accounting_mode = resolve_strategy_accounting_mode()
+    capital_raw = cfg.get("capital")
+    if capital_raw is None:
+        if accounting_mode != "off":
+            raise ValueError(
+                "capital block is required when STRATEGY_ACCOUNTING_MODE is not off"
+            )
+        return accounting_mode, None
+
+    policy = parse_capital_policy(capital_raw)
+    expected_pool = {
+        "futures": "binance_usdtm_futures",
+        "spot": "binance_spot",
+    }.get(str(cfg.get("account", "")).lower())
+    if expected_pool is not None and policy.pool != expected_pool:
+        raise ValueError(
+            f"capital.pool {policy.pool!r} does not match account {cfg.get('account')!r}"
+        )
+    return accounting_mode, policy
+
+
 def build_nui_runtime_metadata(
     cfg: dict,
     dry_run: bool,
@@ -1467,15 +1631,66 @@ def build_nui_runtime_metadata(
     if nt_contract["venue_oms_types"]:
         metadata["venue_oms_types"] = nt_contract["venue_oms_types"]
 
+    accounting_mode, policy = validate_strategy_accounting_startup(cfg)
+    metadata["strategy_accounting_mode"] = accounting_mode
+    if policy is not None:
+        allocation_text = (
+            "" if policy.allocation_pct is None else format(policy.allocation_pct, "f")
+        )
+        fraction_text = (
+            "" if policy.slicing.fraction is None else format(policy.slicing.fraction, "f")
+        )
+        metadata.update({
+            "capital_pool": policy.pool,
+            "capital_allocation_pct": allocation_text,
+            "capital_compounding": policy.compounding,
+            "capital_compounding_enabled": policy.compounding_enabled,
+            "capital_safety_buffer_pct": format(policy.safety_buffer_pct, "f"),
+            "capital_sizing_basis": policy.sizing_basis,
+            "capital_slicing_mode": policy.slicing.mode,
+            "capital_slicing_fraction": fraction_text,
+            "capital_policy_hash": policy.policy_hash,
+        })
+        blockers: list[str] = []
+        if policy.allocation_pct is None:
+            blockers.append("allocation_pct_missing")
+        strategy_id = str((cfg.get("nui", {}) or {}).get("strategy_id", "") or "")
+        if accounting_mode != "off" and strategy_id:
+            claim_diagnostics = _pg_exact_claim_diagnostics_for_strategy(strategy_id)
+            if claim_diagnostics["display_blocked"]:
+                blocker = (
+                    "claim_lookup_unavailable"
+                    if not claim_diagnostics["lookup_available"]
+                    else "exact_side_claim_conflict"
+                )
+                blockers.append(blocker)
+            metadata["strategy_claim_exact_count"] = len(claim_diagnostics["exact_claims"])
+            metadata["strategy_claim_conflict_count"] = len(claim_diagnostics["conflicts"])
+        if accounting_mode == "display":
+            # Task 3.1 does not activate/version allocations or attest the
+            # epoch/reconciliation/external-activity prerequisites.  Later
+            # Phase 3 projection work replaces this conservative blocker with
+            # the authoritative prerequisite result; never infer readiness
+            # from a YAML percentage alone.
+            blockers.append("authoritative_prerequisites_unverified")
+        metadata["strategy_accounting_display_blockers"] = blockers
+        metadata["strategy_accounting_display_available"] = (
+            accounting_mode == "display" and not blockers
+        )
     if "initial_equity" in metadata:
         initial_equity = float(metadata["initial_equity"])
-        metadata.update({
-            "capital_model": "initial_equity",
-            "capital_config_key": "initial_equity",
-            "configured_capital": initial_equity,
-            "configured_capital_label": "Initial Equity",
-            "configured_capital_currency": "USD",
-        })
+        if accounting_mode == "off":
+            metadata.update({
+                "capital_model": "initial_equity",
+                "capital_config_key": "initial_equity",
+                "configured_capital": initial_equity,
+                "configured_capital_label": "Initial Equity",
+                "configured_capital_currency": "USD",
+            })
+        else:
+            metadata.pop("initial_equity", None)
+            metadata["simulation_initial_equity"] = initial_equity
+            metadata["initial_equity_scope"] = "simulation_only"
     elif "notional_usdt" in metadata:
         notional_usdt = float(metadata["notional_usdt"])
         assets = strategy_config.get("assets") or strategy_config.get("asset_pairs") or ()
@@ -1511,6 +1726,41 @@ def _metadata_value_to_text(value: Any) -> str:
     return str(value)
 
 
+_MANAGED_CAPITAL_METADATA_KEYS = frozenset({
+    "initial_equity",
+    "simulation_initial_equity",
+    "initial_equity_scope",
+    "capital_model",
+    "capital_config_key",
+    "configured_assets",
+    "configured_capital",
+    "configured_capital_label",
+    "configured_capital_currency",
+    "gross_notional_usdt",
+    "capital_pool",
+    "capital_allocation_pct",
+    "capital_compounding",
+    "capital_compounding_enabled",
+    "capital_safety_buffer_pct",
+    "capital_sizing_basis",
+    "capital_slicing_mode",
+    "capital_slicing_fraction",
+    "capital_policy_hash",
+    "strategy_accounting_display_blockers",
+    "strategy_accounting_display_available",
+    "strategy_claim_exact_count",
+    "strategy_claim_conflict_count",
+})
+
+
+def _stale_capital_metadata_keys(metadata: dict[str, Any]) -> list[str]:
+    return sorted(
+        f"config_{key}"
+        for key in _MANAGED_CAPITAL_METADATA_KEYS
+        if key not in metadata
+    )
+
+
 def write_nui_runtime_metadata(
     db_path: str,
     strategy_id: str,
@@ -1539,6 +1789,13 @@ def write_nui_runtime_metadata(
             (strategy_id, f"config_{key}", _metadata_value_to_text(value), now)
             for key, value in metadata.items()
         ]
+        stale_keys = _stale_capital_metadata_keys(metadata)
+        if stale_keys:
+            placeholders = ",".join("?" for _ in stale_keys)
+            conn.execute(
+                f"DELETE FROM metadata WHERE strategy_id = ? AND key IN ({placeholders})",
+                (strategy_id, *stale_keys),
+            )
         conn.executemany(
             """
             INSERT INTO metadata (strategy_id, key, value, updated_at)
@@ -1568,25 +1825,30 @@ def write_nui_runtime_metadata_pg(
         (strategy_id, f"config_{key}", _metadata_value_to_text(value), now)
         for key, value in metadata.items()
     ]
-    if not rows:
-        return
 
     conn = _pg_connect(dsn)
     try:
         with conn.cursor() as cur:
-            cur.executemany(
-                """
-                INSERT INTO metadata (strategy_id, key, value, updated_at)
-                -- T-P2-05: metadata.updated_at is timestamptz; the 4th bind is a
-                -- float epoch (time.time()) → cast on the PG side. (The SQLite
-                -- fallback above is untyped and binds the float directly.)
-                VALUES (%s,%s,%s,to_timestamp(%s))
-                ON CONFLICT(strategy_id, key) DO UPDATE SET
-                    value      = excluded.value,
-                    updated_at = excluded.updated_at
-                """,
-                rows,
-            )
+            stale_keys = _stale_capital_metadata_keys(metadata)
+            if stale_keys:
+                cur.execute(
+                    "DELETE FROM metadata WHERE strategy_id = %s AND key = ANY(%s)",
+                    (strategy_id, stale_keys),
+                )
+            if rows:
+                cur.executemany(
+                    """
+                    INSERT INTO metadata (strategy_id, key, value, updated_at)
+                    -- T-P2-05: metadata.updated_at is timestamptz; the 4th bind is a
+                    -- float epoch (time.time()) → cast on the PG side. (The SQLite
+                    -- fallback above is untyped and binds the float directly.)
+                    VALUES (%s,%s,%s,to_timestamp(%s))
+                    ON CONFLICT(strategy_id, key) DO UPDATE SET
+                        value      = excluded.value,
+                        updated_at = excluded.updated_at
+                    """,
+                    rows,
+                )
         conn.commit()
     except Exception:
         try:
@@ -1880,6 +2142,165 @@ def _build_exec_clients(
         )
 
     return clients
+
+
+def _position_readiness_v1_available() -> bool:
+    """Return whether the imported core exposes the complete public v1 boundary."""
+    try:
+        from nautilus_trader.execution.messages import GeneratePositionReadiness
+        from nautilus_trader.execution.reports import PositionReadinessEnvelope
+        from nautilus_trader.execution.reports import PositionReadinessHealth
+        from nautilus_trader.execution.reports import PositionReadinessOutcome
+        from nautilus_trader.execution.reports import PositionReadinessRequest
+        from nautilus_trader.execution.reports import PositionReportProvenance
+        from nautilus_trader.live.execution_engine import LiveExecutionEngine
+    except (AttributeError, ImportError):
+        return False
+
+    return (
+        GeneratePositionReadiness is not None
+        and PositionReadinessEnvelope is not None
+        and PositionReadinessHealth is not None
+        and PositionReadinessOutcome is not None
+        and PositionReadinessRequest is not None
+        and PositionReportProvenance is not None
+        and callable(getattr(LiveExecutionEngine, "generate_position_readiness", None))
+    )
+
+
+def _is_approved_binance_futures_readiness_client(config: object) -> bool:
+    """Return whether config is the sole Phase 1 adapter capability."""
+    try:
+        from nautilus_trader.adapters.binance.common.enums import BinanceAccountType
+        from nautilus_trader.adapters.binance.config import BinanceExecClientConfig
+    except ImportError:
+        return False
+
+    return (
+        type(config) is BinanceExecClientConfig
+        and config.account_type is BinanceAccountType.USDT_FUTURES
+    )
+
+
+def _disabled_position_readiness(reason: str) -> _PositionReadinessDecision:
+    return _PositionReadinessDecision(False, None, None, reason)
+
+
+def _resolve_position_readiness_decision(
+    *,
+    nui_strategy_id: str,
+    dry_run: bool,
+    account: str,
+    exec_clients: dict,
+    strategy_config: dict[str, Any],
+    core_v1_available: bool | None = None,
+) -> _PositionReadinessDecision:
+    """Resolve the exact, code-approved readiness route without inference."""
+    if type(nui_strategy_id) is not str or not nui_strategy_id.strip():
+        return _disabled_position_readiness("no_nui_actor")
+    if dry_run:
+        return _disabled_position_readiness("dry_run")
+
+    available = _position_readiness_v1_available() if core_v1_available is None else core_v1_available
+    if available is not True:
+        return _disabled_position_readiness("core_v1_unavailable")
+    if (
+        strategy_config.get("use_uuid_client_order_ids", False) is not False
+        or strategy_config.get("use_hyphens_in_client_order_ids", True) is not True
+    ):
+        return _disabled_position_readiness("unsupported_order_id_format")
+    if nui_strategy_id.strip() not in _POSITION_READINESS_V1_APPROVED_NUI_STRATEGIES:
+        return _disabled_position_readiness("unsupported_strategy_capability")
+    if type(exec_clients) is not dict or len(exec_clients) != 1:
+        return _disabled_position_readiness("ambiguous_execution_clients")
+
+    raw_client_id, client_config = next(iter(exec_clients.items()))
+    if (
+        account != "futures"
+        or type(raw_client_id) is not str
+        or raw_client_id != "BINANCE"
+        or not _is_approved_binance_futures_readiness_client(client_config)
+    ):
+        return _disabled_position_readiness("unsupported_adapter_capability")
+
+    return _PositionReadinessDecision(True, "BINANCE", 1, None)
+
+
+_IDENTITY_REPAIR_EXECUTOR_DSN_FILE_ENV = "IDENTITY_REPAIR_EXECUTOR_DSN_FILE"
+_IDENTITY_REPAIR_EXECUTOR_DSN_FILE_FALLBACK = "/run/secrets/pg_identity_repair_executor_dsn"
+
+
+def _resolve_identity_repair_executor_dsn_file(
+    *,
+    position_readiness_decision: _PositionReadinessDecision,
+    nui_strategy_id: str,
+) -> str:
+    """Return only the path of a dedicated executor secret, never its value.
+
+    This is deliberately a capability input, not a secret loader.  The
+    executor transport owns opening the file at a later integration boundary.
+    Disabled readiness and absent NUI actors must not even inspect candidates.
+    """
+    if not position_readiness_decision.enabled or not nui_strategy_id.strip():
+        return ""
+
+    candidates = []
+    explicit = os.environ.get(_IDENTITY_REPAIR_EXECUTOR_DSN_FILE_ENV, "")
+    if explicit.strip():
+        candidates.append(explicit.strip())
+    candidates.append(_IDENTITY_REPAIR_EXECUTOR_DSN_FILE_FALLBACK)
+
+    for candidate in candidates:
+        path = Path(candidate)
+        if not path.is_absolute() or path.is_symlink() or not path.is_file():
+            continue
+        try:
+            mode = path.stat().st_mode
+        except OSError:
+            continue
+        if mode & 0o444 == 0:
+            continue
+        return str(path)
+    return ""
+
+
+def _validate_built_node_identity(
+    node,
+    *,
+    expected_nt_strategy_id: str,
+    position_readiness_decision: _PositionReadinessDecision,
+) -> None:
+    """Fail closed when built core identity differs from the routed identity."""
+    actual_strategy_ids = [str(value) for value in node.kernel.trader.strategy_ids()]
+    if len(actual_strategy_ids) != 1:
+        raise RuntimeError(
+            "Identity readiness requires exactly one runtime strategy; "
+            f"found {actual_strategy_ids!r}",
+        )
+    if actual_strategy_ids[0] != expected_nt_strategy_id:
+        raise RuntimeError(
+            "Identity readiness runtime StrategyId mismatch: "
+            f"expected {expected_nt_strategy_id!r}, found {actual_strategy_ids[0]!r}",
+        )
+
+    if not position_readiness_decision.enabled:
+        return
+
+    registered = node.kernel.exec_engine.registered_clients
+    if callable(registered):
+        registered = registered()
+    actual_client_ids = [str(value) for value in registered]
+    if len(actual_client_ids) != 1:
+        raise RuntimeError(
+            "Identity readiness requires exactly one execution client; "
+            f"found {actual_client_ids!r}",
+        )
+    if actual_client_ids[0] != position_readiness_decision.client_id:
+        raise RuntimeError(
+            "Identity readiness execution ClientId mismatch: "
+            f"expected {position_readiness_decision.client_id!r}, "
+            f"found {actual_client_ids[0]!r}",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2220,9 +2641,31 @@ def build_trading_node(
 
     # AL-P0-ARCH-001: NUIBridgeActor — event-driven bridge to PG + NOTIFY.
     # Only enabled when nui.strategy_id is configured (all production strategies).
+    runtime_nt_strategy_id = _derive_nt_strategy_id(strategy_path, strategy_config_dict)
     nui_bridge_strategy_id = str((cfg.get("nui", {}) or {}).get("strategy_id", "") or "")
+    position_readiness_decision = _resolve_position_readiness_decision(
+        nui_strategy_id=nui_bridge_strategy_id,
+        dry_run=dry_run,
+        account=account,
+        exec_clients=exec_clients,
+        strategy_config=strategy_config_dict,
+    )
+    if position_readiness_decision.enabled:
+        log.info(
+            "[identity-readiness] enabled client_id=%s contract_version=%s",
+            position_readiness_decision.client_id,
+            position_readiness_decision.contract_version,
+        )
+    else:
+        log.info(
+            "[identity-readiness] disabled reason=%s",
+            position_readiness_decision.disabled_reason,
+        )
     if nui_bridge_strategy_id:
-        nui_bridge_nt_strategy_id = _derive_nt_strategy_id(strategy_path, strategy_config_dict)
+        identity_repair_executor_dsn_file = _resolve_identity_repair_executor_dsn_file(
+            position_readiness_decision=position_readiness_decision,
+            nui_strategy_id=nui_bridge_strategy_id,
+        )
         # Thread the YAML's top-level account ('spot' or 'futures') into the
         # bridge so it can write config_account metadata at startup. Without
         # this, the SDK's _resolve_account_type auto-probes both Binance
@@ -2235,8 +2678,12 @@ def build_trading_node(
                 config_path="strategies.shared.nui_bridge_actor:NUIBridgeConfig",
                 config={
                     "strategy_id": nui_bridge_strategy_id,
-                    "nt_strategy_id": nui_bridge_nt_strategy_id,
+                    "nt_strategy_id": runtime_nt_strategy_id,
+                    "order_id_tag": strategy_config_dict["order_id_tag"],
                     "account_type": nui_bridge_account_type,
+                    "oms_type": nt_contract["strategy_oms_type"] or "",
+                    "position_readiness_client_id": position_readiness_decision.client_id or "",
+                    "identity_repair_executor_dsn_file": identity_repair_executor_dsn_file,
                 },
             )
         ]
@@ -2321,6 +2768,8 @@ def build_trading_node(
     )
 
     node = TradingNode(config=node_config)
+    node._ntv3_expected_nt_strategy_id = runtime_nt_strategy_id
+    node._ntv3_position_readiness_decision = position_readiness_decision
     for venue_key in data_clients:
         node.add_data_client_factory(venue_key, BinanceLiveDataClientFactory)
     if not dry_run:
@@ -2385,13 +2834,14 @@ def _format_ts(ts) -> str:
     return ts.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def run_dbv3_startup_gates(*, mode: str) -> None:
+def run_dbv3_startup_gates(*, mode: str, account: str) -> None:
     """Fail-closed DB gates for live execution.
 
     Blocks startup when:
       - PG is unreachable
       - Required tables are missing
-      - Marketdata freshness is outside the required windows
+      - Marketdata freshness for the configured account route is outside the
+        required windows
 
     Notes:
       - For --dry-run we still enforce gates (safe-by-default).
@@ -2432,32 +2882,39 @@ def run_dbv3_startup_gates(*, mode: str) -> None:
             if not exists:
                 issues.append(f"missing marketdata table: {table}")
 
-        max_6h = _pg_max_ts(
-            md_conn,
-            "SELECT MAX(ts) FROM candles WHERE venue=%s AND timeframe='6h'",
-            ("BINANCE",),
-        )
-        max_1h = _pg_max_ts(
-            md_conn,
-            "SELECT MAX(ts) FROM candles WHERE venue=%s AND timeframe='1h'",
-            ("BINANCE",),
-        )
-        max_5m = _pg_max_ts(
-            md_conn,
-            "SELECT MAX(ts) FROM candles_5m WHERE venue=%s",
-            ("BINANCE",),
-        )
+        needs_futures = account in {"futures", "dual"}
+        needs_spot = account in {"spot", "dual"}
+        max_6h = None
+        max_1h = None
+        max_5m = None
 
-        log.info("[DBV3] candles timeframe=6h max_ts=%s", _format_ts(max_6h))
-        log.info("[DBV3] candles timeframe=1h max_ts=%s", _format_ts(max_1h))
-        log.info("[DBV3] candles_5m max_ts=%s", _format_ts(max_5m))
+        if needs_futures:
+            max_6h = _pg_max_ts(
+                md_conn,
+                "SELECT MAX(ts) FROM candles WHERE venue=%s AND timeframe='6h'",
+                ("BINANCE",),
+            )
+            max_1h = _pg_max_ts(
+                md_conn,
+                "SELECT MAX(ts) FROM candles WHERE venue=%s AND timeframe='1h'",
+                ("BINANCE",),
+            )
+            log.info("[DBV3] candles timeframe=6h max_ts=%s", _format_ts(max_6h))
+            log.info("[DBV3] candles timeframe=1h max_ts=%s", _format_ts(max_1h))
+            if max_6h is None:
+                issues.append("no 6h candles present in PG (candles timeframe='6h')")
+            if max_1h is None:
+                issues.append("no 1h candles present in PG (candles timeframe='1h')")
 
-        if max_6h is None:
-            issues.append("no 6h candles present in PG (candles timeframe='6h')")
-        if max_1h is None:
-            issues.append("no 1h candles present in PG (candles timeframe='1h')")
-        if max_5m is None:
-            issues.append("no 5m candles present in PG (candles_5m)")
+        if needs_spot:
+            max_5m = _pg_max_ts(
+                md_conn,
+                "SELECT MAX(ts) FROM candles_5m WHERE venue=%s",
+                ("BINANCE",),
+            )
+            log.info("[DBV3] candles_5m max_ts=%s", _format_ts(max_5m))
+            if max_5m is None:
+                issues.append("no 5m candles present in PG (candles_5m)")
 
         # Freshness policy:
         #   - 6h: boundary-based with a 2h grace window.
@@ -2640,6 +3097,17 @@ def main() -> None:
     demo = args.demo
     testnet = getattr(args, "testnet", False)
 
+    # Phase 3 configuration is a hard startup contract.  Validate it before
+    # any node construction or non-local startup work; persistence of the
+    # resulting metadata remains best-effort later, but invalid mode/policy
+    # must never be reduced to a warning followed by node.run().
+    accounting_mode, capital_policy = validate_strategy_accounting_startup(cfg)
+    configure_strategy_capital_runtime(
+        accounting_mode=accounting_mode,
+        runtime_mode=_resolve_mode_str(dry_run, demo, testnet),
+        policy=capital_policy,
+    )
+
     # ── API key check (skip for dry-run — uses public endpoints) ──────────
     if not dry_run:
         missing = []
@@ -2693,7 +3161,10 @@ def main() -> None:
 
     # ── DBV3 startup gates (fail-closed) ─────────────────────────────────
     # Blocks strategy start if PG is unreachable/stale or required tables are missing.
-    run_dbv3_startup_gates(mode=_resolve_mode_str(dry_run, demo, testnet))
+    run_dbv3_startup_gates(
+        mode=_resolve_mode_str(dry_run, demo, testnet),
+        account=account,
+    )
 
     # ── B.0 Phase 0 — trading_ops PG reachability (fail-closed) ──────────
     # Complements run_dbv3_startup_gates above: that gate validates the
@@ -2781,6 +3252,11 @@ def main() -> None:
 
     try:
         node.build()
+        _validate_built_node_identity(
+            node,
+            expected_nt_strategy_id=node._ntv3_expected_nt_strategy_id,
+            position_readiness_decision=node._ntv3_position_readiness_decision,
+        )
         # Item 51-A: bind shared circuit-breaker helpers to the live NT
         # RiskEngine and seed risk_trading_state metadata so the Health
         # page's risk envelopes table populates immediately. Restored from

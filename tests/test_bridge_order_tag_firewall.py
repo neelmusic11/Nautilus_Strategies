@@ -48,6 +48,7 @@ class _Logger:
 class _Bridge:
     def __init__(self, strategy_id: str):
         self._strategy_id = strategy_id
+        self._order_id_tag = "AT"
         self._pg_available = False
         self._pg_conn = None
         self._command_projection = None

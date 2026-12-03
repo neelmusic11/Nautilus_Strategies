@@ -1407,4 +1407,47 @@ All `file:line` citations in §1-§7 trace to:
 
 ---
 
-_— End of STRATEGY_ARCHITECTURE.md as of 2026-05-18. **Phase 1 COMPLETE** (1.1–1.6 all shipped) + **Dynamic Universe shipped** (§3.5). Next workstreams: Phase 2 (NEW-1 PG unique partial index on live_trades) + Phase 3 (per-strategy retrofits SL-08, SL-11, SL-05, SL-06, SL-16) + RC1 Phase 2 (instrument_listing_dates table). —_
+## 9. Phase 3 Strategy-Accounting Shadow Integration — 2026-10-29
+
+Source checkpoint: `7de4d936a85420d04078cd6f6c29b3fb52da3048`, based on `b3a17e754454557e6ffde727eb707569f4c59927`.
+
+### Shared capital-policy boundary
+
+`strategies/shared/capital_policy.py` is the only policy schema for the six active runners. `strategies/run.py` hydrates it, publishes the capital metadata, and routes standard and custom S6/S11 registration through the existing NUI wiring. The YAML allocation percentage remains nullable in shadow; the repository does not invent an amount or percentage.
+
+The policy is comparison-only in Phase 3:
+
+- `STRATEGY_ACCOUNTING_MODE=off|shadow|display`, default `off`;
+- `off` retains existing live/demo, legacy, and backtest behavior;
+- `shadow` compares the strategy's current desired size with `frozen_allocated_budget`, records diagnostic intent evidence, and otherwise fails open to existing behavior;
+- shadow never blocks an entry, changes submitted quantity, acquires an authoritative claim, performs a signed Binance mutation, or claims reservation safety;
+- `display` is an NT-V3 operator/read-model gate and remains unavailable until approved allocations and authoritative epoch prerequisites are satisfied.
+
+`strategies/shared/strategy_capital.py` and `strategies/shared/futures_risk.py` preserve their established public call surfaces. S3/S4/S5/S8 retain equal `1/max_open_trades` slicing, S6 retains its signal weights, and S11 retains its current fixed-stake formula. In Phase 3 these formulas still determine the submitted quantity. All-history `pnl_carryover` is disabled by the NT-V3 client in every non-off accounting mode so pre-epoch rows cannot appear in a compared wallet.
+
+### Six entry hooks
+
+Every hook records the shadow intent after its existing readiness and leverage/configuration checks, and before pending-entry registration/order submit:
+
+| Strategy | Hook | Preserved ordering invariant |
+|---|---|---|
+| S3 Machete | `_open_position` | readiness/margin checks → shadow comparison/intent → pending entry and submit |
+| S4 Ralli | `_open_position` | readiness/margin checks → shadow comparison/intent → shadow state/pending entry and submit |
+| S5 Elliot 30m | `_open_position` | readiness/margin checks → shadow comparison/intent → shadow state/pending entry and submit |
+| S6 AdaptiveTrend | `_submit_entry` | calibration/leverage/readiness checks → shadow comparison/intent → order construction and submit |
+| S8 Elliot 5m | `_open_position` | regime/leverage confirmation → shadow comparison/intent → pending entry and submit; failed confirmation creates neither |
+| S11 NS4DCA Spot | `_open_position` | Spot readiness/ownership checks → shadow comparison/intent → pending rung/order submit |
+
+Exits and reductions do not require an entry intent and remain on their existing safety paths.
+
+### Exact fill and funding evidence
+
+`strategies/shared/nui_bridge_actor.py` writes the legacy order event first, then calls the existing protected NT-V3 SDK evidence seam only in a non-off accounting mode. Evidence uses Decimal strings and exact native identities: strategy, client order, venue order, trade/fill, position, canonical instrument, venue position side, event time, commission amount/asset, and fee price when provable. It does not infer ownership from symbol and time.
+
+Spot and one-way/netting events are canonical `position_side=BOTH`, including S11 exits whose native position identifier contains a directional suffix. Futures funding evidence is accepted only from a complete isolated Binance `ACCOUNT_UPDATE` with reason `FUNDING_FEE`, exact transaction time, canonical instrument/raw symbol, and signed LONG/SHORT Decimal quantities. Crossed margin, empty/incomplete legs, ambiguous or external positions, reason/time mismatch, and unsupported evidence produce no strategy attribution call. The coordinator keeps such economics in `HOUSE/UNATTRIBUTED`.
+
+### Runtime boundary
+
+The source checkout at the deployment checkpoint resolves to `7de4d936`, but runner containers were deliberately not recreated because restart would cross signed-read and order-lifecycle risk boundaries. Existing S8 remains unhealthy. No claim is made that runner-loaded Phase 3 code is active, soaked, displayed, release-approved, or ready for Phase 4. A future runner restart requires explicit operator authorization, then shadow evidence for at least 24 hours plus one funding event, approved allocations, an ACTIVE reconciled epoch, exact conservation/rebuild parity, and cleared ownership/HOUSE blockers.
+
+_— End of STRATEGY_ARCHITECTURE.md as of 2026-10-29. Phase 3 strategy-accounting source is complete at the review checkpoint; runtime activation and release gates remain operator-controlled. —_

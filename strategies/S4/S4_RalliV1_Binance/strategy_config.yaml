@@ -78,11 +78,22 @@ nt:
     streams_prefix: nautilus_msgbus
     stream_per_topic: false
 
+capital:
+  pool: binance_usdtm_futures
+  allocation_pct: null
+  compounding: realized_only
+  compounding_enabled: false
+  safety_buffer_pct: "0.00"
+  sizing_basis: realized_wallet
+  slicing:
+    mode: equal_max_open_trade_fraction
+    fraction: null
+
 # ── Strategy config ───────────────────────────────────────────────────────
 strategy:
   universe: []
   venue: BINANCE
-  dry_run: true
+  dry_run: false  # Demo mode — submit paper orders to Binance Demo
 
   db_path: "/mnt/data/master_data.sqlite"
   preload_end_ts_ns: 0

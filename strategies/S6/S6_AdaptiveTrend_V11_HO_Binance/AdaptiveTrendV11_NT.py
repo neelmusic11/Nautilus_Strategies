@@ -197,9 +197,21 @@ import logging
 import sys
 from collections import deque
 from dataclasses import dataclass, field
+from decimal import Decimal
 
 import numpy as np
 import pandas as pd
+
+from strategies.shared.btc_regime import (
+    ATR_WINDOW,
+    REGIME_ATR_BARS,
+    REGIME_D_SHORT_MULT,
+    REGIME_SMA_BARS,
+    REGIME_VOL_THRESHOLD,
+    _REGIME_MIN_BARS,
+    compute_atr,
+    compute_regime_state as _compute_regime_state,
+)
 
 from nautilus_trader.core.datetime import unix_nanos_to_dt
 from nautilus_trader.common.events import TimeEvent
@@ -242,6 +254,7 @@ from strategies.shared.log_truth import (
     fetch_log_truth_keys as _fetch_log_truth_keys,
     is_strategy_owned_position as _is_strategy_owned_position,
 )
+from strategies.shared.strategy_capital import record_shadow_entry_intent
 
 # Per-strategy prefix tokens for log-truth admission. Narrowing the fleet-wide
 # default prevents cross-strategy phantom adoption (e.g. AT-V11 admitting an
@@ -588,7 +601,6 @@ THETA_GRID  = [0.01, 0.02, 0.04, 0.06, 0.08]   # momentum threshold
 ALPHA_GRID  = [1.5, 2.0, 2.5, 3.0, 3.5]         # ATR multiplier (paper optimal: 2.5)
 L_MOM_GRID  = [5, 10, 20, 40]                    # lookback window in 6h bars
 
-ATR_WINDOW  = 14    # k periods for Wilder ATR
 POSITION_BAR_BUFFER_MAXLEN = ATR_WINDOW + 5
 
 # Portfolio construction (paper Section 3.3)
@@ -661,14 +673,6 @@ def compute_approx_market_cap(data: dict, syms: list, cal_start, cal_end) -> dic
         median_price = df_win["close"].median()
         mcaps[sym] = median_price * supply
     return mcaps
-
-
-def compute_atr(df: pd.DataFrame, window: int = ATR_WINDOW) -> pd.Series:
-    """ATR over k periods -- Wilder's smoothing (alpha = 1/k)."""
-    h, l, c = df["high"], df["low"], df["close"]
-    prev_c = c.shift(1)
-    tr = pd.concat([h - l, (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
-    return tr.ewm(alpha=1.0 / window, adjust=False).mean()
 
 
 def compute_momentum(close: pd.Series, L: int) -> pd.Series:
@@ -940,15 +944,6 @@ def build_universe(data, cal_start, cal_end, m_start, mcap_df,
 # SECTION 3 — V11 RegimeGuard Signal Logic
 # ═══════════════════════════════════════════════════════════════════════════
 
-# ── Regime classifier constants ──────────────────────────────────────────
-REGIME_SMA_BARS      = 200    # BTC SMA trend window  (200 x 6H = 50 days)
-REGIME_ATR_BARS      = 168    # ATR percentile rank window (168 x 6H = 42 days)
-REGIME_VOL_THRESHOLD = 0.40   # ATR rank below this pct -> "stable" volatility
-REGIME_D_SHORT_MULT  = 0.50   # State D: shorts run at half size (regime_dhybrid rule)
-
-_REGIME_MIN_BARS = REGIME_SMA_BARS + ATR_WINDOW + 5   # = 219
-
-
 def _short_regime_filter_blocks(mode: str, regime_state: str) -> bool:
     """Return True when a configured short-only regime filter blocks entry."""
     mode_norm = str(mode or "off").strip().lower().replace("-", "_")
@@ -965,86 +960,7 @@ def compute_regime_state(btc_df: pd.DataFrame) -> tuple[str, float, float]:
     4-state BTC regime classifier (V11, regime_dhybrid).
     Returns: (state_label, long_multiplier, short_multiplier).
     """
-    n_bars = len(btc_df)
-
-    if n_bars < _REGIME_MIN_BARS:
-        log.warning(
-            f"[REGIME] Insufficient BTC history: {n_bars} bars < {_REGIME_MIN_BARS} required. "
-            f"Defaulting to State A."
-        )
-        return "A", 1.0, 1.0
-
-    log.info(f"[REGIME] Computing from {n_bars} BTC bars ...")
-
-    closes = btc_df["close"]
-    close  = float(closes.iloc[-1])
-
-    sma200   = float(closes.rolling(REGIME_SMA_BARS).mean().iloc[-1])
-    trend_up = close > sma200
-    gap_pct  = (close - sma200) / sma200 * 100
-
-    log.info(
-        f"[REGIME] Trend signal: BTC={close:.0f}  SMA200={sma200:.0f}  "
-        f"gap={gap_pct:+.2f}%  -> {'BULL (above SMA)' if trend_up else 'BEAR (below SMA)'}"
-    )
-
-    atr_s    = compute_atr(btc_df[["high", "low", "close"]], ATR_WINDOW)
-    atr_tail = atr_s.dropna().tail(REGIME_ATR_BARS)
-
-    if len(atr_tail) < 20:
-        log.warning(f"[REGIME] Insufficient ATR history: {len(atr_tail)} bars. Defaulting to A.")
-        return "A", 1.0, 1.0
-
-    cur_atr  = float(atr_tail.iloc[-1])
-    atr_rank = float((atr_tail < cur_atr).mean())
-    vol_low  = atr_rank < REGIME_VOL_THRESHOLD
-    atr_mean = float(atr_tail.mean())
-
-    log.info(
-        f"[REGIME] Vol signal:   ATR={cur_atr:.4f}  "
-        f"ATR_mean(42d)={atr_mean:.4f}  "
-        f"ATR_rank={atr_rank:.2f} (vs {REGIME_VOL_THRESHOLD:.2f})  "
-        f"-> {'STABLE (low vol)' if vol_low else 'CHAOTIC (high vol)'}"
-    )
-
-    state = {
-        (True,  True ): "A",
-        (True,  False): "B",
-        (False, True ): "C",
-        (False, False): "D",
-    }[(trend_up, vol_low)]
-
-    l_mult, s_mult = {
-        "A": (1.00, 1.00),
-        "B": (0.70, 0.70),
-        "C": (0.50, 1.00),
-        "D": (0.00, REGIME_D_SHORT_MULT),
-    }[state]
-
-    state_descriptions = {
-        "A": "Bull + Stable   -> FULL SIZE",
-        "B": "Bull + Chaotic  -> REDUCED SIZE",
-        "C": "Bear + Stable   -> PROTECT LONGS / FULL SHORTS",
-        "D": "Bear + Chaotic  -> NO NEW LONGS / CAUTIOUS SHORTS",
-    }
-    log.info(
-        f"[REGIME] == STATE {state}: {state_descriptions[state]} ==  "
-        f"long x{l_mult:.2f}  short x{s_mult:.2f}"
-    )
-
-    if state == "D":
-        log.info(
-            f"[REGIME] State D -- all new LONG entries BLOCKED.  "
-            f"SHORT entries at {s_mult:.0%} weight (regime_dhybrid)."
-        )
-    elif state == "C":
-        log.info(
-            f"[REGIME] State C -- LONG entries at {l_mult:.0%}.  SHORT entries at 100%."
-        )
-    elif state == "B":
-        log.info(f"[REGIME] State B -- both legs at {l_mult:.0%} weight.")
-
-    return state, l_mult, s_mult
+    return _compute_regime_state(btc_df, logger=log)
 
 
 def calibrate_month(
@@ -1954,7 +1870,7 @@ class AdaptiveTrendV11_NTStrategy(
         return pos, meta
 
     def _get_long_short_counts(self) -> tuple[int, int]:
-        """Count long and short positions."""
+        """Count filled and pending entries against their side-specific caps."""
         if self._cfg.dry_run:
             n_long = sum(1 for p in self._open_positions.values() if p.direction == "long")
             n_short = sum(1 for p in self._open_positions.values() if p.direction == "short")
@@ -1966,6 +1882,11 @@ class AdaptiveTrendV11_NTStrategy(
                     n_long += 1
                 elif meta.direction == "short":
                     n_short += 1
+        for meta in getattr(self, "_pending_entry_ctx", {}).values():
+            if getattr(meta, "direction", "") == "long":
+                n_long += 1
+            elif getattr(meta, "direction", "") == "short":
+                n_short += 1
         return n_long, n_short
 
     def _current_open_position_symbols(self) -> set[str]:
@@ -2370,7 +2291,17 @@ class AdaptiveTrendV11_NTStrategy(
                     f"[NT] ENTRY FILLED: {sym} {direction} "
                     f"qty={qty_cum:.4f} @ {avg_px:.2f} weight={weight:.4f}"
                 )
-                self._nui_report_open(sym, meta)
+                self._nui_report_open(
+                    sym,
+                    meta,
+                    nt_position_id=pid_str or None,
+                    opening_order_id=event.client_order_id.value,
+                    account_id=str(event.account_id) if event.account_id is not None else None,
+                    declared_position_mode=str(getattr(self.config, "oms_type", "") or "").upper() or None,
+                    position_mode_source="runner_config",
+                    instrument_id=str(event.instrument_id),
+                    nt_strategy_id=str(self.id),
+                )
                 if self._nui_client:
                     try:
                         regime = self._current_plan.regime_state if self._current_plan else "?"
@@ -3226,7 +3157,6 @@ class AdaptiveTrendV11_NTStrategy(
                 f"qty={float(qty):.4f} @ ~{entry_price:.2f} "
                 f"weight={weight:.4f} stop={initial_stop:.2f} pid={pid}"
             )
-            self._nui_report_open(sym, pos)
             _pg_nt_pid = str(pid) if self._cfg.pg_nt_position_id_enabled else None
             record_open(
                 self._pg,
@@ -3255,6 +3185,37 @@ class AdaptiveTrendV11_NTStrategy(
                 time_in_force=TimeInForce.IOC,
             )
             coid = str(order.client_order_id)
+            current_basis = Decimal(str(live_equity))
+            shadow_multiplier = (
+                (Decimal("1") - Decimal(str(buffer_pct)))
+                * Decimal(str(weight))
+            )
+            leverage = (
+                Decimal(str(self._leverage_for_regime()))
+                if self._cfg.leverage_enabled and self._fr_ready
+                else None
+            )
+            margin_mode = (
+                self._cfg.leverage_margin_type
+                if leverage is not None
+                else None
+            )
+            record_shadow_entry_intent(
+                self,
+                client_order_id=coid,
+                instrument_id=str(iid),
+                side=side.name,
+                position_side="LONG" if direction == "long" else "SHORT",
+                desired_quantity=Decimal(str(qty)),
+                price_evidence=Decimal(str(entry_price)),
+                price_evidence_source="strategy_entry_price",
+                price_evidence_at=bar_ts.to_pydatetime(),
+                current_basis=current_basis,
+                current_desired_capital=current_basis * shadow_multiplier,
+                shadow_multiplier=shadow_multiplier,
+                leverage=leverage,
+                margin_mode=margin_mode,
+            )
             self._pending_entries[coid] = {
                 "sym": sym,
                 "initial_stop": float(initial_stop),
@@ -4088,10 +4049,6 @@ class AdaptiveTrendV11_NTStrategy(
             self._entered_this_month.add(sym)
             recovered += 1
 
-            if self._nui_client:
-                _report_obj = pos if self._cfg.dry_run else meta
-                self._nui_report_open(sym, _report_obj)
-
             log.info(
                 f"[NT] RECOVERED OPEN POSITION: {sym} {direction} "
                 f"qty={qty:.4f} entry={entry_price:.4f} stop={stop_level:.4f} "
@@ -4144,7 +4101,22 @@ class AdaptiveTrendV11_NTStrategy(
 
         try:
             self._nui_sdk = sdk
+            try:
+                runtime_account_ids = {
+                    str(account.id).strip()
+                    for account in self.cache.accounts()
+                    if getattr(account, "id", None) is not None
+                    and str(account.id).strip()
+                }
+            except Exception:
+                runtime_account_ids = set()
+            runtime_account_id = (
+                next(iter(runtime_account_ids))
+                if len(runtime_account_ids) == 1
+                else ""
+            )
             # NautilusUIClient is a dataclass — strategy_id and display_name are required
+            from strategies.shared.capital_policy import legacy_initial_equity_client_kwargs
             self._nui_client = sdk.NautilusUIClient(
                 strategy_id    = self._cfg.nui_strategy_id,
                 display_name   = self._cfg.nui_display_name,
@@ -4154,27 +4126,22 @@ class AdaptiveTrendV11_NTStrategy(
                 trades_db_path = self._cfg.trades_db_path,
                 venue          = "BINANCE",
                 poll_interval_s = getattr(self._cfg, 'nui_heartbeat_interval_m', 3) * 60,
-                # CAPITAL-TRUTH 2026-04-26: thread initial_equity from YAML
-                # so the SDK persists it to strategies.initial_equity. Without
-                # this PG showed initial_equity=None for at_v11_ho even though
-                # the YAML had 1500.0 — broke per-strategy capital aggregation
-                # in the NUI Total-Equity tile. S11/S1V1C/S1V12 already pass it;
-                # S6 was the lone holdout.
-                initial_equity = float(self._cfg.initial_equity),
+                account_type = "futures",
+                runtime_account_id = runtime_account_id,
+                runtime_declared_position_mode = str(
+                    getattr(self.config, "oms_type", "") or "",
+                ).strip().upper(),
+                runtime_position_mode_source = "runner_config",
+                runtime_nt_strategy_id = str(self.id),
+                **legacy_initial_equity_client_kwargs(self._cfg),
             )
 
             # actor=self auto-wires SDK default handlers for force_exit,
             # reduce_position, resubmit_order via NT primitives. Custom
             # callback below overwrites the force_exit default.
             self._nui_client.register(actor=self)
-            self._nui_client.set_config({
-                "initial_equity":  self._cfg.initial_equity,
-                "venue":           self._cfg.venue.upper(),
-                "timeframe":       self._cfg.timeframe,
-                "dry_run":         self._cfg.dry_run,
-                "max_long_trades": self._cfg.max_long_trades,
-                "max_short_trades": self._cfg.max_short_trades,
-            })
+            from strategies.shared.nui_pg_wiring import seed_strategy_config_metadata
+            seed_strategy_config_metadata(self._nui_client, self._cfg)
             # Capability flags: enable only controls that this strategy enforces.
             self._nui_client.set_metadata("cap_pause_entries", "true")
             self._nui_client.set_metadata("cap_pair_locks", "true")
@@ -4454,7 +4421,19 @@ class AdaptiveTrendV11_NTStrategy(
         log.info(f"[CMD] force_exit submitted=1 tradeid={raw_tid}")
         return 1
 
-    def _nui_report_open(self, sym: str, pos) -> None:
+    def _nui_report_open(
+        self,
+        sym: str,
+        pos,
+        *,
+        nt_position_id: str | None = None,
+        opening_order_id: str | None = None,
+        account_id: str | None = None,
+        declared_position_mode: str | None = None,
+        position_mode_source: str | None = None,
+        instrument_id: str | None = None,
+        nt_strategy_id: str | None = None,
+    ) -> None:
         if self._nui_client is None:
             return
         try:
@@ -4462,6 +4441,13 @@ class AdaptiveTrendV11_NTStrategy(
                 symbol=sym,
                 direction=pos.direction,
                 entry_price=pos.entry_price,
+                nt_position_id=nt_position_id,
+                opening_order_id=opening_order_id,
+                account_id=account_id,
+                declared_position_mode=declared_position_mode,
+                position_mode_source=position_mode_source,
+                instrument_id=instrument_id,
+                nt_strategy_id=nt_strategy_id,
             )
         except Exception:
             pass

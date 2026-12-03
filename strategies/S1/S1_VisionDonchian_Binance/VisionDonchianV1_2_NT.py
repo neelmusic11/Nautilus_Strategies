@@ -2777,6 +2777,17 @@ class VisionDonchianV1_2_NTStrategy(Strategy):
             dry_run=False,
             stop_at_entry=pending.stop_fraction if pending else None,
             nt_position_id=_pg_nt_pid,
+            opening_order_id=(
+                str(getattr(event, "opening_order_id", "") or "") or None
+            ),
+            account_id=str(event.account_id) if event.account_id is not None else None,
+            declared_position_mode=(
+                str(getattr(self._cfg, "oms_type", "") or "").strip().upper()
+                or None
+            ),
+            position_mode_source="runner_config",
+            instrument_id=str(event.instrument_id),
+            nt_strategy_id=str(self.id),
         )
 
     def on_position_closed(self, event) -> None:

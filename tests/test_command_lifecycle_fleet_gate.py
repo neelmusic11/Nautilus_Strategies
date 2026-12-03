@@ -23,6 +23,7 @@ import ast
 import importlib.util
 import os
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -327,3 +328,174 @@ def test_every_runnable_strategy_has_unique_non_default_order_id_tag():
     assert not missing, "runnable strategies missing order_id_tag: " + ", ".join(missing)
     assert not defaults, "runnable strategies still use NT-core default order_id_tag: " + ", ".join(defaults)
     assert not dupes, "duplicate order_id_tag values across runnable fleet:\n  " + "\n  ".join(dupes)
+
+
+def test_every_runnable_strategy_has_a_unique_traceable_identity_tuple():
+    """Manager ID, predicted NT StrategyId, and order tag must stay one-to-one.
+
+    ``run.py`` independently compares the predicted NT StrategyId with the built
+    node before ``node.run()``. This fleet gate proves the configuration side of
+    that runtime assertion without starting a node or contacting a venue.
+    """
+    rows: list[tuple[str, str, str, str]] = []
+    for overlay, ns_cfg, _module, cls in _runnable():
+        cfg = yaml.safe_load(ns_cfg.read_text(encoding="utf-8")) or {}
+        manager_id = str((cfg.get("nui") or {}).get("strategy_id") or "").strip()
+        component = _effective_nt_component_id(ns_cfg, cls)
+        order_id_tag = _effective_order_id_tag(ns_cfg) or ""
+        rows.append((manager_id, f"{component}-{order_id_tag}", order_id_tag, overlay))
+
+    for column, label in ((0, "manager StrategyId"), (1, "NT StrategyId"), (2, "order_id_tag")):
+        missing = [row[3] for row in rows if not row[column]]
+        values = [(row[column], row[3]) for row in rows]
+        dupes = _collisions(values)
+        assert not missing, f"runnable strategies missing {label}: " + ", ".join(missing)
+        assert not dupes, f"duplicate {label} values across runnable fleet:\n  " + "\n  ".join(dupes)
+
+
+def _readiness_decision_for_config(ns_cfg: Path):
+    """Resolve the code-approved route from a real fleet config, without I/O."""
+    from nautilus_trader.adapters.binance.common.enums import BinanceEnvironment
+
+    runner = _load_runner()
+    cfg = yaml.safe_load(ns_cfg.read_text(encoding="utf-8")) or {}
+    strategy_config = runner._build_strategy_config_dict(
+        cfg,
+        dry_run=False,
+        demo=True,
+        testnet=False,
+    )
+    exec_clients = runner._build_exec_clients(
+        cfg.get("account", ""),
+        "audit-key",
+        "audit-secret",
+        BinanceEnvironment.TESTNET,
+    )
+    return runner._resolve_position_readiness_decision(
+        nui_strategy_id=(cfg.get("nui") or {}).get("strategy_id", ""),
+        dry_run=False,
+        account=cfg.get("account", ""),
+        exec_clients=exec_clients,
+        strategy_config=strategy_config,
+        core_v1_available=True,
+    )
+
+
+def test_runnable_fleet_readiness_routes_require_explicit_capability_approval():
+    """A fleet addition must be deliberately classified before CI admits it."""
+    expected = {
+        "at-v11-ho.yml": (True, "BINANCE", None),
+        "ns4dca-ctl.yml": (False, None, "unsupported_adapter_capability"),
+        "s3-machete-v8b.yml": (True, "BINANCE", None),
+        "s4-ralli-v1.yml": (True, "BINANCE", None),
+        "s5-elliot-v5ho-30m.yml": (True, "BINANCE", None),
+        "s8-elliotv5ho-5m.yml": (True, "BINANCE", None),
+    }
+    actual = {}
+    for overlay, ns_cfg, _module, _cls in _runnable():
+        decision = _readiness_decision_for_config(ns_cfg)
+        actual[overlay] = (decision.enabled, decision.client_id, decision.disabled_reason)
+
+    assert actual == expected
+
+
+def _build_isolated_identity_tuple(ns_cfg: Path, class_name: str) -> tuple[str, str]:
+    """Build, inspect, and dispose a node without running or connecting it."""
+    from nautilus_trader.adapters.binance.common.enums import BinanceEnvironment
+    from nautilus_trader.adapters.binance.factories import BinanceLiveExecClientFactory
+    from nautilus_trader.config import ImportableStrategyConfig
+    from nautilus_trader.config import LoggingConfig
+    from nautilus_trader.config import TradingNodeConfig
+    from nautilus_trader.live.node import TradingNode
+
+    runner = _load_runner()
+    cfg = yaml.safe_load(ns_cfg.read_text(encoding="utf-8")) or {}
+    strategy_config = runner._build_strategy_config_dict(
+        cfg,
+        dry_run=False,
+        demo=False,
+        testnet=True,
+    )
+    exec_clients = runner._build_exec_clients(
+        cfg.get("account", ""),
+        "identity-audit-key",
+        "identity-audit-secret",
+        BinanceEnvironment.TESTNET,
+    )
+    readiness = runner._resolve_position_readiness_decision(
+        nui_strategy_id=(cfg.get("nui") or {}).get("strategy_id", ""),
+        dry_run=False,
+        account=cfg.get("account", ""),
+        exec_clients=exec_clients,
+        strategy_config=strategy_config,
+        core_v1_available=True,
+    )
+    expected_nt_strategy_id = (
+        f"{_effective_nt_component_id(ns_cfg, class_name)}-"
+        f"{strategy_config['order_id_tag']}"
+    )
+    sys.path.insert(0, str(ns_cfg.parent))
+    node = TradingNode(
+        config=TradingNodeConfig(
+            trader_id="IDENTITY-AUDIT",
+            exec_clients=exec_clients,
+            strategies=[
+                ImportableStrategyConfig(
+                    strategy_path=cfg["strategy_path"],
+                    config_path=cfg["config_path"],
+                    config=strategy_config,
+                ),
+            ],
+            logging=LoggingConfig(log_level="ERROR"),
+        ),
+    )
+    try:
+        for client_id in exec_clients:
+            node.add_exec_client_factory(client_id, BinanceLiveExecClientFactory)
+        node.build()
+        runner._validate_built_node_identity(
+            node,
+            expected_nt_strategy_id=expected_nt_strategy_id,
+            position_readiness_decision=readiness,
+        )
+        actual_strategy_id = str(node.kernel.trader.strategy_ids()[0])
+        registered = node.kernel.exec_engine.registered_clients
+        registered = registered() if callable(registered) else registered
+        assert len(registered) == 1
+        return actual_strategy_id, str(registered[0])
+    finally:
+        node.dispose()
+        sys.path.remove(str(ns_cfg.parent))
+
+
+def test_every_runnable_strategy_builds_the_exact_audited_identity_tuple():
+    """Prove actual post-build IDs without ``node.run`` or any external I/O."""
+    actual = {}
+    for overlay, ns_cfg, _module, cls in _runnable():
+        actual[overlay] = _build_isolated_identity_tuple(ns_cfg, cls)
+
+    assert actual == {
+        "at-v11-ho.yml": ("AdaptiveTrendV11_NTStrategy-AT", "BINANCE"),
+        "ns4dca-ctl.yml": ("Newstrategy4dcaCTL_NTStrategy-N4", "BINANCE"),
+        "s3-machete-v8b.yml": ("MacheteV8b_NT-S3", "BINANCE"),
+        "s4-ralli-v1.yml": ("RalliV1_NTStrategy-S4", "BINANCE"),
+        "s5-elliot-v5ho-30m.yml": ("ElliotV5HO_30m_NTStrategy-S5", "BINANCE"),
+        "s8-elliotv5ho-5m.yml": ("ElliotV5HO_NT-S8", "BINANCE"),
+    }
+
+
+@pytest.mark.parametrize(
+    "relative_config",
+    [
+        "S1/S1_VisionDonchian_Binance/s1_vd_nt_config.yaml",
+        "S1/S1_VisionDonchian_Binance/s1_vd_v12_config.yaml",
+    ],
+)
+def test_s1_custom_id_configs_remain_readiness_hard_blocked(relative_config):
+    ns_cfg = NS_ROOT / "strategies" / relative_config
+
+    decision = _readiness_decision_for_config(ns_cfg)
+
+    assert decision.enabled is False
+    assert decision.client_id is None
+    assert decision.disabled_reason == "unsupported_order_id_format"

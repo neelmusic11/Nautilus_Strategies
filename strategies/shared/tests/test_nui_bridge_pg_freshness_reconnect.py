@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+from types import SimpleNamespace
 
 from strategies.shared import nui_bridge_actor
 from strategies.shared.nui_bridge_actor import NUIBridgeActor, NUIBridgeConfig
@@ -92,13 +93,29 @@ class _Conn:
 
 
 def test_mark_price_fallback_updates_numeric_pnl_columns():
-    bridge = _bridge_stub()
-    bridge._pg_available = True
-    bridge._pg_conn = _Conn()
-    bridge._ensure_pg_available = lambda: True
-    bridge._pg_notify = lambda *args, **kwargs: None
+    position = SimpleNamespace(
+        id="EIGENUSDT-PERP.BINANCE-ElliotV5HO_NT-001",
+        strategy_id="ElliotV5HO_NT-S8",
+        account_id="BINANCE-FUTURES-master",
+        instrument_id="EIGENUSDT-PERP.BINANCE",
+        opening_order_id="O-20261017-000000-S8-1",
+        unrealized_pnl=lambda _price: 1.25,
+    )
+    bridge = SimpleNamespace(
+        _pg_available=True,
+        _pg_conn=_Conn(),
+        _ensure_pg_available=lambda: True,
+        _pg_notify=lambda *args, **kwargs: None,
+        _strategy_id="s8_elliotv5ho_5m_binance_nt",
+        _fallback_price_persist_ts={},
+        _reconnect_pg=lambda: None,
+        config=SimpleNamespace(oms_type="HEDGING"),
+        cache=SimpleNamespace(positions_open=lambda: [position]),
+        log=SimpleNamespace(warning=lambda *args, **kwargs: None),
+    )
 
-    bridge._persist_mark_price_to_pg(
+    NUIBridgeActor._persist_mark_price_to_pg(
+        bridge,
         "EIGENUSDT-PERP.BINANCE",
         0.23475,
         1_800_000_000_000_000_000,
@@ -106,16 +123,13 @@ def test_mark_price_fallback_updates_numeric_pnl_columns():
 
     assert len(bridge._pg_conn.executed) == 1
     sql, params = bridge._pg_conn.executed[0]
-    assert "current_price_num = %s" in sql
-    assert "upnl_usdt_num = CASE" in sql
-    assert params[:6] == (
-        0.23475,
-        0.23475,
-        0.23475,
-        0.23475,
-        0.23475,
-        0.23475,
-    )
+    assert "current_price_num = %(current_price)s" in sql
+    assert "upnl_usdt_num = COALESCE(%(upnl)s, upnl_usdt_num)" in sql
+    assert "opening_order_id = %(opening_order_id)s" in sql
+    assert params["current_price"] == 0.23475
+    assert params["upnl"] == 1.25
+    assert params["nt_position_id"] == position.id
+    assert params["opening_order_id"] == position.opening_order_id
 
 
 def test_reconciliation_watchdog_runs_overdue_cycle_once(monkeypatch):

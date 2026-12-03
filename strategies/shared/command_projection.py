@@ -389,6 +389,13 @@ class CommandProjection:
         nt_position_id: Optional[str],
         event_type: str,
         ts: Optional[float] = None,
+        manager_strategy_id: Optional[str] = None,
+        nt_strategy_id: Optional[str] = None,
+        venue: Optional[str] = None,
+        account_id: Optional[str] = None,
+        position_mode: Optional[str] = None,
+        instrument_id: Optional[str] = None,
+        opening_order_id: Optional[str] = None,
     ) -> list:
         """Complete force_exit command(s) whose target positions are now all flat.
 
@@ -411,7 +418,41 @@ class CommandProjection:
             if event_type not in _POSITION_CLOSED_EVENTS:
                 return []
             pid = str(nt_position_id or "").strip()
-            if not pid:
+            route = {
+                "manager_strategy_id": (
+                    manager_strategy_id.strip()
+                    if type(manager_strategy_id) is str
+                    else ""
+                ),
+                "nt_strategy_id": (
+                    nt_strategy_id.strip()
+                    if type(nt_strategy_id) is str
+                    else ""
+                ),
+                "venue": venue.strip().upper() if type(venue) is str else "",
+                "account_id": account_id.strip() if type(account_id) is str else "",
+                "position_mode": (
+                    position_mode.strip().upper()
+                    if type(position_mode) is str
+                    else ""
+                ),
+                "instrument_id": instrument_id.strip() if type(instrument_id) is str else "",
+                "opening_order_id": (
+                    opening_order_id.strip()
+                    if type(opening_order_id) is str
+                    else ""
+                ),
+            }
+            if (
+                not pid
+                or not route["manager_strategy_id"]
+                or not route["nt_strategy_id"]
+                or not route["venue"]
+                or not route["account_id"]
+                or route["position_mode"] not in {"HEDGING", "NETTING"}
+                or not route["instrument_id"]
+                or not route["opening_order_id"]
+            ):
                 return []
             conn = self._conn_getter()
             if conn is None:
@@ -419,7 +460,7 @@ class CommandProjection:
 
             completed: list = []
             for command_id, strategy_id, current_state, current_status, targets in (
-                self._commands_targeting(conn, pid)
+                self._commands_targeting(conn, pid, route=route)
             ):
                 # No-resurrection guard (mirror of project_order_event): a LEGACY
                 # completer (bridge mark_done / manager reaper) may have written a
@@ -438,7 +479,12 @@ class CommandProjection:
                 # target (NT lost track; the venue position may still be live) or a
                 # target with no live_trades row (writer-gap) is NOT proven flat and
                 # must NOT complete (defer to the 3f reaper → manual_action_required).
-                if not self._all_other_targets_proven_flat(conn, targets, exclude_pid=pid):
+                if not self._all_other_targets_proven_flat(
+                    conn,
+                    targets,
+                    exclude_pid=pid,
+                    route=route,
+                ):
                     continue
                 # All targets flat → completed (terminal; projection is the sole
                 # completer for cmd-tagged force_exit).
@@ -494,7 +540,7 @@ class CommandProjection:
             return []
 
     # ── internals ───────────────────────────────────────────────────────────
-    def _commands_targeting(self, conn, nt_position_id: str):
+    def _commands_targeting(self, conn, nt_position_id: str, *, route: dict[str, str]):
         """Rows of non-purged force_exit commands that target ``nt_position_id``.
 
         Returns (id, strategy_id, lifecycle_state, status, target_position_ids).
@@ -502,17 +548,53 @@ class CommandProjection:
         whose semantic completion IS position-flat (a reduce_position, wired in
         M-CL4, must NOT be completed by a close)."""
         with conn.cursor() as cur:
+            params = {**route, "nt_position_id": nt_position_id}
             cur.execute(
-                "SELECT id, strategy_id, lifecycle_state, status, target_position_ids "
-                "FROM nui_commands "
-                "WHERE lower(command) = 'force_exit' "  # I-2: case-insensitive completion
-                "  AND target_position_ids IS NOT NULL "
-                "  AND %s = ANY(target_position_ids)",
-                (nt_position_id,),
+                """
+                WITH exact_target AS (
+                    SELECT min(lt.id) AS id
+                    FROM live_trades lt
+                    WHERE lt.strategy_id = %(manager_strategy_id)s
+                      AND lt.nt_strategy_id = %(nt_strategy_id)s
+                      AND lt.venue = %(venue)s
+                      AND lt.account_id = %(account_id)s
+                      AND lt.declared_position_mode = %(position_mode)s
+                      AND lt.position_mode_source = 'runner_config'
+                      AND lt.instrument_id = %(instrument_id)s
+                      AND lt.nt_position_id = %(nt_position_id)s
+                      AND NULLIF(BTRIM(lt.opening_order_id), '') IS NOT NULL
+                      AND lt.opening_order_id = %(opening_order_id)s
+                      AND lt.status IN ('closed', 'reconciled_closed')
+                    HAVING count(*) = 1
+                ), unambiguous_target AS (
+                    SELECT min(lt.id) AS id
+                    FROM live_trades lt
+                    WHERE lt.strategy_id = %(manager_strategy_id)s
+                      AND lt.nt_position_id = %(nt_position_id)s
+                    HAVING count(*) = 1
+                )
+                SELECT c.id, c.strategy_id, c.lifecycle_state, c.status,
+                       c.target_position_ids
+                FROM nui_commands c
+                WHERE lower(c.command) = 'force_exit'
+                  AND c.strategy_id = %(manager_strategy_id)s
+                  AND c.target_position_ids IS NOT NULL
+                  AND %(nt_position_id)s = ANY(c.target_position_ids)
+                  AND EXISTS (SELECT 1 FROM exact_target)
+                  AND EXISTS (SELECT 1 FROM unambiguous_target)
+                """,
+                params,
             )
             return cur.fetchall()
 
-    def _all_other_targets_proven_flat(self, conn, targets, *, exclude_pid: str) -> bool:
+    def _all_other_targets_proven_flat(
+        self,
+        conn,
+        targets,
+        *,
+        exclude_pid: str,
+        route: dict[str, str],
+    ) -> bool:
         """True iff every target OTHER than ``exclude_pid`` is PROVEN flat.
 
         Money-safety polarity (audit 3e F1/F2): a target counts as flat ONLY with
@@ -528,12 +610,31 @@ class CommandProjection:
             return True
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT DISTINCT nt_position_id FROM live_trades "
-                "WHERE nt_position_id = ANY(%s) "
-                "  AND status IN ('closed', 'reconciled_closed')",
-                (others,),
+                """
+                SELECT nt_position_id,
+                       count(*) AS total_rows,
+                       count(*) FILTER (
+                           WHERE nt_strategy_id = %(nt_strategy_id)s
+                             AND venue = %(venue)s
+                             AND account_id = %(account_id)s
+                             AND declared_position_mode = %(position_mode)s
+                             AND position_mode_source = 'runner_config'
+                             AND NULLIF(BTRIM(instrument_id), '') IS NOT NULL
+                             AND NULLIF(BTRIM(opening_order_id), '') IS NOT NULL
+                             AND status IN ('closed', 'reconciled_closed')
+                       ) AS proven_terminal_rows
+                FROM live_trades
+                WHERE strategy_id = %(manager_strategy_id)s
+                  AND nt_position_id = ANY(%(other_position_ids)s)
+                GROUP BY nt_position_id
+                """,
+                {**route, "other_position_ids": others},
             )
-            proven = {r[0] for r in cur.fetchall()}
+            proven = {
+                position_id
+                for position_id, total_rows, proven_terminal_rows in cur.fetchall()
+                if total_rows == 1 and proven_terminal_rows == 1
+            }
         return all(o in proven for o in others)
 
     def _current(self, conn, command_id: int):

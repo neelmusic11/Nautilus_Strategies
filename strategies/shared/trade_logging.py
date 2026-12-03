@@ -42,6 +42,12 @@ def record_open(
     weight: float = 0.0,
     stop_at_entry: Optional[float] = None,
     nt_position_id: Optional[str] = None,
+    opening_order_id: Optional[str] = None,
+    account_id: Optional[str] = None,
+    declared_position_mode: Optional[str] = None,
+    position_mode_source: Optional[str] = None,
+    instrument_id: Optional[str] = None,
+    nt_strategy_id: Optional[str] = None,
     # AL-P1-DATA-004: Exchange-assigned IDs
     venue_order_id: Optional[str] = None,
     trade_id: Optional[str] = None,
@@ -93,6 +99,18 @@ def record_open(
         kwargs["stop_at_entry"] = stop_at_entry
     if nt_position_id is not None:
         kwargs["nt_position_id"] = nt_position_id
+    if opening_order_id is not None:
+        kwargs["opening_order_id"] = opening_order_id
+    if account_id is not None:
+        kwargs["account_id"] = account_id
+    if declared_position_mode is not None:
+        kwargs["declared_position_mode"] = declared_position_mode
+    if position_mode_source is not None:
+        kwargs["position_mode_source"] = position_mode_source
+    if instrument_id is not None:
+        kwargs["instrument_id"] = instrument_id
+    if nt_strategy_id is not None:
+        kwargs["nt_strategy_id"] = nt_strategy_id
     if venue_order_id is not None:
         kwargs["venue_order_id"] = venue_order_id
     if trade_id is not None:

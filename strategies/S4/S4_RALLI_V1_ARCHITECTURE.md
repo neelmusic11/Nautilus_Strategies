@@ -541,3 +541,7 @@ SIGNAL FLOW EXTENSION - ORDER MANAGEMENT AND RESTART
 - Runtime sources: Binance live futures bars; SQLite cold-start preload; dynamic discovery in `on_start`; Redis MessageBus; PG/NUI reporting.
 - Consumer required cadence: 5m strategy loop plus 3 minute NUI heartbeat.
 - Known boundary gaps from evidence: no live data timestamp audit was performed; the doc is based on code/config and Docker state.
+
+## Phase 3 Strategy-Accounting Hook — 2026-10-29
+
+At source commit `7de4d936`, `_open_position` keeps the existing Ralli readiness and margin checks first, then runs the shared frozen-allocation comparison and records a shadow `ENTRY_INTENT` before its pre-submit shadow state, pending-entry registration, and submit. `STRATEGY_ACCOUNTING_MODE` defaults to `off`; shadow failures restore/preserve the existing path, do not block, and do not change the `initial_equity / max_open_trades` submitted quantity. Exits/reductions are unchanged. Exact fill/commission and complete isolated funding-leg evidence is emitted through the shared bridge without symbol/time ownership inference. The runner was not recreated at the deployment checkpoint, so no active/soaked display or enforcement is claimed.

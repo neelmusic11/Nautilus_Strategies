@@ -29,6 +29,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping, Optional
@@ -39,6 +40,28 @@ from nautilus_trader.common.enums import component_state_to_str
 from nautilus_trader.execution.messages import GenerateExecutionMassStatus
 from nautilus_trader.execution.messages import GeneratePositionStatusReports
 from nautilus_trader.execution.reports import ExecutionMassStatus, PositionStatusReport
+
+# Task 0 identity-readiness is supplied by the branch-local NT runtime and is
+# intentionally absent from the currently deployed 1.224.0 wheel.  Keep this a
+# real capability check: compatibility mode must fail closed, never fabricate
+# lookalike contracts that could be mistaken for core-owned identity evidence.
+try:
+    from nautilus_trader.execution.messages import GeneratePositionReadiness
+    from nautilus_trader.execution.reports import PositionReadinessEnvelope
+    from nautilus_trader.execution.reports import PositionReadinessHealth
+    from nautilus_trader.execution.reports import PositionReadinessOutcome
+    from nautilus_trader.execution.reports import PositionReadinessRequest
+    from nautilus_trader.execution.reports import PositionReportProvenance
+
+    _POSITION_READINESS_AVAILABLE = True
+except ImportError:
+    GeneratePositionReadiness = None
+    PositionReadinessEnvelope = None
+    PositionReadinessHealth = None
+    PositionReadinessOutcome = None
+    PositionReadinessRequest = None
+    PositionReportProvenance = None
+    _POSITION_READINESS_AVAILABLE = False
 from nautilus_trader.model.events.order import (
     OrderAccepted,
     OrderCanceled,
@@ -65,37 +88,174 @@ from nautilus_trader.model.events.position import (
 )
 from strategies.shared.structured_logging import log_event
 
-_ORDER_TAG_BY_NUI_STRATEGY_ID = {
-    "at_v11_ho_binance_nt": "AT",
-    "ns4dca_ctl_binance_nt": "N4",
-    "s3_machete_v8b_binance_nt": "S3",
-    "s4_ralli_v1_binance_nt": "S4",
-    "s5_elliotv5ho_30m_binance_nt": "S5",
-    "s8_elliotv5ho_5m_binance_nt": "S8",
-}
-_NT_CLIENT_ORDER_TAG_RE = re.compile(r"(?:^|-)NT-([A-Z0-9]{2,8})-(?:[0-9]+|[A-Z0-9]+)$")
+_NT_CLIENT_ORDER_TAG_RE = re.compile(
+    r"O-[0-9]{8}-[0-9]{6}-[A-Z0-9]+-([A-Z0-9]{2,8})-[0-9]+",
+)
+
+
+@dataclass(frozen=True)
+class _PositionIdentityMismatch:
+    client_id: ClientId
+    account_id: AccountId
+    instrument_id: InstrumentId
+    manager_strategy_id: str
+    nt_strategy_id: str
+    order_id_tag: str
+    opening_client_order_id: str
+    cache_position_id: str
+    venue: str
+
+    @property
+    def pending_key(self) -> tuple[str, str, str, str, str, str, str]:
+        return (
+            str(self.client_id),
+            str(self.account_id),
+            str(self.instrument_id),
+            self.manager_strategy_id,
+            self.nt_strategy_id,
+            self.opening_client_order_id,
+            self.cache_position_id,
+        )
+
+    def evidence_key(
+        self,
+        position_mode: str,
+    ) -> tuple[str, str, str, str, str, str, str, str, str]:
+        return (
+            str(self.client_id),
+            self.manager_strategy_id,
+            self.nt_strategy_id,
+            self.venue,
+            str(self.account_id),
+            position_mode,
+            str(self.instrument_id),
+            self.opening_client_order_id,
+            self.cache_position_id,
+        )
+
+
+@dataclass(frozen=True)
+class _PositionReadinessPending:
+    request_id: str
+    client_id: ClientId
+    account_id: AccountId
+    instrument_id: InstrumentId
+    manager_strategy_id: str
+    nt_strategy_id: str
+    order_id_tag: str
+    opening_client_order_id: str
+    cache_position_id: str
+    venue: str
+    requested_at_ns: int
+    deadline_ns: int
+
+    @property
+    def route_scope(self) -> tuple[str, str, str]:
+        return (str(self.client_id), str(self.account_id), str(self.instrument_id))
+
+    @property
+    def pending_key(self) -> tuple[str, str, str, str, str, str, str]:
+        return (
+            str(self.client_id),
+            str(self.account_id),
+            str(self.instrument_id),
+            self.manager_strategy_id,
+            self.nt_strategy_id,
+            self.opening_client_order_id,
+            self.cache_position_id,
+        )
+
+    def evidence_key(
+        self,
+        position_mode: str,
+    ) -> tuple[str, str, str, str, str, str, str, str, str]:
+        return (
+            str(self.client_id),
+            self.manager_strategy_id,
+            self.nt_strategy_id,
+            self.venue,
+            str(self.account_id),
+            position_mode,
+            str(self.instrument_id),
+            self.opening_client_order_id,
+            self.cache_position_id,
+        )
+
+
+@dataclass(frozen=True)
+class _PositionReadinessEvidence:
+    pending: _PositionReadinessPending
+    request_generation: int
+    mode_source_generation: int
+    mode_source_timestamp_ns: int
+    completed_at_ns: int
+    received_at_ns: int
+    position_mode: str
+    report_observed_at_ns: int
+    reported_position_id: str
+    position_side: str
+    quantity: str
+    reported_entry_price: str | None
+    outcome: str
+    health: str
+    provenance: tuple[str, ...]
+    freshness_ns: int
+
+
+@dataclass(frozen=True)
+class _IdentityRepairCommandPending:
+    """Command-scoped readiness reservation; never shares passive state."""
+    command_id: int
+    lease_id: str
+    lease_expires_ts: float
+    repair_id: int
+    candidate_version: int
+    actor: str
+    actor_principal: str
+    candidate_mode: str
+    readiness_pending: _PositionReadinessPending
+
+
+@dataclass(frozen=True)
+class _IdentityRepairCommandProof:
+    pending: _IdentityRepairCommandPending
+    evidence: _PositionReadinessEvidence
+
+
+@dataclass(frozen=True)
+class _IdentityRepairVerificationPending:
+    """One separately leased post-commit readiness verification."""
+
+    command_id: int
+    lease_id: str
+    lease_expires_ts: float
+    verification_attempt: int
+    repair_id: int
+    candidate_version: int
+    actor: str
+    position_mode: str
+    position_side: str
+    identity_revision: int
+    readiness_pending: _PositionReadinessPending
+
+
+@dataclass(frozen=True)
+class _PositionReadinessObservationSeed:
+    evidence: _PositionReadinessEvidence
+    cache_direction: str
+    cache_quantity: str
+    cache_entry_price: str
 
 
 def _extract_nt_client_order_tag(client_order_id: object) -> str | None:
     value = str(client_order_id or "").strip().upper()
-    match = _NT_CLIENT_ORDER_TAG_RE.search(value)
+    match = _NT_CLIENT_ORDER_TAG_RE.fullmatch(value)
     if not match:
         return None
     tag = match.group(1)
     # NT's old per-process fallback was numeric (typically 000). It is not an
     # account-unique owner signal, so the bridge treats it as legacy/untagged.
     return None if tag.isdigit() else tag
-
-
-def _derive_local_order_tag(strategy_id: object) -> str | None:
-    value = str(strategy_id or "").strip().lower()
-    if value in _ORDER_TAG_BY_NUI_STRATEGY_ID:
-        return _ORDER_TAG_BY_NUI_STRATEGY_ID[value]
-    match = re.match(r"^s(\d{1,2})(?:[_-]|$)", value)
-    if match:
-        return f"S{match.group(1)}"
-    return None
-
 # RECON-ADOPT 2026-04-25: identifiers/types used to inject Position into NT
 # cache from PG live_trades when standard fill-replay fails (Binance demo
 # returns zero historical FillReports for older trades).
@@ -105,6 +265,7 @@ from nautilus_trader.model.enums import (
     OmsType,
     OrderSide,
     OrderType,
+    PositionSide,
 )
 from nautilus_trader.model.identifiers import (
     AccountId,
@@ -115,6 +276,7 @@ from nautilus_trader.model.identifiers import (
     StrategyId,
     TradeId,
     TraderId,
+    Venue,
     VenueOrderId,
 )
 from nautilus_trader.model.objects import Money, Price, Quantity
@@ -197,6 +359,340 @@ def _import_read_dsn():
         pass
     log.warning("[NUIBridge] pg_trade_writer not importable — DSN from config/env only")
     return None
+
+
+def _import_record_order_fill_evidence():
+    """Import the one protected Phase 3 fill-evidence SDK seam.
+
+    The bridge supplies its existing connection; this must never construct a
+    second writer or write the immutable strategy-accounting columns directly.
+    """
+    try:
+        from nautilus_ui.sdk.pg_trade_writer import record_order_fill_evidence
+        return record_order_fill_evidence
+    except ImportError:
+        pass
+    try:
+        from sdk.pg_trade_writer import record_order_fill_evidence
+        return record_order_fill_evidence
+    except ImportError:
+        return None
+
+
+def _import_record_strategy_funding_evidence():
+    """Import the one protected Phase 3 funding-evidence SDK seam."""
+    try:
+        from nautilus_ui.sdk.pg_trade_writer import record_strategy_funding_evidence
+        return record_strategy_funding_evidence
+    except ImportError:
+        pass
+    try:
+        from sdk.pg_trade_writer import record_strategy_funding_evidence
+        return record_strategy_funding_evidence
+    except ImportError:
+        return None
+
+
+def _import_record_strategy_funding_adjustment():
+    """Import the protected Phase 3 funding-PnL corroboration seam."""
+    try:
+        from nautilus_ui.sdk.pg_trade_writer import record_strategy_funding_adjustment
+        return record_strategy_funding_adjustment
+    except ImportError:
+        pass
+    try:
+        from sdk.pg_trade_writer import record_strategy_funding_adjustment
+        return record_strategy_funding_adjustment
+    except ImportError:
+        return None
+
+
+def _resolve_strategy_accounting_mode() -> str:
+    """Return the immutable runner mode, defaulting safely to legacy/off."""
+    try:
+        from strategies.shared.capital_policy import resolve_strategy_accounting_mode
+    except ImportError:
+        try:
+            from .capital_policy import resolve_strategy_accounting_mode
+        except ImportError:
+            return "off"
+    try:
+        return resolve_strategy_accounting_mode()
+    except Exception:
+        return "off"
+
+
+def _import_identity_repair_observation_sdk():
+    """Import the Task-14 passive observation SDK across package layouts."""
+    try:
+        from nautilus_ui.sdk.identity_repair_observation import (
+            IdentityRepairObservationRequest,
+            record_identity_repair_observation,
+        )
+
+        return IdentityRepairObservationRequest, record_identity_repair_observation
+    except ImportError:
+        pass
+    try:
+        from sdk.identity_repair_observation import (
+            IdentityRepairObservationRequest,
+            record_identity_repair_observation,
+        )
+
+        return IdentityRepairObservationRequest, record_identity_repair_observation
+    except ImportError:
+        return None
+
+
+def _persist_identity_repair_observation_transaction(dsn, request, record_fn):
+    """Run one passive observation on a fresh non-autocommit connection."""
+    import psycopg2
+
+    connection = psycopg2.connect(
+        dsn,
+        connect_timeout=1,
+        options="-c statement_timeout=2000",
+    )
+    try:
+        connection.autocommit = False
+        return record_fn(connection, request)
+    except Exception:
+        try:
+            connection.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        connection.close()
+
+
+def _read_identity_repair_journal_rows(dsn, params):
+    """Read at most two exact journal rows on a fresh read-only connection."""
+    import psycopg2
+
+    connection = psycopg2.connect(
+        dsn,
+        connect_timeout=1,
+        options="-c statement_timeout=2000 -c default_transaction_read_only=on",
+    )
+    try:
+        connection.autocommit = False
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT id,
+                       nt_position_id,
+                       declared_position_mode,
+                       position_mode_source,
+                       opening_order_id,
+                       venue_order_id,
+                       UPPER(direction),
+                       qty,
+                       entry_price,
+                       identity_revision
+                FROM live_trades
+                WHERE strategy_id = %s
+                  AND nt_strategy_id = %s
+                  AND venue = %s
+                  AND account_id = %s
+                  AND declared_position_mode = %s
+                  AND position_mode_source = 'runner_config'
+                  AND instrument_id = %s
+                  AND opening_order_id = %s
+                  AND status = 'open'
+                ORDER BY id
+                LIMIT 2
+                """,
+                params,
+            )
+            rows = cursor.fetchall()
+        connection.rollback()
+        return rows
+    except Exception:
+        try:
+            connection.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        connection.close()
+
+
+def _read_identity_repair_command_ids(dsn: str, strategy_id: str) -> list[int]:
+    """Discover at most one exact command ID on a fresh read-only connection."""
+    import psycopg2
+
+    connection = psycopg2.connect(
+        dsn, connect_timeout=1,
+        options="-c statement_timeout=2000 -c default_transaction_read_only=on",
+    )
+    try:
+        connection.autocommit = False
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT c.id
+                  FROM nui_commands c
+                 WHERE c.strategy_id = %s
+                   AND c.command = 'rebind_position_identity'
+                   AND (
+                        (
+                            c.status = 'pending'
+                            AND c.lifecycle_state = 'queued'
+                            AND c.retry_count < 5
+                        )
+                        OR (
+                            c.status = 'processing'
+                            AND c.lifecycle_state = 'claimed'
+                            AND c.retry_count < 5
+                            AND c.lease_expires_ts <= extract(epoch FROM clock_timestamp())
+                        )
+                   )
+                 ORDER BY c.id
+                 LIMIT 1
+                """, (strategy_id,),
+            )
+            rows = cursor.fetchall()
+        connection.rollback()
+        if (
+            len(rows) != 1 or type(rows[0]) not in (tuple, list) or len(rows[0]) != 1
+            or type(rows[0][0]) is not int or rows[0][0] <= 0
+        ):
+            return []
+        return [rows[0][0]]
+    except Exception:
+        try:
+            connection.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        connection.close()
+
+
+def _read_identity_repair_verification_command_ids(
+    dsn: str,
+    strategy_id: str,
+) -> list[int]:
+    """Discover one eligible durable verification command ID only."""
+    import psycopg2
+
+    connection = psycopg2.connect(
+        dsn, connect_timeout=1,
+        options="-c statement_timeout=2000 -c default_transaction_read_only=on",
+    )
+    try:
+        connection.autocommit = False
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT c.id
+                  FROM nui_commands c
+                 WHERE c.strategy_id = %s
+                   AND c.command = 'rebind_position_identity'
+                   AND c.status = 'done'
+                   AND c.lifecycle_state = 'completed'
+                   AND c.identity_repair_verification_attempts < 5
+                   AND c.identity_repair_verification_next_attempt_ts
+                        <= extract(epoch FROM clock_timestamp())
+                   AND (
+                        c.identity_repair_verification_state = 'pending'
+                        OR (
+                            c.identity_repair_verification_state = 'claimed'
+                            AND c.identity_repair_verification_lease_expires_ts
+                                <= extract(epoch FROM clock_timestamp())
+                        )
+                   )
+                 ORDER BY c.id
+                 LIMIT 1
+                """,
+                (strategy_id,),
+            )
+            rows = cursor.fetchall()
+        connection.rollback()
+        if (
+            len(rows) != 1
+            or type(rows[0]) not in (tuple, list)
+            or len(rows[0]) != 1
+            or type(rows[0][0]) is not int
+            or rows[0][0] <= 0
+        ):
+            return []
+        return [rows[0][0]]
+    except Exception:
+        try:
+            connection.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        connection.close()
+
+
+def _read_identity_repair_recovery_command_ids(
+    dsn: str,
+    strategy_id: str,
+) -> list[int]:
+    """Discover one executor-owned exhausted lease for durable recovery."""
+    import psycopg2
+
+    connection = psycopg2.connect(
+        dsn, connect_timeout=1,
+        options="-c statement_timeout=2000 -c default_transaction_read_only=on",
+    )
+    try:
+        connection.autocommit = False
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT c.id
+                  FROM nui_commands c
+                 WHERE c.strategy_id = %s
+                   AND c.command = 'rebind_position_identity'
+                   AND (
+                        (
+                            c.status = 'processing'
+                            AND c.lifecycle_state = 'claimed'
+                            AND c.identity_repair_verification_state IS NULL
+                            AND c.retry_count >= 5
+                            AND c.lease_expires_ts
+                                <= extract(epoch FROM clock_timestamp())
+                        )
+                        OR (
+                            c.status = 'done'
+                            AND c.lifecycle_state = 'completed'
+                            AND c.identity_repair_verification_state = 'claimed'
+                            AND c.identity_repair_verification_attempts >= 5
+                            AND c.identity_repair_verification_lease_expires_ts
+                                <= extract(epoch FROM clock_timestamp())
+                            AND c.identity_repair_verification_next_attempt_ts
+                                <= extract(epoch FROM clock_timestamp())
+                        )
+                   )
+                 ORDER BY c.id
+                 LIMIT 1
+                """,
+                (strategy_id,),
+            )
+            rows = cursor.fetchall()
+        connection.rollback()
+        if (
+            len(rows) != 1
+            or type(rows[0]) not in (tuple, list)
+            or len(rows[0]) != 1
+            or type(rows[0][0]) is not int
+            or rows[0][0] <= 0
+        ):
+            return []
+        return [rows[0][0]]
+    except Exception:
+        try:
+            connection.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        connection.close()
 
 
 def _import_fetch_position_details():
@@ -311,6 +807,92 @@ def _money_value(value: Any, default: str | None = None) -> str | None:
             return str(Decimal(text))
         except (InvalidOperation, ValueError, TypeError):
             return default
+
+
+def _exact_decimal(value: Any) -> Decimal | None:
+    """Extract an exact finite Decimal without passing through float."""
+    if value is None:
+        return None
+    method = getattr(value, "as_decimal", None)
+    try:
+        raw = method() if callable(method) else value
+    except Exception as exc:
+        raise ValueError("exact Decimal extraction failed") from exc
+    if isinstance(raw, (bool, float)):
+        raise TypeError("authoritative accounting values cannot use float or bool")
+    if not isinstance(raw, (Decimal, str, int)):
+        raise TypeError("authoritative accounting values require Decimal, text, or integer")
+    try:
+        parsed = raw if isinstance(raw, Decimal) else Decimal(str(raw))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise ValueError("invalid exact Decimal value") from exc
+    if not parsed.is_finite():
+        raise ValueError("authoritative accounting values must be finite")
+    return parsed
+
+
+def _native_position_side(position_id: Any) -> str | None:
+    """Read only an explicit native suffix; never infer a leg from BUY/SELL."""
+    text = str(position_id or "").strip().upper()
+    for side in ("LONG", "SHORT", "BOTH"):
+        if text.endswith(f"-{side}"):
+            return side
+    return None
+
+
+def _order_fill_evidence(event: Any, instrument: Any = None) -> dict[str, Any]:
+    """Build exact immutable fill evidence from one native OrderFilled event."""
+    commission = getattr(event, "commission", None)
+    commission_amount = _exact_decimal(commission)
+    commission_asset_obj = getattr(commission, "currency", None)
+    commission_asset = str(commission_asset_obj) if commission_asset_obj else None
+    commission_currency_obj = getattr(event, "currency", None)
+    commission_currency = str(commission_currency_obj) if commission_currency_obj else None
+
+    fee_price = None
+    fee_price_source = None
+    fee_price_at = None
+    base_currency = getattr(instrument, "base_currency", None)
+    quote_currency = getattr(instrument, "quote_currency", None)
+    # A fill price converts the instrument base into its quote currency only.
+    # It is not valid evidence for an unrelated fee token such as BNB.
+    if (
+        commission_asset
+        and commission_currency
+        and base_currency is not None
+        and quote_currency is not None
+        and commission_asset == str(base_currency)
+        and commission_currency == str(quote_currency)
+    ):
+        fee_price = _exact_decimal(getattr(event, "last_px", None))
+        if fee_price is not None:
+            fee_price_source = "ORDER_FILL_LAST_PRICE"
+            ts_ns = int(getattr(event, "ts_event", 0) or 0)
+            if ts_ns > 0:
+                fee_price_at = datetime.fromtimestamp(
+                    ts_ns // 1_000_000_000,
+                    tz=timezone.utc,
+                ) + timedelta(microseconds=(ts_ns % 1_000_000_000) // 1_000)
+
+    position_id_obj = getattr(event, "position_id", None)
+    position_id = str(position_id_obj).strip() if position_id_obj is not None else None
+    position_id = position_id or None
+    return {
+        "venue_trade_id": str(getattr(event, "trade_id", "") or "").strip() or None,
+        # Nautilus OrderFilled exposes no separate venue-fill/event identity.
+        # Keep these absent rather than aliasing an internal UUID or trade ID.
+        "venue_fill_id": None,
+        "venue_event_id": None,
+        "position_id": position_id,
+        "venue_position_id": position_id,
+        "position_side": _native_position_side(position_id),
+        "commission_amount": commission_amount,
+        "commission_asset": commission_asset,
+        "commission_currency": commission_currency,
+        "fee_price": fee_price,
+        "fee_price_source": fee_price_source,
+        "fee_price_at": fee_price_at,
+    }
 
 
 def _money_currency(value: Any, default: str = "USDT") -> str:
@@ -534,6 +1116,7 @@ class NUIBridgeConfig(ActorConfig, frozen=True, forbid_unknown_fields=True):
 
     strategy_id: str = ""
     nt_strategy_id: str = ""
+    order_id_tag: str = ""
     pg_dsn: str = ""
     notify_channel: str = "nautilus_events"
     order_event_batch_ms: int = 0
@@ -562,6 +1145,16 @@ class NUIBridgeConfig(ActorConfig, frozen=True, forbid_unknown_fields=True):
     recon_native_trigger_cooldown_ms: int = 3000
     recon_empty_snapshot_confirmations: int = 2
     recon_recent_reclaim_lookback_minutes: int = 1440
+    # Task 0 identity-readiness is an event-driven, one-shot evidence path.
+    # These bounds apply at consumption time; no retry or expiry timer exists.
+    position_readiness_deadline_secs: int = 5
+    position_readiness_freshness_secs: int = 5
+    position_readiness_state_limit: int = 128
+    # Exact public execution ClientId, derived by the runner only when its
+    # execution-client composition is unambiguous. Empty means fail closed.
+    position_readiness_client_id: str = ""
+    # Optional path to the dedicated executor-role DSN. The value is never a DSN.
+    identity_repair_executor_dsn_file: str = ""
     enable_funding_subscriptions: bool = False
     enable_instrument_status_subscriptions: bool = False
     ws_reconnect_sustained_secs: int = 60
@@ -660,6 +1253,7 @@ class NUIBridgeActor(Actor):
         super().__init__(config)
         self._strategy_id = config.strategy_id
         self._configured_nt_strategy_id = str(config.nt_strategy_id or "").strip()
+        self._order_id_tag = str(config.order_id_tag or "").strip().upper()
         self._notify_channel = config.notify_channel
         self._pg_conn = None
         self._pg_available = False
@@ -705,7 +1299,9 @@ class NUIBridgeActor(Actor):
         # Write-side PG reconnect cooldown. The LISTEN connection has its own
         # lifecycle; quote/uPnL persistence must also self-heal after PG restarts.
         self._pg_reconnect_at: float = 0.0
-        # AL-P1-DATA-001/002: track which instruments have mark/funding subscriptions
+        # AL-P1-DATA-001/002: track mark subscriptions and legacy funding cleanup.
+        # Binance funding evidence arrives on the custom mark stream, not through
+        # Actor.subscribe_funding_rates (unsupported by the adapter).
         self._mark_subscribed: set = set()
         self._funding_subscribed: set = set()
         # AL-P2-DATA-001/007: quote tick throttle tracking (instrument_id → last_notify_ns)
@@ -713,9 +1309,12 @@ class NUIBridgeActor(Actor):
         self._quote_throttle_ns: int = config.quote_throttle_ms * 1_000_000
         # uPnL PG persist throttle (write current_price/upnl_usdt every 5s, not every tick)
         self._last_upnl_persist_ts: float = 0.0
-        # Fallback live-price persistence throttle by symbol root (e.g., BTC, AAVE).
-        # Keeps unmanaged/cache-missing rows fresh without hammering PG.
-        self._fallback_price_persist_ts: dict[str, float] = {}
+        # Exact cache-position telemetry throttle. The full immutable journal
+        # identity is part of the key; cache-missing rows are never updated.
+        self._fallback_price_persist_ts: dict[
+            tuple[str, str, str, str, str, str, str, str],
+            float,
+        ] = {}
         # AL-P2-DATA-002: trade tick (LTP) throttle tracking
         self._trade_last_notify_ns: dict = {}
         self._trade_throttle_ns: int = config.trade_throttle_ms * 1_000_000
@@ -746,31 +1345,67 @@ class NUIBridgeActor(Actor):
         self._last_recon_trigger_monotonic_ns: int = 0
         self._last_native_recon_request_ns: int = 0
         self._native_recon_waiting: bool = False
-        # Keyed by (instrument_id, direction) — hedge mode allows a venue
-        # to carry simultaneous LONG and SHORT legs on the same instrument,
-        # so an instrument-id-only key would clobber one of them.
-        self._native_position_reports: dict[tuple[str, str], dict[str, Any]] = {}
+        # Exact broker route + side. Hedge mode allows simultaneous LONG and
+        # SHORT legs, while multi-account/multi-broker runtimes can reuse the
+        # same canonical instrument and adapter position-id convention.
+        self._native_position_reports: dict[
+            tuple[str, str, str, str, str],
+            dict[str, Any],
+        ] = {}
         self._native_position_reports_ts_ns: int = 0
         self._native_mass_status_ts_ns: int = 0
+        self._native_mass_status_ts_by_scope: dict[
+            tuple[str, str, str, str],
+            int,
+        ] = {}
         self._recon_empty_snapshot_count: int = 0
-        # Durable orphan-close (2026-07-02): per-instrument venue-truth confirmation.
-        # `_venue_flat_confirmed_ns[instrument_id]` = ts_ns of the last EXPLICIT
-        # per-instrument FLAT(qty=0) report from the venue. An orphan PG row is closed
-        # only when its instrument has a RECENT explicit FLAT here — never on cache-
+        # Durable orphan-close (2026-07-02): exact-route venue-truth confirmation.
+        # Keys are (venue, account_id, position_mode, instrument_id), so a FLAT
+        # from one broker account cannot erase or authorize anything in another.
+        # An orphan PG row is closed only when its exact route has a RECENT explicit
+        # FLAT here — never on cache-
         # absence alone (a swallowed -1003 makes an account-with-positions look empty;
         # see feedback-nt-core-recon-swallows-venue-errors). Requests are driven via the
         # `ExecEngine.generate_position_report` endpoint (one instrument = one REST call).
-        self._venue_flat_confirmed_ns: dict[str, int] = {}
-        self._last_flat_report_request_ns: dict[str, int] = {}
-        # Option A (Layer 2 venue-truth): `_venue_present_confirmed_ns[(instrument_id,
-        # direction)]` = ts_ns of the last EXPLICIT per-instrument PRESENT report
+        self._venue_flat_confirmed_ns: dict[tuple[str, str, str, str], int] = {}
+        self._last_flat_report_request_ns: dict[tuple[str, str, str, str], int] = {}
+        # Task 0 suspected-identity evidence. Pending requests are deadline-bounded;
+        # accepted immutable evidence is never evicted because it also carries the
+        # per-identity generation watermark. Neither registry is projected into
+        # PG/cache/reconciliation state.
+        self._position_readiness_pending: dict[str, _PositionReadinessPending] = {}
+        self._position_readiness_evidence: dict[
+            tuple[str, str, str, str, str],
+            _PositionReadinessEvidence,
+        ] = {}
+        self._identity_repair_executor_transport = None
+        self._identity_repair_command_pending: dict[str, _IdentityRepairCommandPending] = {}
+        self._identity_repair_command_proofs: dict[int, _IdentityRepairCommandProof] = {}
+        self._identity_repair_command_lock = threading.Lock()
+        self._identity_repair_command_stopping = False
+        self._identity_repair_verification_pending: dict[
+            str,
+            _IdentityRepairVerificationPending,
+        ] = {}
+        self._identity_repair_verification_lock = threading.Lock()
+        self._identity_repair_verification_stopping = False
+        self._identity_repair_observation_warnings: set[str] = set()
+        self._identity_repair_observation_lock = threading.RLock()
+        self._identity_repair_observation_lifecycle_lock = threading.Lock()
+        self._identity_repair_observation_inflight = False
+        self._identity_repair_observation_stopping = False
+        # Option A (Layer 2 venue-truth): exact route plus direction records the
+        # last EXPLICIT per-instrument PRESENT report
         # (qty>0). Mirrors the FLAT map above with the SAME freshness discipline. A
         # PG-open row invisible to the strategy-filtered cache (EXTERNAL-tagged on a
         # shared account) is stamped 'venue_present' — instead of being treated as an
         # orphan — ONLY when the venue was observed holding that instrument+direction
         # recently. A stale present report is NOT trusted (same swallowed-error hazard
         # as the FLAT gate). Positive-only: this never closes a row.
-        self._venue_present_confirmed_ns: dict[tuple[str, str], int] = {}
+        self._venue_present_confirmed_ns: dict[
+            tuple[str, str, str, str, str],
+            int,
+        ] = {}
         # WS-2.1 audit (2026-05-01): one-shot flag set the first time
         # _project_cache_to_pg observes a populated cache. Used by the
         # orphan-cleanup pass cache-empty guard to distinguish a cold-start
@@ -814,11 +1449,16 @@ class NUIBridgeActor(Actor):
 
     def _event_topics(self, prefix: str) -> list[str]:
         if self._configured_nt_strategy_id:
-            return [f"{prefix}.{self._configured_nt_strategy_id}"]
+            topics = [f"{prefix}.{self._configured_nt_strategy_id}"]
+            if prefix == "events.position" and self._configured_nt_strategy_id != "EXTERNAL":
+                topics.append("events.position.EXTERNAL")
+            return topics
         return [f"{prefix}.*"]
 
     def on_start(self) -> None:
         """Subscribe to all event topics on the MessageBus."""
+        with self._identity_repair_observation_lock:
+            self._identity_repair_observation_stopping = False
         self._connect_pg()
 
         # CONFIG-ACCOUNT 2026-04-25: write authoritative account_type into the
@@ -904,6 +1544,11 @@ class NUIBridgeActor(Actor):
             except Exception as exc:
                 self.log.warning(f"[NUIBridge] Cache integrity check failed: {exc}")
 
+        # Subscribe to the terminal response before any position trigger can
+        # dispatch a readiness request. MessageBus does not buffer publications.
+        self._subscribe_position_readiness()
+        self._start_identity_repair_command_poller()
+
         # Order/position events are published on exact NT StrategyId topics,
         # e.g. events.order.MacheteV8b_NT-S3. Prefer exact local subscriptions
         # when the runner provides the id; wildcard is only a backward-compatible
@@ -979,11 +1624,6 @@ class NUIBridgeActor(Actor):
             topic="reports.execution.*",
             handler=self._on_execution_report,
         )
-        self._msgbus.subscribe(
-            topic="reports.execution.*.*",
-            handler=self._on_execution_report,
-        )
-
         # AL-P1-RECON-002: venue-truth reconciliation runs outside hot paths.
         if self._reconciliation_runtime_enabled():
             recon_interval = max(30, int(getattr(self.config, "recon_interval_secs", 300) or 300))
@@ -1097,10 +1737,46 @@ class NUIBridgeActor(Actor):
 
     def on_stop(self) -> None:
         """Unsubscribe and close PG connection."""
+        self._identity_repair_command_stopping = True
+        self._identity_repair_verification_stopping = True
+        try:
+            self.clock.cancel_timer("nui_bridge_identity_repair_command_poll")
+        except Exception:
+            pass
+        try:
+            self.clock.cancel_timer("nui_bridge_identity_repair_verification_poll")
+        except Exception:
+            pass
+        command_lock = getattr(self, "_identity_repair_command_lock", None)
+        if command_lock is not None:
+            try:
+                command_lock.acquire()
+                command_lock.release()
+            except Exception:
+                pass
+        getattr(self, "_identity_repair_command_pending", {}).clear()
+        getattr(self, "_identity_repair_command_proofs", {}).clear()
+        verification_lock = getattr(self, "_identity_repair_verification_lock", None)
+        if verification_lock is not None:
+            try:
+                verification_lock.acquire()
+                verification_lock.release()
+            except Exception:
+                pass
+        getattr(self, "_identity_repair_verification_pending", {}).clear()
+        with self._identity_repair_observation_lock:
+            self._identity_repair_observation_stopping = True
+        # A passive observation uses only fresh short-timeout connections, but
+        # stop still waits for the bounded worker so no observation can commit
+        # after component shutdown has begun.
+        with self._identity_repair_observation_lifecycle_lock:
+            pass
         for topic in self._event_topics("events.order"):
             self._msgbus.unsubscribe(topic=topic, handler=self._on_order_event)
         for topic in self._event_topics("events.position"):
             self._msgbus.unsubscribe(topic=topic, handler=self._on_position_event)
+        self._unsubscribe_position_readiness()
+        self._position_readiness_pending.clear()
         self._msgbus.unsubscribe(
             topic="events.account.*",
             handler=self._on_account_event,
@@ -1122,10 +1798,6 @@ class NUIBridgeActor(Actor):
         # AL-P2-EXEC-003: unsubscribe execution reports (mirror on_start)
         self._msgbus.unsubscribe(
             topic="reports.execution.*",
-            handler=self._on_execution_report,
-        )
-        self._msgbus.unsubscribe(
-            topic="reports.execution.*.*",
             handler=self._on_execution_report,
         )
         # AL-P2-DENG-004: unsubscribe heartbeat
@@ -1448,6 +2120,148 @@ class NUIBridgeActor(Actor):
 
     # ── Order Events ────────────────────────────────────────────────────
 
+    def _record_order_fill_evidence(
+        self,
+        *,
+        event: OrderFilled,
+        order_event_id: int,
+        instrument: Any = None,
+    ) -> bool:
+        """Append exact fill evidence through the protected NT SDK contract."""
+        if not self._pg_available or self._pg_conn is None:
+            return False
+        try:
+            # Extract and validate every authoritative value before importing or
+            # invoking the database seam.  Any coercion defect is evidence-only.
+            account_type = str(getattr(self.config, "account_type", "") or "").lower()
+            pool_key = {
+                "futures": "binance_usdtm_futures",
+                "spot": "binance_spot",
+            }.get(account_type)
+            evidence = _order_fill_evidence(event, instrument)
+            position_side = evidence["position_side"]
+            if (
+                account_type == "spot"
+                or str(getattr(self.config, "oms_type", "") or "").upper() == "NETTING"
+            ):
+                position_side = "BOTH"
+
+            venue_order_id = str(getattr(event, "venue_order_id", "") or "").strip()
+            venue_trade_id = evidence["venue_trade_id"]
+            if not pool_key or not venue_order_id or not venue_trade_id or not position_side:
+                self.log.warning(
+                    "[NUIBridge] Phase 3 fill evidence incomplete; attribution remains "
+                    "HOUSE/UNATTRIBUTED | strategy=%s client_order_id=%s "
+                    "venue_order_id=%s venue_trade_id=%s position_side=%s",
+                    self._strategy_id,
+                    getattr(event, "client_order_id", None),
+                    venue_order_id or None,
+                    venue_trade_id,
+                    position_side,
+                )
+                return False
+
+            recorder = _import_record_order_fill_evidence()
+            if recorder is None:
+                return False
+
+            return bool(recorder(
+                self._pg_conn,
+                order_event_id=order_event_id,
+                pool_key=pool_key,
+                # Match the existing native FILLED row exactly. Manager-facing
+                # ownership is recovered through immutable opening evidence.
+                strategy_id=str(event.strategy_id),
+                client_order_id=str(event.client_order_id),
+                instrument_id=str(event.instrument_id),
+                venue_order_id=venue_order_id,
+                venue_trade_id=venue_trade_id,
+                venue_fill_id=evidence["venue_fill_id"],
+                venue_event_id=evidence["venue_event_id"],
+                position_id=evidence["position_id"],
+                venue_position_id=evidence["venue_position_id"],
+                position_side=position_side,
+                commission_amount=evidence["commission_amount"],
+                commission_asset=evidence["commission_asset"],
+                commission_currency=evidence["commission_currency"],
+                fee_price=evidence["fee_price"],
+                fee_price_source=evidence["fee_price_source"],
+                fee_price_at=evidence["fee_price_at"],
+            ))
+        except Exception as exc:
+            try:
+                self.log.warning(
+                    "[NUIBridge] Phase 3 fill evidence failed open: %s",
+                    exc,
+                )
+            except Exception:
+                pass
+            return False
+
+    def _record_strategy_funding_evidence(
+        self,
+        *,
+        evidence: dict[str, Any],
+    ) -> bool:
+        """Append exact funding-leg evidence through the protected SDK."""
+        if not self._pg_available or self._pg_conn is None:
+            return False
+        try:
+            recorder = _import_record_strategy_funding_evidence()
+            if recorder is None:
+                return False
+            return bool(recorder(self._pg_conn, **evidence))
+        except Exception as exc:
+            try:
+                self.log.warning(
+                    "[NUIBridge] Phase 3 funding evidence failed open: %s",
+                    exc,
+                )
+            except Exception:
+                pass
+            return False
+
+    def _record_strategy_funding_adjustment(
+        self,
+        *,
+        event: PositionAdjusted,
+    ) -> bool:
+        """Merge exact funding PnL through the protected, race-safe SDK seam."""
+        if not self._pg_available or self._pg_conn is None:
+            return False
+        try:
+            pnl_change = _exact_decimal(event.pnl_change)
+            if pnl_change is None:
+                raise ValueError("funding adjustment requires exact pnl_change")
+            cumulative_value = getattr(event, "cumulative_pnl", None)
+            cumulative_pnl = (
+                _exact_decimal(cumulative_value)
+                if cumulative_value is not None
+                else None
+            )
+            recorder = _import_record_strategy_funding_adjustment()
+            if recorder is None:
+                return False
+            return bool(recorder(
+                self._pg_conn,
+                position_id=str(event.position_id),
+                strategy_id=str(event.strategy_id),
+                instrument_id=str(event.instrument_id),
+                pnl_change=pnl_change,
+                cumulative_pnl=cumulative_pnl,
+                funding_timestamp_ns=event.ts_event,
+                observed_at_ns=event.ts_init,
+            ))
+        except Exception as exc:
+            try:
+                self.log.warning(
+                    "[NUIBridge] Phase 3 funding adjustment failed open: %s",
+                    exc,
+                )
+            except Exception:
+                pass
+            return False
+
     def _on_order_event(self, event) -> None:
         """Handle any OrderEvent — persist to order_events table + NOTIFY.
 
@@ -1536,7 +2350,52 @@ class NUIBridgeActor(Actor):
         if hasattr(event, "reason") and event.reason:
             row["reason"] = str(event.reason)
 
-        self._insert_order_event(row)
+        order_event_id = self._insert_order_event(row)
+
+        # Default-off preserves the historical path exactly.  Non-off modes
+        # only enrich immutable evidence after the legacy fill row exists.
+        if isinstance(event, OrderFilled) and order_event_id is not None:
+            accounting_mode = _resolve_strategy_accounting_mode()
+            if accounting_mode != "off":
+                evidence_ready = True
+                connection = getattr(self, "_pg_conn", None)
+                # Reconciliation can temporarily leave the shared connection in
+                # non-autocommit mode.  Make the already-inserted legacy fill
+                # durable before the protected helper can roll back its own
+                # failed enrichment.  Legacy/off never takes this branch.
+                if connection is not None and getattr(connection, "autocommit", True) is False:
+                    try:
+                        connection.commit()
+                    except Exception as exc:
+                        evidence_ready = False
+                        try:
+                            self.log.warning(
+                                "[NUIBridge] Phase 3 fill evidence skipped because "
+                                "the legacy fill commit failed: %s",
+                                exc,
+                            )
+                        except Exception:
+                            pass
+                if evidence_ready:
+                    instrument = None
+                    try:
+                        instrument = self.cache.instrument(event.instrument_id)
+                    except Exception:
+                        pass
+                    try:
+                        self._record_order_fill_evidence(
+                            event=event,
+                            order_event_id=order_event_id,
+                            instrument=instrument,
+                        )
+                    except Exception as exc:
+                        try:
+                            self.log.warning(
+                                "[NUIBridge] Phase 3 fill evidence failed open: %s",
+                                exc,
+                            )
+                        except Exception:
+                            pass
 
         # Phase 15 M-CL2: project this event onto the command lifecycle IFF the
         # order carries a cmd:<command_id> tag (set by the M-CL3+ executor). Orders
@@ -1605,7 +2464,7 @@ class NUIBridgeActor(Actor):
         owner_tag = _extract_nt_client_order_tag(client_order_id)
         if owner_tag is None:
             return False
-        local_tag = _derive_local_order_tag(self._strategy_id)
+        local_tag = str(getattr(self, "_order_id_tag", "") or "").strip().upper() or None
         if local_tag is None:
             return False
         return owner_tag != local_tag
@@ -1618,11 +2477,1692 @@ class NUIBridgeActor(Actor):
                 "[NUIBridge] skip foreign tagged order: "
                 f"coid={client_order_id} local_strategy={self._strategy_id} "
                 f"owner_tag={_extract_nt_client_order_tag(client_order_id)} "
-                f"local_tag={_derive_local_order_tag(self._strategy_id)} source={source}"
+                f"local_tag={getattr(self, '_order_id_tag', None)} source={source}"
             )
         except Exception:
             pass
         return True
+
+    def _position_readiness_state_limit(self) -> int:
+        configured = int(getattr(self.config, "position_readiness_state_limit", 128) or 128)
+        return max(1, min(configured, 1024))
+
+    def _identity_repair_read_dsn(self) -> str:
+        """Resolve only the existing strategy-role DSN for read-only lookups."""
+        configured = str(getattr(self.config, "pg_dsn", "") or "").strip()
+        if configured:
+            return configured
+        reader = _import_read_dsn()
+        return str(reader() if reader else "").strip()
+
+    def _start_identity_repair_command_poller(self) -> None:
+        """Enable this opt-in poller only with both Core readiness and executor capability."""
+        self._identity_repair_command_stopping = False
+        path = getattr(self.config, "identity_repair_executor_dsn_file", "")
+        if not _POSITION_READINESS_AVAILABLE or not str(
+            getattr(self.config, "position_readiness_client_id", "") or "",
+        ).strip() or type(path) is not str or not path.strip():
+            return
+        try:
+            with open(path, encoding="utf-8") as handle:
+                executor_dsn = handle.read().strip()
+            from strategies.shared.identity_repair_executor_transport import IdentityRepairExecutorTransport
+            transport = IdentityRepairExecutorTransport(executor_dsn)
+        except Exception:
+            return
+        if not transport.enabled:
+            return
+        self._identity_repair_executor_transport = transport
+        self.clock.set_timer(
+            name="nui_bridge_identity_repair_command_poll",
+            interval=timedelta(seconds=10),
+            callback=self._poll_identity_repair_commands,
+        )
+        self._identity_repair_verification_stopping = False
+        self.clock.set_timer(
+            name="nui_bridge_identity_repair_verification_poll",
+            interval=timedelta(seconds=10),
+            callback=NUIBridgeActor._poll_identity_repair_verifications.__get__(
+                self,
+                NUIBridgeActor,
+            ),
+        )
+
+    def _poll_identity_repair_commands(self, _event=None) -> bool:
+        """Claim one dedicated repair command, then request one readiness envelope.
+
+        This actor never performs generic command mutation, repair execution, or
+        completion. A lost terminal is recovered solely by the durable lease expiry.
+        """
+        lock = getattr(self, "_identity_repair_command_lock", None)
+        if lock is None or not lock.acquire(blocking=False):
+            return False
+        try:
+            now_ns = self.clock.timestamp_ns()
+            if not NUIBridgeActor._is_nonnegative_readiness_int(now_ns):
+                return False
+            pending_registry = getattr(self, "_identity_repair_command_pending", None)
+            if type(pending_registry) is dict:
+                for request_id, pending in tuple(pending_registry.items()):
+                    if (
+                        type(pending) is _IdentityRepairCommandPending
+                        and now_ns > pending.readiness_pending.deadline_ns
+                        and pending_registry.get(request_id) is pending
+                    ):
+                        pending_registry.pop(request_id, None)
+            transport = getattr(self, "_identity_repair_executor_transport", None)
+            if (
+                getattr(self, "_identity_repair_command_stopping", False)
+                or transport is None or not getattr(transport, "enabled", False)
+                or not _POSITION_READINESS_AVAILABLE
+                or not str(getattr(self.config, "position_readiness_client_id", "") or "").strip()
+                or getattr(self, "_identity_repair_command_pending", None)
+            ):
+                return False
+            proof_registry = getattr(self, "_identity_repair_command_proofs", None)
+            if type(proof_registry) is not dict:
+                return False
+            if proof_registry:
+                if len(proof_registry) != 1:
+                    return False
+                command_id, proof = next(iter(proof_registry.items()))
+                if (
+                    type(command_id) is not int
+                    or command_id <= 0
+                    or type(proof) is not _IdentityRepairCommandProof
+                    or proof.pending.command_id != command_id
+                ):
+                    return False
+                if proof.pending.lease_expires_ts > time.time():
+                    applied = NUIBridgeActor._apply_identity_repair_command_proof(
+                        self,
+                        proof,
+                    )
+                    if applied and proof_registry.get(command_id) is proof:
+                        proof_registry.pop(command_id, None)
+                    return applied
+                proof_registry.pop(command_id, None)
+            if len(proof_registry) >= NUIBridgeActor._position_readiness_state_limit(self):
+                return False
+            dsn = NUIBridgeActor._identity_repair_read_dsn(self)
+            if not dsn:
+                return False
+            command_ids = _read_identity_repair_command_ids(dsn, self._strategy_id)
+            if len(command_ids) != 1:
+                return False
+            command_id = command_ids[0]
+            lease_id = str(uuid.uuid4())
+            result = transport.claim_command(
+                command_id=command_id, lease_id=lease_id, lease_seconds=120,
+            )
+            if not NUIBridgeActor._valid_identity_repair_command_result(
+                self, result, command_id, lease_id,
+            ):
+                return False
+            expiry = result.lease_expires_ts
+            deadline_secs = max(1, min(int(getattr(self.config, "position_readiness_deadline_secs", 5) or 5), 60))
+            deadline_ns = min(now_ns + deadline_secs * 1_000_000_000, int(expiry * 1_000_000_000))
+            if deadline_ns <= now_ns:
+                return False
+            request_id = str(uuid.uuid4())
+            if request_id in self._identity_repair_command_pending or request_id in getattr(self, "_position_readiness_pending", {}):
+                return False
+            opening_order_id = ClientOrderId(result.opening_order_id)
+            order_id_tag = _extract_nt_client_order_tag(opening_order_id)
+            if order_id_tag != self._order_id_tag:
+                return False
+            pending = _PositionReadinessPending(
+                request_id=request_id, client_id=ClientId(result.client_id),
+                account_id=AccountId(result.account_id), instrument_id=InstrumentId.from_str(result.instrument_id),
+                manager_strategy_id=self._strategy_id, nt_strategy_id=result.nt_strategy_id,
+                order_id_tag=order_id_tag, opening_client_order_id=result.opening_order_id,
+                cache_position_id=result.cache_position_id, venue=result.venue,
+                requested_at_ns=now_ns, deadline_ns=deadline_ns,
+            )
+            command_pending = _IdentityRepairCommandPending(
+                command_id=result.command_id, lease_id=lease_id,
+                lease_expires_ts=float(expiry), repair_id=result.repair_id,
+                candidate_version=result.candidate_version, actor=result.actor,
+                actor_principal=result.actor_principal, candidate_mode=result.position_mode,
+                readiness_pending=pending,
+            )
+            self._identity_repair_command_pending[request_id] = command_pending
+            try:
+                self._msgbus.send(endpoint="ExecEngine.generate_position_readiness", msg=GeneratePositionReadiness(
+                    client_id=pending.client_id, account_id=pending.account_id,
+                    instrument_id=pending.instrument_id, request_id=request_id,
+                    command_id=UUID4(), ts_init=now_ns,
+                ))
+            except Exception:
+                if self._identity_repair_command_pending.get(request_id) is command_pending:
+                    self._identity_repair_command_pending.pop(request_id, None)
+                return False
+            return True
+        except Exception:
+            return False
+        finally:
+            lock.release()
+
+    def _poll_identity_repair_verifications(self, _event=None) -> bool:
+        """Claim one durable post-commit check and request fresh Core evidence."""
+        lock = getattr(self, "_identity_repair_verification_lock", None)
+        if lock is None or not lock.acquire(blocking=False):
+            return False
+        try:
+            now_ns = self.clock.timestamp_ns()
+            if not NUIBridgeActor._is_nonnegative_readiness_int(now_ns):
+                return False
+            pending_registry = getattr(
+                self,
+                "_identity_repair_verification_pending",
+                None,
+            )
+            if type(pending_registry) is dict:
+                for request_id, pending in tuple(pending_registry.items()):
+                    if (
+                        type(pending) is _IdentityRepairVerificationPending
+                        and now_ns > pending.readiness_pending.deadline_ns
+                        and pending_registry.get(request_id) is pending
+                    ):
+                        pending_registry.pop(request_id, None)
+            transport = getattr(self, "_identity_repair_executor_transport", None)
+            if (
+                getattr(self, "_identity_repair_verification_stopping", False)
+                or transport is None
+                or not getattr(transport, "enabled", False)
+                or not _POSITION_READINESS_AVAILABLE
+                or not str(
+                    getattr(self.config, "position_readiness_client_id", "") or "",
+                ).strip()
+                or getattr(self, "_identity_repair_verification_pending", None)
+            ):
+                return False
+            dsn = NUIBridgeActor._identity_repair_read_dsn(self)
+            if not dsn:
+                return False
+
+            recovery_ids = _read_identity_repair_recovery_command_ids(
+                dsn,
+                self._strategy_id,
+            )
+            if len(recovery_ids) == 1:
+                result = transport.recover_command(command_id=recovery_ids[0])
+                return type(result) is dict and result.get("command_id") == recovery_ids[0]
+
+            command_ids = _read_identity_repair_verification_command_ids(
+                dsn,
+                self._strategy_id,
+            )
+            if len(command_ids) != 1:
+                return False
+            command_id = command_ids[0]
+            lease_id = str(uuid.uuid4())
+            result = transport.claim_verification(
+                command_id=command_id,
+                lease_id=lease_id,
+                lease_seconds=120,
+            )
+            if not NUIBridgeActor._valid_identity_repair_verification_result(
+                self,
+                result,
+                command_id,
+                lease_id,
+            ):
+                return False
+
+            deadline_secs = max(
+                1,
+                min(
+                    int(
+                        getattr(
+                            self.config,
+                            "position_readiness_deadline_secs",
+                            5,
+                        )
+                        or 5,
+                    ),
+                    60,
+                ),
+            )
+            deadline_ns = min(
+                now_ns + deadline_secs * 1_000_000_000,
+                int(result.lease_expires_ts * 1_000_000_000),
+            )
+            if deadline_ns <= now_ns:
+                return False
+            request_id = str(uuid.uuid4())
+            if (
+                request_id in self._identity_repair_verification_pending
+                or request_id in getattr(self, "_identity_repair_command_pending", {})
+                or request_id in getattr(self, "_position_readiness_pending", {})
+            ):
+                return False
+            opening_order_id = ClientOrderId(result.opening_order_id)
+            order_id_tag = _extract_nt_client_order_tag(opening_order_id)
+            if order_id_tag != self._order_id_tag:
+                return False
+            readiness = _PositionReadinessPending(
+                request_id=request_id,
+                client_id=ClientId(result.client_id),
+                account_id=AccountId(result.account_id),
+                instrument_id=InstrumentId.from_str(result.instrument_id),
+                manager_strategy_id=self._strategy_id,
+                nt_strategy_id=result.nt_strategy_id,
+                order_id_tag=order_id_tag,
+                opening_client_order_id=result.opening_order_id,
+                cache_position_id=result.cache_position_id,
+                venue=result.venue,
+                requested_at_ns=now_ns,
+                deadline_ns=deadline_ns,
+            )
+            pending = _IdentityRepairVerificationPending(
+                command_id=result.command_id,
+                lease_id=result.lease_id,
+                lease_expires_ts=float(result.lease_expires_ts),
+                verification_attempt=result.verification_attempt,
+                repair_id=result.repair_id,
+                candidate_version=result.candidate_version,
+                actor=result.actor,
+                position_mode=result.position_mode,
+                position_side=result.position_side,
+                identity_revision=result.identity_revision,
+                readiness_pending=readiness,
+            )
+            self._identity_repair_verification_pending[request_id] = pending
+            try:
+                self._msgbus.send(
+                    endpoint="ExecEngine.generate_position_readiness",
+                    msg=GeneratePositionReadiness(
+                        client_id=readiness.client_id,
+                        account_id=readiness.account_id,
+                        instrument_id=readiness.instrument_id,
+                        request_id=request_id,
+                        command_id=UUID4(),
+                        ts_init=now_ns,
+                    ),
+                )
+            except Exception:
+                if self._identity_repair_verification_pending.get(request_id) is pending:
+                    self._identity_repair_verification_pending.pop(request_id, None)
+                return False
+            return True
+        except Exception:
+            return False
+        finally:
+            lock.release()
+
+    def _valid_identity_repair_verification_result(
+        self,
+        result: object,
+        command_id: int,
+        lease_id: str,
+    ) -> bool:
+        """Validate the executor-owned verification claim's complete route."""
+        try:
+            if (
+                type(command_id) is not int
+                or command_id <= 0
+                or type(lease_id) is not str
+                or not lease_id
+            ):
+                return False
+            for name in (
+                "command_id",
+                "verification_attempt",
+                "repair_id",
+                "candidate_version",
+                "identity_revision",
+            ):
+                value = getattr(result, name, None)
+                if type(value) is not int or value <= 0:
+                    return False
+            if result.verification_attempt > 5:
+                return False
+            for name in (
+                "lease_id",
+                "actor",
+                "manager_strategy_id",
+                "nt_strategy_id",
+                "venue",
+                "client_id",
+                "account_id",
+                "position_mode",
+                "position_side",
+                "instrument_id",
+                "cache_position_id",
+                "opening_order_id",
+            ):
+                value = getattr(result, name, None)
+                if type(value) is not str or not value.strip():
+                    return False
+            expiry = getattr(result, "lease_expires_ts", None)
+            if (
+                type(expiry) not in (int, float)
+                or isinstance(expiry, bool)
+                or not math.isfinite(expiry)
+                or expiry <= time.time()
+                or result.command_id != command_id
+                or result.lease_id != lease_id
+                or result.manager_strategy_id != self._strategy_id
+                or result.nt_strategy_id != self._configured_nt_strategy_id
+                or result.client_id
+                != str(
+                    getattr(self.config, "position_readiness_client_id", "") or "",
+                ).strip()
+                or result.position_mode not in {"HEDGING", "NETTING"}
+                or result.position_side not in {"LONG", "SHORT"}
+            ):
+                return False
+            client_id = ClientId(result.client_id)
+            account_id = AccountId(result.account_id)
+            instrument_id = InstrumentId.from_str(result.instrument_id)
+            PositionId(result.cache_position_id)
+            opening_order_id = ClientOrderId(result.opening_order_id)
+            return (
+                str(client_id) == result.client_id
+                and str(account_id) == result.account_id
+                and str(instrument_id) == result.instrument_id
+                and str(instrument_id.venue) == result.venue
+                and _extract_nt_client_order_tag(opening_order_id) == self._order_id_tag
+            )
+        except Exception:
+            return False
+
+    def _build_identity_repair_apply_fields(
+        self,
+        proof: _IdentityRepairCommandProof,
+    ) -> dict[str, object] | None:
+        """Rebuild the canonical Task-14 proof without persisting it."""
+        try:
+            if type(proof) is not _IdentityRepairCommandProof:
+                return None
+            command = proof.pending
+            evidence = proof.evidence
+            if (
+                type(command) is not _IdentityRepairCommandPending
+                or type(evidence) is not _PositionReadinessEvidence
+                or command.lease_expires_ts <= time.time()
+            ):
+                return None
+            seed = NUIBridgeActor._prepare_position_readiness_observation(self, evidence)
+            if type(seed) is not _PositionReadinessObservationSeed:
+                return None
+            dsn = NUIBridgeActor._identity_repair_read_dsn(self)
+            if not dsn:
+                return None
+            rows = _read_identity_repair_journal_rows(
+                dsn,
+                (
+                    evidence.pending.manager_strategy_id,
+                    evidence.pending.nt_strategy_id,
+                    evidence.pending.venue,
+                    str(evidence.pending.account_id),
+                    evidence.position_mode,
+                    str(evidence.pending.instrument_id),
+                    evidence.pending.opening_client_order_id,
+                ),
+            )
+            if type(rows) is not list or len(rows) != 1:
+                return None
+            (
+                journal_trade_id,
+                journal_position_id,
+                journal_mode,
+                journal_mode_source,
+                journal_opening_order_id,
+                journal_venue_order_id,
+                journal_direction,
+                journal_quantity,
+                journal_entry_price,
+                journal_identity_revision,
+            ) = rows[0]
+            if (
+                type(journal_trade_id) is not int
+                or journal_trade_id <= 0
+                or type(journal_identity_revision) is not int
+                or journal_identity_revision <= 0
+                or type(journal_position_id) is not str
+                or not journal_position_id.strip()
+                or journal_position_id == evidence.pending.cache_position_id
+                or str(journal_mode or "").strip().upper() != evidence.position_mode
+                or journal_mode_source != "runner_config"
+                or journal_opening_order_id != evidence.pending.opening_client_order_id
+                or str(journal_direction or "").strip().upper() != seed.cache_direction
+            ):
+                return None
+            observation_sdk = _import_identity_repair_observation_sdk()
+            if observation_sdk is None:
+                return None
+            request_type, _record = observation_sdk
+            observation = request_type(
+                manager_strategy_id=evidence.pending.manager_strategy_id,
+                nt_strategy_id=evidence.pending.nt_strategy_id,
+                venue=evidence.pending.venue,
+                account_id=str(evidence.pending.account_id),
+                position_mode=evidence.position_mode,
+                readiness_client_id=str(evidence.pending.client_id),
+                cache_position_id=evidence.pending.cache_position_id,
+                cache_opening_client_order_id=evidence.pending.opening_client_order_id,
+                reported_position_id=evidence.reported_position_id,
+                cache_instrument_id=str(evidence.pending.instrument_id),
+                cache_direction=seed.cache_direction,
+                cache_quantity=seed.cache_quantity,
+                reported_quantity=evidence.quantity,
+                reported_position_side=evidence.position_side,
+                cache_entry_price=seed.cache_entry_price,
+                reported_entry_price=str(Decimal(str(evidence.reported_entry_price))),
+                outcome=evidence.outcome,
+                health=evidence.health,
+                provenance=evidence.provenance,
+                request_id=evidence.pending.request_id,
+                request_generation=evidence.request_generation,
+                mode_source_generation=evidence.mode_source_generation,
+                mode_source_timestamp_ns=evidence.mode_source_timestamp_ns,
+                requested_at_ns=evidence.pending.requested_at_ns,
+                reported_observed_at_ns=evidence.report_observed_at_ns,
+                completed_at_ns=evidence.completed_at_ns,
+                readiness_evidence_received_at_ns=evidence.received_at_ns,
+                deadline_ns=evidence.pending.deadline_ns,
+                freshness_ns=evidence.freshness_ns,
+                journal_trade_id=journal_trade_id,
+                journal_cache_position_id=journal_position_id,
+                journal_declared_position_mode=str(journal_mode),
+                journal_position_mode_source=journal_mode_source,
+                journal_opening_client_order_id=journal_opening_order_id,
+                journal_opening_venue_order_id=(
+                    None if journal_venue_order_id is None else str(journal_venue_order_id)
+                ),
+                journal_direction=str(journal_direction).upper(),
+                journal_quantity=str(Decimal(str(journal_quantity))),
+                journal_entry_price=str(Decimal(str(journal_entry_price))),
+                journal_identity_revision=journal_identity_revision,
+            )
+            payload = observation.to_database_payload()
+            return {
+                "repair_id": command.repair_id,
+                "expected_candidate_version": command.candidate_version,
+                "expected_evidence_snapshot_hash": observation.evidence_snapshot_hash,
+                "expected_candidate_fingerprint": observation.candidate_fingerprint,
+                "expected_journal_identity_revision": journal_identity_revision,
+                "expected_current_cache_position_id": journal_position_id,
+                "proposed_cache_position_id": evidence.pending.cache_position_id,
+                "actor": command.actor,
+                "command_id": command.command_id,
+                "command_lease_id": command.lease_id,
+                "readiness_receipt": payload["readiness_receipt"],
+            }
+        except Exception:
+            return None
+
+    def _apply_identity_repair_command_proof(
+        self,
+        proof: _IdentityRepairCommandProof,
+    ) -> bool:
+        """Invoke only the Core SDK/database-owned compare-and-swap."""
+        try:
+            fields = NUIBridgeActor._build_identity_repair_apply_fields(self, proof)
+            if type(fields) is not dict:
+                return False
+            transport = getattr(self, "_identity_repair_executor_transport", None)
+            if transport is None or not getattr(transport, "enabled", False):
+                return False
+            result = transport.execute_apply(**fields)
+            return (
+                type(result) is dict
+                and result.get("repair_id") == fields["repair_id"]
+                and result.get("candidate_version") == fields["expected_candidate_version"]
+                and result.get("evidence_snapshot_hash")
+                    == fields["expected_evidence_snapshot_hash"]
+                and result.get("previous_cache_position_id")
+                    == fields["expected_current_cache_position_id"]
+                and result.get("cache_position_id") == fields["proposed_cache_position_id"]
+                and result.get("identity_revision")
+                    == fields["expected_journal_identity_revision"] + 1
+                and result.get("lifecycle_state") == "pending_verification"
+            )
+        except Exception:
+            return False
+
+    def _valid_identity_repair_command_result(self, result: object, command_id: int, lease_id: str) -> bool:
+        """Fail closed unless the privileged claim pins the full local readiness scope."""
+        if type(command_id) is not int or command_id <= 0 or type(lease_id) is not str or not lease_id:
+            return False
+        required_ints = ("command_id", "repair_id", "candidate_version")
+        required_strings = (
+            "lease_id", "actor", "actor_principal", "manager_strategy_id", "nt_strategy_id",
+            "venue", "client_id", "account_id", "position_mode", "instrument_id",
+            "cache_position_id", "opening_order_id",
+        )
+        if any(type(getattr(result, key, None)) is not int or getattr(result, key) <= 0 for key in required_ints):
+            return False
+        if any(type(getattr(result, key, None)) is not str or not getattr(result, key).strip() for key in required_strings):
+            return False
+        expiry = getattr(result, "lease_expires_ts", None)
+        if type(expiry) not in (int, float) or isinstance(expiry, bool) or not math.isfinite(expiry) or expiry <= time.time():
+            return False
+        if result.command_id != command_id or result.lease_id != lease_id:
+            return False
+        if result.manager_strategy_id != self._strategy_id or result.nt_strategy_id != self._configured_nt_strategy_id:
+            return False
+        if result.client_id != str(getattr(self.config, "position_readiness_client_id", "")).strip():
+            return False
+        if result.position_mode not in {"HEDGING", "NETTING"}:
+            return False
+        try:
+            ClientId(result.client_id)
+            AccountId(result.account_id)
+            instrument_id = InstrumentId.from_str(result.instrument_id)
+            PositionId(result.cache_position_id)
+            opening_order_id = ClientOrderId(result.opening_order_id)
+        except Exception:
+            return False
+        return (
+            result.venue == str(instrument_id.venue)
+            and _extract_nt_client_order_tag(opening_order_id) == self._order_id_tag
+        )
+
+    def _subscribe_position_readiness(self) -> None:
+        if not _POSITION_READINESS_AVAILABLE:
+            return
+        client_id = str(getattr(self.config, "position_readiness_client_id", "") or "").strip()
+        if client_id:
+            self._msgbus.subscribe(
+                topic=f"reports.position_readiness.{client_id}",
+                handler=self._on_position_readiness_envelope,
+            )
+
+    def _unsubscribe_position_readiness(self) -> None:
+        if not _POSITION_READINESS_AVAILABLE:
+            return
+        client_id = str(getattr(self.config, "position_readiness_client_id", "") or "").strip()
+        if client_id:
+            self._msgbus.unsubscribe(
+                topic=f"reports.position_readiness.{client_id}",
+                handler=self._on_position_readiness_envelope,
+            )
+
+    @staticmethod
+    def _is_nonnegative_readiness_int(value: object) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+    @staticmethod
+    def _is_positive_readiness_int(value: object) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+    def _resolve_position_readiness_client(self, opening_order_id: object) -> ClientId | None:
+        """Resolve the runner-pinned client and reject conflicting cache evidence."""
+        configured_raw = getattr(self.config, "position_readiness_client_id", "")
+        if type(configured_raw) is not str or not configured_raw.strip():
+            return None
+        if type(opening_order_id) is not ClientOrderId:
+            return None
+        try:
+            configured_client_id = ClientId(configured_raw.strip())
+            cached_client_id = self.cache.client_id(opening_order_id)
+        except Exception:
+            return None
+        if cached_client_id is not None:
+            if type(cached_client_id) is not ClientId:
+                return None
+            if cached_client_id != configured_client_id:
+                return None
+        return configured_client_id
+
+    def _classify_position_identity_mismatch(self, event) -> _PositionIdentityMismatch | None:
+        """Return an exact, typed Task 0 candidate without dispatching or mutating state."""
+        if not _POSITION_READINESS_AVAILABLE:
+            return None
+        if type(event) is not PositionOpened:
+            return None
+        strategy_id = getattr(event, "strategy_id", None)
+        if type(strategy_id) is not StrategyId or not strategy_id.is_external():
+            return None
+
+        opening_order_id = getattr(event, "opening_order_id", None)
+        account_id = getattr(event, "account_id", None)
+        instrument_id = getattr(event, "instrument_id", None)
+        position_id = getattr(event, "position_id", None)
+        if (
+            type(opening_order_id) is not ClientOrderId
+            or type(account_id) is not AccountId
+            or type(instrument_id) is not InstrumentId
+            or type(position_id) is not PositionId
+        ):
+            return None
+        try:
+            owner_tag = _extract_nt_client_order_tag(opening_order_id)
+        except Exception:
+            return None
+        local_tag = str(getattr(self, "_order_id_tag", "") or "").strip().upper() or None
+        if owner_tag is None or local_tag is None or owner_tag != local_tag:
+            return None
+
+        cache_position_id = str(position_id).strip()
+
+        client_id = NUIBridgeActor._resolve_position_readiness_client(self, opening_order_id)
+        if client_id is None:
+            return None
+        manager_strategy_id = str(getattr(self, "_strategy_id", "") or "").strip()
+        nt_strategy_id = str(getattr(self, "_configured_nt_strategy_id", "") or "").strip()
+        opening_client_order_id = str(opening_order_id or "").strip()
+        venue = str(instrument_id.venue)
+        if not all(
+            (
+                manager_strategy_id,
+                nt_strategy_id,
+                local_tag,
+                opening_client_order_id,
+                venue,
+            ),
+        ):
+            return None
+        return _PositionIdentityMismatch(
+            client_id=client_id,
+            account_id=account_id,
+            instrument_id=instrument_id,
+            manager_strategy_id=manager_strategy_id,
+            nt_strategy_id=nt_strategy_id,
+            order_id_tag=local_tag,
+            opening_client_order_id=opening_client_order_id,
+            cache_position_id=cache_position_id,
+            venue=venue,
+        )
+
+    def _request_position_readiness_for_external_event(self, event) -> bool:
+        """Request one Task 0 envelope for a locally tagged EXTERNAL position."""
+        mismatch = NUIBridgeActor._classify_position_identity_mismatch(self, event)
+        if mismatch is None:
+            return False
+        try:
+            now_ns = self.clock.timestamp_ns()
+            if not NUIBridgeActor._is_nonnegative_readiness_int(now_ns):
+                return False
+            for existing_request_id, existing_pending in tuple(
+                self._position_readiness_pending.items(),
+            ):
+                if (
+                    type(existing_pending) is _PositionReadinessPending
+                    and now_ns > existing_pending.deadline_ns
+                    and self._position_readiness_pending.get(existing_request_id)
+                    is existing_pending
+                ):
+                    self._position_readiness_pending.pop(existing_request_id, None)
+
+            if any(
+                type(existing) is _PositionReadinessPending
+                and existing.pending_key == mismatch.pending_key
+                for existing in self._position_readiness_pending.values()
+            ):
+                return False
+
+            limit = NUIBridgeActor._position_readiness_state_limit(self)
+            evidence_key = mismatch.evidence_key("HEDGING")
+            if evidence_key not in self._position_readiness_evidence and len(
+                self._position_readiness_evidence,
+            ) >= limit:
+                try:
+                    self.log.warning(
+                        "[NUIBridge] position-readiness accepted-state capacity reached; "
+                        "new identity denied",
+                    )
+                except Exception:
+                    pass
+                return False
+            if len(self._position_readiness_pending) >= limit:
+                return False
+
+            deadline_secs = max(
+                1,
+                min(
+                    int(getattr(self.config, "position_readiness_deadline_secs", 5) or 5),
+                    60,
+                ),
+            )
+            request_id = str(uuid.uuid4())
+            if request_id in self._position_readiness_pending:
+                return False
+            pending = _PositionReadinessPending(
+                request_id=request_id,
+                client_id=mismatch.client_id,
+                account_id=mismatch.account_id,
+                instrument_id=mismatch.instrument_id,
+                manager_strategy_id=mismatch.manager_strategy_id,
+                nt_strategy_id=mismatch.nt_strategy_id,
+                order_id_tag=mismatch.order_id_tag,
+                opening_client_order_id=mismatch.opening_client_order_id,
+                cache_position_id=mismatch.cache_position_id,
+                venue=mismatch.venue,
+                requested_at_ns=now_ns,
+                deadline_ns=now_ns + deadline_secs * 1_000_000_000,
+            )
+            self._position_readiness_pending[request_id] = pending
+            command = GeneratePositionReadiness(
+                client_id=mismatch.client_id,
+                account_id=mismatch.account_id,
+                instrument_id=mismatch.instrument_id,
+                request_id=request_id,
+                command_id=UUID4(),
+                ts_init=now_ns,
+            )
+            self._msgbus.send(
+                endpoint="ExecEngine.generate_position_readiness",
+                msg=command,
+            )
+            return True
+        except Exception as exc:
+            if (
+                "request_id" in locals()
+                and "pending" in locals()
+                and self._position_readiness_pending.get(request_id) is pending
+            ):
+                self._position_readiness_pending.pop(request_id, None)
+            try:
+                self.log.warning(f"[NUIBridge] position-readiness request rejected locally: {exc}")
+            except Exception:
+                pass
+            return False
+
+    def _on_position_readiness_envelope(self, envelope) -> bool:
+        """Consume one exact terminal without ever raising into MessageBus.publish."""
+        try:
+            received_at_ns = self.clock.timestamp_ns()
+        except Exception:
+            received_at_ns = None
+
+        # Durable post-commit verification is correlated before every other
+        # readiness lane and can only call the database-owned finalizer.
+        try:
+            verification_pending = (
+                NUIBridgeActor._correlate_identity_repair_verification_envelope(
+                    self,
+                    envelope,
+                )
+            )
+            if verification_pending is not None:
+                request = envelope.request
+                consumed = self._identity_repair_verification_pending.pop(
+                    request.request_id,
+                    None,
+                )
+                if consumed is not verification_pending:
+                    return False
+                return NUIBridgeActor._finalize_identity_repair_verification_envelope(
+                    self,
+                    envelope,
+                    verification_pending,
+                    received_at_ns,
+                )
+        except Exception:
+            return False
+
+        # Command proof correlation is deliberately first and isolated from the
+        # passive Task-15 registry: a command terminal can never create a passive
+        # observation or a passive evidence watermark.
+        try:
+            command_pending = NUIBridgeActor._correlate_identity_repair_command_envelope(self, envelope)
+            if command_pending is not None:
+                request = envelope.request
+                consumed = self._identity_repair_command_pending.pop(request.request_id, None)
+                if consumed is not command_pending:
+                    return False
+                evidence = NUIBridgeActor._build_position_readiness_evidence(
+                    self, envelope=envelope, request=request,
+                    pending=command_pending.readiness_pending, received_at_ns=received_at_ns,
+                    expected_position_mode=command_pending.candidate_mode,
+                )
+                if evidence is None or evidence.position_mode != command_pending.candidate_mode:
+                    return False
+                if command_pending.command_id in self._identity_repair_command_proofs:
+                    return False
+                if len(self._identity_repair_command_proofs) >= NUIBridgeActor._position_readiness_state_limit(self):
+                    return False
+                self._identity_repair_command_proofs[command_pending.command_id] = _IdentityRepairCommandProof(
+                    pending=command_pending, evidence=evidence,
+                )
+                return True
+        except Exception:
+            return False
+
+        try:
+            correlated = NUIBridgeActor._correlate_position_readiness_envelope(self, envelope)
+        except Exception:
+            return False
+        if correlated is None:
+            return False
+        request, pending = correlated
+
+        consumed = self._position_readiness_pending.pop(request.request_id, None)
+        if consumed is not pending:
+            return False
+
+        try:
+            evidence = NUIBridgeActor._build_position_readiness_evidence(
+                self,
+                envelope=envelope,
+                request=request,
+                pending=pending,
+                received_at_ns=received_at_ns,
+            )
+            if evidence is None:
+                return False
+
+            evidence_key = pending.evidence_key(evidence.position_mode)
+            previous = self._position_readiness_evidence.get(evidence_key)
+            if previous is not None:
+                if type(previous) is not _PositionReadinessEvidence:
+                    return False
+                if (
+                    evidence.request_generation < previous.request_generation
+                    or evidence.mode_source_generation < previous.mode_source_generation
+                    or (
+                        evidence.request_generation == previous.request_generation
+                        and evidence.mode_source_generation == previous.mode_source_generation
+                    )
+                ):
+                    return False
+            elif len(self._position_readiness_evidence) >= NUIBridgeActor._position_readiness_state_limit(
+                self,
+            ):
+                try:
+                    self.log.warning(
+                        "[NUIBridge] position-readiness accepted-state capacity reached; "
+                        "terminal consumed without evidence",
+                    )
+                except Exception:
+                    pass
+                return False
+
+            self._position_readiness_evidence[evidence_key] = evidence
+            try:
+                NUIBridgeActor._schedule_position_readiness_observation(self, evidence)
+            except Exception:
+                NUIBridgeActor._note_identity_repair_observation_skip(
+                    self,
+                    "observation_failed",
+                )
+            return True
+        except Exception as exc:
+            try:
+                self.log.warning(f"[NUIBridge] position-readiness terminal rejected: {exc}")
+            except Exception:
+                pass
+            return False
+
+    def _correlate_position_readiness_envelope(
+        self,
+        envelope,
+    ) -> tuple[PositionReadinessRequest, _PositionReadinessPending] | None:
+        """Return exact correlation without consuming pending state."""
+        if not _POSITION_READINESS_AVAILABLE or type(envelope) is not PositionReadinessEnvelope:
+            return None
+        request = envelope.request
+        if type(request) is not PositionReadinessRequest:
+            return None
+        if (
+            type(envelope.contract_version) is not int
+            or envelope.contract_version != 1
+            or type(request.contract_version) is not int
+            or request.contract_version != 1
+            or type(request.request_id) is not str
+            or not request.request_id
+            or type(request.client_id) is not ClientId
+            or type(request.account_id) is not AccountId
+            or type(request.instrument_id) is not InstrumentId
+        ):
+            return None
+
+        pending = self._position_readiness_pending.get(request.request_id)
+        if type(pending) is not _PositionReadinessPending:
+            return None
+        if (
+            request.request_id != pending.request_id
+            or request.client_id != pending.client_id
+            or request.account_id != pending.account_id
+            or request.instrument_id != pending.instrument_id
+        ):
+            return None
+        return request, pending
+
+    def _correlate_identity_repair_command_envelope(self, envelope):
+        """Return exact command correlation without consuming its reservation."""
+        if not _POSITION_READINESS_AVAILABLE or type(envelope) is not PositionReadinessEnvelope:
+            return None
+        request = getattr(envelope, "request", None)
+        if (
+            type(request) is not PositionReadinessRequest
+            or type(envelope.contract_version) is not int or envelope.contract_version != 1
+            or type(request.contract_version) is not int or request.contract_version != 1
+            or type(request.request_id) is not str or not request.request_id
+            or type(request.client_id) is not ClientId
+            or type(request.account_id) is not AccountId
+            or type(request.instrument_id) is not InstrumentId
+        ):
+            return None
+        registry = getattr(self, "_identity_repair_command_pending", None)
+        if type(registry) is not dict:
+            return None
+        pending = registry.get(request.request_id)
+        if type(pending) is not _IdentityRepairCommandPending:
+            return None
+        readiness = pending.readiness_pending
+        if (
+            request.request_id != readiness.request_id or request.client_id != readiness.client_id
+            or request.account_id != readiness.account_id or request.instrument_id != readiness.instrument_id
+        ):
+            return None
+        return pending
+
+    def _correlate_identity_repair_verification_envelope(self, envelope):
+        """Return exact verification correlation without consuming its lease."""
+        if not _POSITION_READINESS_AVAILABLE or type(envelope) is not PositionReadinessEnvelope:
+            return None
+        request = getattr(envelope, "request", None)
+        if (
+            type(request) is not PositionReadinessRequest
+            or type(envelope.contract_version) is not int
+            or envelope.contract_version != 1
+            or type(request.contract_version) is not int
+            or request.contract_version != 1
+            or type(request.request_id) is not str
+            or not request.request_id
+            or type(request.client_id) is not ClientId
+            or type(request.account_id) is not AccountId
+            or type(request.instrument_id) is not InstrumentId
+        ):
+            return None
+        registry = getattr(self, "_identity_repair_verification_pending", None)
+        if type(registry) is not dict:
+            return None
+        pending = registry.get(request.request_id)
+        if type(pending) is not _IdentityRepairVerificationPending:
+            return None
+        readiness = pending.readiness_pending
+        if (
+            request.request_id != readiness.request_id
+            or request.client_id != readiness.client_id
+            or request.account_id != readiness.account_id
+            or request.instrument_id != readiness.instrument_id
+        ):
+            return None
+        return pending
+
+    def _finalize_identity_repair_verification_envelope(
+        self,
+        envelope,
+        pending: _IdentityRepairVerificationPending,
+        received_at_ns: object,
+    ) -> bool:
+        """Classify one exact Core terminal and call only its durable finalizer."""
+        try:
+            if (
+                type(pending) is not _IdentityRepairVerificationPending
+                or type(envelope) is not PositionReadinessEnvelope
+                or not NUIBridgeActor._is_nonnegative_readiness_int(received_at_ns)
+                or received_at_ns > pending.readiness_pending.deadline_ns
+                or pending.lease_expires_ts <= time.time()
+            ):
+                return False
+            request = envelope.request
+            freshness_ns = max(
+                1,
+                min(
+                    int(
+                        getattr(
+                            self.config,
+                            "position_readiness_freshness_secs",
+                            5,
+                        )
+                        or 5,
+                    ),
+                    60,
+                ),
+            ) * 1_000_000_000
+            outcome_value = (
+                envelope.outcome.value
+                if type(envelope.outcome) is PositionReadinessOutcome
+                else "MALFORMED"
+            )
+            health_value = (
+                envelope.health.value
+                if type(envelope.health) is PositionReadinessHealth
+                else "MALFORMED"
+            )
+            reported_position_mode = (
+                envelope.position_mode.strip().upper()
+                if type(envelope.position_mode) is str
+                and envelope.position_mode.strip()
+                else "MALFORMED"
+            )
+            provenance = []
+            if type(envelope.report_provenance) is tuple:
+                provenance = [
+                    value.value
+                    if type(value) is PositionReportProvenance
+                    else "MALFORMED"
+                    for value in envelope.report_provenance
+                ]
+
+            same_side_ids: list[str] = []
+            raw_reports: list[dict[str, object]] = []
+            structurally_valid = (
+                NUIBridgeActor._is_positive_readiness_int(request.generation)
+                and NUIBridgeActor._is_positive_readiness_int(
+                    envelope.mode_source_generation,
+                )
+                and NUIBridgeActor._is_nonnegative_readiness_int(
+                    envelope.mode_source_timestamp_ns,
+                )
+                and NUIBridgeActor._is_nonnegative_readiness_int(
+                    envelope.completed_at_ns,
+                )
+                and envelope.mode_source_timestamp_ns <= envelope.completed_at_ns
+                and pending.readiness_pending.requested_at_ns <= envelope.completed_at_ns
+                and envelope.completed_at_ns <= received_at_ns
+                and received_at_ns - envelope.completed_at_ns <= freshness_ns
+                and received_at_ns - envelope.mode_source_timestamp_ns
+                <= freshness_ns
+                and type(envelope.position_mode) is str
+                and envelope.position_mode.strip().upper() == pending.position_mode
+                and envelope.outcome is PositionReadinessOutcome.COMPLETE
+                and envelope.health is PositionReadinessHealth.HEALTHY
+                and type(envelope.raw_reports) is tuple
+                and type(envelope.report_provenance) is tuple
+                and bool(envelope.raw_reports)
+                and len(envelope.raw_reports) == len(envelope.report_provenance)
+                and all(
+                    item is PositionReportProvenance.NATIVE
+                    for item in envelope.report_provenance
+                )
+                and envelope.is_native_identity_proof
+            )
+            if structurally_valid:
+                seen_ids: set[PositionId] = set()
+                for report in envelope.raw_reports:
+                    if (
+                        type(report) is not PositionStatusReport
+                        or type(report.account_id) is not AccountId
+                        or report.account_id != pending.readiness_pending.account_id
+                        or type(report.instrument_id) is not InstrumentId
+                        or report.instrument_id != pending.readiness_pending.instrument_id
+                        or type(report.venue_position_id) is not PositionId
+                        or report.venue_position_id in seen_ids
+                        or type(report.position_side) is not PositionSide
+                        or report.position_side
+                        not in (PositionSide.LONG, PositionSide.SHORT)
+                        or type(report.quantity) is not Quantity
+                        or report.quantity.as_decimal() <= Decimal(0)
+                        or not NUIBridgeActor._is_nonnegative_readiness_int(report.ts_last)
+                        or not NUIBridgeActor._is_nonnegative_readiness_int(report.ts_init)
+                        or envelope.mode_source_timestamp_ns > report.ts_last
+                        or report.ts_last > report.ts_init
+                        or report.ts_init > envelope.completed_at_ns
+                        or received_at_ns - report.ts_last > freshness_ns
+                    ):
+                        structurally_valid = False
+                        same_side_ids = []
+                        raw_reports = []
+                        break
+                    seen_ids.add(report.venue_position_id)
+                    raw_reports.append(
+                        {
+                            "account_id": str(report.account_id),
+                            "instrument_id": str(report.instrument_id),
+                            "position_side": report.position_side.name,
+                            "quantity": str(report.quantity),
+                            "venue_position_id": str(report.venue_position_id),
+                            "ts_last": report.ts_last,
+                            "ts_init": report.ts_init,
+                        },
+                    )
+                    if report.position_side.name == pending.position_side:
+                        same_side_ids.append(str(report.venue_position_id))
+
+            committed_position_id = pending.readiness_pending.cache_position_id
+            if structurally_valid and len(same_side_ids) == 1:
+                if same_side_ids[0] == committed_position_id:
+                    verification_outcome = "verified"
+                elif any(
+                    report["venue_position_id"] == committed_position_id
+                    for report in raw_reports
+                ):
+                    verification_outcome = "unproven"
+                else:
+                    verification_outcome = "failed"
+                error_detail = (
+                    "committed_identity_present_on_opposite_side"
+                    if verification_outcome == "unproven"
+                    else ""
+                )
+            else:
+                verification_outcome = "unproven"
+                error_detail = "identity_repair_verification_unproven"
+
+            sole_same_side = next(
+                (
+                    report
+                    for report in raw_reports
+                    if report["position_side"] == pending.position_side
+                ),
+                None,
+            ) if len(same_side_ids) == 1 else None
+
+            receipt = {
+                "request_id": request.request_id,
+                "client_id": str(request.client_id),
+                "account_id": str(request.account_id),
+                "instrument_id": str(request.instrument_id),
+                "manager_strategy_id": pending.readiness_pending.manager_strategy_id,
+                "nt_strategy_id": pending.readiness_pending.nt_strategy_id,
+                "venue": pending.readiness_pending.venue,
+                "opening_order_id": pending.readiness_pending.opening_client_order_id,
+                "position_mode": pending.position_mode,
+                "reported_position_mode": reported_position_mode,
+                "outcome": outcome_value,
+                "health": health_value,
+                "provenance": provenance,
+                "raw_reports": raw_reports,
+                "same_side_report_ids": same_side_ids,
+                "committed_position_id": committed_position_id,
+                "reported_position_id": (
+                    sole_same_side["venue_position_id"]
+                    if sole_same_side is not None
+                    else ""
+                ),
+                "position_side": pending.position_side,
+                "quantity": (
+                    sole_same_side["quantity"]
+                    if sole_same_side is not None
+                    else ""
+                ),
+                "request_generation": request.generation,
+                "mode_source_generation": envelope.mode_source_generation,
+                "mode_source_timestamp_ns": envelope.mode_source_timestamp_ns,
+                "report_observed_at_ns": (
+                    sole_same_side["ts_last"]
+                    if sole_same_side is not None
+                    else None
+                ),
+                "completed_at_ns": envelope.completed_at_ns,
+                "received_at_ns": received_at_ns,
+                "requested_at_ns": pending.readiness_pending.requested_at_ns,
+                "deadline_ns": pending.readiness_pending.deadline_ns,
+                "freshness_ns": freshness_ns,
+            }
+            transport = getattr(self, "_identity_repair_executor_transport", None)
+            if transport is None or not getattr(transport, "enabled", False):
+                return False
+            result = transport.finalize_verification(
+                command_id=pending.command_id,
+                lease_id=pending.lease_id,
+                verification_attempt=pending.verification_attempt,
+                outcome=verification_outcome,
+                readiness_receipt=receipt,
+                error_detail=error_detail,
+            )
+            if type(result) is not dict:
+                return False
+            expected_state = {
+                "verified": {"verified"},
+                "failed": {"failed"},
+                "unproven": {"pending", "manual_review_required"},
+            }[verification_outcome]
+            expected_lifecycle = {
+                "verified": {"operator_repaired", "auto_repaired"},
+                "failed": {"verification_failed"},
+                "unproven": {"pending_verification"},
+            }[verification_outcome]
+            return (
+                set(result)
+                == {
+                    "command_id",
+                    "repair_id",
+                    "candidate_version",
+                    "verification_state",
+                    "verification_attempts",
+                    "lifecycle_state",
+                }
+                and result["command_id"] == pending.command_id
+                and result["repair_id"] == pending.repair_id
+                and result["candidate_version"] == pending.candidate_version
+                and result["verification_attempts"] == pending.verification_attempt
+                and result["verification_state"] in expected_state
+                and result["lifecycle_state"] in expected_lifecycle
+            )
+        except Exception:
+            return False
+
+    def _build_position_readiness_evidence(
+        self,
+        *,
+        envelope: PositionReadinessEnvelope,
+        request: PositionReadinessRequest,
+        pending: _PositionReadinessPending,
+        received_at_ns: object,
+        expected_position_mode: str = "HEDGING",
+    ) -> _PositionReadinessEvidence | None:
+        """Validate all semantic evidence after exact terminal correlation."""
+        request_generation = request.generation
+        mode_generation = envelope.mode_source_generation
+        completed_at_ns = envelope.completed_at_ns
+        mode_timestamp_ns = envelope.mode_source_timestamp_ns
+        if (
+            not NUIBridgeActor._is_positive_readiness_int(request_generation)
+            or not NUIBridgeActor._is_positive_readiness_int(mode_generation)
+            or not NUIBridgeActor._is_nonnegative_readiness_int(received_at_ns)
+            or not NUIBridgeActor._is_nonnegative_readiness_int(completed_at_ns)
+            or not NUIBridgeActor._is_nonnegative_readiness_int(mode_timestamp_ns)
+        ):
+            return None
+
+        freshness_secs = max(
+            1,
+            min(
+                int(getattr(self.config, "position_readiness_freshness_secs", 5) or 5),
+                60,
+            ),
+        )
+        freshness_ns = freshness_secs * 1_000_000_000
+        if (
+            completed_at_ns < pending.requested_at_ns
+            or mode_timestamp_ns > completed_at_ns
+            or completed_at_ns > received_at_ns
+            or received_at_ns > pending.deadline_ns
+            or received_at_ns - completed_at_ns > freshness_ns
+            or received_at_ns - mode_timestamp_ns > freshness_ns
+        ):
+            return None
+        if (
+            envelope.outcome is not PositionReadinessOutcome.COMPLETE
+            or envelope.health is not PositionReadinessHealth.HEALTHY
+            or type(envelope.position_mode) is not str
+            or envelope.position_mode.strip().upper() != expected_position_mode
+            or type(envelope.raw_reports) is not tuple
+            or type(envelope.report_provenance) is not tuple
+            or not envelope.raw_reports
+            or len(envelope.raw_reports) != len(envelope.report_provenance)
+            or any(
+                provenance is not PositionReportProvenance.NATIVE
+                for provenance in envelope.report_provenance
+            )
+        ):
+            return None
+
+        report = NUIBridgeActor._validate_position_readiness_reports(
+            self,
+            envelope.raw_reports,
+            pending=pending,
+            mode_timestamp_ns=mode_timestamp_ns,
+            completed_at_ns=completed_at_ns,
+            received_at_ns=received_at_ns,
+            freshness_ns=freshness_ns,
+        )
+        if report is None or not envelope.is_native_identity_proof:
+            return None
+
+        position_mode = envelope.position_mode.strip().upper()
+        reported_entry_price = None
+        try:
+            parsed_entry = Decimal(str(report.avg_px_open))
+            if parsed_entry.is_finite() and parsed_entry > 0:
+                reported_entry_price = str(parsed_entry)
+        except (InvalidOperation, TypeError, ValueError):
+            pass
+        return _PositionReadinessEvidence(
+            pending=pending,
+            request_generation=request_generation,
+            mode_source_generation=mode_generation,
+            mode_source_timestamp_ns=mode_timestamp_ns,
+            completed_at_ns=completed_at_ns,
+            received_at_ns=received_at_ns,
+            position_mode=position_mode,
+            report_observed_at_ns=report.ts_last,
+            reported_position_id=str(report.venue_position_id),
+            position_side=report.position_side.name,
+            quantity=str(report.quantity),
+            reported_entry_price=reported_entry_price,
+            outcome=envelope.outcome.value,
+            health=envelope.health.value,
+            provenance=tuple(value.value for value in envelope.report_provenance),
+            freshness_ns=freshness_ns,
+        )
+
+    def _validate_position_readiness_reports(
+        self,
+        reports: tuple[PositionStatusReport, ...],
+        *,
+        pending: _PositionReadinessPending,
+        mode_timestamp_ns: int,
+        completed_at_ns: int,
+        received_at_ns: int,
+        freshness_ns: int,
+    ) -> PositionStatusReport | None:
+        """Validate every native sibling and return the sole target report."""
+        reported_position_ids: set[PositionId] = set()
+        reported_sides: set[PositionSide] = set()
+        matching_reports: list[PositionStatusReport] = []
+        for report in reports:
+            if (
+                type(report) is not PositionStatusReport
+                or type(report.account_id) is not AccountId
+                or report.account_id != pending.account_id
+                or type(report.instrument_id) is not InstrumentId
+                or report.instrument_id != pending.instrument_id
+                or type(report.venue_position_id) is not PositionId
+                or type(report.position_side) is not PositionSide
+                or report.position_side not in (PositionSide.LONG, PositionSide.SHORT)
+                or type(report.quantity) is not Quantity
+                or report.quantity.as_decimal() <= Decimal(0)
+                or not NUIBridgeActor._is_nonnegative_readiness_int(report.ts_last)
+                or not NUIBridgeActor._is_nonnegative_readiness_int(report.ts_init)
+                or mode_timestamp_ns > report.ts_last
+                or report.ts_last > report.ts_init
+                or report.ts_init > completed_at_ns
+                or received_at_ns - report.ts_last > freshness_ns
+                or received_at_ns - report.ts_init > freshness_ns
+                or report.venue_position_id in reported_position_ids
+                or report.position_side in reported_sides
+            ):
+                return None
+            reported_position_ids.add(report.venue_position_id)
+            reported_sides.add(report.position_side)
+            if str(report.venue_position_id) == pending.cache_position_id:
+                matching_reports.append(report)
+        return matching_reports[0] if len(matching_reports) == 1 else None
+
+    def _note_identity_repair_observation_skip(self, reason: str) -> None:
+        """Emit at most one passive-observation diagnostic per fixed reason."""
+        lock = getattr(self, "_identity_repair_observation_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._identity_repair_observation_lock = lock
+        with lock:
+            warnings = getattr(self, "_identity_repair_observation_warnings", None)
+            if type(warnings) is not set:
+                warnings = set()
+                self._identity_repair_observation_warnings = warnings
+            if reason in warnings or len(warnings) >= 16:
+                return
+            warnings.add(reason)
+        try:
+            self.log.warning(
+                "[NUIBridge] passive identity-repair observation skipped: " + reason,
+            )
+        except Exception:
+            pass
+
+    def _schedule_position_readiness_observation(
+        self,
+        evidence: _PositionReadinessEvidence,
+    ) -> bool:
+        """Capture cache ownership now, then defer bounded database work."""
+        seed = NUIBridgeActor._prepare_position_readiness_observation(self, evidence)
+        if seed is None:
+            return False
+        lock = getattr(self, "_identity_repair_observation_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._identity_repair_observation_lock = lock
+        lifecycle_lock = getattr(self, "_identity_repair_observation_lifecycle_lock", None)
+        if lifecycle_lock is None:
+            lifecycle_lock = threading.Lock()
+            self._identity_repair_observation_lifecycle_lock = lifecycle_lock
+        with lock:
+            if getattr(self, "_identity_repair_observation_stopping", False):
+                return False
+            if getattr(self, "_identity_repair_observation_inflight", False):
+                NUIBridgeActor._note_identity_repair_observation_skip(
+                    self,
+                    "observation_inflight",
+                )
+                return False
+            self._identity_repair_observation_inflight = True
+
+        def run() -> None:
+            try:
+                with lifecycle_lock:
+                    with lock:
+                        stopping = getattr(
+                            self,
+                            "_identity_repair_observation_stopping",
+                            False,
+                        )
+                    if not stopping:
+                        NUIBridgeActor._persist_position_readiness_observation(self, seed)
+            finally:
+                with lock:
+                    self._identity_repair_observation_inflight = False
+
+        try:
+            threading.Thread(
+                target=run,
+                name="nui-identity-observation",
+                daemon=True,
+            ).start()
+            return True
+        except Exception:
+            with lock:
+                self._identity_repair_observation_inflight = False
+            return False
+
+    def _prepare_position_readiness_observation(
+        self,
+        evidence: _PositionReadinessEvidence,
+    ) -> _PositionReadinessObservationSeed | None:
+        """Capture and validate the exact cache owner on the actor thread."""
+
+        def skip(reason: str) -> None:
+            NUIBridgeActor._note_identity_repair_observation_skip(self, reason)
+            return None
+
+        try:
+            if type(evidence) is not _PositionReadinessEvidence:
+                return skip("invalid_evidence")
+            pending = evidence.pending
+            if type(pending) is not _PositionReadinessPending:
+                return skip("invalid_evidence")
+            position_id = PositionId(pending.cache_position_id)
+            opening_order_id = ClientOrderId(pending.opening_client_order_id)
+            position = self.cache.position(position_id)
+            opening_order = self.cache.order(opening_order_id)
+            cached_client_id = self.cache.client_id(opening_order_id)
+            if position is None or opening_order is None:
+                return skip("cache_owner_missing")
+            if (
+                type(position.id) is not PositionId
+                or position.id != position_id
+                or type(position.account_id) is not AccountId
+                or position.account_id != pending.account_id
+                or type(position.instrument_id) is not InstrumentId
+                or position.instrument_id != pending.instrument_id
+                or type(position.opening_order_id) is not ClientOrderId
+                or position.opening_order_id != opening_order_id
+                or type(opening_order.client_order_id) is not ClientOrderId
+                or opening_order.client_order_id != opening_order_id
+                or type(opening_order.instrument_id) is not InstrumentId
+                or opening_order.instrument_id != pending.instrument_id
+                or type(opening_order.strategy_id) is not StrategyId
+                or str(opening_order.strategy_id) != pending.nt_strategy_id
+                or type(cached_client_id) is not ClientId
+                or cached_client_id != pending.client_id
+                or _extract_nt_client_order_tag(opening_order_id) != pending.order_id_tag
+                or str(pending.instrument_id.venue) != pending.venue
+            ):
+                return skip("cache_owner_changed")
+            if (
+                type(position.side) is not PositionSide
+                or position.side not in (PositionSide.LONG, PositionSide.SHORT)
+                or type(position.quantity) is not Quantity
+                or position.side.name != evidence.position_side
+            ):
+                return skip("cache_position_invalid")
+
+            cache_quantity = Decimal(str(position.quantity))
+            cache_entry_price = Decimal(str(position.avg_px_open))
+            reported_entry_price = Decimal(str(evidence.reported_entry_price))
+            reported_quantity = Decimal(evidence.quantity)
+            if any(
+                not value.is_finite() or value <= 0
+                for value in (
+                    cache_quantity,
+                    cache_entry_price,
+                    reported_entry_price,
+                    reported_quantity,
+                )
+            ):
+                return skip("position_economics_invalid")
+            return _PositionReadinessObservationSeed(
+                evidence=evidence,
+                cache_direction=position.side.name,
+                cache_quantity=str(cache_quantity),
+                cache_entry_price=str(cache_entry_price),
+            )
+        except Exception:
+            return skip("cache_snapshot_failed")
+
+    def _persist_position_readiness_observation(
+        self,
+        seed: _PositionReadinessObservationSeed,
+    ) -> bool:
+        """Best-effort Task-14 persistence after exact Task-0 acceptance.
+
+        This path only re-reads cache/journal ownership and records passive
+        evidence through the database-owned observation function.  It never
+        mutates the journal identity, cache, reconciliation, or command state.
+        """
+
+        def skip(reason: str) -> bool:
+            NUIBridgeActor._note_identity_repair_observation_skip(self, reason)
+            return False
+
+        try:
+            if type(seed) is not _PositionReadinessObservationSeed:
+                return skip("invalid_evidence")
+            evidence = seed.evidence
+            if type(evidence) is not _PositionReadinessEvidence:
+                return skip("invalid_evidence")
+            pending = evidence.pending
+            if type(pending) is not _PositionReadinessPending:
+                return skip("invalid_evidence")
+            dsn = str(getattr(self.config, "pg_dsn", "") or "").strip()
+            if not dsn:
+                read_dsn = _import_read_dsn()
+                dsn = str(read_dsn() if read_dsn else "").strip()
+            if not dsn:
+                return skip("dsn_unavailable")
+
+            observation_sdk = _import_identity_repair_observation_sdk()
+            if observation_sdk is None:
+                return skip("sdk_unavailable")
+            request_type, record_observation = observation_sdk
+            reported_entry_price = Decimal(str(evidence.reported_entry_price))
+
+            rows = _read_identity_repair_journal_rows(
+                dsn,
+                (
+                    pending.manager_strategy_id,
+                    pending.nt_strategy_id,
+                    pending.venue,
+                    str(pending.account_id),
+                    evidence.position_mode,
+                    str(pending.instrument_id),
+                    pending.opening_client_order_id,
+                ),
+            )
+            if type(rows) is not list or len(rows) != 1:
+                return skip("journal_scope_ambiguous")
+
+            (
+                journal_trade_id,
+                journal_position_id,
+                journal_mode,
+                journal_mode_source,
+                journal_opening_order_id,
+                journal_venue_order_id,
+                journal_direction,
+                journal_quantity,
+                journal_entry_price,
+                journal_identity_revision,
+            ) = rows[0]
+            if (
+                type(journal_trade_id) is not int
+                or journal_trade_id <= 0
+                or type(journal_identity_revision) is not int
+                or journal_identity_revision <= 0
+                or type(journal_position_id) is not str
+                or not journal_position_id.strip()
+                or journal_position_id == pending.cache_position_id
+                or str(journal_mode or "").strip().upper() != evidence.position_mode
+                or journal_mode_source != "runner_config"
+                or journal_opening_order_id != pending.opening_client_order_id
+                or str(journal_direction or "").strip().upper() not in {"LONG", "SHORT"}
+                or str(journal_direction).strip().upper() != seed.cache_direction
+            ):
+                return skip("journal_identity_invalid")
+            journal_quantity_decimal = Decimal(str(journal_quantity))
+            journal_entry_decimal = Decimal(str(journal_entry_price))
+            if any(
+                not value.is_finite() or value <= 0
+                for value in (journal_quantity_decimal, journal_entry_decimal)
+            ):
+                return skip("journal_economics_invalid")
+
+            request = request_type(
+                manager_strategy_id=pending.manager_strategy_id,
+                nt_strategy_id=pending.nt_strategy_id,
+                venue=pending.venue,
+                account_id=str(pending.account_id),
+                position_mode=evidence.position_mode,
+                readiness_client_id=str(pending.client_id),
+                cache_position_id=pending.cache_position_id,
+                cache_opening_client_order_id=pending.opening_client_order_id,
+                reported_position_id=evidence.reported_position_id,
+                cache_instrument_id=str(pending.instrument_id),
+                cache_direction=seed.cache_direction,
+                cache_quantity=seed.cache_quantity,
+                reported_quantity=evidence.quantity,
+                reported_position_side=evidence.position_side,
+                cache_entry_price=seed.cache_entry_price,
+                reported_entry_price=str(reported_entry_price),
+                outcome=evidence.outcome,
+                health=evidence.health,
+                provenance=evidence.provenance,
+                request_id=pending.request_id,
+                request_generation=evidence.request_generation,
+                mode_source_generation=evidence.mode_source_generation,
+                mode_source_timestamp_ns=evidence.mode_source_timestamp_ns,
+                requested_at_ns=pending.requested_at_ns,
+                reported_observed_at_ns=evidence.report_observed_at_ns,
+                completed_at_ns=evidence.completed_at_ns,
+                readiness_evidence_received_at_ns=evidence.received_at_ns,
+                deadline_ns=pending.deadline_ns,
+                freshness_ns=evidence.freshness_ns,
+                journal_trade_id=journal_trade_id,
+                journal_cache_position_id=journal_position_id,
+                journal_declared_position_mode=str(journal_mode),
+                journal_position_mode_source=journal_mode_source,
+                journal_opening_client_order_id=journal_opening_order_id,
+                journal_opening_venue_order_id=(
+                    None if journal_venue_order_id is None else str(journal_venue_order_id)
+                ),
+                journal_direction=str(journal_direction).upper(),
+                journal_quantity=str(journal_quantity_decimal),
+                journal_entry_price=str(journal_entry_decimal),
+                journal_identity_revision=journal_identity_revision,
+            )
+            result = _persist_identity_repair_observation_transaction(
+                dsn,
+                request,
+                record_observation,
+            )
+            if (
+                type(result) is not dict
+                or type(result.get("repair_id")) is not int
+                or result["repair_id"] <= 0
+            ):
+                return skip("database_result_invalid")
+            return True
+        except Exception:
+            return skip("observation_failed")
 
     def _on_position_event(self, event) -> None:
         """Handle PositionOpened/Changed/Closed/Adjusted events.
@@ -1635,17 +4175,23 @@ class NUIBridgeActor(Actor):
         publishes it on the same events.position.{strategy_id} topic (verified
         in execution/engine.pyx:869), so our wildcard subscription catches it.
         """
-        # RECON-ADOPT 2026-04-25: capture NT StrategyId from event flow.
-        self._capture_nt_strategy_id(event)
         # AL-P1-SAFE-008: shared-account echo guard. Every strategy process sees
         # account-wide userDataStream position events; foreign fills arrive here
         # as EXTERNAL position events. Suppress all side effects for those echoes
         # (Telegram trade notifications, funding writes, command projection), while
         # still allowing owned/claimed positions to fall through.
         _sid = getattr(event, "strategy_id", None)
-        if _sid is not None and _sid.is_external():
+        try:
+            _is_external = _sid is not None and _sid.is_external()
+        except Exception:
+            return
+        if _is_external:
+            NUIBridgeActor._request_position_readiness_for_external_event(self, event)
             self._note_external_position_echo(event)
             return
+        # RECON-ADOPT 2026-04-25: capture only owned NT StrategyIds. External
+        # mismatch evidence must not update the bridge's ownership fallback.
+        self._capture_nt_strategy_id(event)
         opening_order_id = getattr(event, "opening_order_id", None)
         if opening_order_id is not None and NUIBridgeActor._skip_foreign_tagged_event(
             self,
@@ -1659,7 +4205,22 @@ class NUIBridgeActor(Actor):
         if isinstance(event, PositionAdjusted):
             adj_type = int(event.adjustment_type)  # 1=COMMISSION, 2=FUNDING
             pnl_change = float(event.pnl_change.as_double()) if event.pnl_change else 0.0
-            self._insert_funding_adjustment({
+            accounting_mode = _resolve_strategy_accounting_mode()
+            position_side = (
+                _native_position_side(event.position_id)
+                if accounting_mode != "off"
+                else None
+            )
+            if accounting_mode != "off" and position_side is None:
+                try:
+                    self.log.warning(
+                        "[NUIBridge] PositionAdjusted lacks exact native side; "
+                        "funding attribution remains diagnostic | position_id=%s",
+                        event.position_id,
+                    )
+                except Exception:
+                    pass
+            adjustment_row = {
                 "position_id": str(event.position_id),
                 "strategy_id": str(event.strategy_id),
                 "instrument_id": str(event.instrument_id),
@@ -1667,13 +4228,34 @@ class NUIBridgeActor(Actor):
                 "pnl_change": pnl_change,
                 "ts_event": event.ts_event,
                 "ts_init": event.ts_init,
-            })
-            self._pg_notify("POSITION_ADJUSTED", {
+            }
+            notification = {
                 "strategy_id": str(event.strategy_id),
                 "position_id": str(event.position_id),
                 "adjustment_type": "FUNDING" if adj_type == 2 else "COMMISSION",
                 "pnl_change": str(pnl_change),
-            })
+            }
+            if accounting_mode != "off":
+                adjustment_row["position_side"] = position_side
+                notification["position_side"] = position_side
+            # In non-off modes, protected merge makes ACCOUNT_UPDATE exact-leg
+            # evidence and PositionAdjusted PnL corroboration converge on one
+            # natural-key row regardless of arrival order. Off mode preserves
+            # the legacy direct insert; commissions remain unchanged.
+            if accounting_mode == "off" or adj_type != 2:
+                self._insert_funding_adjustment(adjustment_row)
+            else:
+                try:
+                    self._record_strategy_funding_adjustment(event=event)
+                except Exception as exc:
+                    try:
+                        self.log.warning(
+                            "[NUIBridge] Phase 3 funding adjustment failed open: %s",
+                            exc,
+                        )
+                    except Exception:
+                        pass
+            self._pg_notify("POSITION_ADJUSTED", notification)
             return
 
         if isinstance(event, PositionOpened):
@@ -1703,23 +4285,6 @@ class NUIBridgeActor(Actor):
                 "last_px": str(event.last_px),
                 "avg_px_open": str(_avg_px),
             })
-            # AL-P3-SCHEMA-001: backfill opening_order_id on the live_trades row
-            # (row was inserted by PgTradeWriter at fill time; update by nt_position_id)
-            if self._pg_available:
-                try:
-                    with self._pg_conn.cursor() as cur:
-                        cur.execute(
-                            """
-                            UPDATE live_trades
-                            SET opening_order_id = %s
-                            WHERE nt_position_id = %s
-                              AND status = 'open'
-                              AND COALESCE(opening_order_id, '') = ''
-                            """,
-                            (str(event.opening_order_id), str(event.position_id)),
-                        )
-                except Exception as exc:
-                    self.log.debug(f"[NUIBridge] opening_order_id backfill failed: {exc}")
             # AL-P1-DATA-001/002: subscribe to supported live data for this instrument
             self._subscribe_instrument_data(event.instrument_id)
 
@@ -1755,10 +4320,25 @@ class NUIBridgeActor(Actor):
             # safe, never raises. A command whose targets never all flatten is swept
             # by the 3f processing-age reaper backstop, not here.
             if self._command_projection is not None:
+                instrument_obj = getattr(event, "instrument_id", None)
+                instrument_id = str(instrument_obj or "").strip()
+                venue_obj = getattr(instrument_obj, "venue", None)
+                venue = str(
+                    getattr(venue_obj, "value", None) or venue_obj or "",
+                ).strip().upper()
+                if not venue and "." in instrument_id:
+                    venue = instrument_id.rsplit(".", 1)[-1].strip().upper()
                 self._command_projection.project_position_event(
                     nt_position_id=str(event.position_id),
                     event_type="PositionClosed",
                     ts=(event.ts_event / 1e9 if getattr(event, "ts_event", None) is not None else None),
+                    manager_strategy_id=str(getattr(self, "_strategy_id", "") or ""),
+                    nt_strategy_id=str(getattr(event, "strategy_id", "") or ""),
+                    venue=venue,
+                    account_id=str(getattr(event, "account_id", "") or ""),
+                    position_mode=str(getattr(self.config, "oms_type", "") or ""),
+                    instrument_id=instrument_id,
+                    opening_order_id=str(getattr(event, "opening_order_id", "") or ""),
                 )
             # Enrich the single TRADE_EXIT message with the display fields the
             # retired PG trigger used to supply, derived deterministically from
@@ -1805,8 +4385,127 @@ class NUIBridgeActor(Actor):
 
     # ── Account Events ──────────────────────────────────────────────────
 
+    def _record_account_funding_evidence(self, event) -> None:
+        """Persist exact owned legs from a complete Binance FUNDING_FEE event."""
+        if _resolve_strategy_accounting_mode() == "off":
+            return
+        if str(getattr(self.config, "account_type", "") or "").lower() != "futures":
+            return
+        info = getattr(event, "info", None)
+        if not isinstance(info, dict):
+            return
+        update = info.get("binance_account_update")
+        if not isinstance(update, dict):
+            return
+        if (
+            update.get("event_type") != "ACCOUNT_UPDATE"
+            or update.get("reason") != "FUNDING_FEE"
+            or update.get("position_evidence_complete") is not True
+        ):
+            return
+        transaction_time_ms = update.get("transaction_time_ms")
+        funding_symbol = update.get("funding_symbol")
+        positions = update.get("positions")
+        if (
+            type(transaction_time_ms) is not int
+            or transaction_time_ms <= 0
+            or not isinstance(funding_symbol, str)
+            or not funding_symbol
+            or not isinstance(positions, list)
+            or not positions
+        ):
+            return
+        funding_timestamp_ns = getattr(event, "ts_event", None)
+        observed_at_ns = getattr(event, "ts_init", None)
+        if (
+            type(funding_timestamp_ns) is not int
+            or type(observed_at_ns) is not int
+            or funding_timestamp_ns != transaction_time_ms * 1_000_000
+            or observed_at_ns <= 0
+        ):
+            return
+
+        expected_leg_count = len(positions)
+        matched_evidence: list[dict[str, Any]] = []
+        for leg in positions:
+            if not isinstance(leg, dict):
+                continue
+            instrument_id = str(leg.get("instrument_id") or "").strip()
+            raw_symbol = str(leg.get("symbol") or "").strip()
+            position_side = str(leg.get("position_side") or "").strip().upper()
+            margin_type = str(leg.get("margin_type") or "").strip().upper()
+            if (
+                not instrument_id
+                or raw_symbol != funding_symbol
+                or position_side not in {"LONG", "SHORT"}
+                or margin_type != "ISOLATED"
+            ):
+                continue
+            signed_quantity = _exact_decimal(leg.get("position_amount"))
+            if (
+                signed_quantity is None
+                or (position_side == "LONG" and signed_quantity <= 0)
+                or (position_side == "SHORT" and signed_quantity >= 0)
+            ):
+                continue
+            try:
+                native_instrument_id = InstrumentId.from_str(instrument_id)
+            except Exception:
+                continue
+            candidates = list(
+                self.cache.positions_open(instrument_id=native_instrument_id),
+            )
+            matches: list[tuple[str, str]] = []
+            for position in candidates:
+                position_id = str(getattr(position, "id", "") or "").strip()
+                strategy_id_obj = getattr(position, "strategy_id", None)
+                strategy_id = str(strategy_id_obj or "").strip()
+                is_external = getattr(strategy_id_obj, "is_external", None)
+                quantity_method = getattr(position, "signed_decimal_qty", None)
+                if (
+                    not position_id
+                    or not strategy_id
+                    or not callable(is_external)
+                    or is_external()
+                    or str(getattr(position, "instrument_id", "") or "") != instrument_id
+                    or _native_position_side(position_id) != position_side
+                    or not callable(quantity_method)
+                ):
+                    continue
+                if _exact_decimal(quantity_method()) != signed_quantity:
+                    continue
+                matches.append((position_id, strategy_id))
+            if len(matches) != 1:
+                continue
+            position_id, strategy_id = matches[0]
+            matched_evidence.append({
+                "position_id": position_id,
+                "strategy_id": strategy_id,
+                "instrument_id": instrument_id,
+                "position_side": position_side,
+                "signed_quantity": signed_quantity,
+                "funding_timestamp_ns": funding_timestamp_ns,
+                "observed_at_ns": observed_at_ns,
+                "expected_leg_count": expected_leg_count,
+                "margin_type": "ISOLATED",
+                "evidence_source": "BINANCE_ACCOUNT_UPDATE_FUNDING_FEE",
+            })
+
+        for evidence in matched_evidence:
+            self._record_strategy_funding_evidence(evidence=evidence)
+
     def _on_account_event(self, event) -> None:
         """Handle AccountState — NOTIFY for dashboard balance updates."""
+        try:
+            NUIBridgeActor._record_account_funding_evidence(self, event)
+        except Exception as exc:
+            try:
+                self.log.warning(
+                    "[NUIBridge] Binance FUNDING_FEE evidence failed open: %s",
+                    exc,
+                )
+            except Exception:
+                pass
         balances = {}
         if hasattr(event, "balances") and event.balances:
             for balance in event.balances:
@@ -2766,7 +5465,9 @@ class NUIBridgeActor(Actor):
                     SELECT id, strategy_id, symbol, side, pos_dir, entry_price,
                            qty, status, nt_position_id, recon_status,
                            opening_order_id, trade_id, venue_order_id,
-                           entry_ts, created_ts
+                           entry_ts, created_ts, venue, account_id,
+                           declared_position_mode, position_mode_source,
+                           instrument_id, nt_strategy_id
                     FROM live_trades
                     WHERE strategy_id = %s AND status = 'open'
                     """,
@@ -2779,13 +5480,16 @@ class NUIBridgeActor(Actor):
             self._reconnect_pg()
             return []
 
-    def _fetch_other_strategy_open_trade_ranks(self, strategy_id: str) -> dict[tuple[str, str], dict[str, Any]]:
-        """Return newest open owner per (symbol, direction) outside this strategy.
+    def _fetch_other_strategy_open_trade_ranks(
+        self,
+        strategy_id: str,
+    ) -> dict[tuple[str, str, str, str, str, str], dict[str, Any]]:
+        """Return the newest peer owner for each complete broker identity scope.
 
-        On one shared Binance futures account, a venue position is account-level.
-        If two strategies have open PG rows for the same symbol/direction, only
-        the newest row can represent the current broker aggregate; older peer
-        rows must not keep a second strategy PnL allocation alive.
+        Symbol/direction is not an identity boundary: it collapses venues,
+        accounts, position modes and adapter position identifiers.  A peer row
+        can supersede this strategy's row only when all six immutable scope
+        fields match exactly.
         """
         if not self._pg_available:
             return {}
@@ -2793,27 +5497,46 @@ class NUIBridgeActor(Actor):
             with self._pg_conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT DISTINCT ON (symbol, COALESCE(pos_dir, 1))
-                           symbol, COALESCE(pos_dir, 1) AS pos_dir, id,
-                           strategy_id,
+                    SELECT DISTINCT ON (
+                               venue, account_id, declared_position_mode,
+                               instrument_id, nt_position_id, opening_order_id
+                           )
+                           venue, account_id, declared_position_mode,
+                           position_mode_source, instrument_id, nt_position_id,
+                           opening_order_id, nt_strategy_id, id, strategy_id,
                            COALESCE(entry_ts, created_ts, 'epoch'::timestamptz) AS rank_ts
                     FROM live_trades
                     WHERE strategy_id <> %s
                       AND status = 'open'
-                    ORDER BY symbol, COALESCE(pos_dir, 1),
+                      AND NULLIF(BTRIM(venue), '') IS NOT NULL
+                      AND NULLIF(BTRIM(account_id), '') IS NOT NULL
+                      AND declared_position_mode IN ('HEDGING', 'NETTING')
+                      AND position_mode_source = 'runner_config'
+                      AND NULLIF(BTRIM(instrument_id), '') IS NOT NULL
+                      AND NULLIF(BTRIM(nt_position_id), '') IS NOT NULL
+                      AND NULLIF(BTRIM(opening_order_id), '') IS NOT NULL
+                      AND NULLIF(BTRIM(nt_strategy_id), '') IS NOT NULL
+                    ORDER BY venue, account_id, declared_position_mode,
+                             instrument_id, nt_position_id, opening_order_id,
                              COALESCE(entry_ts, created_ts, 'epoch'::timestamptz) DESC,
                              id DESC
                     """,
                     (strategy_id,),
                 )
                 cols = [desc[0] for desc in cur.description]
-                out: dict[tuple[str, str], dict[str, Any]] = {}
+                out: dict[tuple[str, str, str, str, str, str], dict[str, Any]] = {}
                 for row in cur.fetchall():
                     payload = dict(zip(cols, row))
-                    symbol = str(payload.get("symbol") or "").upper()
-                    direction = "long" if int(payload.get("pos_dir") or 1) >= 1 else "short"
-                    if symbol:
-                        out[(symbol, direction)] = payload
+                    key = (
+                        str(payload.get("venue") or "").strip().upper(),
+                        str(payload.get("account_id") or "").strip(),
+                        str(payload.get("declared_position_mode") or "").strip().upper(),
+                        str(payload.get("instrument_id") or "").strip(),
+                        str(payload.get("nt_position_id") or "").strip(),
+                        str(payload.get("opening_order_id") or "").strip(),
+                    )
+                    if all(key) and key[2] in {"HEDGING", "NETTING"}:
+                        out[key] = payload
                 return out
         except Exception as exc:
             self.log.exception("[NUIBridge] fetch other strategy open ranks failed: %s", exc)
@@ -2821,10 +5544,10 @@ class NUIBridgeActor(Actor):
             return {}
 
     def _prepare_reconciliation_open_rows(self, strategy_id: str) -> None:
-        """Normalize + deduplicate open live_trades rows before reconciliation.
+        """Deduplicate only fully-scoped open rows before reconciliation.
 
-        Keeps exactly one canonical open row per (symbol, pos_dir) to prevent
-        duplicate projections from stale reconciliation inserts.
+        Incomplete legacy rows are quarantine evidence, not members of one
+        NULL-collapsed identity partition.  They are intentionally untouched.
         """
         if not self._pg_available:
             return
@@ -2832,28 +5555,14 @@ class NUIBridgeActor(Actor):
             with self._pg_conn.cursor() as cur:
                 cur.execute(
                     """
-                    UPDATE live_trades
-                       SET direction = CASE
-                               WHEN COALESCE(pos_dir, 1) >= 1 THEN 'long'
-                               ELSE 'short'
-                           END,
-                           side = CASE
-                               WHEN COALESCE(pos_dir, 1) >= 1 THEN 'buy'
-                               ELSE 'sell'
-                           END
-                     WHERE strategy_id = %s
-                       AND status = 'open'
-                       AND (COALESCE(direction, '') = '' OR COALESCE(side, '') = '')
-                    """,
-                    (strategy_id,),
-                )
-
-                cur.execute(
-                    """
                     WITH ranked AS (
                         SELECT id,
                                ROW_NUMBER() OVER (
-                                   PARTITION BY symbol, COALESCE(pos_dir, 1)
+                               PARTITION BY venue, account_id,
+                                            declared_position_mode,
+                                            position_mode_source,
+                                            nt_strategy_id, instrument_id,
+                                            nt_position_id, opening_order_id
                                    ORDER BY
                                      CASE WHEN COALESCE(entry_price, 0) > 0 THEN 1 ELSE 0 END DESC,
                                      CASE WHEN upnl_usdt IS NOT NULL THEN 1 ELSE 0 END DESC,
@@ -2863,6 +5572,14 @@ class NUIBridgeActor(Actor):
                         FROM live_trades
                         WHERE strategy_id = %s
                           AND status = 'open'
+                          AND NULLIF(BTRIM(venue), '') IS NOT NULL
+                          AND NULLIF(BTRIM(account_id), '') IS NOT NULL
+                          AND declared_position_mode IN ('HEDGING', 'NETTING')
+                          AND position_mode_source = 'runner_config'
+                          AND NULLIF(BTRIM(nt_strategy_id), '') IS NOT NULL
+                          AND NULLIF(BTRIM(instrument_id), '') IS NOT NULL
+                          AND NULLIF(BTRIM(nt_position_id), '') IS NOT NULL
+                          AND NULLIF(BTRIM(opening_order_id), '') IS NOT NULL
                     )
                     UPDATE live_trades lt
                        SET status = 'reconciled_closed',
@@ -3197,14 +5914,11 @@ class NUIBridgeActor(Actor):
                 collected.add(parts[2])
             client_ids = sorted(collected)
             if not client_ids:
-                try:
-                    first_instrument = next(iter(self.cache.instruments()), None)
-                except Exception:
-                    first_instrument = None
-                venue_name = str(getattr(getattr(first_instrument, "id", None), "venue", "") or "").upper()
-                if not venue_name:
-                    venue_name = str(getattr(self.config, "venue", "BINANCE") or "BINANCE").upper()
-                client_ids = [venue_name]
+                self.log.warning(
+                    "[NUIBridge] native execution reconciliation disabled: "
+                    "no explicit commands.trading.<client_id> route",
+                )
+                return False
             for client_id_raw in client_ids:
                 client_id = ClientId(client_id_raw)
                 command = GenerateExecutionMassStatus(
@@ -3235,18 +5949,41 @@ class NUIBridgeActor(Actor):
         secs = max(1, int(getattr(self.config, "orphan_close_flat_max_age_secs", 30) or 30))
         return secs * 1_000_000_000
 
-    def _venue_confirmed_flat_recent(self, instrument_id: str) -> bool:
+    def _venue_confirmed_flat_recent(
+        self,
+        *,
+        venue: str,
+        account_id: str,
+        position_mode: str,
+        instrument_id: str,
+    ) -> bool:
         """
         Return True iff the venue was observed EXPLICITLY flat for this instrument within
         the max-age window. This is the ONLY condition under which an orphan PG row may be
         closed — a swallowed venue error yields no report, so absence is treated as UNKNOWN.
         """
-        ts_ns = int(self._venue_flat_confirmed_ns.get(instrument_id, 0) or 0)
+        route = (
+            str(venue or "").strip().upper(),
+            str(account_id or "").strip(),
+            str(position_mode or "").strip().upper(),
+            str(instrument_id or "").strip(),
+        )
+        if not all(route) or route[2] not in {"HEDGING", "NETTING"}:
+            return False
+        ts_ns = int(self._venue_flat_confirmed_ns.get(route, 0) or 0)
         if ts_ns <= 0:
             return False
         return (self.clock.timestamp_ns() - ts_ns) <= self._orphan_flat_max_age_ns()
 
-    def _venue_present_confirmed_recent(self, instrument_id: str, direction: str) -> bool:
+    def _venue_present_confirmed_recent(
+        self,
+        *,
+        venue: str,
+        account_id: str,
+        position_mode: str,
+        instrument_id: str,
+        direction: str,
+    ) -> bool:
         """
         Return True iff the venue was observed EXPLICITLY holding a position for this
         (instrument, direction) within the max-age window. Option A (Layer 2): the ONLY
@@ -3255,7 +5992,20 @@ class NUIBridgeActor(Actor):
         tight freshness window as the FLAT gate — a stale present report is not trusted,
         because a position may have closed since (the OPEN→close race, inverted).
         """
-        ts_ns = int(self._venue_present_confirmed_ns.get((instrument_id, direction), 0) or 0)
+        route = (
+            str(venue or "").strip().upper(),
+            str(account_id or "").strip(),
+            str(position_mode or "").strip().upper(),
+            str(instrument_id or "").strip(),
+            str(direction or "").strip().lower(),
+        )
+        if (
+            not all(route)
+            or route[2] not in {"HEDGING", "NETTING"}
+            or route[4] not in {"long", "short"}
+        ):
+            return False
+        ts_ns = int(self._venue_present_confirmed_ns.get(route, 0) or 0)
         if ts_ns <= 0:
             return False
         return (self.clock.timestamp_ns() - ts_ns) <= self._orphan_flat_max_age_ns()
@@ -3328,6 +6078,24 @@ class NUIBridgeActor(Actor):
             self.log.warning(f"[NUIBridge] instrument resolution failed for {symbol!r}: {exc}")
             return None
 
+    def _resolve_instrument_id_exact(self, instrument_id: str) -> "InstrumentId | None":
+        """Resolve only an exact canonical InstrumentId already in the cache."""
+        expected = str(instrument_id or "").strip()
+        if not expected:
+            return None
+        try:
+            matches = [
+                instrument.id
+                for instrument in self.cache.instruments()
+                if str(getattr(instrument, "id", "") or "") == expected
+            ]
+        except Exception as exc:
+            self.log.warning(
+                f"[NUIBridge] exact instrument resolution failed for {expected!r}: {exc}",
+            )
+            return None
+        return matches[0] if len(matches) == 1 else None
+
     def _maybe_trigger_orphan_close_on_flat(self, report) -> None:
         """
         Event-driven close (R1 F1): when a per-instrument FLAT we SOLICITED for
@@ -3339,38 +6107,65 @@ class NUIBridgeActor(Actor):
         duplicate FLAT report cannot re-trigger.
         """
         try:
-            iid = str(getattr(report, "instrument_id", "") or "")
-            if not iid:
+            row = self._position_status_report_to_row(report)
+            route = (
+                str(row.get("venue") or "").strip().upper(),
+                str(row.get("account_id") or "").strip(),
+                str(row.get("position_mode") or "").strip().upper(),
+                str(row.get("instrument_id") or "").strip(),
+            )
+            if not all(route) or route[2] not in {"HEDGING", "NETTING"}:
                 return
             # Only a freshly-confirmed FLAT that we requested via the orphan path.
-            if iid not in self._venue_flat_confirmed_ns:
+            if route not in self._venue_flat_confirmed_ns:
                 return
-            requested_ns = int(self._last_flat_report_request_ns.get(iid, 0) or 0)
+            requested_ns = int(self._last_flat_report_request_ns.get(route, 0) or 0)
             if requested_ns <= 0:
                 return
             if (self.clock.timestamp_ns() - requested_ns) > self._orphan_flat_max_age_ns():
                 return  # solicitation too old — a routine flat, not an active orphan wait
             # Consume the solicitation so repeated FLAT reports don't re-trigger.
-            self._last_flat_report_request_ns.pop(iid, None)
+            self._last_flat_report_request_ns.pop(route, None)
             self._run_reconciliation_cycle()
         except Exception as exc:
             self.log.warning(f"[NUIBridge] orphan-close FLAT trigger failed: {exc}")
 
-    def _request_venue_position_report(self, instrument_id: "InstrumentId") -> None:
+    def _request_venue_position_report(
+        self,
+        instrument_id: "InstrumentId",
+        *,
+        expected_route: tuple[str, str, str, str],
+    ) -> None:
         """
         Request a fresh per-instrument venue position report via the NT-core
         ``ExecEngine.generate_position_report`` endpoint. The report is published to
         ``reports.execution.{venue}.{symbol}`` and captured by ``_on_execution_report``.
-        Throttled per-instrument by the same cooldown as the native-recon request.
+        Throttled by exact expected venue/account/mode/instrument route. The
+        legacy command itself cannot target an account, so only a response with
+        the same exact route can consume the solicitation marker.
         """
         try:
             now_ns = self.clock.timestamp_ns()
             iid_key = str(instrument_id)
+            route_key = tuple(str(value or "").strip() for value in expected_route)
+            if (
+                len(route_key) != 4
+                or not all(route_key)
+                or route_key[2].upper() not in {"HEDGING", "NETTING"}
+                or route_key[3] != iid_key
+            ):
+                return
+            route_key = (
+                route_key[0].upper(),
+                route_key[1],
+                route_key[2].upper(),
+                route_key[3],
+            )
             cooldown_ns = int(
                 max(0, int(getattr(self.config, "recon_native_trigger_cooldown_ms", 3000) or 0))
                 * 1_000_000,
             )
-            last_ns = int(self._last_flat_report_request_ns.get(iid_key, 0) or 0)
+            last_ns = int(self._last_flat_report_request_ns.get(route_key, 0) or 0)
             if cooldown_ns and (now_ns - last_ns) < cooldown_ns:
                 return
             trader_id_raw = getattr(self, "trader_id", None)
@@ -3384,21 +6179,32 @@ class NUIBridgeActor(Actor):
                 ts_init=now_ns,
             )
             self._msgbus.send(endpoint="ExecEngine.generate_position_report", msg=command)
-            self._last_flat_report_request_ns[iid_key] = now_ns
+            self._last_flat_report_request_ns[route_key] = now_ns
         except Exception as exc:
             self.log.warning(
                 f"[NUIBridge] venue position-report request failed for {instrument_id}: {exc}",
             )
 
     def _native_snapshot_is_fresh(self, venue_positions: list[dict[str, Any]] | None) -> bool:
-        ts_ns = int(self._native_mass_status_ts_ns or self._native_position_reports_ts_ns or 0)
+        now_ns = self.clock.timestamp_ns()
+        scoped_timestamps = getattr(self, "_native_mass_status_ts_by_scope", {})
+        scopes = {
+            tuple(row.get("_native_mass_scope") or ())
+            for row in (venue_positions or [])
+            if isinstance(row, Mapping) and row.get("_native_mass_scope")
+        }
+        if scopes:
+            timestamps = [int(scoped_timestamps.get(scope, 0) or 0) for scope in scopes]
+            ts_ns = min(timestamps) if timestamps and all(timestamps) else 0
+        else:
+            ts_ns = int(self._native_mass_status_ts_ns or self._native_position_reports_ts_ns or 0)
         if ts_ns <= 0:
             return False
         max_age_ns = int(
             max(1, int(getattr(self.config, "recon_native_snapshot_max_age_secs", 120) or 120))
             * 1_000_000_000,
         )
-        return (self.clock.timestamp_ns() - ts_ns) <= max_age_ns
+        return (now_ns - ts_ns) <= max_age_ns
 
     def _publish_venue_positions_snapshot(self, venue_positions: list[dict[str, Any]] | None) -> None:
         ts_ms = int(self.clock.timestamp_ns() // 1_000_000)
@@ -3418,6 +6224,12 @@ class NUIBridgeActor(Actor):
             if not isinstance(row, dict):
                 continue
             pos_rows.append({
+                "client_id": row.get("client_id"),
+                "venue": row.get("venue"),
+                "account_id": row.get("account_id"),
+                "position_mode": row.get("position_mode"),
+                "instrument_id": row.get("instrument_id"),
+                "nt_position_id": row.get("nt_position_id"),
                 "venue_symbol": row.get("venue_symbol"),
                 "logical_symbol": row.get("logical_symbol"),
                 "direction": row.get("direction"),
@@ -3448,6 +6260,10 @@ class NUIBridgeActor(Actor):
         normalizer = _import_normalize_symbol()
         iid_str = str(getattr(report, "instrument_id", "") or "")
         venue_symbol = str(getattr(getattr(report, "instrument_id", None), "symbol", "") or "")
+        venue_obj = getattr(getattr(report, "instrument_id", None), "venue", None)
+        venue = str(getattr(venue_obj, "value", None) or venue_obj or "").strip().upper()
+        if not venue and "." in iid_str:
+            venue = iid_str.rsplit(".", 1)[-1].strip().upper()
         logical_symbol = normalizer(venue_symbol or iid_str) if normalizer else iid_str
         side_raw = str(getattr(report, "position_side", "") or "").lower()
         if "short" in side_raw:
@@ -3462,6 +6278,9 @@ class NUIBridgeActor(Actor):
         entry_price = str(avg_px_open) if avg_px_open is not None else "0"
         return {
             "instrument_id": iid_str,
+            "venue": venue,
+            "account_id": str(getattr(report, "account_id", "") or "").strip(),
+            "position_mode": str(getattr(self.config, "oms_type", "") or "").strip().upper(),
             "venue_symbol": venue_symbol or iid_str.split(".", 1)[0],
             "logical_symbol": logical_symbol,
             "direction": direction,
@@ -3475,72 +6294,165 @@ class NUIBridgeActor(Actor):
             "ts_event_ns": int(getattr(report, "ts_last", 0) or getattr(report, "ts_init", 0) or 0),
         }
 
-    def _capture_native_position_report(self, report: PositionStatusReport) -> None:
-        row = self._position_status_report_to_row(report)
+    def _capture_native_position_report(
+        self,
+        report: PositionStatusReport,
+        *,
+        mass_scope: tuple[str, str, str, str] | None = None,
+    ) -> None:
+        row = dict(self._position_status_report_to_row(report))
+        if mass_scope is not None:
+            row["client_id"] = mass_scope[0]
+            row["_native_mass_scope"] = mass_scope
         if str(row.get("logical_symbol", "")).upper() in _STABLECOIN_LOGICAL_SYMBOLS:
             return  # quote-currency cash, not a position; see _STABLECOIN_LOGICAL_SYMBOLS
-        instrument_id = str(row["instrument_id"])
-        # Composite (instrument_id, direction) key so hedge-mode venues that
-        # carry simultaneous LONG and SHORT positions on the same instrument
-        # don't clobber each other. `direction` is normalised to long/short/
-        # flat by `_position_status_report_to_row`.
+        venue = str(row.get("venue") or "").strip().upper()
+        account_id = str(row.get("account_id") or "").strip()
+        position_mode = str(row.get("position_mode") or "").strip().upper()
+        instrument_id = str(row.get("instrument_id") or "").strip()
         direction = str(row.get("direction") or "").lower() or "long"
+        if (
+            not venue
+            or not account_id
+            or position_mode not in {"HEDGING", "NETTING"}
+            or not instrument_id
+            or direction not in {"long", "short", "flat"}
+        ):
+            return
+        scope = (venue, account_id, position_mode, instrument_id)
+        now_ns = self.clock.timestamp_ns()
         if Decimal(str(row["quantity"])) == 0:
-            # CodeRabbit fix (2026-05-01): a flat report (qty=0) means the
-            # venue has no position on this instrument in any direction. Pop
-            # ALL entries for this instrument_id so stale (instrument_id,
-            # "long") / ("short") rows don't survive a transition to flat.
+            # A flat report applies only to this exact broker/account/mode/
+            # instrument route. Pop both hedge sides inside that scope without
+            # touching the same instrument on another route.
             keys_to_remove = [
-                k for k in self._native_position_reports if k[0] == instrument_id
+                k for k in self._native_position_reports if k[:4] == scope
             ]
             for k in keys_to_remove:
                 self._native_position_reports.pop(k, None)
-            # Option A: a FLAT report also invalidates any stale PRESENT confirmation
-            # for this instrument, so a since-closed position can never be stamped
-            # 'venue_present' off an old report (mirror of the flat-pop above).
-            for k in [k for k in self._venue_present_confirmed_ns if k[0] == instrument_id]:
+            for k in [k for k in self._venue_present_confirmed_ns if k[:4] == scope]:
                 self._venue_present_confirmed_ns.pop(k, None)
-            # Durable orphan-close: record an EXPLICIT, recent per-instrument FLAT.
-            # This is venue-truth (the adapter only synthesizes qty=0 on a successful
-            # query; an errored query yields no report at all), so it is the ONLY
-            # signal safe to close an orphan on.
-            self._venue_flat_confirmed_ns[instrument_id] = self.clock.timestamp_ns()
+            self._venue_flat_confirmed_ns[scope] = now_ns
         else:
-            self._native_position_reports[(instrument_id, direction)] = row
-            # Option A (Layer 2): record an EXPLICIT, recent per-instrument PRESENT so a
-            # cache-invisible PG row for this instrument+direction can be positively
-            # stamped 'venue_present' this window instead of orphan-close limbo.
-            self._venue_present_confirmed_ns[(instrument_id, direction)] = self.clock.timestamp_ns()
-            # Instrument is OPEN on the venue → it is NOT flat; drop any stale flat
-            # confirmation so it can never be orphan-closed while a position exists.
-            # NOTE (pre-existing hedge asymmetry, R1 #3): FLAT is tracked per-instrument
-            # while PRESENT is per-(instrument, direction). In hedge mode a LONG-present
-            # report thus clears the instrument-level FLAT that a simultaneous SHORT-flat
-            # set — the SHORT orphan then re-defers until its own fresh report arrives
-            # (fail-safe: it never wrongly closes, only re-verifies a cycle later). Full
-            # per-direction FLAT tracking is a Phase-G/follow-up item, not this change.
-            self._venue_flat_confirmed_ns.pop(instrument_id, None)
-        self._native_position_reports_ts_ns = self.clock.timestamp_ns()
+            try:
+                resolver = getattr(self, "_resolve_nt_position_for_report", None)
+                nt_position = resolver(report) if callable(resolver) else None
+            except Exception:
+                nt_position = None
+            row["nt_position_id"] = str(
+                getattr(nt_position, "id", "") or row.get("nt_position_id") or "",
+            ).strip()
+            row["nt_strategy_id"] = str(
+                getattr(nt_position, "strategy_id", "") or "",
+            ).strip()
+            row["opening_order_id"] = str(
+                getattr(nt_position, "opening_order_id", "") or "",
+            ).strip()
+            native_key = (*scope, direction)
+            self._native_position_reports[native_key] = row
+            self._venue_present_confirmed_ns[native_key] = now_ns
+            self._venue_flat_confirmed_ns.pop(scope, None)
+        self._native_position_reports_ts_ns = now_ns
 
-    def _capture_native_mass_status(self, report: ExecutionMassStatus) -> None:
-        self._native_position_reports.clear()
-        # Option A (CR-1): a mass-status is the full account snapshot. A position that
-        # closed since the last snapshot is simply ABSENT here (no explicit per-symbol
-        # FLAT is generated for it), so clear the PRESENT confirmations too — otherwise
-        # a since-closed instrument would keep a stale 'venue_present' confirmation for
-        # up to the freshness window and be briefly (and wrongly) stamped venue_present
-        # instead of orphan-closed. Each still-open position is re-confirmed present
-        # below via _capture_native_position_report. (Mirrors the reports.clear() above;
-        # FLAT confirmations are intentionally NOT cleared — they are consumed by the
-        # tight-window flat gate and a real re-open drops them via the present branch.)
-        self._venue_present_confirmed_ns.clear()
-        ts_ns = self.clock.timestamp_ns()
-        self._native_mass_status_ts_ns = ts_ns
-        self._native_position_reports_ts_ns = ts_ns
+    def _capture_native_mass_status(self, report: ExecutionMassStatus) -> bool:
+        try:
+            if type(report) is not ExecutionMassStatus:
+                return False
+            if type(report.client_id) is not ClientId:
+                return False
+            if type(report.venue) is not Venue:
+                return False
+            if type(report.account_id) is not AccountId:
+                return False
+            position_reports = report.position_reports
+            if type(position_reports) is not dict:
+                return False
+            staged_children: list[PositionStatusReport] = []
+            for instrument_id, reports in position_reports.items():
+                if type(instrument_id) is not InstrumentId or type(reports) is not list:
+                    return False
+                for position_report in reports:
+                    if type(position_report) is not PositionStatusReport:
+                        return False
+                    if type(position_report.account_id) is not AccountId:
+                        return False
+                    if type(position_report.instrument_id) is not InstrumentId:
+                        return False
+                    if position_report.account_id != report.account_id:
+                        return False
+                    if position_report.instrument_id != instrument_id:
+                        return False
+                    if position_report.instrument_id.venue != report.venue:
+                        return False
+                    staged_children.append(position_report)
+        except Exception:
+            return False
 
-        for position_reports in report.position_reports.values():
-            for position_report in position_reports:
-                self._capture_native_position_report(position_report)
+        client_id = str(report.client_id).strip()
+        venue = str(report.venue).strip().upper()
+        account_id = str(report.account_id).strip()
+        position_mode = str(getattr(self.config, "oms_type", "") or "").strip().upper()
+        if (
+            not client_id
+            or not venue
+            or not account_id
+            or position_mode not in {"HEDGING", "NETTING"}
+        ):
+            self.log.warning(
+                "[NUIBridge] native mass-status route is incomplete/ambiguous; "
+                "snapshot ignored without clearing prior account state",
+            )
+            return False
+        mass_scope = (client_id, venue, account_id, position_mode)
+
+        original_reports = self._native_position_reports
+        original_present = self._venue_present_confirmed_ns
+        original_flat = getattr(self, "_venue_flat_confirmed_ns", {})
+        original_scoped_ts = self._native_mass_status_ts_by_scope
+        original_reports_ts = self._native_position_reports_ts_ns
+        original_mass_ts = self._native_mass_status_ts_ns
+        self._native_position_reports = dict(original_reports)
+        self._venue_present_confirmed_ns = dict(original_present)
+        self._venue_flat_confirmed_ns = dict(original_flat)
+        self._native_mass_status_ts_by_scope = dict(original_scoped_ts)
+
+        try:
+            # A mass-status is complete only for its explicit client/account route.
+            # Replace that scope without erasing another account/client snapshot.
+            keys_to_remove = []
+            for key, existing in self._native_position_reports.items():
+                existing_scope = tuple(existing.get("_native_mass_scope") or ())
+                same_unscoped_route = (
+                    not existing_scope
+                    and str(existing.get("venue") or "").strip().upper() == venue
+                    and str(existing.get("account_id") or "").strip() == account_id
+                    and str(existing.get("position_mode") or "").strip().upper() == position_mode
+                )
+                if existing_scope == mass_scope or same_unscoped_route:
+                    keys_to_remove.append(key)
+            for key in keys_to_remove:
+                self._native_position_reports.pop(key, None)
+                self._venue_present_confirmed_ns.pop(key, None)
+
+            for position_report in staged_children:
+                NUIBridgeActor._capture_native_position_report(
+                    self,
+                    position_report,
+                    mass_scope=mass_scope,
+                )
+            ts_ns = self.clock.timestamp_ns()
+            self._native_mass_status_ts_ns = ts_ns
+            self._native_position_reports_ts_ns = ts_ns
+            self._native_mass_status_ts_by_scope[mass_scope] = ts_ns
+        except Exception:
+            self._native_position_reports = original_reports
+            self._venue_present_confirmed_ns = original_present
+            self._venue_flat_confirmed_ns = original_flat
+            self._native_mass_status_ts_by_scope = original_scoped_ts
+            self._native_position_reports_ts_ns = original_reports_ts
+            self._native_mass_status_ts_ns = original_mass_ts
+            return False
+        return True
 
     def _resolve_nt_position_for_report(self, report: PositionStatusReport):
         venue_position_id = getattr(report, "venue_position_id", None)
@@ -3582,10 +6494,14 @@ class NUIBridgeActor(Actor):
         row = self._position_status_report_to_row(report)
         nt_position = self._resolve_nt_position_for_report(report)
         nt_position_id = str(getattr(nt_position, "id", "") or "")
+        nt_strategy_id = str(getattr(nt_position, "strategy_id", "") or "")
+        opening_order_id = str(getattr(nt_position, "opening_order_id", "") or "")
         NUIBridgeActor._update_live_trade_from_native_row(
             self,
             row,
             nt_position_id=nt_position_id,
+            nt_strategy_id=nt_strategy_id,
+            opening_order_id=opening_order_id,
         )
 
     def _update_live_trade_from_native_row(
@@ -3593,16 +6509,29 @@ class NUIBridgeActor(Actor):
         row: Mapping[str, Any],
         *,
         nt_position_id: str = "",
+        nt_strategy_id: str = "",
+        opening_order_id: str = "",
     ) -> None:
         if not self._pg_available:
             return
 
-        direction = str(row["direction"])
-        if direction == "flat":
+        direction = str(row.get("direction") or "").lower()
+        venue = str(row.get("venue") or "").strip().upper()
+        account_id = str(row.get("account_id") or "").strip()
+        position_mode = str(row.get("position_mode") or "").strip().upper()
+        instrument_id = str(row.get("instrument_id") or "").strip()
+        if (
+            direction not in {"long", "short"}
+            or not nt_position_id
+            or not nt_strategy_id
+            or not opening_order_id
+            or not venue
+            or not account_id
+            or position_mode not in {"HEDGING", "NETTING"}
+            or not instrument_id
+        ):
             return
         pos_dir = -1 if direction == "short" else 1
-        side = "sell" if pos_dir < 0 else "buy"
-        logical_symbol = str(row["logical_symbol"] or "").upper()
 
         def _optional_decimal(value: Any) -> Decimal | None:
             if value is None or value == "":
@@ -3616,63 +6545,36 @@ class NUIBridgeActor(Actor):
             "entry_price": Decimal(str(row["entry_price"])),
             "mark_price": mark_price,
             "unrealized_pnl": unrealized_pnl,
-            "direction": direction,
-            "side": side,
             "pos_dir": pos_dir,
             "strategy_id": self._strategy_id,
-            "symbol": logical_symbol,
+            "venue": venue,
+            "account_id": account_id,
+            "position_mode": position_mode,
+            "instrument_id": instrument_id,
+            "nt_position_id": nt_position_id,
+            "nt_strategy_id": nt_strategy_id,
+            "opening_order_id": opening_order_id,
         }
 
         try:
             with self._pg_conn.cursor() as cur:
-                if nt_position_id:
-                    cur.execute(
-                        """
-                        UPDATE live_trades
-                        SET qty = %(qty)s,
-                            qty_num = %(qty)s,
-                            entry_price = %(entry_price)s,
-                            entry_price_num = %(entry_price)s,
-                            current_price = COALESCE(%(mark_price)s, current_price),
-                            current_price_num = COALESCE(%(mark_price)s, current_price_num),
-                            upnl_usdt = COALESCE(%(unrealized_pnl)s, upnl_usdt),
-                            upnl_usdt_num = COALESCE(%(unrealized_pnl)s, upnl_usdt_num),
-                            last_price_ts = CASE
-                                WHEN %(mark_price)s IS NOT NULL OR %(unrealized_pnl)s IS NOT NULL
-                                THEN now()
-                                ELSE last_price_ts
-                            END,
-                            direction = %(direction)s,
-                            side = %(side)s,
-                            pos_dir = %(pos_dir)s,
-                            recon_status = 'confirmed',
-                            recon_ts = now()
-                        WHERE nt_position_id = %(nt_position_id)s
-                          AND status = 'open'
-                        """,
-                        {**params, "nt_position_id": nt_position_id},
-                    )
-                    if cur.rowcount:
-                        return
-
-                # Backfill nt_position_id when matching by (strategy, symbol,
-                # pos_dir): NULLIF('') coerces an empty incoming id back to
-                # NULL, then COALESCE keeps any existing non-empty value
-                # rather than overwriting a known-good ownership key with a
-                # missing one. See WS-2.1 audit finding (UPSERT was leaving
-                # nt_position_id untouched, causing operator-retry rows to
-                # never re-anchor against the venue PositionStatusReport).
                 cur.execute(
                     """
-                    WITH target AS (
-                        SELECT id
+                    WITH exact_target AS (
+                        SELECT min(id) AS id
                         FROM live_trades
                         WHERE strategy_id = %(strategy_id)s
-                          AND symbol = %(symbol)s
+                          AND venue = %(venue)s
+                          AND account_id = %(account_id)s
+                          AND declared_position_mode = %(position_mode)s
+                          AND position_mode_source = 'runner_config'
+                          AND instrument_id = %(instrument_id)s
+                          AND nt_position_id = %(nt_position_id)s
                           AND pos_dir = %(pos_dir)s
+                          AND nt_strategy_id = %(nt_strategy_id)s
+                          AND opening_order_id = %(opening_order_id)s
                           AND status = 'open'
-                        ORDER BY COALESCE(recon_ts, last_price_ts, entry_ts, created_ts) DESC, id DESC
-                        LIMIT 1
+                        HAVING count(*) = 1
                     )
                     UPDATE live_trades
                     SET qty = %(qty)s,
@@ -3688,86 +6590,12 @@ class NUIBridgeActor(Actor):
                             THEN now()
                             ELSE last_price_ts
                         END,
-                        direction = %(direction)s,
-                        side = %(side)s,
-                        pos_dir = %(pos_dir)s,
-                        nt_position_id = COALESCE(NULLIF(nt_position_id, ''), NULLIF(%(nt_position_id)s, '')),
                         recon_status = 'confirmed',
                         recon_ts = now()
-                    WHERE id IN (SELECT id FROM target)
+                    WHERE id IN (SELECT id FROM exact_target)
                     """,
-                    {**params, "nt_position_id": nt_position_id},
+                    params,
                 )
-                if cur.rowcount:
-                    return
-
-                hint_row = self._fetch_recent_reconciled_closures(self._strategy_id).get(
-                    (logical_symbol, direction),
-                    {},
-                )
-                if not hint_row:
-                    return
-
-                entry_price = params["entry_price"]
-                if entry_price <= 0:
-                    try:
-                        entry_price = Decimal(str(hint_row.get("entry_price") or "0"))
-                    except Exception:
-                        entry_price = Decimal("0")
-                reclaimed_nt_position_id = nt_position_id or str(hint_row.get("nt_position_id") or "")
-                recon_status = "reconciliation_inserted" if entry_price > 0 else "incomplete_basis"
-                # SLBT §6.1 Phase 2.5: ON CONFLICT DO NOTHING replaces the
-                # SELECT-wrapped WHERE NOT EXISTS guard. The new unique
-                # partial index uniq_live_trades_open
-                # (postgres/init/36_live_trades_unique_open.sql) makes the
-                # uniqueness check atomic at the SQL level. DO NOTHING
-                # preserves the existing semantic: a non-zero rowcount
-                # signals "newly reclaimed" (log the info line); a zero
-                # rowcount signals "row already exists, no action needed"
-                # (silent skip). Eliminates the IntegrityError that
-                # WHERE NOT EXISTS could raise under race (caught at
-                # outer except below as a warning + reconnect, losing
-                # the operation noisily).
-                cur.execute(
-                    """
-                    INSERT INTO live_trades
-                        (strategy_id, symbol, venue, side, pos_dir,
-                         entry_price, entry_price_num, qty, qty_num, status, recon_status, recon_ts,
-                         entry_ts, reason, nt_position_id, direction,
-                         current_price, current_price_num, upnl_usdt, upnl_usdt_num, last_price_ts)
-                    VALUES (%s, %s, 'BINANCE', %s, %s,
-                            %s, %s, %s, %s, 'open', %s, now(),
-                            now(), 'Position recorded from venue reconciliation', %s, %s,
-                            %s, %s, %s, %s,
-                            CASE WHEN %s IS NOT NULL OR %s IS NOT NULL THEN now() ELSE NULL END)
-                    ON CONFLICT (strategy_id, symbol, pos_dir)
-                        WHERE status = 'open'
-                    DO NOTHING
-                    """,
-                    (
-                        self._strategy_id,
-                        logical_symbol,
-                        side,
-                        pos_dir,
-                        entry_price,
-                        entry_price,
-                        params["qty"],
-                        params["qty"],
-                        recon_status,
-                        reclaimed_nt_position_id,
-                        direction,
-                        mark_price,
-                        mark_price,
-                        unrealized_pnl,
-                        unrealized_pnl,
-                        mark_price,
-                        unrealized_pnl,
-                    ),
-                )
-                if cur.rowcount:
-                    self.log.info(
-                        f"[NUIBridge] reclaimed managed {logical_symbol} position from native report",
-                    )
         except Exception as exc:
             self.log.warning(f"[NUIBridge] native position report PG update failed: {exc}")
             self._reconnect_pg()
@@ -3777,7 +6605,13 @@ class NUIBridgeActor(Actor):
             return
         for row in list(self._native_position_reports.values()):
             try:
-                NUIBridgeActor._update_live_trade_from_native_row(self, row)
+                NUIBridgeActor._update_live_trade_from_native_row(
+                    self,
+                    row,
+                    nt_position_id=str(row.get("nt_position_id") or "").strip(),
+                    nt_strategy_id=str(row.get("nt_strategy_id") or "").strip(),
+                    opening_order_id=str(row.get("opening_order_id") or "").strip(),
+                )
             except Exception as exc:
                 self.log.warning(f"[NUIBridge] cached native position replay failed: {exc}")
 
@@ -3803,8 +6637,24 @@ class NUIBridgeActor(Actor):
         if direction == "flat":
             return 0
         pos_dir = -1 if direction == "short" else 1
-        logical_symbol = str(row.get("logical_symbol") or "").upper()
-        if not logical_symbol:
+        strategy_id = str(getattr(self, "_strategy_id", "") or "").strip()
+        venue = str(row.get("venue") or "").strip().upper()
+        account_id = str(row.get("account_id") or "").strip()
+        position_mode = str(row.get("position_mode") or "").strip().upper()
+        instrument_id = str(row.get("instrument_id") or "").strip()
+        nt_position_id = str(row.get("nt_position_id") or "").strip()
+        nt_strategy_id = str(row.get("nt_strategy_id") or "").strip()
+        opening_order_id = str(row.get("opening_order_id") or "").strip()
+        if (
+            not strategy_id
+            or not venue
+            or not account_id
+            or position_mode not in {"HEDGING", "NETTING"}
+            or not instrument_id
+            or not nt_position_id
+            or not nt_strategy_id
+            or not opening_order_id
+        ):
             return 0
 
         try:
@@ -3821,16 +6671,29 @@ class NUIBridgeActor(Actor):
             with self._pg_conn.cursor() as cur:
                 cur.execute(
                     """
+                    WITH exact_target AS (
+                        SELECT min(id) AS id
+                        FROM live_trades
+                        WHERE strategy_id = %(strategy_id)s
+                          AND venue = %(venue)s
+                          AND account_id = %(account_id)s
+                          AND declared_position_mode = %(position_mode)s
+                          AND position_mode_source = 'runner_config'
+                          AND instrument_id = %(instrument_id)s
+                          AND nt_position_id = %(nt_position_id)s
+                          AND pos_dir = %(pos_dir)s
+                          AND nt_strategy_id = %(nt_strategy_id)s
+                          AND opening_order_id = %(opening_order_id)s
+                          AND status = 'open'
+                        HAVING count(*) = 1
+                    )
                     UPDATE live_trades
                     SET current_price = %(mark_price)s,
                         current_price_num = %(mark_price)s,
                         upnl_usdt = %(unrealized_pnl)s,
                         upnl_usdt_num = %(unrealized_pnl)s,
                         last_price_ts = now()
-                    WHERE strategy_id = %(strategy_id)s
-                      AND symbol = %(symbol)s
-                      AND pos_dir = %(pos_dir)s
-                      AND status = 'open'
+                    WHERE id IN (SELECT id FROM exact_target)
                       AND ABS(COALESCE(qty_num, qty, 0)::numeric - %(qty)s) <= 0.00000001
                       AND (
                           %(entry_price)s <= 0
@@ -3838,8 +6701,14 @@ class NUIBridgeActor(Actor):
                       )
                     """,
                     {
-                        "strategy_id": self._strategy_id,
-                        "symbol": logical_symbol,
+                        "strategy_id": strategy_id,
+                        "venue": venue,
+                        "account_id": account_id,
+                        "position_mode": position_mode,
+                        "instrument_id": instrument_id,
+                        "nt_position_id": nt_position_id,
+                        "nt_strategy_id": nt_strategy_id,
+                        "opening_order_id": opening_order_id,
                         "pos_dir": pos_dir,
                         "qty": qty,
                         "entry_price": entry_price,
@@ -3904,94 +6773,14 @@ class NUIBridgeActor(Actor):
         *,
         snapshot_ts_ns: int,
     ) -> int:
-        """Close PG-open rows when signed broker truth has no matching position.
+        """Fail closed: an account-wide snapshot cannot close journal rows.
 
-        This is deliberately account-wide and absence-only: if Binance reports no
-        nonzero position for the row's symbol/direction, the row cannot have live
-        broker uPnL. If Binance does report a position, ownership may be shared or
-        ambiguous, so this method leaves the row untouched.
+        The legacy REST shape lacks the immutable venue/account/mode/instrument
+        tuple required to prove which journal identity is absent.  It remains
+        available for non-destructive telemetry only.
         """
-        if not self._pg_available:
-            return 0
-
-        open_keys = NUIBridgeActor._venue_position_open_keys(self, venue_positions)
-        snapshot_epoch = float(snapshot_ts_ns) / 1_000_000_000
-        closed = 0
-        lock = getattr(self, "_pg_lock", None)
-        if lock is not None:
-            lock.acquire()
-        old_autocommit = getattr(self._pg_conn, "autocommit", True)
-        try:
-            if old_autocommit:
-                try:
-                    self._pg_conn.rollback()
-                except Exception:
-                    pass
-                self._pg_conn.autocommit = False
-            with self._pg_conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT id, symbol, pos_dir
-                    FROM live_trades
-                    WHERE strategy_id = %s
-                      AND status = 'open'
-                      AND created_ts <= to_timestamp(%s)
-                    ORDER BY id
-                    """,
-                    (self._strategy_id, snapshot_epoch),
-                )
-                rows = list(cur.fetchall() or [])
-                for row in rows:
-                    row_get = row.get if hasattr(row, "get") else None
-                    row_id = row_get("id") if row_get else row[0]
-                    symbol = str((row_get("symbol") if row_get else row[1]) or "").upper().strip()
-                    if "." in symbol:
-                        symbol = symbol.split(".", 1)[0]
-                    if "-" in symbol:
-                        symbol = symbol.split("-", 1)[0]
-                    if symbol.endswith("USDT"):
-                        symbol = symbol[:-4]
-                    pos_dir = int((row_get("pos_dir") if row_get else row[2]) or 1)
-                    direction = "long" if pos_dir >= 1 else "short"
-                    if not symbol or (symbol, direction) in open_keys:
-                        continue
-                    cur.execute(
-                        """
-                        UPDATE live_trades
-                        SET status = 'closed',
-                            recon_status = 'venue_absent_closed',
-                            recon_ts = now(),
-                            exit_ts = COALESCE(exit_ts, now()),
-                            exit_ts_ns = COALESCE(
-                                exit_ts_ns,
-                                (extract(epoch from now())*1000000000)::bigint
-                            ),
-                            upnl_usdt = 0,
-                            upnl_usdt_num = 0,
-                            reason = 'Position closed: signed broker snapshot reports no open venue position'
-                        WHERE id = %s
-                          AND status = 'open'
-                        """,
-                        (row_id,),
-                    )
-                    closed += int(cur.rowcount or 0)
-            self._pg_conn.commit() if hasattr(self._pg_conn, "commit") else None
-            return closed
-        except Exception as exc:
-            self.log.warning(f"[NUIBridge] venue-absent close failed: {exc}")
-            try:
-                self._pg_conn.rollback() if hasattr(self._pg_conn, "rollback") else None
-            except Exception:
-                pass
-            self._reconnect_pg()
-            return 0
-        finally:
-            try:
-                self._pg_conn.autocommit = old_autocommit
-            except Exception:
-                pass
-            if lock is not None:
-                lock.release()
+        del venue_positions, snapshot_ts_ns
+        return 0
 
     def _sync_venue_position_details_to_pg(self) -> int:
         if not self._pg_available:
@@ -4050,8 +6839,8 @@ class NUIBridgeActor(Actor):
 
         Returns: summary dict with counts of `inserted`, `qty_synced`,
             `closed`, `race_recovered` (SLBT §6.1 NEW-1 race-guard
-            recovered via ON CONFLICT DO UPDATE — see ON CONFLICT block
-            below), and `verified` (open rows stamped 'cache_verified' this
+            recovered by an exact full-identity re-read after an INSERT race),
+            and `verified` (open rows stamped 'cache_verified' this
             cycle — the steady-state clean-match transition stamp).
             If rolling back postgres/init/36_live_trades_unique_open.sql,
             revert this commit FIRST per postgres/rollback/
@@ -4133,6 +6922,12 @@ class NUIBridgeActor(Actor):
             # the canonical string in `.value`). Falls back to str(iid) for
             # custom types. Both production InstrumentId and test stubs work.
             iid_value = getattr(iid, "value", None) or str(iid or "")
+            venue_obj = getattr(iid, "venue", None)
+            venue = str(
+                getattr(venue_obj, "value", None) or venue_obj or ""
+            ).strip().upper()
+            if not venue and "." in str(iid_value):
+                venue = str(iid_value).rsplit(".", 1)[-1].strip().upper()
             logical = _norm(sym_value)
             side_raw = str(getattr(pos, "side", "") or "").lower()
             direction = "short" if "short" in side_raw or "sell" in side_raw else "long"
@@ -4149,6 +6944,9 @@ class NUIBridgeActor(Actor):
                 "entry_price": entry_price,
                 "nt_position_id": str(getattr(pos, "id", "") or ""),
                 "instrument_id": str(iid_value or ""),
+                "venue": venue,
+                "account_id": str(getattr(pos, "account_id", "") or ""),
+                "nt_strategy_id": str(getattr(pos, "strategy_id", "") or ""),
                 "venue_symbol": str(sym_value or ""),
                 "opening_order_id": str(getattr(pos, "opening_order_id", "") or ""),
             }
@@ -4191,15 +6989,98 @@ class NUIBridgeActor(Actor):
             rank_ts = row.get("rank_ts") or row.get("entry_ts") or row.get("created_ts") or ""
             return (str(rank_ts), int(row.get("id") or 0))
 
-        # Build PG-side key set EARLY so the cache filter (rule b) can consult
-        # log truth. Key shape `(symbol_upper, direction)` matches the
-        # `(logical, direction)` shape used by cache_index (both upper, USDT-
-        # stripped via _norm and via PG's already-logical `symbol` column).
-        # pg_index is dict-of-list so duplicate (symbol, direction) PG rows
-        # (e.g. orphans not yet closed) are all preserved for the orphan-close
-        # pass below. INSERT/UPDATE branches use the first row defensively.
-        pg_index: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        pg_open_keys: set[tuple[str, str]] = set()
+        declared_mode = str(getattr(self.config, "oms_type", "") or "").strip().upper()
+        expected_nt_strategy_id = str(
+            getattr(self, "_configured_nt_strategy_id", "")
+            or nt_strategy_id_obj
+            or ""
+        )
+        expected_order_tag = str(getattr(self, "_order_id_tag", "") or "").upper()
+
+        def _projection_key(
+            *,
+            manager_strategy_id: object,
+            nt_strategy_id: object,
+            venue: object,
+            account_id: object,
+            position_mode: object,
+            position_mode_source: object,
+            instrument_id: object,
+            cache_position_id: object,
+            opening_client_order_id: object,
+        ) -> tuple[str, str, str, str, str, str, str, str, str] | None:
+            values = (
+                str(manager_strategy_id or "").strip(),
+                str(nt_strategy_id or "").strip(),
+                str(venue or "").strip().upper(),
+                str(account_id or "").strip(),
+                str(position_mode or "").strip().upper(),
+                str(position_mode_source or "").strip(),
+                str(instrument_id or "").strip(),
+                str(cache_position_id or "").strip(),
+                str(opening_client_order_id or "").strip(),
+            )
+            if (
+                any(not value for value in values)
+                or values[4] not in {"HEDGING", "NETTING"}
+                or values[5] != "runner_config"
+            ):
+                return None
+            return values
+
+        def _broker_identity_key(
+            *,
+            venue: object,
+            account_id: object,
+            position_mode: object,
+            instrument_id: object,
+            cache_position_id: object,
+        ) -> tuple[str, str, str, str, str] | None:
+            values = (
+                str(venue or "").strip().upper(),
+                str(account_id or "").strip(),
+                str(position_mode or "").strip().upper(),
+                str(instrument_id or "").strip(),
+                str(cache_position_id or "").strip(),
+            )
+            if any(not value for value in values) or values[2] not in {"HEDGING", "NETTING"}:
+                return None
+            return values
+
+        def _duplicate_owner_key(row: Mapping[str, Any]) -> tuple[str, str, str, str, str, str] | None:
+            if _projection_key(
+                manager_strategy_id=row.get("strategy_id"),
+                nt_strategy_id=row.get("nt_strategy_id"),
+                venue=row.get("venue"),
+                account_id=row.get("account_id"),
+                position_mode=row.get("declared_position_mode"),
+                position_mode_source=row.get("position_mode_source"),
+                instrument_id=row.get("instrument_id"),
+                cache_position_id=row.get("nt_position_id"),
+                opening_client_order_id=row.get("opening_order_id"),
+            ) is None:
+                return None
+            if str(row.get("position_mode_source") or "").strip() != "runner_config":
+                return None
+            return (
+                str(row.get("venue") or "").strip().upper(),
+                str(row.get("account_id") or "").strip(),
+                str(row.get("declared_position_mode") or "").strip().upper(),
+                str(row.get("instrument_id") or "").strip(),
+                str(row.get("nt_position_id") or "").strip(),
+                str(row.get("opening_order_id") or "").strip(),
+            )
+
+        # Identity-bearing cache projection uses only the complete immutable
+        # scope.  The coarse symbol/direction index is retained exclusively for
+        # the legacy non-identity orphan-close lane below.
+        pg_index: dict[
+            tuple[str, str, str, str, str, str, str, str, str],
+            list[dict[str, Any]],
+        ] = {}
+        pg_orphan_index: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        pg_incomplete_coarse_keys: set[tuple[str, str]] = set()
+        pg_broker_identity_keys: set[tuple[str, str, str, str, str]] = set()
         for row in pg_open:
             try:
                 symbol = str(row.get("symbol") or "").upper().strip()
@@ -4207,12 +7088,42 @@ class NUIBridgeActor(Actor):
                 direction = "long" if pos_dir >= 1 else "short"
                 if not symbol:
                     continue
-                pg_index.setdefault((symbol, direction), []).append(row)
-                pg_open_keys.add((symbol, direction))
+                coarse_key = (symbol, direction)
+                pg_orphan_index.setdefault(coarse_key, []).append(row)
+                exact_key = _projection_key(
+                    manager_strategy_id=row.get("strategy_id"),
+                    nt_strategy_id=row.get("nt_strategy_id"),
+                    venue=row.get("venue"),
+                    account_id=row.get("account_id"),
+                    position_mode=row.get("declared_position_mode"),
+                    position_mode_source=row.get("position_mode_source"),
+                    instrument_id=row.get("instrument_id"),
+                    cache_position_id=row.get("nt_position_id"),
+                    opening_client_order_id=row.get("opening_order_id"),
+                )
+                if (
+                    exact_key is not None
+                ):
+                    pg_index.setdefault(exact_key, []).append(row)
+                    broker_key = _broker_identity_key(
+                        venue=row.get("venue"),
+                        account_id=row.get("account_id"),
+                        position_mode=row.get("declared_position_mode"),
+                        instrument_id=row.get("instrument_id"),
+                        cache_position_id=row.get("nt_position_id"),
+                    )
+                    if broker_key is not None:
+                        pg_broker_identity_keys.add(broker_key)
+                else:
+                    pg_incomplete_coarse_keys.add(coarse_key)
             except Exception as exc:
                 self.log.warning(f"[NUIBridge] pg row key build failed: {exc}")
 
-        cache_index: dict[tuple[str, str], dict[str, Any]] = {}
+        cache_index: dict[
+            tuple[str, str, str, str, str, str, str, str, str],
+            dict[str, Any],
+        ] = {}
+        cache_orphan_keys: set[tuple[str, str]] = set()
         for pos in cache_positions:
             try:
                 logical, direction, payload = _pos_key(pos)
@@ -4260,19 +7171,71 @@ class NUIBridgeActor(Actor):
                         f"belongs to a sibling strategy"
                     )
                     continue
-                log_truth_key = (logical.upper(), direction)
-                rule_a_pass = _has_strategy_prefix(nt_pos_id)
-                rule_b_pass = log_truth_key in pg_open_keys
+                coarse_key = (logical.upper(), direction)
+                exact_key = _projection_key(
+                    manager_strategy_id=self._strategy_id,
+                    nt_strategy_id=payload.get("nt_strategy_id"),
+                    venue=payload.get("venue"),
+                    account_id=payload.get("account_id"),
+                    position_mode=declared_mode,
+                    position_mode_source="runner_config",
+                    instrument_id=payload.get("instrument_id"),
+                    cache_position_id=nt_pos_id,
+                    opening_client_order_id=opening_order_id,
+                )
+                broker_key = _broker_identity_key(
+                    venue=payload.get("venue"),
+                    account_id=payload.get("account_id"),
+                    position_mode=declared_mode,
+                    instrument_id=payload.get("instrument_id"),
+                    cache_position_id=nt_pos_id,
+                )
+                if (
+                    exact_key not in pg_index
+                    and (
+                        coarse_key in pg_incomplete_coarse_keys
+                        or broker_key in pg_broker_identity_keys
+                    )
+                ):
+                    # Never create a second open record over an existing
+                    # symbol/direction row whose immutable scope is incomplete
+                    # or different.  Coarse membership suppresses destructive
+                    # close only; it cannot authorize identity mutation.
+                    cache_orphan_keys.add(coarse_key)
+                    self.log.warning(
+                        f"[NUIBridge] cache projection quarantined for {logical} "
+                        f"{direction}: an open journal row exists but its exact "
+                        f"identity scope does not match",
+                    )
+                    continue
+                identity_complete = (
+                    exact_key is not None
+                    and expected_nt_strategy_id
+                    and payload.get("nt_strategy_id") == expected_nt_strategy_id
+                    and expected_order_tag
+                    and _extract_nt_client_order_tag(opening_order_id)
+                    == expected_order_tag
+                )
+                # A locally tagged order is routing evidence, not position
+                # ownership proof.  Rule (a) still requires a canonical
+                # strategy/recovery PositionId marker; a NETTING-default id
+                # can be admitted only through an existing journal row.
+                rule_a_pass = bool(identity_complete and _has_strategy_prefix(nt_pos_id))
+                rule_b_pass = exact_key in pg_index if exact_key is not None else False
                 if not (rule_a_pass or rule_b_pass):
                     self.log.warning(
                         f"[NUIBridge] log-truth skip foreign cache position: "
                         f"nt_position_id={nt_pos_id!r} logical={logical} "
-                        f"dir={direction}; no strategy-prefix (rule a) and "
-                        f"no matching open log row (rule b) — likely cross-"
-                        f"strategy phantom from shared venue account",
+                        f"dir={direction}; incomplete/non-local identity (rule a) "
+                        f"and no exact open journal scope (rule b)",
                     )
                     continue
-                cache_index[(logical, direction)] = payload
+                if exact_key is None:
+                    continue
+                payload["logical_symbol"] = logical
+                payload["direction"] = direction
+                cache_index[exact_key] = payload
+                cache_orphan_keys.add(coarse_key)
             except Exception as exc:
                 self.log.warning(f"[NUIBridge] cache position key build failed: {exc}")
 
@@ -4317,80 +7280,111 @@ class NUIBridgeActor(Actor):
             with self._pg_conn.cursor() as cur:
                 # 4a. Cache → PG: INSERT new, UPDATE aggregate position drift
                 for key, payload in cache_index.items():
-                    logical, direction = key
+                    logical = str(payload["logical_symbol"])
+                    direction = str(payload["direction"])
                     if key not in pg_index:
                         # INSERT new managed position from Cache truth
                         side = "buy" if direction == "long" else "sell"
                         pos_dir = 1 if direction == "long" else -1
                         qty = float(payload["qty"])
                         entry_price = payload["entry_price"]
+                        mode_source = "runner_config"
                         # SLBT §6.1 NEW-1: ON CONFLICT path closes the
                         # TOCTOU race between this INSERT (cache snapshot)
                         # and pg_trade_writer.py:218 (strategy-fill INSERT
                         # advisory-locked only on nt_position_id). The unique
                         # partial index uniq_live_trades_open
                         # (postgres/init/36_live_trades_unique_open.sql)
-                        # makes the second INSERT atomically fall through
-                        # to UPDATE — qty syncs to the cache snapshot
-                        # (truth via NT cache) and recon_status records
-                        # the race-recovery for audit. RETURNING xmax=0
-                        # distinguishes a true INSERT (xmax=0) from a
-                        # conflict-driven UPDATE (xmax!=0) so the summary
-                        # counter is accurate. Don't overwrite entry_price:
-                        # the existing row's entry_price came from the
-                        # actual fill event (PgTradeWriter), which is more
-                        # authoritative than the cache projection.
+                        # makes the second INSERT atomically do nothing. A
+                        # conflict is adopted only after an exact nine-field
+                        # identity re-read proves one winner; that winner may
+                        # then receive non-identity cache quantity telemetry.
                         cur.execute(
                             """
                             INSERT INTO live_trades
                                 (strategy_id, symbol, venue, side, pos_dir,
                                  entry_price, entry_price_num, qty, qty_num,
                                  status, recon_status, recon_ts,
-                                 entry_ts, reason, nt_position_id, direction)
-                            VALUES (%s, %s, 'BINANCE', %s, %s,
+                                 entry_ts, reason, nt_position_id, direction,
+                                 opening_order_id, account_id,
+                                 declared_position_mode, position_mode_source,
+                                 instrument_id, nt_strategy_id)
+                            VALUES (%s, %s, %s, %s, %s,
                                     %s, %s, %s, %s,
                                     'open', 'cache_projected', now(),
                                     now(), 'Position recorded from live engine state',
-                                    %s, %s)
-                            ON CONFLICT (strategy_id, symbol, pos_dir)
-                                WHERE status = 'open'
-                            DO UPDATE SET
-                                qty          = EXCLUDED.qty,
-                                qty_num      = EXCLUDED.qty_num,
-                                recon_status = 'cache_projected_recovered',
-                                recon_ts     = now(),
-                                nt_position_id = COALESCE(
-                                    NULLIF(live_trades.nt_position_id, ''),
-                                    NULLIF(EXCLUDED.nt_position_id, '')
-                                )
+                                    %s, %s, %s, %s, %s, %s, %s, %s)
+                            ON CONFLICT DO NOTHING
                             RETURNING (xmax = 0) AS was_insert
                             """,
                             (
-                                self._strategy_id, logical, side, pos_dir,
+                                self._strategy_id, logical, payload["venue"], side, pos_dir,
                                 entry_price, entry_price, qty, qty,
                                 payload["nt_position_id"], direction,
+                                payload["opening_order_id"] or None,
+                                payload["account_id"] or None,
+                                declared_mode,
+                                mode_source,
+                                payload["instrument_id"] or None,
+                                payload["nt_strategy_id"] or None,
                             ),
                         )
                         row = cur.fetchone()
                         if row is not None:
-                            if row[0]:  # xmax=0 → true INSERT
+                            if row[0]:
                                 summary["inserted"] += 1
-                            else:       # xmax!=0 → conflict, DO UPDATE ran
-                                summary["race_recovered"] += 1
-                                self.log.warning(
-                                    f"[NUIBridge] race recovered: "
-                                    f"{self._strategy_id} {logical} "
-                                    f"({direction}) cache INSERT conflicted "
-                                    f"with PgTradeWriter — qty synced to "
-                                    f"{qty} via ON CONFLICT DO UPDATE"
+                        else:
+                            cur.execute(
+                                """
+                                SELECT min(id) AS id
+                                FROM live_trades
+                                WHERE strategy_id = %s
+                                  AND nt_strategy_id = %s
+                                  AND venue = %s
+                                  AND account_id = %s
+                                  AND declared_position_mode = %s
+                                  AND position_mode_source = %s
+                                  AND instrument_id = %s
+                                  AND nt_position_id = %s
+                                  AND opening_order_id = %s
+                                  AND status = 'open'
+                                HAVING count(*) = 1
+                                """,
+                                (
+                                    self._strategy_id,
+                                    payload["nt_strategy_id"],
+                                    payload["venue"],
+                                    payload["account_id"],
+                                    declared_mode,
+                                    mode_source,
+                                    payload["instrument_id"],
+                                    payload["nt_position_id"],
+                                    payload["opening_order_id"],
+                                ),
+                            )
+                            winner = cur.fetchone()
+                            if winner is not None:
+                                cur.execute(
+                                    """
+                                    UPDATE live_trades
+                                    SET qty = %s,
+                                        qty_num = %s,
+                                        recon_status = 'cache_race_recovered',
+                                        recon_ts = now()
+                                    WHERE id = %s AND status = 'open'
+                                    """,
+                                    (qty, qty, winner[0]),
                                 )
+                                if cur.rowcount > 0:
+                                    summary["race_recovered"] += 1
                     else:
                         # UPDATE aggregate qty/entry if drift > tolerance.
-                        # pg_index[key] is a list (CodeRabbit fix for duplicate
-                        # (symbol, direction) rows). Take the first; duplicates
-                        # are handled by the orphan-close pass below.
+                        # The exact-scope index is a list defensively; a valid
+                        # complete-scope uniqueness constraint should make this
+                        # one row.
                         pg_row = pg_index[key][0]
-                        other_rank = other_open_ranks.get(key)
+                        broker_key = _duplicate_owner_key(pg_row)
+                        other_rank = other_open_ranks.get(broker_key)
                         if other_rank and _pg_open_rank_key(other_rank) > _pg_open_rank_key(pg_row):
                             self.log.warning(
                                 f"[NUIBridge] skip cache sync for stale duplicate owner: "
@@ -4434,15 +7428,13 @@ class NUIBridgeActor(Actor):
                                             ELSE entry_price_num
                                         END,
                                         recon_status = 'cache_qty_synced',
-                                        recon_ts = now(),
-                                        nt_position_id = COALESCE(NULLIF(nt_position_id, ''), NULLIF(%s, ''))
+                                        recon_ts = now()
                                     WHERE id = %s AND status = 'open'
                                     """,
                                     (
                                         float(cache_qty), float(cache_qty),
                                         float(cache_entry), float(cache_entry),
                                         float(cache_entry), float(cache_entry),
-                                        payload["nt_position_id"],
                                         pg_row.get("id"),
                                     ),
                                 )
@@ -4521,15 +7513,19 @@ class NUIBridgeActor(Actor):
                 if cache_index:
                     self._has_observed_populated_cache = True
 
-                duplicate_closed_keys: set[tuple[str, str]] = set()
-                for key, pg_rows in pg_index.items():
-                    if key in cache_index:
+                duplicate_closed_ids: set[int] = set()
+                for key, pg_rows in pg_orphan_index.items():
+                    if key in cache_orphan_keys:
                         continue
-                    other_rank = other_open_ranks.get(key)
-                    if not other_rank:
-                        continue
-                    closed_duplicate_owner = False
                     for pg_row in pg_rows:
+                        duplicate_key = _duplicate_owner_key(pg_row)
+                        if duplicate_key is None:
+                            continue
+                        other_rank = other_open_ranks.get(duplicate_key)
+                        if not other_rank:
+                            continue
+                        if _duplicate_owner_key(other_rank) != duplicate_key:
+                            continue
                         if _pg_open_rank_key(other_rank) <= _pg_open_rank_key(pg_row):
                             continue
                         cur.execute(
@@ -4547,16 +7543,13 @@ class NUIBridgeActor(Actor):
                         )
                         if cur.rowcount > 0:
                             summary["closed"] += 1
-                            closed_duplicate_owner = True
+                            duplicate_closed_ids.add(int(pg_row.get("id") or 0))
                             self.log.warning(
                                 f"[NUIBridge] closed stale duplicate owner row: "
                                 f"{self._strategy_id} {key[0]} {key[1]} "
                                 f"row_id={pg_row.get('id')} newer_owner={other_rank.get('strategy_id')} "
                                 f"newer_row_id={other_rank.get('id')}"
                             )
-                    if closed_duplicate_owner:
-                        duplicate_closed_keys.add(key)
-
                 if (
                     not cache_index
                     and pg_open
@@ -4661,146 +7654,51 @@ class NUIBridgeActor(Actor):
                         )
                         self._pg_conn.commit() if hasattr(self._pg_conn, "commit") else None
                         return summary
-                for key, pg_rows in pg_index.items():
-                    if key in duplicate_closed_keys:
+                for key, pg_rows in pg_orphan_index.items():
+                    if key in cache_orphan_keys:
                         continue
-                    if key in cache_index:
+                    remaining_pg_rows = [
+                        row
+                        for row in pg_rows
+                        if int(row.get("id") or 0) not in duplicate_closed_ids
+                    ]
+                    if not remaining_pg_rows:
                         continue
-                    # Durable orphan-close venue-flat gate (2026-07-02): a PG row is
-                    # closed ONLY when the venue is observed EXPLICITLY flat for its
-                    # instrument within the max-age window. Cache-absence alone is NOT
-                    # sufficient — a swallowed venue error (-1003) makes an account with
-                    # positions look empty (see feedback-nt-core-recon-swallows-venue-
-                    # errors). When no recent explicit FLAT is on record we request a
-                    # fresh per-instrument report and skip this cycle (fails safe).
-                    orphan_symbol = key[0]
-                    orphan_iid = self._resolve_instrument_id_for_symbol(orphan_symbol)
-                    if orphan_iid is None:
-                        self.log.warning(
-                            f"[NUIBridge] orphan-close skipped for {orphan_symbol}: "
-                            f"no cached instrument to verify venue-flat against "
-                            f"(cannot confirm flat — leaving row open)"
+                    # Legacy orphan solicitation remains event-driven and uses only the
+                    # public bare position-status request.  Its response does not carry
+                    # a caller-selected client/account route, so it cannot authorize a
+                    # destructive journal close in a multi-account/broker fleet.  Keep
+                    # every row open and request exact-instrument evidence for operator
+                    # visibility; identity repair consumes only Task-0 envelopes.
+                    for pg_row in remaining_pg_rows:
+                        orphan_iid = self._resolve_instrument_id_exact(
+                            str(pg_row.get("instrument_id") or ""),
                         )
-                        continue
-                    orphan_dir = str(key[1] or "").lower()
-                    other_rank = other_open_ranks.get(key)
-                    if other_rank:
-                        closed_duplicate_owner = False
-                        for pg_row in pg_rows:
-                            if _pg_open_rank_key(other_rank) <= _pg_open_rank_key(pg_row):
-                                continue
-                            cur.execute(
-                                """
-                                UPDATE live_trades
-                                SET status = 'closed',
-                                    recon_status = 'cross_strategy_duplicate_owner',
-                                    recon_ts = now(),
-                                    exit_ts = now(),
-                                    exit_ts_ns = (extract(epoch from now())*1000000000)::bigint,
-                                    reason = 'Position closed in PG: newer sibling strategy owns the shared-account broker position'
-                                WHERE id = %s AND status = 'open'
-                                """,
-                                (pg_row.get("id"),),
+                        if orphan_iid is not None:
+                            expected_route = (
+                                str(pg_row.get("venue") or "").strip().upper(),
+                                str(pg_row.get("account_id") or "").strip(),
+                                str(
+                                    pg_row.get("declared_position_mode") or "",
+                                ).strip().upper(),
+                                str(pg_row.get("instrument_id") or "").strip(),
                             )
-                            if cur.rowcount > 0:
-                                summary["closed"] += 1
-                                closed_duplicate_owner = True
-                                self.log.warning(
-                                    f"[NUIBridge] closed stale duplicate owner row: "
-                                    f"{self._strategy_id} {orphan_symbol} {orphan_dir} "
-                                    f"row_id={pg_row.get('id')} newer_owner={other_rank.get('strategy_id')} "
-                                    f"newer_row_id={other_rank.get('id')}"
-                                )
-                        if closed_duplicate_owner:
-                            continue
-                    # Option A (Layer 2 venue-truth): BEFORE the flat gate, check whether
-                    # the venue was RECENTLY observed HOLDING this (instrument, direction).
-                    # If so, the PG row is venue-backed — invisible to the strategy-filtered
-                    # cache only because reconciliation tagged it EXTERNAL on the shared
-                    # account (position-id mismatch), NOT because it is a ghost. Positively
-                    # stamp 'venue_present' and skip the close. NEVER destructive (no close),
-                    # and gated by the SAME fresh-report freshness window as the flat close,
-                    # so a swallowed/stale report can neither close nor falsely-verify a row.
-                    if self._venue_present_confirmed_recent(str(orphan_iid), orphan_dir):
-                        for pg_row in pg_rows:
-                            cur.execute(
-                                f"""
-                                UPDATE live_trades
-                                SET recon_status = 'venue_present',
-                                    recon_ts = now()
-                                WHERE id = %s AND status = 'open'
-                                  AND {_VENUE_PRESENT_STAMPABLE_PREDICATE}
-                                """,
-                                (pg_row.get("id"),),
-                            )
-                            if cur.rowcount > 0:
-                                summary["venue_present"] += 1
-                        continue
-                    if not self._venue_confirmed_flat_recent(str(orphan_iid)):
-                        self._request_venue_position_report(orphan_iid)
-                        self.log.info(
-                            f"[NUIBridge] orphan-close deferred for {orphan_iid}: "
-                            f"awaiting recent explicit venue FLAT (requested fresh "
-                            f"per-instrument position report; will retry next cycle)"
-                        )
-                        continue
-                    # Iterate every PG row matching this (symbol, direction)
-                    # so duplicate orphans (CodeRabbit fix) all get closed,
-                    # not just the first one.
-                    for pg_row in pg_rows:
-                        pg_nt_pos_id = str(pg_row.get("nt_position_id") or "")
-                        pg_symbol = str(pg_row.get("symbol") or "").upper().strip()
-                        is_cross_strategy_orphan = False
-                        if pg_nt_pos_id:
-                            # NETTING-default: `<INSTRUMENT_ID_VALUE>-<SIDE>`.
-                            # We don't know the full instrument_id here (only the
-                            # logical symbol from the PG row), so accept any
-                            # `<NON_PREFIXED>-LONG` / `-SHORT` whose head matches
-                            # the symbol string; conservative match avoids false
-                            # positives on legitimately-prefixed PositionIds.
-                            # Strategy-owned ids are recognised via the same
-                            # _STRATEGY_PREFIX_TOKENS set used by the cache
-                            # log-truth filter above, ensuring both sides agree
-                            # on what "strategy-owned" means.
-                            upper_id = pg_nt_pos_id.upper()
                             if (
-                                (upper_id.endswith("-LONG") or upper_id.endswith("-SHORT"))
-                                and pg_symbol
-                                and pg_symbol in upper_id
-                                and not _has_strategy_prefix(pg_nt_pos_id)
+                                all(expected_route)
+                                and expected_route[2] in {"HEDGING", "NETTING"}
+                                and str(
+                                    pg_row.get("position_mode_source") or "",
+                                ).strip() == "runner_config"
                             ):
-                                is_cross_strategy_orphan = True
-
-                        if is_cross_strategy_orphan:
-                            cur.execute(
-                                """
-                                UPDATE live_trades
-                                SET status = 'closed',
-                                    recon_status = 'cross_strategy_orphan',
-                                    recon_ts = now(),
-                                    exit_ts = now(),
-                                    exit_ts_ns = (extract(epoch from now())*1000000000)::bigint,
-                                    reason = 'Position closed: belonged to a different strategy on the same shared venue account'
-                                WHERE id = %s AND status = 'open'
-                                """,
-                                (pg_row.get("id"),),
-                            )
-                        else:
-                            cur.execute(
-                                """
-                                UPDATE live_trades
-                                SET status = 'closed',
-                                    recon_status = 'cache_says_closed',
-                                    recon_ts = now(),
-                                    exit_ts = now(),
-                                    exit_ts_ns = (extract(epoch from now())*1000000000)::bigint,
-                                    reason = 'Position closed: live engine no longer holds it'
-                                WHERE id = %s AND status = 'open'
-                                """,
-                                (pg_row.get("id"),),
-                            )
-                        if cur.rowcount > 0:
-                            summary["closed"] += 1
+                                self._request_venue_position_report(
+                                    orphan_iid,
+                                    expected_route=expected_route,
+                                )
+                        self.log.warning(
+                            f"[NUIBridge] orphan close quarantined for row_id="
+                            f"{pg_row.get('id')}: exact account-routed terminal proof "
+                            f"is unavailable; journal row left open",
+                        )
 
             self._pg_conn.commit() if hasattr(self._pg_conn, "commit") else None
         except Exception as exc:
@@ -4918,12 +7816,27 @@ class NUIBridgeActor(Actor):
                 if not hint_row:
                     continue
 
-                native_row = self._native_position_reports.get((iid_str, direction))
+                venue_obj = getattr(iid, "venue", None)
+                venue = str(
+                    getattr(venue_obj, "value", None) or venue_obj or "",
+                ).strip().upper()
+                if not venue and "." in iid_str:
+                    venue = iid_str.rsplit(".", 1)[-1].strip().upper()
+                account_id = str(getattr(pos, "account_id", "") or "").strip()
+                position_mode = str(
+                    getattr(self.config, "oms_type", "") or "",
+                ).strip().upper()
+                native_key = (venue, account_id, position_mode, iid_str, direction)
+                native_row = self._native_position_reports.get(native_key)
                 if native_row is None:
                     qty = abs(Decimal(str(getattr(pos, "quantity", "0") or "0")))
                     entry_price = Decimal(str(getattr(pos, "avg_px_open", "0") or "0"))
                     native_row = {
                         "instrument_id": iid_str,
+                        "venue": venue,
+                        "account_id": account_id,
+                        "position_mode": position_mode,
+                        "nt_position_id": str(getattr(pos, "id", "") or ""),
                         "venue_symbol": str(getattr(iid, "symbol", "") or iid_str.split(".", 1)[0]),
                         "logical_symbol": logical_symbol,
                         "direction": direction,
@@ -4960,82 +7873,19 @@ class NUIBridgeActor(Actor):
     # `-EXTERNAL` rows. See docs/RECONCILIATION_ARCHITECTURE.md section 13.
 
     def _prune_unproven_managed_pg_rows(self) -> None:
+        """Leave identity-incomplete legacy rows open and quarantined.
+
+        Coarse symbol/direction ownership and absence from current cache proof
+        cannot establish that a broker position is closed.  Migration 58 makes
+        these rows explicitly repair-ineligible; startup therefore reports the
+        quarantine but never changes lifecycle state.
+        """
         if not self._pg_available:
             return
-
-        proven_keys = self._fetch_proven_managed_keys(self._strategy_id)
-        try:
-            with self._pg_conn.cursor() as cur:
-                # WS-2.1 hardening (2026-05-01): include proof columns in the
-                # SELECT. _update_live_trade_from_native_row INSERTs rows with
-                # reason='reconciliation_inserted' but populates entry_price /
-                # qty / nt_position_id; those rows are LEGITIMATELY recovered
-                # and must NOT be pruned. Skip a row when ANY proof column is
-                # set (truly unproven rows have all proof columns NULL/empty).
-                cur.execute(
-                    """
-                    SELECT id, symbol, COALESCE(pos_dir, 1), reason,
-                           entry_price, qty, nt_position_id,
-                           opening_order_id, trade_id, venue_order_id, entry_tag
-                    FROM live_trades
-                    WHERE strategy_id = %s
-                      AND status = 'open'
-                      AND COALESCE(nt_position_id, '') NOT LIKE %s
-                    """,
-                    (self._strategy_id, "%-EXTERNAL"),
-                )
-                rows = cur.fetchall() or []
-                pruned = 0
-                for (row_id, symbol, pos_dir, reason,
-                     entry_price, qty, nt_position_id,
-                     opening_order_id, trade_id, venue_order_id, entry_tag) in rows:
-                    key = (str(symbol or "").upper(), "long" if int(pos_dir or 1) >= 1 else "short")
-                    if key in proven_keys:
-                        continue
-                    if str(reason or "") != "reconciliation_inserted":
-                        continue
-                    # Recovered/legitimate rows have at least one proof column
-                    # populated. Only prune rows where every proof column is
-                    # null/empty (i.e. genuinely unproven leftovers).
-                    def _has_value(v: Any) -> bool:
-                        if v is None:
-                            return False
-                        try:
-                            if isinstance(v, str):
-                                return v.strip() != ""
-                            return float(v) != 0.0
-                        except Exception:
-                            return bool(v)
-
-                    if (
-                        _has_value(entry_price)
-                        or _has_value(qty)
-                        or _has_value(nt_position_id)
-                        or _has_value(opening_order_id)
-                        or _has_value(trade_id)
-                        or _has_value(venue_order_id)
-                        or _has_value(entry_tag)
-                    ):
-                        continue
-                    cur.execute(
-                        """
-                        UPDATE live_trades
-                        SET status = 'reconciled_closed',
-                            recon_status = 'ownership_pruned',
-                            recon_ts = now(),
-                            exit_ts = COALESCE(exit_ts, now()),
-                            reason = 'ownership_pruned'
-                        WHERE id = %s
-                          AND status = 'open'
-                        """,
-                        (row_id,),
-                    )
-                    pruned += cur.rowcount
-                if pruned:
-                    self.log.info(f"[NUIBridge] pruned {pruned} unproven managed PG rows")
-        except Exception as exc:
-            self.log.warning(f"[NUIBridge] unproven managed PG prune failed: {exc}")
-            self._reconnect_pg()
+        self.log.warning(
+            "[NUIBridge] incomplete managed PG rows remain quarantine-only; "
+            "startup ownership pruning is disabled",
+        )
 
     def _on_execution_report(self, report) -> None:
         if isinstance(report, PositionStatusReport):
@@ -5046,7 +7896,8 @@ class NUIBridgeActor(Actor):
 
         if isinstance(report, ExecutionMassStatus):
             try:
-                self._capture_native_mass_status(report)
+                if not self._capture_native_mass_status(report):
+                    return
                 for position_reports in report.position_reports.values():
                     for position_report in position_reports:
                         self._update_live_trade_from_position_report(position_report)
@@ -5070,38 +7921,6 @@ class NUIBridgeActor(Actor):
 
         state_changes = 0
         alerts: list[Any] = []
-        # Canonical symbol form for live_trades writes. The reconciler emits
-        # `action.symbol` in venue form (e.g. "VICUSDT-PERP"); the cache
-        # projector and native-position-report writers both use the bare
-        # logical form (e.g. "VIC"). Without normalising here the MISSED_
-        # INSERTED branch below would split a single logical position
-        # across two rows that never reconcile, and the next cache
-        # projection cycle would close the venue-form row as "cache says
-        # flat" then re-emit the logical row — see the S4 ralli-v1
-        # 2026-06-01 doubling incident.
-        _logical = _import_normalize_symbol()
-        def _to_logical(value: Any) -> str:
-            raw = str(value or "")
-            if _logical is None:
-                return raw.upper().strip()
-            try:
-                return str(_logical(raw) or raw).upper().strip()
-            except Exception:
-                return raw.upper().strip()
-        def _action_nt_position_id(action: Any) -> str | None:
-            try:
-                nt_state = action.nt_state if isinstance(action.nt_state, dict) else {}
-            except Exception:
-                nt_state = {}
-            pid = str((nt_state or {}).get("position_id") or "").strip()
-            if pid:
-                return pid
-            try:
-                pg_state = action.pg_state if isinstance(action.pg_state, dict) else {}
-            except Exception:
-                pg_state = {}
-            pid = str((pg_state or {}).get("nt_position_id") or "").strip()
-            return pid or None
 
         # CONCURRENCY (2026-06-21): hold _pg_lock for the whole autocommit=False
         # transaction (see _project_cache_to_pg). Released in the finally below.
@@ -5116,165 +7935,22 @@ class NUIBridgeActor(Actor):
                 self._pg_conn.autocommit = False
             with self._pg_conn.cursor() as cur:
                 for action in actions:
-                    nt_position_id = _action_nt_position_id(action)
                     if action.action_type == "VERIFIED":
-                        # Suppress per-cycle VERIFIED churn. Persist only when
-                        # a live open-trade row actually transitions state.
-                        # Spot venue truth does not publish entry basis; do not
-                        # label such rows as fully confirmed.
-                        pg_id = action.pg_state.get("id")
-                        pg_status = str(action.pg_state.get("status", "") or "").lower()
-                        current_recon_status = str(
-                            action.pg_state.get("recon_status", "") or "",
-                        ).lower()
-                        try:
-                            binance_entry = Decimal(str(action.binance_state.get("entry_price") or "0"))
-                        except Exception:
-                            binance_entry = Decimal("0")
-                        try:
-                            pg_entry = Decimal(str(action.pg_state.get("entry_price") or "0"))
-                        except Exception:
-                            pg_entry = Decimal("0")
-                        target_recon_status = (
-                            "incomplete_basis"
-                            if (binance_entry <= 0 and pg_entry <= 0)
-                            else "confirmed"
-                        )
-                        if pg_id and pg_status == "open" and current_recon_status != target_recon_status:
-                            cur.execute(
-                                """
-                                UPDATE live_trades
-                                SET recon_status = %s,
-                                    recon_ts = now(),
-                                    nt_position_id = COALESCE(nt_position_id, %s)
-                                WHERE id = %s
-                                  AND status = 'open'
-                                  AND COALESCE(recon_status, '') <> %s
-                                """,
-                                (target_recon_status, nt_position_id, pg_id, target_recon_status),
-                            )
-                            if cur.rowcount > 0:
-                                state_changes += cur.rowcount
                         continue
 
                     if self._should_suppress_reconciliation_log(cur, action):
                         continue
 
                     self._insert_reconciliation_log(cur, cycle_id, action)
-                    if action.action_type == "GHOST_CLOSED" and action.pg_state.get("id"):
-                        cur.execute(
-                            """
-                            UPDATE live_trades
-                            SET status = 'reconciled_closed',
-                                recon_status = 'reconciled_closed',
-                                recon_ts = now(),
-                                exit_ts = COALESCE(exit_ts, now()),
-                                reason = COALESCE(reason, 'Position closed: venue reports it was never opened (ghost position cleared)')
-                            WHERE id = %s AND status = 'open'
-                            """,
-                            (action.pg_state["id"],),
-                        )
-                        state_changes += cur.rowcount
-                        alerts.append(action)
-                    elif action.action_type == "QTY_CORRECTED" and action.pg_state.get("id"):
-                        qty = action.expected_update.get("qty")
-                        cur.execute(
-                            """
-                            UPDATE live_trades
-                            SET qty = %s,
-                                qty_num = %s,
-                                recon_status = 'quantity_corrected',
-                                recon_ts = now(),
-                                nt_position_id = COALESCE(nt_position_id, %s)
-                            WHERE id = %s AND status = 'open'
-                            """,
-                            (qty, qty, nt_position_id, action.pg_state["id"]),
-                        )
-                        state_changes += cur.rowcount
-                        alerts.append(action)
-                    elif action.action_type == "PRICE_CORRECTED" and action.pg_state.get("id"):
-                        entry_price = action.expected_update.get("entry_price")
-                        cur.execute(
-                            """
-                            UPDATE live_trades
-                            SET entry_price = %s,
-                                entry_price_num = %s,
-                                recon_status = 'price_corrected',
-                                recon_ts = now(),
-                                nt_position_id = COALESCE(nt_position_id, %s)
-                            WHERE id = %s AND status = 'open'
-                            """,
-                            (entry_price, entry_price, nt_position_id, action.pg_state["id"]),
-                        )
-                        state_changes += cur.rowcount
-                        alerts.append(action)
-                    elif action.action_type == "MISSED_INSERTED":
-                        qty = _decimal_str(action.binance_state.get("quantity"))
-                        entry_price = _positive_decimal_str(
-                            action.binance_state.get("entry_price"),
-                            action.pg_state.get("entry_price"),
-                        )
-                        try:
-                            recon_status = (
-                                "incomplete_basis"
-                                if Decimal(str(entry_price or "0")) <= 0
-                                else "reconciliation_inserted"
-                            )
-                        except Exception:
-                            recon_status = "reconciliation_inserted"
-                        pos_dir = 1 if action.direction == "long" else -1
-                        side = "buy" if action.direction == "long" else "sell"
-                        # SLBT §6.1 Phase 2.5: ON CONFLICT DO UPDATE
-                        # consolidates the prior SELECT-WHERE-NOT-EXISTS
-                        # INSERT + fallback UPDATE pattern into one
-                        # atomic statement. The new unique partial index
-                        # uniq_live_trades_open
-                        # (postgres/init/36_live_trades_unique_open.sql)
-                        # makes the conflict check race-free. If rolling
-                        # back the index migration, revert this commit
-                        # FIRST per the rollback file's operational note.
-                        #
-                        # Semantic preserved:
-                        #   • no existing open row → INSERT new
-                        #     reconciliation row.
-                        #   • existing open row → backfill
-                        #     nt_position_id (only if NULL) and
-                        #     recon_status (only if NULL). Matches the
-                        #     old UPDATE's `COALESCE(nt_position_id, %s)`
-                        #     idempotency. This is the prior fallback
-                        #     UPDATE inlined.
-                        cur.execute(
-                            """
-                            INSERT INTO live_trades
-                                (strategy_id, symbol, venue, side, pos_dir,
-                                 entry_price, entry_price_num, qty, qty_num, status, recon_status, recon_ts,
-                                 entry_ts, reason, nt_position_id, direction)
-                            VALUES (%s, %s, 'BINANCE', %s, %s,
-                                    %s, %s, %s, %s, 'open', %s, now(),
-                                    now(), 'Position recorded from venue reconciliation', %s, %s)
-                            ON CONFLICT (strategy_id, symbol, pos_dir)
-                                WHERE status = 'open'
-                            DO UPDATE SET
-                                nt_position_id = COALESCE(
-                                    live_trades.nt_position_id,
-                                    EXCLUDED.nt_position_id
-                                ),
-                                recon_status = COALESCE(
-                                    live_trades.recon_status,
-                                    'reconciliation_inserted'
-                                ),
-                                recon_ts = now()
-                            """,
-                            (
-                                self._strategy_id,
-                                _to_logical(action.symbol),
-                                side, pos_dir,
-                                entry_price, entry_price, qty, qty,
-                                recon_status,
-                                nt_position_id, action.direction,
-                            ),
-                        )
-                        state_changes += cur.rowcount
+                    # Legacy reconciler actions are keyed by symbol/direction and
+                    # therefore cannot mutate, create, or close exact-scope journal
+                    # identities.  Preserve the audit/alert lane only.
+                    if action.action_type in {
+                        "GHOST_CLOSED",
+                        "QTY_CORRECTED",
+                        "PRICE_CORRECTED",
+                        "MISSED_INSERTED",
+                    }:
                         alerts.append(action)
                     elif action.severity == "P0":
                         alerts.append(action)
@@ -5884,14 +8560,21 @@ class NUIBridgeActor(Actor):
             ensure_pg()
 
         if not positions:
-            # Fallback for rows not currently recoverable into NT cache:
-            # still persist current_price/last_price_ts by symbol match for NUI.
-            self._persist_mark_price_to_pg(str(iid), current_price, mark_price.ts_event)
+            # Journal telemetry is identity-bearing. Without an NT cache
+            # Position there is no exact PositionId/opening-order tuple, so an
+            # instrument-only write would be unsafe across accounts/owners.
             return
 
         # Group by strategy_id — coalescer keys buffer by strategy_id
         by_strategy: dict[str, list[dict]] = {}
-        pg_updates: list[tuple] = []
+        pg_updates: list[dict[str, Any]] = []
+        manager_strategy_id = str(getattr(self, "_strategy_id", "") or "").strip()
+        instrument_id = str(iid or "").strip()
+        venue_obj = getattr(iid, "venue", None)
+        venue = str(getattr(venue_obj, "value", None) or venue_obj or "").strip().upper()
+        if not venue and "." in instrument_id:
+            venue = instrument_id.rsplit(".", 1)[-1].strip().upper()
+        position_mode = str(getattr(self.config, "oms_type", "") or "").strip().upper()
 
         for pos in positions:
             try:
@@ -5907,11 +8590,34 @@ class NUIBridgeActor(Actor):
                     "side": str(pos.side),
                     "quantity": str(pos.quantity),
                 })
-                pg_updates.append((
-                    str(pos.id),       # nt_position_id
-                    current_price,
-                    upnl_float,
-                ))
+                nt_strategy_id = str(getattr(pos, "strategy_id", "") or "").strip()
+                account_id = str(getattr(pos, "account_id", "") or "").strip()
+                nt_position_id = str(getattr(pos, "id", "") or "").strip()
+                opening_order_id = str(
+                    getattr(pos, "opening_order_id", "") or "",
+                ).strip()
+                if (
+                    manager_strategy_id
+                    and nt_strategy_id
+                    and venue
+                    and account_id
+                    and position_mode in {"HEDGING", "NETTING"}
+                    and instrument_id
+                    and nt_position_id
+                    and opening_order_id
+                ):
+                    pg_updates.append({
+                        "price": current_price,
+                        "upnl": upnl_float,
+                        "manager_strategy_id": manager_strategy_id,
+                        "nt_strategy_id": nt_strategy_id,
+                        "venue": venue,
+                        "account_id": account_id,
+                        "position_mode": position_mode,
+                        "instrument_id": instrument_id,
+                        "nt_position_id": nt_position_id,
+                        "opening_order_id": opening_order_id,
+                    })
             except Exception:
                 pass
 
@@ -5930,141 +8636,159 @@ class NUIBridgeActor(Actor):
         now_s = mark_price.ts_event / 1_000_000_000
         if pg_updates and self._pg_available and (now_s - self._last_upnl_persist_ts) >= 5.0:
             self._last_upnl_persist_ts = now_s
-            unmatched_iid_for_fallback = False
             try:
                 with self._pg_conn.cursor() as cur:
-                    for nt_pid, price, upnl_val in pg_updates:
+                    for params in pg_updates:
                         cur.execute(
                             """
+                            WITH exact_target AS (
+                                SELECT min(id) AS id
+                                FROM live_trades
+                                WHERE strategy_id = %(manager_strategy_id)s
+                                  AND nt_strategy_id = %(nt_strategy_id)s
+                                  AND venue = %(venue)s
+                                  AND account_id = %(account_id)s
+                                  AND declared_position_mode = %(position_mode)s
+                                  AND position_mode_source = 'runner_config'
+                                  AND instrument_id = %(instrument_id)s
+                                  AND nt_position_id = %(nt_position_id)s
+                                  AND NULLIF(BTRIM(opening_order_id), '') IS NOT NULL
+                                  AND opening_order_id = %(opening_order_id)s
+                                  AND status = 'open'
+                                HAVING count(*) = 1
+                            )
                             UPDATE live_trades
-                            SET current_price     = %s,
-                                upnl_usdt         = %s,
-                                current_price_num = %s,
-                                upnl_usdt_num     = %s,
+                            SET current_price     = %(price)s,
+                                upnl_usdt         = %(upnl)s,
+                                current_price_num = %(price)s,
+                                upnl_usdt_num     = %(upnl)s,
                                 last_price_ts     = now()
-                            WHERE nt_position_id = %s
-                              AND status = 'open'
+                            WHERE id IN (SELECT id FROM exact_target)
                             """,
-                            # T-P2-03: current_price/upnl_usdt NUMERIC companions
-                            # (float→numeric(20,8) assignment cast). Columns added by
-                            # NT-V3 migration 003_live_trades_numeric — deploy migration FIRST.
-                            (price, upnl_val, price, upnl_val, nt_pid),
+                            params,
                         )
-                        if cur.rowcount == 0:
-                            # CACHE-HIT-FALLBACK 2026-04-25: legacy 'open' rows
-                            # hold an app-level placeholder in nt_position_id
-                            # (e.g. 'ATV11-BNB-1-LONG') rather than NT's
-                            # canonical PositionId — the per-position UPDATE
-                            # silently no-ops. Fall through to the symbol-match
-                            # path so the dashboard doesn't stay stale even
-                            # though events are flowing.
-                            unmatched_iid_for_fallback = True
             except Exception as exc:
                 self.log.warning(f"[NUIBridge] update live_trade upnl failed: {exc}")
                 self._reconnect_pg()
-            if unmatched_iid_for_fallback:
-                try:
-                    self._persist_mark_price_to_pg(str(iid), current_price, mark_price.ts_event)
-                except Exception:
-                    pass
 
     def _persist_mark_price_to_pg(self, iid_str: str, current_price: float, ts_event: int) -> None:
-        """Update current_price for open live_trades matching this instrument.
+        """Persist ticks only for complete cache-owned position identities.
 
-        Fallback path for positions not in the NT cache (e.g., after restart
-        when reconciliation couldn't find fills). Also computes a basic uPnL
-        from entry_price for display purposes.
-
-        Uses symbol LIKE match since live_trades.symbol may be short (e.g. 'BTC')
-        while iid_str is full NT format (e.g. 'BTCUSDT-PERP.BINANCE').
+        Quote/trade ticks carry an instrument, not a position identity.  They
+        may update the journal only when the cache supplies the complete
+        immutable owner tuple including PositionId and opening ClientOrderId.
         """
         now_s = ts_event / 1_000_000_000
         if not self._ensure_pg_available():
             return
-
-        # Extract the base symbol from NT instrument_id
-        # e.g., BTCUSDT-PERP.BINANCE → BTC, 1000PEPEUSDT-PERP.BINANCE → PEPE
-        sym_part = iid_str.split("-")[0] if "-" in iid_str else iid_str.split(".")[0]
-        normalizer = _import_normalize_symbol()
-        if normalizer is not None:
-            sym_root = normalizer(sym_part)
-        else:
-            sym_root = sym_part.replace("USDT", "").replace("1000", "")
-
-        # Keep fallback updates reasonably fresh for unmanaged/cache-missing rows.
-        # (Hot path mark streams still flow per-tick via on_mark_price.)
-        last_s = float(self._fallback_price_persist_ts.get(sym_root, 0.0) or 0.0)
-        if (now_s - last_s) < 5.0:
+        manager_strategy_id = str(getattr(self, "_strategy_id", "") or "").strip()
+        instrument_id = str(iid_str or "").strip()
+        venue = (
+            instrument_id.rsplit(".", 1)[-1].strip().upper()
+            if "." in instrument_id
+            else ""
+        )
+        position_mode = str(
+            getattr(self.config, "oms_type", "") or "",
+        ).strip().upper()
+        if (
+            not manager_strategy_id
+            or not venue
+            or position_mode not in {"HEDGING", "NETTING"}
+            or not instrument_id
+        ):
             return
-        self._fallback_price_persist_ts[sym_root] = now_s
+
+        try:
+            positions = [
+                pos
+                for pos in self.cache.positions_open()
+                if str(getattr(pos, "instrument_id", "") or "").strip() == instrument_id
+            ]
+        except Exception:
+            positions = []
+        exact_updates: list[dict[str, Any]] = []
+        for pos in positions:
+            nt_strategy_id = str(getattr(pos, "strategy_id", "") or "").strip()
+            account_id = str(getattr(pos, "account_id", "") or "").strip()
+            nt_position_id = str(getattr(pos, "id", "") or "").strip()
+            opening_order_id = str(
+                getattr(pos, "opening_order_id", "") or "",
+            ).strip()
+            if not all((nt_strategy_id, account_id, nt_position_id, opening_order_id)):
+                continue
+            route = (
+                manager_strategy_id,
+                nt_strategy_id,
+                venue,
+                account_id,
+                position_mode,
+                instrument_id,
+                nt_position_id,
+                opening_order_id,
+            )
+            last_s = float(self._fallback_price_persist_ts.get(route, 0.0) or 0.0)
+            if (now_s - last_s) < 5.0:
+                continue
+            try:
+                upnl = float(pos.unrealized_pnl(current_price))
+            except Exception:
+                upnl = None
+            exact_updates.append({
+                "current_price": current_price,
+                "upnl": upnl,
+                "manager_strategy_id": manager_strategy_id,
+                "nt_strategy_id": nt_strategy_id,
+                "venue": venue,
+                "account_id": account_id,
+                "position_mode": position_mode,
+                "instrument_id": instrument_id,
+                "nt_position_id": nt_position_id,
+                "opening_order_id": opening_order_id,
+                "route": route,
+            })
+        if not exact_updates:
+            return
 
         try:
             with self._pg_conn.cursor() as cur:
-                # Update current_price and compute basic uPnL for matching open trades
-                cur.execute(
-                    """
-                    UPDATE live_trades
-                    SET current_price = %s,
-                        current_price_num = %s,
-                        upnl_usdt = CASE
-                            WHEN entry_price > 0 AND COALESCE(qty, qty_num, 0) > 0 THEN
-                                CASE
-                                    WHEN COALESCE(
-                                        (CASE WHEN pos_dir IS NULL THEN NULL ELSE pos_dir >= 1 END),
-                                        lower(direction) IN ('long', 'buy'),
-                                        lower(side) IN ('long', 'buy'),
-                                        TRUE
-                                    )
-                                    THEN (%s - entry_price) * COALESCE(qty, qty_num)
-                                    ELSE (entry_price - %s) * COALESCE(qty, qty_num)
-                            END
-                            ELSE upnl_usdt
-                        END,
-                        upnl_usdt_num = CASE
-                            WHEN entry_price > 0 AND COALESCE(qty, qty_num, 0) > 0 THEN
-                                CASE
-                                    WHEN COALESCE(
-                                        (CASE WHEN pos_dir IS NULL THEN NULL ELSE pos_dir >= 1 END),
-                                        lower(direction) IN ('long', 'buy'),
-                                        lower(side) IN ('long', 'buy'),
-                                        TRUE
-                                    )
-                                    THEN (%s - entry_price) * COALESCE(qty, qty_num)
-                                    ELSE (entry_price - %s) * COALESCE(qty, qty_num)
-                                END
-                            ELSE upnl_usdt_num
-                        END,
-                        last_price_ts = now()
-                    WHERE strategy_id = %s
-                      AND status = 'open'
-                      AND (
-                        symbol = %s
-                        OR UPPER(REGEXP_REPLACE(COALESCE(symbol, ''), '[^A-Za-z0-9]', '', 'g')) = %s
-                        OR UPPER(REGEXP_REPLACE(REGEXP_REPLACE(COALESCE(symbol, ''), '[^A-Za-z0-9]', '', 'g'), '(USDT|1000)', '', 'g')) = %s
-                      )
-                    """,
-                    (
-                        current_price,
-                        current_price,
-                        current_price,
-                        current_price,
-                        current_price,
-                        current_price,
-                        self._strategy_id,
-                        sym_root,
-                        sym_part.upper(),
-                        sym_root,
-                    ),
-                )
-                if cur.rowcount > 0:
-                    # Also emit NOTIFY for SSE path
-                    self._pg_notify("UPNL_TICK", {
-                        "strategy_id": self._strategy_id,
-                        "instrument_id": iid_str,
-                        "mark_price": current_price,
-                        "positions": [],  # no cache positions, SSE will show price only
-                        "ts_event": ts_event,
-                    })
+                for params in exact_updates:
+                    route = params["route"]
+                    sql_params = {
+                        key: value
+                        for key, value in params.items()
+                        if key != "route"
+                    }
+                    cur.execute(
+                        """
+                        WITH exact_target AS (
+                            SELECT min(id) AS id
+                            FROM live_trades
+                            WHERE strategy_id = %(manager_strategy_id)s
+                              AND nt_strategy_id = %(nt_strategy_id)s
+                              AND venue = %(venue)s
+                              AND account_id = %(account_id)s
+                              AND declared_position_mode = %(position_mode)s
+                              AND position_mode_source = 'runner_config'
+                              AND instrument_id = %(instrument_id)s
+                              AND nt_position_id = %(nt_position_id)s
+                              AND NULLIF(BTRIM(opening_order_id), '') IS NOT NULL
+                              AND opening_order_id = %(opening_order_id)s
+                              AND status = 'open'
+                            HAVING count(*) = 1
+                        )
+                        UPDATE live_trades
+                        SET current_price = %(current_price)s,
+                            current_price_num = %(current_price)s,
+                            upnl_usdt = COALESCE(%(upnl)s, upnl_usdt),
+                            upnl_usdt_num = COALESCE(%(upnl)s, upnl_usdt_num),
+                            last_price_ts = now()
+                        WHERE id IN (SELECT id FROM exact_target)
+                        """,
+                        sql_params,
+                    )
+                    if cur.rowcount > 0:
+                        self._fallback_price_persist_ts[route] = now_s
         except Exception as exc:
             self.log.warning(f"[NUIBridge] PG mark_price fallback failed: {exc}")
             self._reconnect_pg()
@@ -6678,7 +9402,7 @@ class NUIBridgeActor(Actor):
         })
 
     def on_data(self, data) -> None:
-        """AL-P3-DATA-006: Publish index price + basis for basis-trading signal visibility."""
+        """Publish Binance index/basis visibility."""
         if not _BINANCE_INDEX_PRICE_AVAILABLE or not isinstance(data, _BinanceFuturesMarkPriceUpdate):
             return
         try:
@@ -6704,7 +9428,7 @@ class NUIBridgeActor(Actor):
     # ── Dynamic Data Subscriptions (AL-P1-DATA-001/002) ────────────────
 
     def _subscribe_instrument_data(self, instrument_id) -> None:
-        """Subscribe to supported mark price, quote/trade, funding, and status streams."""
+        """Subscribe to supported mark, quote/trade, and status streams."""
         iid = instrument_id
         account_type = str(getattr(self.config, "account_type", "futures") or "futures").lower()
         supports_futures_index_data = _BINANCE_INDEX_PRICE_AVAILABLE and account_type != "spot"
@@ -6896,7 +9620,7 @@ class NUIBridgeActor(Actor):
             )
             self._reconnect_pg()
 
-    def _insert_order_event(self, row: dict[str, Any]) -> None:
+    def _insert_order_event(self, row: dict[str, Any]) -> int | None:
         """INSERT a row into order_events table (AL-P1-OEVT-001).
 
         I-4 H1: ``row["tags"]`` (the cached Order's tags, e.g.
@@ -6937,7 +9661,7 @@ class NUIBridgeActor(Actor):
         # empty list / None → historical no-tags INSERT (never a doomed attempt)
         want_tags = bool(row.get("tags"))
 
-        def _do_insert(with_tags: bool) -> None:
+        def _do_insert(with_tags: bool) -> int | None:
             cols_tail = ", tags" if with_tags else ""
             vals_tail = ", %(tags)s" if with_tags else ""
             with self._pg_conn.cursor() as cur:
@@ -6957,12 +9681,18 @@ class NUIBridgeActor(Actor):
                          %(reason)s, %(last_qty)s, %(last_px)s, %(cum_qty)s, %(avg_px)s,
                          %(commission)s, %(liquidity_side)s,
                          %(reconciliation)s, %(ts_event)s, %(ts_init)s{vals_tail})
+                    RETURNING id
                     """,
                     row,
                 )
+                # Lightweight legacy unit-test cursors predate RETURNING support.
+                # Production psycopg2 cursors always provide fetchone().
+                fetchone = getattr(cur, "fetchone", None)
+                result = fetchone() if callable(fetchone) else None
+                return int(result[0]) if result and result[0] is not None else None
 
         try:
-            _do_insert(want_tags)
+            return _do_insert(want_tags)
         except Exception as exc:
             # I-4 H1: downgrade to the no-tags INSERT ONLY when the tags column is
             # genuinely absent (SQLSTATE 42703 UndefinedColumn) — never on a
@@ -6975,7 +9705,7 @@ class NUIBridgeActor(Actor):
                         self._pg_conn.rollback()
                     except Exception:
                         pass
-                    _do_insert(False)
+                    order_event_id = _do_insert(False)
                     # getattr-guarded so a hot module reimport onto an actor
                     # constructed before this attr existed can't AttributeError.
                     if not getattr(self, "_order_events_tags_absent_logged", False):
@@ -6984,7 +9714,7 @@ class NUIBridgeActor(Actor):
                             "[NUIBridge] order_events.tags column absent — persisting "
                             "order events WITHOUT tags until migration 51 applies"
                         )
-                    return
+                    return order_event_id
                 except Exception as exc2:
                     self.log.warning(f"[NUIBridge] insert order_event no-tags retry failed: {exc2} (with-tags cause: {exc}) | error_code=PG_INSERT_FAIL table=order_events component=NUIBridgeActor severity=WARNING")
                     self._reconnect_pg()
@@ -6992,7 +9722,7 @@ class NUIBridgeActor(Actor):
             self.log.warning(f"[NUIBridge] insert order_event failed: {exc} | error_code=PG_INSERT_FAIL table=order_events error_description={str(exc)} component=NUIBridgeActor severity=WARNING")
             self._reconnect_pg()
 
-    def _insert_funding_adjustment(self, row: dict[str, Any]) -> None:
+    def _insert_funding_adjustment(self, row: dict[str, Any]) -> bool:
         """INSERT a funding/commission adjustment (AL-P1-POSADJ-001).
 
         Idempotent on the natural event identity
@@ -7012,7 +9742,7 @@ class NUIBridgeActor(Actor):
         corrected re-emit at the same key is not expected (migration 44 header).
         """
         if not self._pg_available:
-            return
+            return False
         try:
             with self._pg_conn.cursor() as cur:
                 cur.execute(
@@ -7027,9 +9757,11 @@ class NUIBridgeActor(Actor):
                     """,
                     row,
                 )
+            return True
         except Exception as exc:
             self.log.warning(f"[NUIBridge] insert funding_adjustment failed: {exc}")
             self._reconnect_pg()
+            return False
 
     def _update_live_trade_position(self, event) -> None:
         """Refresh non-authoritative live fields from PositionChanged.
@@ -7039,6 +9771,35 @@ class NUIBridgeActor(Actor):
         PositionStatusReport handling instead.
         """
         if not self._pg_available:
+            return
+        manager_strategy_id = str(getattr(self, "_strategy_id", "") or "").strip()
+        nt_strategy_id = str(getattr(event, "strategy_id", "") or "").strip()
+        instrument_obj = getattr(event, "instrument_id", None)
+        instrument_id = str(instrument_obj or "").strip()
+        venue_obj = getattr(instrument_obj, "venue", None)
+        venue = str(getattr(venue_obj, "value", None) or venue_obj or "").strip().upper()
+        if not venue and "." in instrument_id:
+            venue = instrument_id.rsplit(".", 1)[-1].strip().upper()
+        account_id = str(getattr(event, "account_id", "") or "").strip()
+        position_mode = str(getattr(self.config, "oms_type", "") or "").strip().upper()
+        nt_position_id = str(getattr(event, "position_id", "") or "").strip()
+        opening_order_id = str(
+            getattr(event, "opening_order_id", "") or "",
+        ).strip()
+        if (
+            not manager_strategy_id
+            or not nt_strategy_id
+            or not venue
+            or not account_id
+            or position_mode not in {"HEDGING", "NETTING"}
+            or not instrument_id
+            or not nt_position_id
+            or not opening_order_id
+        ):
+            self.log.warning(
+                "[NUIBridge] PositionChanged lacks complete immutable route; "
+                "live_trades telemetry update quarantined",
+            )
             return
         upnl = None
         try:
@@ -7051,14 +9812,36 @@ class NUIBridgeActor(Actor):
             with self._pg_conn.cursor() as cur:
                 cur.execute(
                     """
+                    WITH exact_target AS (
+                        SELECT min(id) AS id
+                        FROM live_trades
+                        WHERE strategy_id = %(manager_strategy_id)s
+                          AND nt_strategy_id = %(nt_strategy_id)s
+                          AND venue = %(venue)s
+                          AND account_id = %(account_id)s
+                          AND declared_position_mode = %(position_mode)s
+                          AND position_mode_source = 'runner_config'
+                          AND instrument_id = %(instrument_id)s
+                          AND nt_position_id = %(nt_position_id)s
+                          AND NULLIF(BTRIM(opening_order_id), '') IS NOT NULL
+                          AND opening_order_id = %(opening_order_id)s
+                          AND status = 'open'
+                        HAVING count(*) = 1
+                    )
                     UPDATE live_trades
                     SET upnl_usdt     = COALESCE(%(upnl)s, upnl_usdt),
                         upnl_usdt_num = COALESCE(%(upnl)s, upnl_usdt_num)  -- T-P2-03: upnl_usdt_num companion (post-003 column)
-                    WHERE nt_position_id = %(nt_position_id)s
-                      AND status = 'open'
+                    WHERE id IN (SELECT id FROM exact_target)
                     """,
                     {
-                        "nt_position_id": str(event.position_id),
+                        "manager_strategy_id": manager_strategy_id,
+                        "nt_strategy_id": nt_strategy_id,
+                        "venue": venue,
+                        "account_id": account_id,
+                        "position_mode": position_mode,
+                        "instrument_id": instrument_id,
+                        "nt_position_id": nt_position_id,
+                        "opening_order_id": opening_order_id,
                         "upnl": upnl,
                     },
                 )
@@ -7087,22 +9870,52 @@ class NUIBridgeActor(Actor):
         the dashboard still showed the position open, until recon eventually
         caught up).
 
-        The final PositionClosed event must also be able to repair a row that a
-        strategy-side writer closed first with preliminary or partial-fill PnL.
-        Duplicate/replayed PositionClosed events remain idempotent because the
-        write targets only the latest matching live_trades row for this
-        nt_position_id and writes the same authoritative close values again.
-        Historical duplicates with the same nt_position_id are not touched.
+        The write requires the complete event/runtime route and targets only
+        open rows in that exact manager/NT-strategy/venue/account/mode/
+        instrument/PositionId scope. A replay is therefore a no-op, while a
+        PositionId reused in another account or broker can never be selected.
         ``qty`` is left as the entry size (mirrors the recon close
         representation — preserves the historical trade size; closed rows are
         excluded from open queries by ``status``, not ``qty``).
         """
         if not self._pg_available:
-            return
+            return None
+
+        manager_strategy_id = str(getattr(self, "_strategy_id", "") or "").strip()
+        nt_strategy_id = str(getattr(event, "strategy_id", "") or "").strip()
+        instrument_obj = getattr(event, "instrument_id", None)
+        instrument_id = str(instrument_obj or "").strip()
+        venue_obj = getattr(instrument_obj, "venue", None)
+        venue = str(getattr(venue_obj, "value", None) or venue_obj or "").strip().upper()
+        if not venue and "." in instrument_id:
+            venue = instrument_id.rsplit(".", 1)[-1].strip().upper()
+        account_id = str(getattr(event, "account_id", "") or "").strip()
+        position_mode = str(getattr(self.config, "oms_type", "") or "").strip().upper()
+        nt_position_id = str(getattr(event, "position_id", "") or "").strip()
+        pos = self.cache.position(event.position_id)
+        opening_order_id = str(
+            getattr(event, "opening_order_id", "")
+            or getattr(pos, "opening_order_id", "")
+            or "",
+        ).strip()
+        if (
+            not manager_strategy_id
+            or not nt_strategy_id
+            or not venue
+            or not account_id
+            or position_mode not in {"HEDGING", "NETTING"}
+            or not instrument_id
+            or not nt_position_id
+            or not opening_order_id
+        ):
+            self.log.warning(
+                "[NUIBridge] PositionClosed lacks complete immutable route; "
+                "live_trades close writeback quarantined",
+            )
+            return None
 
         # Build commissions JSONB from Position cache (Position.commissions() → list[Money])
         commissions_json = None
-        pos = self.cache.position(event.position_id)
         if pos is not None:
             try:
                 comm_list = pos.commissions()
@@ -7147,6 +9960,22 @@ class NUIBridgeActor(Actor):
                 closing_oid = str(event.closing_order_id) if event.closing_order_id else None
                 cur.execute(
                     """
+                    WITH exact_target AS (
+                        SELECT min(id) AS id
+                        FROM live_trades
+                        WHERE strategy_id = %(manager_strategy_id)s
+                          AND nt_strategy_id = %(nt_strategy_id)s
+                          AND venue = %(venue)s
+                          AND account_id = %(account_id)s
+                          AND declared_position_mode = %(position_mode)s
+                          AND position_mode_source = 'runner_config'
+                          AND instrument_id = %(instrument_id)s
+                          AND nt_position_id = %(nt_position_id)s
+                          AND NULLIF(BTRIM(opening_order_id), '') IS NOT NULL
+                          AND opening_order_id = %(opening_order_id)s
+                          AND status = 'open'
+                        HAVING count(*) = 1
+                    )
                     UPDATE live_trades
                     SET peak_qty         = %(peak_qty)s,
                         duration_ns      = %(duration_ns)s,
@@ -7171,18 +10000,18 @@ class NUIBridgeActor(Actor):
                         recon_status     = COALESCE(recon_status, 'event_closed'),
                         recon_ts         = COALESCE(recon_ts, now()),
                         reason           = COALESCE(reason, 'Position closed')
-                    WHERE id = (
-                        SELECT id
-                          FROM live_trades
-                         WHERE nt_position_id = %(nt_position_id)s
-                           AND status IN ('open', 'closed')
-                         ORDER BY (status = 'open') DESC, id DESC
-                         LIMIT 1
-                    )
+                    WHERE id IN (SELECT id FROM exact_target)
                     RETURNING reason
                     """,
                     {
-                        "nt_position_id": str(event.position_id),
+                        "manager_strategy_id": manager_strategy_id,
+                        "nt_strategy_id": nt_strategy_id,
+                        "venue": venue,
+                        "account_id": account_id,
+                        "position_mode": position_mode,
+                        "instrument_id": instrument_id,
+                        "nt_position_id": nt_position_id,
+                        "opening_order_id": opening_order_id,
                         "peak_qty": float(event.peak_qty),
                         "duration_ns": event.duration_ns,
                         "avg_px_close": event.avg_px_close,

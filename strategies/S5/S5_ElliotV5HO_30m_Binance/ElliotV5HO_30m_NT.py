@@ -23,6 +23,7 @@ import logging
 import time as _time
 from collections import deque
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path as _Path
 from typing import Optional
 
@@ -56,6 +57,7 @@ from strategies.shared.nui_pg_wiring import (
     register_force_exit_callback,
 )
 from strategies.shared.pnl_heartbeat import get_strategy_open_upnl_from_pg
+from strategies.shared.strategy_capital import record_shadow_entry_intent
 
 # B-007 (S5, 4th fleet deletion): S5 no longer inherits the 4 shared mixins.
 # All four CARRIED BEHAVIOR in S5 (unlike S6/S1V1C/S11 where SLGate + DailyKill
@@ -1162,11 +1164,10 @@ class ElliotV5HO_30m_NTStrategy(
     # ── Order routing (paper-mode aware) ──────────────────────────────────
 
     def _count_open_positions(self) -> int:
-        """G3.T2 (fixes I-5): prefer NT cache (survives container restart)
-        and fall back to shadow `_SymState.entry_price` only when the cache
-        is unavailable (unit tests, preload mode before engine wiring)."""
+        """Count filled cache positions plus entries awaiting a terminal event."""
+        pending_entries = len(getattr(self, "_pending_entry_ctx", {}))
         try:
-            return len(self.cache.positions_open(strategy_id=self.id))
+            return len(self.cache.positions_open(strategy_id=self.id)) + pending_entries
         except Exception:
             return sum(
                 1 for st in self._states.values() if st.entry_price is not None
@@ -1226,6 +1227,26 @@ class ElliotV5HO_30m_NTStrategy(
         # the call site. SL-11 is long-only futures so direction="long"
         # is fixed.
         coid = order.client_order_id.value
+        current_basis = Decimal(str(self.cfg.initial_equity))
+        shadow_multiplier = (
+            (Decimal("1") - Decimal(str(self.cfg.fee)))
+            / Decimal(str(max(self.cfg.max_open_trades, 1)))
+        )
+        record_shadow_entry_intent(
+            self,
+            client_order_id=coid,
+            instrument_id=str(st.instrument_id),
+            side="BUY",
+            position_side="LONG",
+            desired_quantity=Decimal(str(qty)),
+            price_evidence=Decimal(str(entry_price)),
+            price_evidence_source="strategy_entry_price",
+            current_basis=current_basis,
+            current_desired_capital=current_basis * shadow_multiplier,
+            shadow_multiplier=shadow_multiplier,
+            leverage=None,
+            margin_mode=None,
+        )
         entry_meta = S5EntryMetadata(
             entry_tag=entry_tag,
             peak_price=entry_price,

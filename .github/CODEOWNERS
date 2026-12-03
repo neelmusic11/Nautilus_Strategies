@@ -1,0 +1,9 @@
+# V4-2A.7 independent reviewer @msaineelesh has verified repository write
+# access. No repository owner is an alternative code owner on these governance,
+# test, or release-input surfaces.
+
+/.github/                              @msaineelesh
+/.coderabbit.yaml                      @msaineelesh
+/conftest.py                           @msaineelesh
+/tests/                                @msaineelesh
+/strategies/                           @msaineelesh

@@ -1,0 +1,26 @@
+{
+  "bypass_actors": [
+    {
+      "actor_id": 212898828,
+      "actor_type": "User",
+      "bypass_mode": "always"
+    }
+  ],
+  "conditions": {
+    "ref_name": {
+      "exclude": [],
+      "include": [
+        "refs/tags/v3.*",
+        "refs/tags/v4.*"
+      ]
+    }
+  },
+  "enforcement": "active",
+  "name": "Restrict release tag creation",
+  "rules": [
+    {
+      "type": "creation"
+    }
+  ],
+  "target": "tag"
+}

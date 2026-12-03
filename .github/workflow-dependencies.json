@@ -1,0 +1,11 @@
+{
+  "actions": {
+    "actions/checkout": "11d5960a326750d5838078e36cf38b85af677262",
+    "actions/setup-python": "a26af69be951a213d495a4c3e4e4022e16d87065"
+  },
+  "python": "3.12",
+  "requirements": ".github/requirements-ci.txt",
+  "requirements_sha256": "fdc8d90aa038c4c79d55229b0efff4c346cdf634d1e036954d5016851abe3a6d",
+  "runner": "ubuntu-24.04-x86_64",
+  "schema_version": 1
+}

@@ -1,0 +1,18 @@
+# Direct dependencies for the deliberately narrow standalone strategy CI gate.
+# Regenerate the hash lock for Python 3.12 with:
+#   uv pip compile --python-version 3.12 \
+#     --python-platform x86_64-manylinux_2_36 --generate-hashes \
+#     .github/requirements-ci.in -o .github/requirements-ci.txt
+# The checked-in lock narrows each package to the CPython 3.12 / ubuntu-24.04
+# x86_64 wheel selected and verified by CI, rather than retaining hashes for
+# unrelated operating systems and architectures.
+cryptography==41.0.7
+msgspec==0.20.0
+nautilus-trader==1.224.0
+numpy==1.26.4
+pandas==2.3.3
+pyarrow==23.0.1
+pytest==9.0.2
+PyYAML==6.0.1
+requests==2.31.0
+ruff==0.15.7

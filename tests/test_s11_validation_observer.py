@@ -34,6 +34,9 @@ SHA_B = "b" * 64
 SHA_C = "c" * 64
 
 EXPECTED_ENTRY_STAGES = (
+    "global_warmup",
+    "position_available",
+    "capacity",
     "operator_pause",
     "warmup",
     "g1",
@@ -49,12 +52,18 @@ EXPECTED_ENTRY_STAGES = (
     "execution_path",
     "instrument_resolution",
     "sizing",
+    "precision",
+    "minimum_quantity",
+    "minimum_notional",
     "entry_decision",
 )
 
-OPEN_STAGES = EXPECTED_ENTRY_STAGES[-5:]
+OPEN_STAGES = EXPECTED_ENTRY_STAGES[EXPECTED_ENTRY_STAGES.index("recovery") :]
 
 STAGE_KINDS = {
+    "global_warmup": "gate",
+    "position_available": "gate",
+    "capacity": "gate",
     "operator_pause": "readiness",
     "warmup": "readiness",
     "g1": "gate",
@@ -70,6 +79,9 @@ STAGE_KINDS = {
     "execution_path": "gate",
     "instrument_resolution": "gate",
     "sizing": "sizing",
+    "precision": "gate",
+    "minimum_quantity": "gate",
+    "minimum_notional": "gate",
     "entry_decision": "decision",
 }
 
@@ -241,6 +253,21 @@ def _bool_array(module, *values: bool):
     return module.np.array(values, dtype=bool)
 
 
+def _five_minute_bar(*, close: float = 1.0):
+    bar_type = SimpleNamespace(
+        instrument_id=SimpleNamespace(symbol=SimpleNamespace(value="ASSETUSDT"))
+    )
+    return SimpleNamespace(
+        bar_type=bar_type,
+        open=close,
+        high=close,
+        low=close,
+        close=close,
+        volume=1.0,
+        ts_event=1_700_000_000_000_000_000,
+    )
+
+
 def _build_entry_strategy(
     module,
     monkeypatch,
@@ -389,6 +416,17 @@ def _build_entry_strategy(
                 output_payload={"reason": "unit_stub"},
                 state_after_projection=strategy._validation_state_projection(_sym),
             )
+            for component_id in (
+                "precision",
+                "minimum_quantity",
+                "minimum_notional",
+            ):
+                observation.emit(
+                    component_id,
+                    stage_outcome="NOT_APPLICABLE",
+                    output_payload={"reason": "unit_stub"},
+                    state_after_projection=strategy._validation_state_projection(_sym),
+                )
             observation.finish(
                 decision="ENTRY_APPLIED",
                 reason="unit_stub_applied",
@@ -753,9 +791,19 @@ def test_input_context_installation_is_thread_safe_and_single_owner() -> None:
     assert scopes[0].cancel() is None
 
 
-@pytest.mark.parametrize("skip_reason", ["warmup", "open_position", "capacity"])
-def test_scoped_context_clears_real_s11_on_bar_inputs_that_skip_check_entry(
-    monkeypatch, skip_reason: str
+@pytest.mark.parametrize(
+    ("skip_reason", "blocked_stage", "final_reason"),
+    [
+        ("warmup", "global_warmup", "global_warmup_incomplete"),
+        ("open_position", "position_available", "position_unavailable"),
+        ("capacity", "capacity", "capacity_reached"),
+    ],
+)
+def test_primed_s11_on_bar_skip_emits_one_complete_truthful_sequence(
+    monkeypatch,
+    skip_reason: str,
+    blocked_stage: str,
+    final_reason: str,
 ) -> None:
     observer_module = _load_observer_module()
     module = _load_s11_module(f"task7_input_scope_{skip_reason}")
@@ -776,12 +824,25 @@ def test_scoped_context_clears_real_s11_on_bar_inputs_that_skip_check_entry(
     strategy._bars_processed = 0 if skip_reason == "warmup" else 1
     strategy._cfg = SimpleNamespace(max_open_trades=3)
     strategy._nui_log = lambda *_args, **_kwargs: None
-    strategy._check_exit = lambda *_args, **_kwargs: None
+    gate_calls = {"has_open_position": 0, "open_count": 0, "check_exit": 0}
+
+    def _has_open_position(_sym: str) -> bool:
+        gate_calls["has_open_position"] += 1
+        return skip_reason == "open_position"
+
+    def _get_open_count() -> int:
+        gate_calls["open_count"] += 1
+        return 3 if skip_reason == "capacity" else 0
+
+    def _check_exit(*_args, **_kwargs) -> None:
+        gate_calls["check_exit"] += 1
+
+    strategy._check_exit = _check_exit
     strategy._check_entry = lambda *_args, **_kwargs: pytest.fail(
         "skip path unexpectedly evaluated entry"
     )
-    strategy._has_open_position = lambda _sym: skip_reason == "open_position"
-    strategy._get_open_count = lambda: 3 if skip_reason == "capacity" else 0
+    strategy._has_open_position = _has_open_position
+    strategy._get_open_count = _get_open_count
 
     bar_type = SimpleNamespace(
         instrument_id=SimpleNamespace(symbol=SimpleNamespace(value="ASSETUSDT"))
@@ -795,16 +856,214 @@ def test_scoped_context_clears_real_s11_on_bar_inputs_that_skip_check_entry(
         volume=1.0,
         ts_event=1_700_000_000_000_000_000,
     )
-    session = _session(observer_module, stages=("entry_decision",))
+    session = _session(observer_module)
     strategy.set_validation_observer(session)
 
     with session.scoped_input_context(_context(observer_module)) as scope:
         strategy.on_bar(bar)
 
-    assert scope.consumed is False
-    assert scope.cancelled is True
+    assert scope.consumed is True
+    assert scope.cancelled is False
+    envelopes = session.envelopes()
+    assert tuple(item.component_id for item in envelopes) == EXPECTED_ENTRY_STAGES
+    assert [item.stage_ordinal for item in envelopes] == list(
+        range(len(EXPECTED_ENTRY_STAGES))
+    )
+    assert _stage(envelopes, blocked_stage).stage_outcome == "BLOCK"
+    blocked_ordinal = EXPECTED_ENTRY_STAGES.index(blocked_stage)
+    assert all(
+        item.stage_outcome == "NOT_APPLICABLE"
+        for item in envelopes[blocked_ordinal + 1 : -1]
+    )
+    assert envelopes[-1].stage_outcome == "BLOCK"
+    assert envelopes[-1].final_decision == "BLOCK"
+    assert envelopes[-1].final_reason == final_reason
+    if skip_reason == "warmup":
+        assert gate_calls == {
+            "has_open_position": 0,
+            "open_count": 0,
+            "check_exit": 0,
+        }
+    elif skip_reason == "open_position":
+        assert gate_calls == {
+            "has_open_position": 2,
+            "open_count": 0,
+            "check_exit": 1,
+        }
+    else:
+        assert gate_calls == {
+            "has_open_position": 2,
+            "open_count": 1,
+            "check_exit": 0,
+        }
     replacement = session.set_input_context(_context(observer_module, 1))
     assert replacement.cancel() is None
+
+
+def test_primed_s11_on_bar_passes_pre_entry_gates_into_one_evaluation(
+    monkeypatch,
+) -> None:
+    observer_module = _load_observer_module()
+    module = _load_s11_module("task7_on_bar_pre_entry_pass")
+    monkeypatch.setattr(module, "heartbeat", lambda: None)
+    strategy, sym, counters = _build_entry_strategy(module, monkeypatch)
+    strategy._1h_bar_types = {}
+    strategy._bar_type_to_symbol = lambda _bar_type: sym
+    strategy._open_buffers = {sym: []}
+    strategy._high_buffers = {sym: []}
+    strategy._low_buffers = {sym: []}
+    strategy._nui_log = lambda *_args, **_kwargs: None
+    gate_calls = {"has_open_position": 0, "open_count": 0, "check_exit": 0}
+
+    def _has_open_position(_sym: str) -> bool:
+        gate_calls["has_open_position"] += 1
+        return False
+
+    def _get_open_count() -> int:
+        gate_calls["open_count"] += 1
+        return 0
+
+    def _check_exit(*_args, **_kwargs) -> None:
+        gate_calls["check_exit"] += 1
+
+    strategy._has_open_position = _has_open_position
+    strategy._get_open_count = _get_open_count
+    strategy._check_exit = _check_exit
+    session = _enable(strategy, observer_module)
+
+    strategy.on_bar(_five_minute_bar(close=10.0))
+
+    envelopes = session.envelopes()
+    assert tuple(item.component_id for item in envelopes) == EXPECTED_ENTRY_STAGES
+    assert tuple(
+        _stage(envelopes, component_id).stage_outcome
+        for component_id in (
+            "global_warmup",
+            "position_available",
+            "capacity",
+        )
+    ) == ("PASS", "PASS", "PASS")
+    assert envelopes[-1].final_decision == "ENTRY_APPLIED"
+    assert gate_calls == {
+        "has_open_position": 2,
+        "open_count": 1,
+        "check_exit": 0,
+    }
+    assert counters == {
+        "indicators_5m": 1,
+        "indicators_1h": 1,
+        "signals": 1,
+        "open": 1,
+    }
+
+
+def test_on_bar_enabled_and_disabled_actor_paths_are_identical(monkeypatch) -> None:
+    observer_module = _load_observer_module()
+    module = _load_s11_module("task7_on_bar_enabled_disabled_parity")
+    monkeypatch.setattr(module, "heartbeat", lambda: None)
+
+    def _run(enabled: bool):
+        strategy, sym, counters = _build_entry_strategy(module, monkeypatch)
+        strategy._1h_bar_types = {}
+        strategy._bar_type_to_symbol = lambda _bar_type: sym
+        strategy._open_buffers = {sym: []}
+        strategy._high_buffers = {sym: []}
+        strategy._low_buffers = {sym: []}
+        strategy._nui_log = lambda *_args, **_kwargs: None
+        gate_calls = {"has_open_position": 0, "open_count": 0}
+
+        def _has_open_position(_sym: str) -> bool:
+            gate_calls["has_open_position"] += 1
+            return False
+
+        def _get_open_count() -> int:
+            gate_calls["open_count"] += 1
+            return 0
+
+        strategy._has_open_position = _has_open_position
+        strategy._get_open_count = _get_open_count
+        strategy._check_exit = lambda *_args, **_kwargs: None
+        session = _enable(strategy, observer_module) if enabled else None
+
+        strategy.on_bar(_five_minute_bar(close=10.0))
+
+        projection = (
+            dict(counters),
+            dict(gate_calls),
+            strategy._bars_processed,
+            tuple(strategy._open_buffers[sym]),
+            tuple(strategy._high_buffers[sym]),
+            tuple(strategy._low_buffers[sym]),
+            tuple(strategy._close_buffers[sym]),
+            tuple(strategy._volume_buffers[sym]),
+            tuple(strategy._ts_ns_buffers[sym]),
+            tuple(strategy._orders),
+        )
+        return projection, session
+
+    disabled_projection, _ = _run(False)
+    enabled_projection, session = _run(True)
+
+    assert enabled_projection == disabled_projection
+    assert session is not None
+    assert tuple(item.component_id for item in session.envelopes()) == (
+        EXPECTED_ENTRY_STAGES
+    )
+
+
+@pytest.mark.parametrize("enabled", (False, True))
+def test_on_bar_pre_entry_exception_reraises_the_exact_actor_exception(
+    monkeypatch,
+    enabled: bool,
+) -> None:
+    observer_module = _load_observer_module()
+    module = _load_s11_module(f"task7_on_bar_pre_entry_exception_{enabled}")
+    monkeypatch.setattr(module, "heartbeat", lambda: None)
+    monkeypatch.setattr(module, "WARMUP_BARS", 1)
+    strategy = module.Newstrategy4dcaCTL_NTStrategy.__new__(
+        module.Newstrategy4dcaCTL_NTStrategy
+    )
+    sym = "ASSET"
+    strategy._1h_bar_types = {}
+    strategy._bar_type_to_symbol = lambda _bar_type: sym
+    strategy._open_buffers = {sym: []}
+    strategy._high_buffers = {sym: []}
+    strategy._low_buffers = {sym: []}
+    strategy._close_buffers = {sym: []}
+    strategy._volume_buffers = {sym: []}
+    strategy._ts_ns_buffers = {sym: []}
+    strategy._bars_processed = 1
+    strategy._cfg = SimpleNamespace(max_open_trades=3)
+    strategy._equity = 400.0
+    strategy._open_positions = {}
+    strategy._pending_entries = {}
+    strategy._pending_exits = {}
+    strategy._nui_log = lambda *_args, **_kwargs: None
+    error = RuntimeError("position gate failed")
+
+    def _raise(_sym: str) -> bool:
+        raise error
+
+    strategy._has_open_position = _raise
+    strategy._get_open_count = lambda: 0
+    strategy._check_exit = lambda *_args, **_kwargs: None
+    session = _enable(strategy, observer_module) if enabled else None
+
+    caught = None
+    try:
+        strategy.on_bar(_five_minute_bar())
+    except BaseException as actor_error:
+        caught = actor_error
+
+    assert caught is error
+    if session is not None:
+        envelopes = session.envelopes()
+        assert tuple(item.component_id for item in envelopes) == EXPECTED_ENTRY_STAGES
+        assert _stage(envelopes, "global_warmup").stage_outcome == "PASS"
+        assert _stage(envelopes, "position_available").stage_outcome == "ERROR"
+        assert envelopes[-1].stage_outcome == "ERROR"
+        assert envelopes[-1].final_decision == "ERROR"
+        assert envelopes[-1].final_reason == "on_bar_entry_gate_exception"
 
 
 def test_enabled_session_fails_closed_before_evaluation_without_input_context() -> None:
@@ -2345,6 +2604,54 @@ def test_open_sizing_output_projection_failure_does_not_suppress_dry_run_entry(
         session.raise_if_failed()
 
 
+def test_sizing_audit_construction_failure_is_observation_only(
+    monkeypatch,
+) -> None:
+    observer_module = _load_observer_module()
+    module = _load_s11_module("task7_sizing_audit_construction_failure")
+    monkeypatch.setattr(module, "STAKE_AMOUNT", 10.0)
+    disabled = _live_open_strategy(
+        module,
+        instrument=_Instrument(min_quantity=1.0, min_notional=5.0),
+    )
+    enabled = _live_open_strategy(
+        module,
+        instrument=_Instrument(min_quantity=1.0, min_notional=5.0),
+    )
+    error = RuntimeError("sizing audit construction failed")
+    constructor_calls = 0
+
+    def _raise_audit_error():
+        nonlocal constructor_calls
+        constructor_calls += 1
+        raise error
+
+    monkeypatch.setattr(module, "QuantitySizingAudit", _raise_audit_error)
+
+    assert disabled._open_position("ASSET", 5.0, "primary") is None
+    session, evaluation = _open_evaluation(enabled, observer_module)
+    assert (
+        enabled._open_position(
+            "ASSET",
+            5.0,
+            "primary",
+            observation=evaluation,
+        )
+        is None
+    )
+
+    assert constructor_calls == 1
+    assert len(disabled.submitted) == 1
+    assert len(enabled.submitted) == 1
+    assert disabled._pending_entries == enabled._pending_entries
+    assert session.is_terminal is True
+    with pytest.raises(
+        observer_module.ValidationObserverFailure,
+        match="sizing audit construction failed",
+    ):
+        session.raise_if_failed()
+
+
 def test_s11_emits_one_complete_canonical_sequence_per_real_evaluation(
     monkeypatch,
 ) -> None:
@@ -2374,6 +2681,18 @@ def test_s11_emits_one_complete_canonical_sequence_per_real_evaluation(
             range(len(EXPECTED_ENTRY_STAGES))
         )
         assert {item.evaluation_id.evaluation_ordinal for item in sequence} == {ordinal}
+        assert tuple(
+            _stage(sequence, component_id).stage_outcome
+            for component_id in (
+                "global_warmup",
+                "position_available",
+                "capacity",
+            )
+        ) == (
+            "NOT_APPLICABLE",
+            "NOT_APPLICABLE",
+            "NOT_APPLICABLE",
+        )
         assert sequence[-1].final_decision == "ENTRY_APPLIED"
         assert sequence[-1].final_reason == "unit_stub_applied"
     assert [item.trace_sequence for item in envelopes] == list(range(len(envelopes)))
@@ -2419,6 +2738,7 @@ def test_s11_terminal_outcomes_complete_exactly_one_sequence(
 
     assert tuple(item.component_id for item in envelopes) == EXPECTED_ENTRY_STAGES
     assert _stage(envelopes, blocked_stage).stage_outcome == "BLOCK"
+    assert envelopes[-1].stage_outcome == "BLOCK"
     assert envelopes[-1].final_decision == "BLOCK"
     assert envelopes[-1].final_reason == reason
     assert counters["open"] == 0
@@ -2722,24 +3042,30 @@ def test_s11_noop_open_cannot_leave_an_abandoned_evaluation_reporting_clean(
 
 
 @pytest.mark.parametrize(
-    ("case", "instrument"),
+    ("case", "instrument", "expected_filter_outcomes"),
     [
         (
             "precision_step",
             _Instrument(size_increment=2.0),
+            ("BLOCK", "NOT_APPLICABLE", "NOT_APPLICABLE"),
         ),
         (
             "minimum_quantity",
             _Instrument(size_increment=1.0, min_quantity=2.0),
+            ("PASS", "BLOCK", "NOT_APPLICABLE"),
         ),
         (
             "minimum_notional",
             _Instrument(size_increment=1.0, min_quantity=1.0, min_notional=20.0),
+            ("PASS", "PASS", "BLOCK"),
         ),
     ],
 )
 def test_open_position_real_quantity_rejections_are_truthful_blocks(
-    monkeypatch, case: str, instrument: _Instrument
+    monkeypatch,
+    case: str,
+    instrument: _Instrument,
+    expected_filter_outcomes: tuple[str, str, str],
 ) -> None:
     observer_module = _load_observer_module()
     module = _load_s11_module(f"task7_open_sizing_{case}")
@@ -2751,22 +3077,23 @@ def test_open_position_real_quantity_rejections_are_truthful_blocks(
 
     assert result is None
     sizing = _stage(session.envelopes(), "sizing")
-    assert sizing.stage_outcome == "BLOCK"
+    assert sizing.stage_outcome == "PASS"
     assert sizing.output_payload["quantized_quantity"] is None
-    assert (
-        sizing.output_payload["size_increment"]
-        == float(instrument.size_increment).hex()
-    )
-    assert sizing.output_payload["size_precision"] == instrument.size_precision
-    assert sizing.output_payload["minimum_quantity"] == (
-        None
-        if instrument.min_quantity is None
-        else float(instrument.min_quantity).hex()
-    )
-    assert sizing.output_payload["minimum_notional"] == (
-        None
-        if instrument.min_notional is None
-        else float(instrument.min_notional).hex()
+    assert tuple(
+        _stage(session.envelopes(), component_id).stage_outcome
+        for component_id in (
+            "precision",
+            "minimum_quantity",
+            "minimum_notional",
+        )
+    ) == expected_filter_outcomes
+    assert _stage(session.envelopes(), "precision").output_payload[
+        "size_increment"
+    ] == float(instrument.size_increment).hex()
+    assert _stage(session.envelopes(), "minimum_quantity").output_payload[
+        "minimum_quantity"
+    ] == (
+        None if instrument.min_quantity is None else float(instrument.min_quantity).hex()
     )
     assert session.envelopes()[-1].final_decision == "BLOCK"
     assert session.envelopes()[-1].final_reason == "quantity_rejected"
@@ -2788,6 +3115,20 @@ def test_open_position_dry_run_reports_entry_applied_after_existing_mutation(
 
     assert result is None
     assert "ASSET" in strategy._open_positions
+    assert tuple(
+        _stage(session.envelopes(), component_id).stage_outcome
+        for component_id in (
+            "sizing",
+            "precision",
+            "minimum_quantity",
+            "minimum_notional",
+        )
+    ) == (
+        "NOT_APPLICABLE",
+        "NOT_APPLICABLE",
+        "NOT_APPLICABLE",
+        "NOT_APPLICABLE",
+    )
     assert session.envelopes()[-1].final_decision == "ENTRY_APPLIED"
     assert session.envelopes()[-1].final_reason == "dry_run_entry_applied"
 
@@ -2798,7 +3139,10 @@ def test_open_position_live_path_reports_order_submitted_only_after_submit(
     observer_module = _load_observer_module()
     module = _load_s11_module("task7_open_live")
     monkeypatch.setattr(module, "STAKE_AMOUNT", 10.0)
-    strategy = _live_open_strategy(module, instrument=_Instrument())
+    strategy = _live_open_strategy(
+        module,
+        instrument=_Instrument(min_quantity=1.0, min_notional=5.0),
+    )
     session, evaluation = _open_evaluation(strategy, observer_module)
 
     result = strategy._open_position("ASSET", 5.0, "primary", observation=evaluation)
@@ -2806,6 +3150,15 @@ def test_open_position_live_path_reports_order_submitted_only_after_submit(
     assert result is None
     assert len(strategy.submitted) == 1
     assert strategy._pending_entries == {"COID-1": "ASSET"}
+    assert tuple(
+        _stage(session.envelopes(), component_id).stage_outcome
+        for component_id in (
+            "sizing",
+            "precision",
+            "minimum_quantity",
+            "minimum_notional",
+        )
+    ) == ("PASS", "PASS", "PASS", "PASS")
     assert session.envelopes()[-1].final_decision == "ORDER_SUBMITTED"
     assert session.envelopes()[-1].final_reason == "market_ioc_submitted"
 
@@ -2988,3 +3341,53 @@ def test_s11_overlay_keeps_frozen_entry_flow_in_public_check_entry() -> None:
     )
     assert method_source.count("recent_notional.mean()") == 1
     assert "self._1h_close_buffers.get(sym)" not in method_source
+
+
+def test_s11_overlay_keeps_frozen_on_bar_and_sizing_control_flow() -> None:
+    source = S11_PY.read_text()
+    tree = ast.parse(source)
+    methods = {
+        node.name: node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+        and node.name in {"on_bar", "_open_position"}
+    }
+    on_bar = methods["on_bar"]
+    open_position = methods["_open_position"]
+    on_bar_source = ast.get_source_segment(source, on_bar)
+    open_source = ast.get_source_segment(source, open_position)
+    assert on_bar_source is not None
+    assert open_source is not None
+
+    on_bar_calls = [node for node in ast.walk(on_bar) if isinstance(node, ast.Call)]
+    open_calls = [
+        node for node in ast.walk(open_position) if isinstance(node, ast.Call)
+    ]
+
+    def _attribute_call_count(calls, attribute: str) -> int:
+        return sum(
+            isinstance(node.func, ast.Attribute) and node.func.attr == attribute
+            for node in calls
+        )
+
+    assert _attribute_call_count(on_bar_calls, "_has_open_position") == 2
+    assert _attribute_call_count(on_bar_calls, "_get_open_count") == 2
+    assert _attribute_call_count(on_bar_calls, "_check_exit") == 1
+    assert _attribute_call_count(on_bar_calls, "_check_entry") == 1
+    assert on_bar_source.count("if self._bars_processed < WARMUP_BARS:") == 1
+    assert on_bar_source.count("if self._bars_processed == WARMUP_BARS:") == 1
+    assert on_bar_source.count("if self._has_open_position(sym):") == 1
+    assert on_bar_source.count("if not self._has_open_position(sym):") == 1
+    assert (
+        on_bar_source.count(
+            "if self._get_open_count() < self._cfg.max_open_trades:"
+        )
+        == 1
+    )
+    assert sum(
+        isinstance(node.func, ast.Name)
+        and node.func.id == "quantize_qty_to_step"
+        for node in open_calls
+    ) == 1
+    assert open_source.count("raw_quantity = STAKE_AMOUNT / price") == 1
+    assert open_source.count("if qty is None or qty <= 0:") == 1

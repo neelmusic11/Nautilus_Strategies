@@ -134,7 +134,7 @@ from strategies.shared.services.order_log_service import OrderLogService
 from strategies.shared.services.position_metadata_service import (
     PositionMetadataService,
 )
-from strategies.shared.order_sizing import quantize_qty_to_step
+from strategies.shared.order_sizing import QuantitySizingAudit, quantize_qty_to_step
 from strategies.shared.risk_state import load_peak, save_peak
 from strategies.shared.trade_logging import record_open
 from strategies.shared.validation_observer import (
@@ -914,23 +914,106 @@ class Newstrategy4dcaCTL_NTStrategy(
         self._ts_ns_buffers[sym].append(bar.ts_event)
 
         self._bars_processed += 1
+        observation = self._begin_entry_observation(sym)
 
         # Warmup gate
-        if self._bars_processed < WARMUP_BARS:
-            return
+        try:
+            if self._bars_processed < WARMUP_BARS:
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    "global_warmup",
+                    "BLOCK",
+                    {"ready": False},
+                )
+                self._finish_entry_observation(
+                    observation,
+                    sym,
+                    decision="BLOCK",
+                    reason="global_warmup_incomplete",
+                )
+                return
+            self._emit_entry_observation(
+                observation,
+                sym,
+                "global_warmup",
+                "PASS",
+                {"ready": True},
+            )
 
-        if self._bars_processed == WARMUP_BARS:
-            self._nui_log("INFO", f"━━━ WARMUP COMPLETE ━━━ {WARMUP_BARS} bars reached — READY TO TRADE")
-            self._nui_log("INFO", f"  BTC gate: bull={self._btc_ema200_bull} | open={self._get_open_count()}/{self._cfg.max_open_trades}")
+            if self._bars_processed == WARMUP_BARS:
+                self._nui_log("INFO", f"━━━ WARMUP COMPLETE ━━━ {WARMUP_BARS} bars reached — READY TO TRADE")
+                self._nui_log("INFO", f"  BTC gate: bull={self._btc_ema200_bull} | open={self._get_open_count()}/{self._cfg.max_open_trades}")
 
-        # ── CHECK EXITS for this symbol ────────────────────────────────
-        if self._has_open_position(sym):
-            self._check_exit(sym, float(bar.close))
+            # ── CHECK EXITS for this symbol ────────────────────────────────
+            if self._has_open_position(sym):
+                self._check_exit(sym, float(bar.close))
 
-        # ── CHECK ENTRY for this symbol ────────────────────────────────
-        if not self._has_open_position(sym):
-            if self._get_open_count() < self._cfg.max_open_trades:
-                self._check_entry(sym)
+            # ── CHECK ENTRY for this symbol ────────────────────────────────
+            if not self._has_open_position(sym):
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    "position_available",
+                    "PASS",
+                    {"available": True},
+                )
+                if self._get_open_count() < self._cfg.max_open_trades:
+                    self._emit_entry_observation(
+                        observation,
+                        sym,
+                        "capacity",
+                        "PASS",
+                        {"available": True},
+                    )
+                    self._check_entry(sym, observation=observation)
+                else:
+                    self._emit_entry_observation(
+                        observation,
+                        sym,
+                        "capacity",
+                        "BLOCK",
+                        {"available": False},
+                    )
+                    self._finish_entry_observation(
+                        observation,
+                        sym,
+                        decision="BLOCK",
+                        reason="capacity_reached",
+                    )
+            else:
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    "position_available",
+                    "BLOCK",
+                    {"available": False},
+                )
+                self._finish_entry_observation(
+                    observation,
+                    sym,
+                    decision="BLOCK",
+                    reason="position_unavailable",
+                )
+        except BaseException as error:
+            if observation.enabled:
+                try:
+                    exception_payload = {"exception_type": type(error).__name__}
+                except BaseException as observation_error:
+                    observation.fail(
+                        observation_error,
+                        phase="S11 on_bar exception metadata observation",
+                    )
+                else:
+                    self._finish_entry_observation(
+                        observation,
+                        sym,
+                        decision="ERROR",
+                        reason="on_bar_entry_gate_exception",
+                        output_payload=exception_payload,
+                        stage_outcome="ERROR",
+                    )
+            raise
 
     # ═══════════════════════════════════════════════════════════════════
     # Exit logic
@@ -1103,6 +1186,8 @@ class Newstrategy4dcaCTL_NTStrategy(
     ) -> None:
         if not observation.enabled:
             return
+        if stage_outcome is None and decision == "BLOCK":
+            stage_outcome = "BLOCK"
         try:
             observation.finish(
                 decision=decision,
@@ -1113,6 +1198,67 @@ class Newstrategy4dcaCTL_NTStrategy(
             )
         except BaseException as error:
             observation.fail(error, phase="S11 final observation")
+
+    def _emit_quantity_sizing_observation(
+        self,
+        observation,
+        sym: str,
+        *,
+        raw_quantity: float,
+        quantized_quantity: str | None,
+        audit: QuantitySizingAudit | None,
+    ) -> None:
+        if not observation.enabled or audit is None:
+            return
+        try:
+            sizing_payload = {
+                "quantized_quantity": quantized_quantity,
+                "raw_quantity": _validation_number(raw_quantity),
+            }
+            precision_payload = {
+                "size_increment": _validation_number(audit.size_increment),
+            }
+            minimum_quantity_payload = {
+                "minimum_quantity": _validation_number(
+                    audit.minimum_quantity_value
+                ),
+            }
+            minimum_notional_payload = {
+                "minimum_notional": _validation_number(
+                    audit.minimum_notional_value
+                ),
+            }
+        except BaseException as error:
+            observation.fail(error, phase="S11 sizing output projection")
+            return
+        self._emit_entry_observation(
+            observation,
+            sym,
+            "sizing",
+            "PASS",
+            sizing_payload,
+        )
+        self._emit_entry_observation(
+            observation,
+            sym,
+            "precision",
+            audit.precision,
+            precision_payload,
+        )
+        self._emit_entry_observation(
+            observation,
+            sym,
+            "minimum_quantity",
+            audit.minimum_quantity,
+            minimum_quantity_payload,
+        )
+        self._emit_entry_observation(
+            observation,
+            sym,
+            "minimum_notional",
+            audit.minimum_notional,
+            minimum_notional_payload,
+        )
 
     def _begin_entry_observation(self, sym: str):
         session = getattr(self, "_validation_observer_session", None)
@@ -1127,9 +1273,22 @@ class Newstrategy4dcaCTL_NTStrategy(
             initial_state_projection=initial_state_projection,
         )
 
-    def _check_entry(self, sym: str) -> None:
+    def _check_entry(self, sym: str, *, observation=None) -> None:
         """Compute indicators and evaluate entry signals for one pair."""
-        observation = self._begin_entry_observation(sym)
+        if observation is None:
+            observation = self._begin_entry_observation(sym)
+            for component_id in (
+                "global_warmup",
+                "position_available",
+                "capacity",
+            ):
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    component_id,
+                    "NOT_APPLICABLE",
+                    {"reason": "direct_entry_evaluation"},
+                )
         try:
             if self._entries_paused():
                 self._nui_log(
@@ -1717,6 +1876,18 @@ class Newstrategy4dcaCTL_NTStrategy(
                 "NOT_APPLICABLE",
                 dry_run_sizing_payload,
             )
+            for component_id in (
+                "precision",
+                "minimum_quantity",
+                "minimum_notional",
+            ):
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    component_id,
+                    "NOT_APPLICABLE",
+                    {"reason": "dry_run"},
+                )
             # Dry-run: track internally only
             self._open_positions[sym] = _OpenPosition(
                 symbol=sym,
@@ -1821,35 +1992,25 @@ class Newstrategy4dcaCTL_NTStrategy(
             # -1013 LOT_SIZE. quantize_qty_to_step floors to size_increment,
             # then enforces min_quantity + min_notional, then make_qty.
             raw_quantity = STAKE_AMOUNT / price
-            qty = quantize_qty_to_step(raw_quantity, instrument, price=price)
+            sizing_audit = None
+            if observation.enabled:
+                with _ValidationBoundary(
+                    observation, "S11 sizing audit construction"
+                ):
+                    sizing_audit = QuantitySizingAudit()
+            qty = quantize_qty_to_step(
+                raw_quantity,
+                instrument,
+                price=price,
+                **({"audit": sizing_audit} if sizing_audit is not None else {}),
+            )
             if qty is None or qty <= 0:
-                sizing_payload = {}
-                if observation.enabled:
-                    with _ValidationBoundary(
-                        observation, "S11 rejected sizing output projection"
-                    ):
-                        sizing_payload = {
-                            "minimum_notional": _validation_number(
-                                getattr(instrument, "min_notional", None)
-                            ),
-                            "minimum_quantity": _validation_number(
-                                getattr(instrument, "min_quantity", None)
-                            ),
-                            "quantized_quantity": None,
-                            "raw_quantity": _validation_number(raw_quantity),
-                            "size_increment": _validation_number(
-                                getattr(instrument, "size_increment", None)
-                            ),
-                            "size_precision": int(
-                                getattr(instrument, "size_precision", 0)
-                            ),
-                        }
-                self._emit_entry_observation(
+                self._emit_quantity_sizing_observation(
                     observation,
                     sym,
-                    "sizing",
-                    "BLOCK",
-                    sizing_payload,
+                    raw_quantity=raw_quantity,
+                    quantized_quantity=None,
+                    audit=sizing_audit,
                 )
                 self._finish_entry_observation(
                     observation,
@@ -1858,34 +2019,18 @@ class Newstrategy4dcaCTL_NTStrategy(
                     reason="quantity_rejected",
                 )
                 return
-            sizing_payload = {}
+            quantized_quantity = None
             if observation.enabled:
                 with _ValidationBoundary(
                     observation, "S11 accepted sizing output projection"
                 ):
                     quantized_quantity = _validation_number(qty)
-                    sizing_payload = {
-                        "minimum_notional": _validation_number(
-                            getattr(instrument, "min_notional", None)
-                        ),
-                        "minimum_quantity": _validation_number(
-                            getattr(instrument, "min_quantity", None)
-                        ),
-                        "quantized_quantity": quantized_quantity,
-                        "raw_quantity": _validation_number(raw_quantity),
-                        "size_increment": _validation_number(
-                            getattr(instrument, "size_increment", None)
-                        ),
-                        "size_precision": int(
-                            getattr(instrument, "size_precision", 0)
-                        ),
-                    }
-            self._emit_entry_observation(
+            self._emit_quantity_sizing_observation(
                 observation,
                 sym,
-                "sizing",
-                "PASS",
-                sizing_payload,
+                raw_quantity=raw_quantity,
+                quantized_quantity=quantized_quantity,
+                audit=sizing_audit,
             )
 
             order = self.order_factory.market(

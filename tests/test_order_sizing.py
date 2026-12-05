@@ -23,6 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from strategies.shared import order_sizing  # noqa: E402
 from strategies.shared.order_sizing import quantize_qty_to_step  # noqa: E402
 
 
@@ -219,3 +220,219 @@ def test_no_min_notional_attribute_does_not_block() -> None:
     inst = _Instrument(size_increment=1.0, size_precision=8, min_quantity=1.0)
     # min_notional is None → notional gate skipped, only LOT_SIZE applies.
     assert float(quantize_qty_to_step(5.7, inst, price=0.0001)) == 5.0
+
+
+@pytest.mark.parametrize(
+    (
+        "case",
+        "qty_raw",
+        "instrument",
+        "price",
+        "expected_quantity",
+        "expected_outcomes",
+    ),
+    [
+        (
+            "precision_step",
+            0.5,
+            _Instrument(size_increment=1.0, size_precision=8),
+            10.0,
+            None,
+            ("BLOCK", "NOT_APPLICABLE", "NOT_APPLICABLE"),
+        ),
+        (
+            "minimum_quantity",
+            1.0,
+            _Instrument(
+                size_increment=1.0,
+                size_precision=8,
+                min_quantity=2.0,
+            ),
+            10.0,
+            None,
+            ("PASS", "BLOCK", "NOT_APPLICABLE"),
+        ),
+        (
+            "minimum_notional",
+            2.5,
+            _Instrument(
+                size_increment=1.0,
+                size_precision=8,
+                min_quantity=1.0,
+                min_notional=10.0,
+            ),
+            3.0,
+            None,
+            ("PASS", "PASS", "BLOCK"),
+        ),
+        (
+            "accepted",
+            2.5,
+            _Instrument(
+                size_increment=1.0,
+                size_precision=8,
+                min_quantity=1.0,
+                min_notional=5.0,
+            ),
+            3.0,
+            2.0,
+            ("PASS", "PASS", "PASS"),
+        ),
+        (
+            "optional_filters_absent",
+            2.5,
+            _Instrument(size_increment=1.0, size_precision=8),
+            3.0,
+            2.0,
+            ("PASS", "NOT_APPLICABLE", "NOT_APPLICABLE"),
+        ),
+    ],
+)
+def test_optional_audit_reports_truthful_existing_filter_branches(
+    case: str,
+    qty_raw: float,
+    instrument: _Instrument,
+    price: float,
+    expected_quantity: float | None,
+    expected_outcomes: tuple[str, str, str],
+) -> None:
+    audit_type = getattr(order_sizing, "QuantitySizingAudit", None)
+    assert audit_type is not None, f"{case}: passive sizing audit is missing"
+    audit = audit_type()
+
+    quantity = quantize_qty_to_step(
+        qty_raw,
+        instrument,
+        price=price,
+        audit=audit,
+    )
+
+    assert (audit.precision, audit.minimum_quantity, audit.minimum_notional) == (
+        expected_outcomes
+    )
+    assert audit.size_increment == float(instrument.size_increment)
+    if instrument.min_quantity is None:
+        assert audit.minimum_quantity_value is None
+    else:
+        assert audit.minimum_quantity_value == float(instrument.min_quantity)
+    if expected_outcomes[2] == "NOT_APPLICABLE":
+        assert audit.minimum_notional_value is None
+    else:
+        assert audit.minimum_notional_value == float(instrument.min_notional)
+    if expected_quantity is None:
+        assert quantity is None
+    else:
+        assert quantity is not None
+        assert float(quantity) == expected_quantity
+
+
+def test_omitting_audit_preserves_the_original_return_channel() -> None:
+    instrument = _Instrument(
+        size_increment=1.0,
+        size_precision=8,
+        min_quantity=1.0,
+        min_notional=5.0,
+    )
+
+    quantity = quantize_qty_to_step(2.5, instrument, price=3.0)
+
+    assert quantity is not None
+    assert float(quantity) == 2.0
+
+
+def test_audit_uses_each_existing_instrument_filter_read_exactly_once() -> None:
+    audit_type = getattr(order_sizing, "QuantitySizingAudit", None)
+    assert audit_type is not None
+
+    class _CountingInstrument:
+        size_precision = 8
+
+        def __init__(self) -> None:
+            self.reads = {
+                "size_increment": 0,
+                "min_quantity": 0,
+                "min_notional": 0,
+                "make_qty": 0,
+            }
+
+        @property
+        def size_increment(self):
+            self.reads["size_increment"] += 1
+            return _Q(1.0)
+
+        @property
+        def min_quantity(self):
+            self.reads["min_quantity"] += 1
+            return _Q(1.0)
+
+        @property
+        def min_notional(self):
+            self.reads["min_notional"] += 1
+            return _Q(5.0)
+
+        def make_qty(self, raw: float) -> _Q:
+            self.reads["make_qty"] += 1
+            return _Q(raw)
+
+    instrument = _CountingInstrument()
+    audit = audit_type()
+
+    quantity = quantize_qty_to_step(
+        2.5,
+        instrument,
+        price=3.0,
+        audit=audit,
+    )
+
+    assert quantity is not None
+    assert float(quantity) == 2.0
+    assert instrument.reads == {
+        "size_increment": 1,
+        "min_quantity": 1,
+        "min_notional": 1,
+        "make_qty": 1,
+    }
+
+
+def test_reused_audit_is_reset_before_each_sizing_evaluation() -> None:
+    audit_type = getattr(order_sizing, "QuantitySizingAudit", None)
+    assert audit_type is not None
+    audit = audit_type()
+
+    accepted = quantize_qty_to_step(
+        2.5,
+        _Instrument(
+            size_increment=1.0,
+            size_precision=8,
+            min_quantity=1.0,
+            min_notional=5.0,
+        ),
+        price=3.0,
+        audit=audit,
+    )
+
+    assert accepted is not None
+    assert (audit.precision, audit.minimum_quantity, audit.minimum_notional) == (
+        "PASS",
+        "PASS",
+        "PASS",
+    )
+    assert audit.minimum_quantity_value == 1.0
+    assert audit.minimum_notional_value == 5.0
+
+    blocked = quantize_qty_to_step(
+        0.5,
+        _Instrument(size_increment=1.0, size_precision=8),
+        price=10.0,
+        audit=audit,
+    )
+
+    assert blocked is None
+    assert (audit.precision, audit.minimum_quantity, audit.minimum_notional) == (
+        "BLOCK",
+        "NOT_APPLICABLE",
+        "NOT_APPLICABLE",
+    )
+    assert audit.size_increment == 1.0
+    assert audit.minimum_quantity_value is None
+    assert audit.minimum_notional_value is None

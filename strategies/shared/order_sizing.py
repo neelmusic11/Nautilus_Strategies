@@ -39,10 +39,29 @@ Usage
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import Optional
 
 
-__all__ = ["quantize_qty_to_step"]
+__all__ = ["QuantitySizingAudit", "quantize_qty_to_step"]
+
+
+@dataclass(slots=True)
+class QuantitySizingAudit:
+    """Passive outcomes captured by one quantity-sizing evaluation.
+
+    The object contains data only: the sizing helper never invokes callbacks
+    or uses it as a return channel.  Each outcome is set at the corresponding
+    existing branch so observers do not need to repeat filter calculations or
+    read instrument filters a second time.
+    """
+
+    precision: str = "NOT_APPLICABLE"
+    minimum_quantity: str = "NOT_APPLICABLE"
+    minimum_notional: str = "NOT_APPLICABLE"
+    size_increment: Optional[float] = None
+    minimum_quantity_value: Optional[float] = None
+    minimum_notional_value: Optional[float] = None
 
 
 def _to_float(value) -> Optional[float]:
@@ -69,6 +88,8 @@ def quantize_qty_to_step(
     qty_raw: float,
     instrument,
     price: Optional[float] = None,
+    *,
+    audit: QuantitySizingAudit | None = None,
 ):
     """Return an `instrument.make_qty()` Quantity that satisfies Binance's
     `LOT_SIZE` + `MIN_NOTIONAL` filters, or `None` if the input cannot be
@@ -99,27 +120,63 @@ def quantize_qty_to_step(
     price : float, optional
         Reference price for the `min_notional` check. If omitted, the
         notional check is skipped (caller asserts the notional is fine).
+    audit : QuantitySizingAudit, optional
+        Passive branch evidence populated during this same computation.
+        Omitting it preserves the original return-only API.
     """
+    if audit is not None and type(audit) is not QuantitySizingAudit:
+        raise TypeError("audit must be an exact QuantitySizingAudit")
+    if audit is not None:
+        audit.precision = "NOT_APPLICABLE"
+        audit.minimum_quantity = "NOT_APPLICABLE"
+        audit.minimum_notional = "NOT_APPLICABLE"
+        audit.size_increment = None
+        audit.minimum_quantity_value = None
+        audit.minimum_notional_value = None
+
     if qty_raw is None or not math.isfinite(qty_raw) or qty_raw <= 0:
+        if audit is not None:
+            audit.precision = "BLOCK"
         return None
 
     step = _to_float(getattr(instrument, "size_increment", None))
+    if audit is not None:
+        audit.size_increment = step
     if step is None or step <= 0:
         # No LOT_SIZE step exposed → fall back to make_qty alone.
         return instrument.make_qty(qty_raw) if qty_raw > 0 else None
 
     qty_floored = math.floor(qty_raw / step) * step
     if qty_floored <= 0:
+        if audit is not None:
+            audit.precision = "BLOCK"
         return None
+    if audit is not None:
+        audit.precision = "PASS"
 
     min_qty = _to_float(getattr(instrument, "min_quantity", None))
-    if min_qty is not None and min_qty > 0 and qty_floored < min_qty:
+    minimum_quantity_applies = min_qty is not None and min_qty > 0
+    if audit is not None:
+        audit.minimum_quantity_value = min_qty
+    if minimum_quantity_applies and qty_floored < min_qty:
+        if audit is not None:
+            audit.minimum_quantity = "BLOCK"
         return None
+    if audit is not None and minimum_quantity_applies:
+        audit.minimum_quantity = "PASS"
 
     if price is not None and price > 0:
         min_notional = _to_float(getattr(instrument, "min_notional", None))
-        if min_notional is not None and min_notional > 0:
-            if qty_floored * price < min_notional:
+        minimum_notional_applies = min_notional is not None and min_notional > 0
+        if audit is not None:
+            audit.minimum_notional_value = min_notional
+        if minimum_notional_applies:
+            notional = qty_floored * price
+            if notional < min_notional:
+                if audit is not None:
+                    audit.minimum_notional = "BLOCK"
                 return None
+            if audit is not None:
+                audit.minimum_notional = "PASS"
 
     return instrument.make_qty(qty_floored)

@@ -142,6 +142,11 @@ from strategies.shared.order_sizing import (
 )
 from strategies.shared.risk_state import load_peak, save_peak
 from strategies.shared.trade_logging import record_open
+from strategies.shared.validation_observer import (
+    DISABLED_VALIDATION_EVALUATION,
+    ValidationObserverSession,
+    canonical_float_hex,
+)
 from strategies.shared.strategy_capital import (
     FixedCapitalAuthorizationDenied,
     authorize_fixed_capital_route,
@@ -171,6 +176,49 @@ from core.signals import (
 )
 
 log = logging.getLogger(__name__)
+
+
+def _validation_number(value) -> str | None:
+    """Project an already-computed numeric value into canonical JSON."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not np.isfinite(number):
+        return None
+    return canonical_float_hex(number)
+
+
+def _validation_last_values(values: dict) -> dict[str, str | None]:
+    """Project only the last already-computed value of each named series."""
+    projected = {}
+    for key in sorted(values):
+        series = values[key]
+        try:
+            projected[str(key)] = _validation_number(series[-1])
+        except (IndexError, KeyError, TypeError):
+            projected[str(key)] = None
+    return projected
+
+
+class _ValidationBoundary:
+    """Latch observation-only construction failures without entering actor flow."""
+
+    __slots__ = ("_observation", "_phase")
+
+    def __init__(self, observation, phase: str) -> None:
+        self._observation = observation
+        self._phase = phase
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, exc_type, error, traceback) -> bool:
+        del exc_type, traceback
+        if error is None:
+            return False
+        self._observation.fail(error, phase=self._phase)
+        return True
 
 
 def _read_pg_marketdata_dsn() -> str:
@@ -883,23 +931,106 @@ class Newstrategy4dcaCTL_NTStrategy(
         self._ts_ns_buffers[sym].append(bar.ts_event)
 
         self._bars_processed += 1
+        observation = self._begin_entry_observation(sym)
 
-        # Warmup gate
-        if self._bars_processed < WARMUP_BARS:
-            return
+        try:
+            # Warmup gate
+            if self._bars_processed < WARMUP_BARS:
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    "global_warmup",
+                    "BLOCK",
+                    {"ready": False},
+                )
+                self._finish_entry_observation(
+                    observation,
+                    sym,
+                    decision="BLOCK",
+                    reason="global_warmup_incomplete",
+                )
+                return
+            self._emit_entry_observation(
+                observation,
+                sym,
+                "global_warmup",
+                "PASS",
+                {"ready": True},
+            )
 
-        if self._bars_processed == WARMUP_BARS:
-            self._nui_log("INFO", f"━━━ WARMUP COMPLETE ━━━ {WARMUP_BARS} bars reached — READY TO TRADE")
-            self._nui_log("INFO", f"  BTC gate: bull={self._btc_ema200_bull} | open={self._get_open_count()}/{self._cfg.max_open_trades}")
+            if self._bars_processed == WARMUP_BARS:
+                self._nui_log("INFO", f"━━━ WARMUP COMPLETE ━━━ {WARMUP_BARS} bars reached — READY TO TRADE")
+                self._nui_log("INFO", f"  BTC gate: bull={self._btc_ema200_bull} | open={self._get_open_count()}/{self._cfg.max_open_trades}")
 
-        # ── CHECK EXITS for this symbol ────────────────────────────────
-        if self._has_open_position(sym):
-            self._check_exit(sym, float(bar.close))
+            # ── CHECK EXITS for this symbol ────────────────────────────────
+            if self._has_open_position(sym):
+                self._check_exit(sym, float(bar.close))
 
-        # ── CHECK ENTRY for this symbol ────────────────────────────────
-        if not self._has_open_position(sym):
-            if self._get_open_count() < self._cfg.max_open_trades:
-                self._check_entry(sym)
+            # ── CHECK ENTRY for this symbol ────────────────────────────────
+            if not self._has_open_position(sym):
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    "position_available",
+                    "PASS",
+                    {"available": True},
+                )
+                if self._get_open_count() < self._cfg.max_open_trades:
+                    self._emit_entry_observation(
+                        observation,
+                        sym,
+                        "capacity",
+                        "PASS",
+                        {"available": True},
+                    )
+                    self._check_entry(sym, observation=observation)
+                else:
+                    self._emit_entry_observation(
+                        observation,
+                        sym,
+                        "capacity",
+                        "BLOCK",
+                        {"available": False},
+                    )
+                    self._finish_entry_observation(
+                        observation,
+                        sym,
+                        decision="BLOCK",
+                        reason="capacity_reached",
+                    )
+            else:
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    "position_available",
+                    "BLOCK",
+                    {"available": False},
+                )
+                self._finish_entry_observation(
+                    observation,
+                    sym,
+                    decision="BLOCK",
+                    reason="position_unavailable",
+                )
+        except BaseException as error:
+            if observation.enabled:
+                try:
+                    exception_payload = {"exception_type": type(error).__name__}
+                except BaseException as observation_error:
+                    observation.fail(
+                        observation_error,
+                        phase="S11 on_bar exception metadata observation",
+                    )
+                else:
+                    self._finish_entry_observation(
+                        observation,
+                        sym,
+                        decision="ERROR",
+                        reason="on_bar_entry_gate_exception",
+                        output_payload=exception_payload,
+                        stage_outcome="ERROR",
+                    )
+            raise
 
     # ═══════════════════════════════════════════════════════════════════
     # Exit logic
@@ -1011,108 +1142,601 @@ class Newstrategy4dcaCTL_NTStrategy(
     # Entry logic
     # ═══════════════════════════════════════════════════════════════════
 
-    def _check_entry(self, sym: str) -> None:
-        """Compute indicators and evaluate entry signals for one pair."""
-        if self._entries_paused():
-            self._nui_log("DEBUG", f"[ENTRY] {sym}: skip — entries paused by operator")
+    def set_validation_observer(
+        self, session: ValidationObserverSession | None
+    ) -> None:
+        """Attach an adapter-bound validation session outside domain state."""
+        current = getattr(self, "_validation_observer_session", None)
+        if session is None:
+            if current is not None:
+                raise RuntimeError("cannot detach an attached validation session")
             return
+        if type(session) is not ValidationObserverSession:
+            raise TypeError("session must be an exact ValidationObserverSession")
+        if current is not None and current is not session:
+            raise RuntimeError("cannot replace an attached validation session")
+        self._validation_observer_session = session
 
-        if len(self._close_buffers.get(sym, [])) < WARMUP_BARS:
+    def _validation_state_projection(self, sym: str) -> dict[str, object]:
+        """Return actor-owned state already present at this boundary."""
+        open_positions = getattr(self, "_open_positions", {})
+        pending_entries = getattr(self, "_pending_entries", {})
+        pending_exits = getattr(self, "_pending_exits", {})
+        return {
+            "bars_processed": int(getattr(self, "_bars_processed", 0)),
+            "equity": _validation_number(getattr(self, "_equity", 0.0)),
+            "open_position_symbols": sorted(str(key) for key in open_positions),
+            "pending_entry_ids": sorted(str(key) for key in pending_entries),
+            "pending_exit_ids": sorted(str(key) for key in pending_exits),
+            "symbol": str(sym),
+        }
+
+    def _emit_entry_observation(
+        self,
+        observation,
+        sym: str,
+        component_id: str,
+        stage_outcome: str,
+        output_payload: dict[str, object],
+    ) -> None:
+        if not observation.enabled:
             return
+        try:
+            observation.emit(
+                component_id,
+                stage_outcome=stage_outcome,
+                output_payload=output_payload,
+                state_after_projection=self._validation_state_projection(sym),
+            )
+        except BaseException as error:
+            observation.fail(error, phase="S11 stage observation")
 
-        # G1: Fleet-wide BTC SMA-200d entry block (Phase 1 — entry block only)
-        if self._cfg.g1_enabled and not self._btc_g1_bull:
+    def _finish_entry_observation(
+        self,
+        observation,
+        sym: str,
+        *,
+        decision: str,
+        reason: str,
+        output_payload: dict[str, object] | None = None,
+        stage_outcome: str | None = None,
+    ) -> None:
+        if not observation.enabled:
             return
+        if stage_outcome is None and decision == "BLOCK":
+            stage_outcome = "BLOCK"
+        try:
+            observation.finish(
+                decision=decision,
+                reason=reason,
+                output_payload={} if output_payload is None else output_payload,
+                stage_outcome=stage_outcome,
+                state_after_projection=self._validation_state_projection(sym),
+            )
+        except BaseException as error:
+            observation.fail(error, phase="S11 final observation")
 
-        # G9: Rolling 30d per-entry volume gate (SPOT $1M/day threshold)
-        if self._cfg.g9_enabled:
-            vol_buf = self._volume_buffers.get(sym)
-            close_buf = self._close_buffers.get(sym)
-            if vol_buf and close_buf:
-                lookback = self._cfg.volume_lookback_days * 288  # 5m bars/day
-                n_g9 = min(len(vol_buf), len(close_buf), lookback)
-                if n_g9 >= 288:  # at least 1 full day of data
-                    total_notional = sum(
-                        c * v for c, v in zip(list(close_buf)[-n_g9:], list(vol_buf)[-n_g9:])
-                    )
-                    avg_daily = (total_notional / n_g9) * 288
-                    if avg_daily < self._cfg.min_daily_notional_usdt:
-                        return
-
-        # Use cached indicators — recomputed only when a new bar was appended
-        ind5m = self._get_5m_indicators(sym)
-        if ind5m is None:
-            return
-
-        n = len(ind5m["close"])
-
-        # Compute 1h indicators for this pair (cached per 1h candle close)
-        ind1h = self._compute_1h_scalars_expanded(sym, n)
-
-        # Compute entry signals
-        sigs = compute_entry_signals(ind5m, ind1h, PARAMS)
-
-        # Check if any signal fires on the last bar
-        idx = n - 1
-        if idx >= len(sigs.get("entry", np.array([]))):
-            return
-        if not sigs["entry"][idx]:
-            return
-
-        # Determine entry tag (highest priority signal that fired)
-        tag = "unknown"
-        best_prio = -1
-        for sig_name, prio in _SIGNAL_PRIORITY.items():
-            if sig_name in sigs and idx < len(sigs[sig_name]) and sigs[sig_name][idx]:
-                if prio > best_prio:
-                    best_prio = prio
-                    tag = sig_name
-
-        # ── S13 clucha bear gate ────────────────────────────────────────
-        if tag == "clucha_signal" and not self._btc_ema200_bull:
-            # Find next best non-clucha signal
-            fallback_tag = None
-            for sig_name, prio in sorted(_SIGNAL_PRIORITY.items(), key=lambda x: -x[1]):
-                if sig_name == "clucha_signal":
-                    continue
-                if sig_name in sigs and idx < len(sigs[sig_name]) and sigs[sig_name][idx]:
-                    fallback_tag = sig_name
-                    break
-            if fallback_tag is None:
-                return  # no other signal, skip entry
-            tag = fallback_tag
-
-        # ── S14 nfix29 slope gate ───────────────────────────────────────
-        if tag == "nfix29" and not self._btc_ema200_slope_pos:
-            fallback_tag = None
-            for sig_name, prio in sorted(_SIGNAL_PRIORITY.items(), key=lambda x: -x[1]):
-                if sig_name in ("nfix29", "clucha_signal"):
-                    continue
-                if sig_name in sigs and idx < len(sigs[sig_name]) and sigs[sig_name][idx]:
-                    fallback_tag = sig_name
-                    break
-            if fallback_tag is None:
-                return
-            tag = fallback_tag
-
-        # ── Liquidity gate ──────────────────────────────────────────────
-        # NOTE: ind5m holds the current 5m close/volume arrays.
-        recent_notional = (
-            ind5m["close"][-LIQUIDITY_LOOKBACK_BARS:]
-            * ind5m["volume"][-LIQUIDITY_LOOKBACK_BARS:]
+    def _begin_entry_observation(self, sym: str):
+        session = getattr(self, "_validation_observer_session", None)
+        if session is None:
+            return DISABLED_VALIDATION_EVALUATION
+        try:
+            initial_state_projection = self._validation_state_projection(sym)
+        except BaseException as error:
+            session.fail_observation(error, phase="S11 initial state projection")
+            return DISABLED_VALIDATION_EVALUATION
+        return session.begin_evaluation(
+            initial_state_projection=initial_state_projection,
         )
-        if recent_notional.mean() < STAKE_AMOUNT * LIQUIDITY_MULTIPLE_CTL:
-            return
 
-        # ── Execute entry ───────────────────────────────────────────────
-        entry_price = float(ind5m["close"][-1])
-        self._open_position(sym, entry_price, tag)
+    def _emit_deployed_sizing_observation(
+        self,
+        observation,
+        sym: str,
+        *,
+        instrument,
+        raw_quantity: float,
+        quantity,
+        outcome: str,
+    ) -> None:
+        """Project the deployed sizing result without re-running its filters."""
+        if not observation.enabled:
+            return
+        try:
+            sizing_payload = {
+                "quantized_quantity": _validation_number(quantity),
+                "raw_quantity": _validation_number(raw_quantity),
+            }
+            precision_payload = {
+                "size_increment": _validation_number(
+                    getattr(instrument, "size_increment", None)
+                ),
+                "size_precision": int(getattr(instrument, "size_precision", 0)),
+            }
+            minimum_quantity_payload = {
+                "minimum_quantity": _validation_number(
+                    getattr(instrument, "min_quantity", None)
+                ),
+            }
+            minimum_notional_payload = {
+                "minimum_notional": _validation_number(
+                    getattr(instrument, "min_notional", None)
+                ),
+            }
+        except BaseException as error:
+            observation.fail(error, phase="S11 deployed sizing output projection")
+            return
+        self._emit_entry_observation(
+            observation,
+            sym,
+            "sizing",
+            outcome,
+            sizing_payload,
+        )
+        remaining_outcome = "PASS" if outcome == "PASS" else "NOT_APPLICABLE"
+        self._emit_entry_observation(
+            observation,
+            sym,
+            "precision",
+            remaining_outcome,
+            precision_payload,
+        )
+        self._emit_entry_observation(
+            observation,
+            sym,
+            "minimum_quantity",
+            remaining_outcome,
+            minimum_quantity_payload,
+        )
+        self._emit_entry_observation(
+            observation,
+            sym,
+            "minimum_notional",
+            remaining_outcome,
+            minimum_notional_payload,
+        )
+
+    def _check_entry(self, sym: str, *, observation=None) -> None:
+        """Compute indicators and evaluate entry signals for one pair."""
+        if observation is None:
+            observation = self._begin_entry_observation(sym)
+            for component_id in (
+                "global_warmup",
+                "position_available",
+                "capacity",
+            ):
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    component_id,
+                    "NOT_APPLICABLE",
+                    {"reason": "direct_entry_evaluation"},
+                )
+        try:
+            if self._entries_paused():
+                self._nui_log(
+                    "DEBUG", f"[ENTRY] {sym}: skip — entries paused by operator"
+                )
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    "operator_pause",
+                    "BLOCK",
+                    {"paused": True},
+                )
+                self._finish_entry_observation(
+                    observation, sym, decision="BLOCK", reason="entries_paused"
+                )
+                return
+            self._emit_entry_observation(
+                observation,
+                sym,
+                "operator_pause",
+                "PASS",
+                {"paused": False},
+            )
+
+            if len(self._close_buffers.get(sym, [])) < WARMUP_BARS:
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    "warmup",
+                    "BLOCK",
+                    {"status": "insufficient_history"},
+                )
+                self._finish_entry_observation(
+                    observation, sym, decision="BLOCK", reason="warmup_incomplete"
+                )
+                return
+            self._emit_entry_observation(
+                observation,
+                sym,
+                "warmup",
+                "PASS",
+                {"status": "ready"},
+            )
+
+            # G1: Fleet-wide BTC SMA-200d entry block (Phase 1 — entry block only)
+            if self._cfg.g1_enabled and not self._btc_g1_bull:
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    "g1",
+                    "BLOCK",
+                    {"enabled": True, "bull": False},
+                )
+                self._finish_entry_observation(
+                    observation, sym, decision="BLOCK", reason="g1_blocked"
+                )
+                return
+            if self._cfg.g1_enabled:
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    "g1",
+                    "PASS",
+                    {"enabled": True, "bull": True},
+                )
+            else:
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    "g1",
+                    "NOT_APPLICABLE",
+                    {"enabled": False, "reason": "disabled"},
+                )
+
+            # G9: Rolling 30d per-entry volume gate (SPOT $1M/day threshold)
+            if self._cfg.g9_enabled:
+                vol_buf = self._volume_buffers.get(sym)
+                close_buf = self._close_buffers.get(sym)
+                if vol_buf and close_buf:
+                    lookback = self._cfg.volume_lookback_days * 288  # 5m bars/day
+                    n_g9 = min(len(vol_buf), len(close_buf), lookback)
+                    if n_g9 >= 288:  # at least 1 full day of data
+                        total_notional = sum(
+                            c * v for c, v in zip(list(close_buf)[-n_g9:], list(vol_buf)[-n_g9:])
+                        )
+                        avg_daily = (total_notional / n_g9) * 288
+                        validation_avg_daily = None
+                        if observation.enabled:
+                            with _ValidationBoundary(
+                                observation, "S11 g9 output projection"
+                            ):
+                                validation_avg_daily = _validation_number(avg_daily)
+                        if avg_daily < self._cfg.min_daily_notional_usdt:
+                            self._emit_entry_observation(
+                                observation,
+                                sym,
+                                "g9",
+                                "BLOCK",
+                                {
+                                    "average_daily_notional": validation_avg_daily,
+                                    "observations": n_g9,
+                                },
+                            )
+                            self._finish_entry_observation(
+                                observation, sym, decision="BLOCK", reason="g9_blocked"
+                            )
+                            return
+                        self._emit_entry_observation(
+                            observation,
+                            sym,
+                            "g9",
+                            "PASS",
+                            {
+                                "average_daily_notional": validation_avg_daily,
+                                "observations": n_g9,
+                            },
+                        )
+                    else:
+                        self._emit_entry_observation(
+                            observation,
+                            sym,
+                            "g9",
+                            "NOT_APPLICABLE",
+                            {
+                                "enabled": True,
+                                "observations": n_g9,
+                                "reason": "insufficient_history",
+                            },
+                        )
+                else:
+                    self._emit_entry_observation(
+                        observation,
+                        sym,
+                        "g9",
+                        "NOT_APPLICABLE",
+                        {"enabled": True, "reason": "buffers_unavailable"},
+                    )
+            else:
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    "g9",
+                    "NOT_APPLICABLE",
+                    {"enabled": False, "reason": "disabled"},
+                )
+
+            # Use cached indicators — recomputed only when a new bar was appended
+            ind5m = self._get_5m_indicators(sym)
+            if ind5m is None:
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    "indicators_5m",
+                    "BLOCK",
+                    {"available": False},
+                )
+                self._finish_entry_observation(
+                    observation,
+                    sym,
+                    decision="BLOCK",
+                    reason="indicators_5m_unavailable",
+                )
+                return
+
+            n = len(ind5m["close"])
+            indicators_5m_payload = {
+                "available": True,
+                "last_values": {},
+                "observations": n,
+            }
+            if observation.enabled:
+                with _ValidationBoundary(
+                    observation, "S11 5m indicator output projection"
+                ):
+                    indicators_5m_payload["last_values"] = (
+                        _validation_last_values(ind5m)
+                    )
+            self._emit_entry_observation(
+                observation,
+                sym,
+                "indicators_5m",
+                "PASS",
+                indicators_5m_payload,
+            )
+
+            # Compute 1h indicators for this pair (cached per 1h candle close)
+            validation_1h_metadata = {}
+            ind1h = self._compute_1h_scalars_expanded(
+                sym,
+                n,
+                **(
+                    {
+                        "_validation_metadata": validation_1h_metadata,
+                        "_validation_observation": observation,
+                    }
+                    if observation.enabled
+                    else {}
+                ),
+            )
+            self._emit_entry_observation(
+                observation,
+                sym,
+                "indicators_1h",
+                "PASS",
+                validation_1h_metadata,
+            )
+
+            # Compute entry signals
+            sigs = compute_entry_signals(ind5m, ind1h, PARAMS)
+
+            # Check if any signal fires on the last bar
+            idx = n - 1
+            if idx >= len(sigs.get("entry", np.array([]))):
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    "entry_signals",
+                    "BLOCK",
+                    {"index": idx, "reason": "index_out_of_range"},
+                )
+                self._finish_entry_observation(
+                    observation,
+                    sym,
+                    decision="BLOCK",
+                    reason="signal_index_out_of_range",
+                )
+                return
+            if not sigs["entry"][idx]:
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    "entry_signals",
+                    "BLOCK",
+                    {"entry": False, "index": idx},
+                )
+                self._finish_entry_observation(
+                    observation, sym, decision="BLOCK", reason="no_entry_signal"
+                )
+                return
+
+            # Determine entry tag (highest priority signal that fired)
+            tag = "unknown"
+            best_prio = -1
+            signal_values = {}
+            for sig_name, prio in _SIGNAL_PRIORITY.items():
+                if observation.enabled:
+                    signal_values[sig_name] = False
+                if sig_name in sigs and idx < len(sigs[sig_name]) and sigs[sig_name][idx]:
+                    if observation.enabled:
+                        signal_values[sig_name] = True
+                    if prio > best_prio:
+                        best_prio = prio
+                        tag = sig_name
+            self._emit_entry_observation(
+                observation,
+                sym,
+                "entry_signals",
+                "PASS",
+                {"entry": True, "index": idx, "signal_values": signal_values},
+            )
+            self._emit_entry_observation(
+                observation,
+                sym,
+                "signal_priority",
+                "PASS",
+                {"priority": best_prio, "selected": tag},
+            )
+
+            # ── S13 clucha bear gate ────────────────────────────────────────
+            if tag == "clucha_signal" and not self._btc_ema200_bull:
+                # Find next best non-clucha signal
+                fallback_tag = None
+                for sig_name, prio in sorted(_SIGNAL_PRIORITY.items(), key=lambda x: -x[1]):
+                    if sig_name == "clucha_signal":
+                        continue
+                    if sig_name in sigs and idx < len(sigs[sig_name]) and sigs[sig_name][idx]:
+                        fallback_tag = sig_name
+                        break
+                if fallback_tag is None:
+                    self._emit_entry_observation(
+                        observation,
+                        sym,
+                        "s13",
+                        "BLOCK",
+                        {
+                            "fallback_selected": None,
+                            "input_tag": "clucha_signal",
+                        },
+                    )
+                    self._finish_entry_observation(
+                        observation, sym, decision="BLOCK", reason="s13_blocked"
+                    )
+                    return  # no other signal, skip entry
+                tag = fallback_tag
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    "s13",
+                    "PASS",
+                    {
+                        "fallback_selected": fallback_tag,
+                        "input_tag": "clucha_signal",
+                    },
+                )
+            else:
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    "s13",
+                    "NOT_APPLICABLE",
+                    {"reason": "gate_not_triggered", "selected_tag": tag},
+                )
+
+            # ── S14 nfix29 slope gate ───────────────────────────────────────
+            if tag == "nfix29" and not self._btc_ema200_slope_pos:
+                fallback_tag = None
+                for sig_name, prio in sorted(_SIGNAL_PRIORITY.items(), key=lambda x: -x[1]):
+                    if sig_name in ("nfix29", "clucha_signal"):
+                        continue
+                    if sig_name in sigs and idx < len(sigs[sig_name]) and sigs[sig_name][idx]:
+                        fallback_tag = sig_name
+                        break
+                if fallback_tag is None:
+                    self._emit_entry_observation(
+                        observation,
+                        sym,
+                        "s14",
+                        "BLOCK",
+                        {
+                            "fallback_selected": None,
+                            "input_tag": "nfix29",
+                        },
+                    )
+                    self._finish_entry_observation(
+                        observation, sym, decision="BLOCK", reason="s14_blocked"
+                    )
+                    return
+                tag = fallback_tag
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    "s14",
+                    "PASS",
+                    {
+                        "fallback_selected": fallback_tag,
+                        "input_tag": "nfix29",
+                    },
+                )
+            else:
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    "s14",
+                    "NOT_APPLICABLE",
+                    {"reason": "gate_not_triggered", "selected_tag": tag},
+                )
+
+            # ── Liquidity gate ──────────────────────────────────────────────
+            # NOTE: ind5m holds the current 5m close/volume arrays.
+            recent_notional = (
+                ind5m["close"][-LIQUIDITY_LOOKBACK_BARS:]
+                * ind5m["volume"][-LIQUIDITY_LOOKBACK_BARS:]
+            )
+            if recent_notional.mean() < STAKE_AMOUNT * LIQUIDITY_MULTIPLE_CTL:
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    "liquidity",
+                    "BLOCK",
+                    {"status": "below_required_notional"},
+                )
+                self._finish_entry_observation(
+                    observation, sym, decision="BLOCK", reason="liquidity_blocked"
+                )
+                return
+            self._emit_entry_observation(
+                observation,
+                sym,
+                "liquidity",
+                "PASS",
+                {"status": "sufficient_notional"},
+            )
+
+            # ── Execute entry ───────────────────────────────────────────────
+            entry_price = float(ind5m["close"][-1])
+            if observation.enabled:
+                self._open_position(
+                    sym, entry_price, tag, observation=observation
+                )
+            else:
+                self._open_position(sym, entry_price, tag)
+        except BaseException as error:
+            if observation.enabled:
+                try:
+                    exception_payload = {
+                        "exception_type": type(error).__name__
+                    }
+                except BaseException as observation_error:
+                    observation.fail(
+                        observation_error,
+                        phase="S11 exception metadata observation",
+                    )
+                else:
+                    self._finish_entry_observation(
+                        observation,
+                        sym,
+                        decision="ERROR",
+                        reason="check_entry_exception",
+                        output_payload=exception_payload,
+                        stage_outcome="ERROR",
+                    )
+            raise
 
     def _entries_paused(self) -> bool:
         nui_client = getattr(self, "_nui_client", None)
         return bool(nui_client is not None and getattr(nui_client, "is_paused", False))
 
-    def _compute_1h_scalars_expanded(self, sym: str, n_5m: int) -> dict:
+    def _compute_1h_scalars_expanded(
+        self,
+        sym: str,
+        n_5m: int,
+        *,
+        _validation_metadata: dict[str, object] | None = None,
+        _validation_observation=DISABLED_VALIDATION_EVALUATION,
+    ) -> dict:
         """
         Compute real 1h indicators for a pair, take last-bar values,
         and expand to 5m array length for signal evaluation.
@@ -1128,6 +1752,19 @@ class Newstrategy4dcaCTL_NTStrategy(
         close_1h = self._1h_close_buffers.get(sym)
         if close_1h is None or len(close_1h) < self._1H_WARMUP:
             # Not enough 1h history yet — use neutral fallback
+            if _validation_metadata is not None:
+                with _ValidationBoundary(
+                    _validation_observation, "S11 1h fallback output projection"
+                ):
+                    _validation_metadata.update(
+                        {
+                            "last_values": {
+                                key: _validation_number(value)
+                                for key, value in sorted(_NEUTRAL_1H.items())
+                            },
+                            "mode": "neutral_fallback",
+                        }
+                    )
             return {k: np.full(n_5m, v) for k, v in _NEUTRAL_1H.items()}
 
         # Cache: recompute only when a new 1h bar has arrived. Key by candle
@@ -1137,6 +1774,19 @@ class Newstrategy4dcaCTL_NTStrategy(
         cached_1h = self._ind1h_cache.get(sym)
         if cached_1h is not None and cached_1h[0] == last_1h_ts:
             # Same 1h bar — re-expand cached scalars to current 5m length
+            if _validation_metadata is not None:
+                with _ValidationBoundary(
+                    _validation_observation, "S11 1h cached output projection"
+                ):
+                    _validation_metadata.update(
+                        {
+                            "last_values": {
+                                key: _validation_number(value)
+                                for key, value in sorted(cached_1h[1].items())
+                            },
+                            "mode": "cached",
+                        }
+                    )
             return {k: np.full(n_5m, v) for k, v in cached_1h[1].items()}
 
         # Build 1h arrays and compute real indicators
@@ -1161,22 +1811,95 @@ class Newstrategy4dcaCTL_NTStrategy(
                 scalars[key] = default
 
         self._ind1h_cache[sym] = (last_1h_ts, scalars)
+        if _validation_metadata is not None:
+            with _ValidationBoundary(
+                _validation_observation, "S11 1h computed output projection"
+            ):
+                _validation_metadata.update(
+                    {
+                        "last_values": {
+                            key: _validation_number(value)
+                            for key, value in sorted(scalars.items())
+                        },
+                        "mode": "computed",
+                    }
+                )
         return {k: np.full(n_5m, v) for k, v in scalars.items()}
 
     # ═══════════════════════════════════════════════════════════════════
     # Position management
     # ═══════════════════════════════════════════════════════════════════
 
-    def _open_position(self, sym: str, price: float, tag: str) -> None:
+    def _open_position(
+        self,
+        sym: str,
+        price: float,
+        tag: str,
+        *,
+        observation=DISABLED_VALIDATION_EVALUATION,
+    ) -> None:
         """Open a new spot long position."""
         # F08 recovery guard: refuse entries until on_start's state load +
         # _reconcile_open_positions finish. Prevents a restart mid-fill
         # from duplicating a position before NT cache has reconciled.
         if not self._recovery_complete:
             log.warning(f"[S11] Entry {sym} skipped — recovery not complete")
+            self._emit_entry_observation(
+                observation,
+                sym,
+                "recovery",
+                "BLOCK",
+                {"complete": False},
+            )
+            self._finish_entry_observation(
+                observation,
+                sym,
+                decision="BLOCK",
+                reason="recovery_incomplete",
+            )
             return
+        self._emit_entry_observation(
+            observation,
+            sym,
+            "recovery",
+            "PASS",
+            {"complete": True},
+        )
 
         if self._cfg.dry_run:
+            self._emit_entry_observation(
+                observation,
+                sym,
+                "execution_path",
+                "PASS",
+                {"mode": "dry_run"},
+            )
+            self._emit_entry_observation(
+                observation,
+                sym,
+                "instrument_resolution",
+                "NOT_APPLICABLE",
+                {"reason": "dry_run"},
+            )
+            self._emit_entry_observation(
+                observation,
+                sym,
+                "sizing",
+                "NOT_APPLICABLE",
+                {"reason": "fixed_notional_dry_run", "size": _validation_number(STAKE_AMOUNT)},
+            )
+            for component_id in (
+                "precision",
+                "minimum_quantity",
+                "minimum_notional",
+            ):
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    component_id,
+                    "NOT_APPLICABLE",
+                    {"reason": "dry_run"},
+                )
             # Dry-run: track internally only
             self._open_positions[sym] = _OpenPosition(
                 symbol=sym,
@@ -1188,17 +1911,67 @@ class Newstrategy4dcaCTL_NTStrategy(
             )
             log.info(f"[ENTRY] {sym} @ {price:.6g} tag={tag} (dry-run, {len(self._open_positions)}/{self._cfg.max_open_trades} open)")
             self._log_trade_entry(sym, price, tag)
+            self._finish_entry_observation(
+                observation,
+                sym,
+                decision="ENTRY_APPLIED",
+                reason="dry_run_entry_applied",
+                output_payload={
+                    "entry_price": _validation_number(price),
+                    "selected_tag": tag,
+                },
+            )
         else:
+            self._emit_entry_observation(
+                observation,
+                sym,
+                "execution_path",
+                "PASS",
+                {"mode": "live"},
+            )
             # Live: submit market buy order via NT
             iid = self._instrument_ids.get(sym)
             if iid is None:
                 log.warning(f"[ENTRY] {sym}: no instrument ID, skipping")
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    "instrument_resolution",
+                    "BLOCK",
+                    {"resolved": False},
+                )
+                self._finish_entry_observation(
+                    observation,
+                    sym,
+                    decision="BLOCK",
+                    reason="instrument_id_missing",
+                )
                 return
 
             instrument = self.cache.instrument(iid)
             if instrument is None:
                 log.warning(f"[ENTRY] {sym}: instrument not found in cache")
+                self._emit_entry_observation(
+                    observation,
+                    sym,
+                    "instrument_resolution",
+                    "BLOCK",
+                    {"instrument_id": str(getattr(iid, "value", iid)), "resolved": False},
+                )
+                self._finish_entry_observation(
+                    observation,
+                    sym,
+                    decision="BLOCK",
+                    reason="instrument_not_found",
+                )
                 return
+            self._emit_entry_observation(
+                observation,
+                sym,
+                "instrument_resolution",
+                "PASS",
+                {"instrument_id": str(getattr(iid, "value", iid)), "resolved": True},
+            )
 
             # 2026-05-03: BABYUSDT (size_increment=1.0, size_precision=8)
             # exposed that NT-core's make_qty only enforces size_precision
@@ -1206,9 +1979,32 @@ class Newstrategy4dcaCTL_NTStrategy(
             # submitting 3976.14314115 BABY which Binance rejects with
             # -1013 LOT_SIZE. quantize_qty_to_step floors to size_increment,
             # then enforces min_quantity + min_notional, then make_qty.
-            qty = quantize_qty_to_step(STAKE_AMOUNT / price, instrument, price=price)
+            raw_quantity = STAKE_AMOUNT / price
+            qty = quantize_qty_to_step(raw_quantity, instrument, price=price)
             if qty is None or qty <= 0:
+                self._emit_deployed_sizing_observation(
+                    observation,
+                    sym,
+                    instrument=instrument,
+                    raw_quantity=raw_quantity,
+                    quantity=None,
+                    outcome="BLOCK",
+                )
+                self._finish_entry_observation(
+                    observation,
+                    sym,
+                    decision="BLOCK",
+                    reason="quantity_rejected",
+                )
                 return
+            self._emit_deployed_sizing_observation(
+                observation,
+                sym,
+                instrument=instrument,
+                raw_quantity=raw_quantity,
+                quantity=qty,
+                outcome="PASS",
+            )
 
             reservation_mode = configured_capital_reservation_mode()
             if reservation_mode != "off":
@@ -1294,6 +2090,13 @@ class Newstrategy4dcaCTL_NTStrategy(
                             sym,
                             type(exc).__name__,
                         )
+                        self._finish_entry_observation(
+                            observation,
+                            sym,
+                            decision="BLOCK",
+                            reason="fixed_capital_authorization_denied",
+                            output_payload={"exception_type": type(exc).__name__},
+                        )
                         return
                     log.warning(
                         "[ENTRY] %s observe accounting unavailable (%s); "
@@ -1319,6 +2122,18 @@ class Newstrategy4dcaCTL_NTStrategy(
                 log.info(
                     f"[ENTRY] {sym} @ ~{price:.6g} tag={tag} "
                     f"qty={order.quantity} (order submitted)"
+                )
+                self._finish_entry_observation(
+                    observation,
+                    sym,
+                    decision="ORDER_SUBMITTED",
+                    reason="market_ioc_submitted",
+                    output_payload={
+                        "client_order_id": str(coid),
+                        "entry_price": _validation_number(price),
+                        "quantity": _validation_number(order.quantity),
+                        "selected_tag": tag,
+                    },
                 )
                 return
 
@@ -1356,6 +2171,18 @@ class Newstrategy4dcaCTL_NTStrategy(
             ))
             self.submit_order(order)
             log.info(f"[ENTRY] {sym} @ ~{price:.6g} tag={tag} qty={qty} (order submitted)")
+            self._finish_entry_observation(
+                observation,
+                sym,
+                decision="ORDER_SUBMITTED",
+                reason="market_ioc_submitted",
+                output_payload={
+                    "client_order_id": str(coid),
+                    "entry_price": _validation_number(price),
+                    "quantity": _validation_number(qty),
+                    "selected_tag": tag,
+                },
+            )
 
     def _close_position(
         self,

@@ -150,6 +150,37 @@ except ImportError:  # pragma: no cover - package-layout fallback
         _extract_command_id = None
         _leaves_from_order_state = None
 
+# V4-PF3.1: the platform SDK owns the one durable native execution-event
+# writer.  Keep the import tolerant across strategy-container (``sdk``),
+# manager-package (``nui.sdk``), and legacy manager-package (``nautilus_ui``)
+# layouts; a missing SDK keeps the existing order_events projection alive but
+# is surfaced as a journal-persistence warning by the bridge.
+_EXECUTION_EVENT_TOOLS_ATTEMPTED = False
+_EXECUTION_EVENT_TOOLS = None
+
+
+def _import_execution_event_tools():
+    global _EXECUTION_EVENT_TOOLS_ATTEMPTED, _EXECUTION_EVENT_TOOLS
+    if _EXECUTION_EVENT_TOOLS_ATTEMPTED:
+        return _EXECUTION_EVENT_TOOLS
+    _EXECUTION_EVENT_TOOLS_ATTEMPTED = True
+    for prefix in ("nautilus_ui.sdk", "nui.sdk", "sdk"):
+        try:
+            if prefix == "nautilus_ui.sdk":
+                from nautilus_ui.sdk.execution_events import from_native_event
+                from nautilus_ui.sdk.pg_trade_writer import record_execution_event
+            elif prefix == "nui.sdk":
+                from nui.sdk.execution_events import from_native_event
+                from nui.sdk.pg_trade_writer import record_execution_event
+            else:
+                from sdk.execution_events import from_native_event
+                from sdk.pg_trade_writer import record_execution_event
+            _EXECUTION_EVENT_TOOLS = (from_native_event, record_execution_event)
+            return _EXECUTION_EVENT_TOOLS
+        except ImportError:
+            continue
+    return None
+
 # WS-2.1 audit (2026-05-01): STRATEGY_PREFIX_TOKENS is the canonical
 # ownership-marker set used by both the bridge L3 filter (this module)
 # and the strategy log-truth helpers (strategies/shared/log_truth.py).
@@ -1448,6 +1479,59 @@ class NUIBridgeActor(Actor):
 
     # ── Order Events ────────────────────────────────────────────────────
 
+    def _persist_execution_event(
+        self,
+        event,
+        *,
+        external: bool,
+        order=None,
+        reconciliation: bool | None = None,
+    ) -> None:
+        """Persist one native event through the canonical PF3.1 writer.
+
+        The bridge never synthesizes an order or position identity.  Native
+        ``event.id`` remains the replay key, and an external/manual event is
+        deliberately stored without the local strategy owner.  Journal
+        failure is reported but does not create a second order writer or
+        alter Nautilus execution state; later admission/recovery gates own the
+        fail-closed response to missing durable evidence.
+        """
+        if not self._pg_available or self._pg_conn is None:
+            return
+        tools = _import_execution_event_tools()
+        if tools is None:
+            if not getattr(self, "_execution_event_import_logged", False):
+                self._execution_event_import_logged = True
+                self.log.warning(
+                    "[NUIBridge] PF3.1 execution-event SDK seam unavailable; "
+                    "native execution is unchanged but journal evidence is not persisted"
+                )
+            return
+        from_native_event, record_execution_event = tools
+        try:
+            normalized = from_native_event(
+                event,
+                strategy_id=self._strategy_id,
+                order=order,
+                external=external,
+                reconciliation=reconciliation,
+            )
+            outcome = record_execution_event(self._pg_conn, normalized)
+            if outcome == "duplicate":
+                self.log.debug(
+                    "[NUIBridge] PF3.1 replayed native event idempotently: %s",
+                    normalized.native_event_id,
+                )
+        except Exception as exc:
+            self.log.warning(
+                "[NUIBridge] PF3.1 execution-event journal write failed: %s | "
+                "native_event_id=%s event_type=%s error_code=EXECUTION_EVENT_PERSIST_FAIL "
+                "severity=WARNING",
+                exc,
+                getattr(event, "id", None),
+                type(event).__name__,
+            )
+
     def _on_order_event(self, event) -> None:
         """Handle any OrderEvent — persist to order_events table + NOTIFY.
 
@@ -1465,6 +1549,13 @@ class NUIBridgeActor(Actor):
             return
         # AL-P1-SAFE-007: filter external orders from reconciliation
         if hasattr(event, "strategy_id") and event.strategy_id.is_external():
+            NUIBridgeActor._persist_execution_event(
+                self,
+                event,
+                external=True,
+                order=self.cache.order(event.client_order_id),
+                reconciliation=getattr(event, "reconciliation", False),
+            )
             self.log.info(
                 f"[NUIBridge] External order detected: "
                 f"coid={event.client_order_id}, voi={getattr(event, 'venue_order_id', '')}"
@@ -1531,6 +1622,14 @@ class NUIBridgeActor(Actor):
             # order.tags is list[str] | None; store a plain list (psycopg2 adapts
             # it to a PG text[]) or None.
             row["tags"] = list(order.tags) if order.tags else None
+
+        NUIBridgeActor._persist_execution_event(
+            self,
+            event,
+            external=False,
+            order=order,
+            reconciliation=row["reconciliation"],
+        )
 
         # Rejection reason
         if hasattr(event, "reason") and event.reason:
@@ -1644,6 +1743,12 @@ class NUIBridgeActor(Actor):
         # still allowing owned/claimed positions to fall through.
         _sid = getattr(event, "strategy_id", None)
         if _sid is not None and _sid.is_external():
+            NUIBridgeActor._persist_execution_event(
+                self,
+                event,
+                external=True,
+                reconciliation=getattr(event, "reconciliation", False),
+            )
             self._note_external_position_echo(event)
             return
         opening_order_id = getattr(event, "opening_order_id", None)
@@ -1654,6 +1759,13 @@ class NUIBridgeActor(Actor):
         ):
             self._note_external_position_echo(event)
             return
+
+        NUIBridgeActor._persist_execution_event(
+            self,
+            event,
+            external=False,
+            reconciliation=getattr(event, "reconciliation", False),
+        )
 
         # AL-P1-POSADJ-001: PositionAdjusted (funding/commission) — separate path
         if isinstance(event, PositionAdjusted):

@@ -157,6 +157,8 @@ except ImportError:  # pragma: no cover - package-layout fallback
 # is surfaced as a journal-persistence warning by the bridge.
 _EXECUTION_EVENT_TOOLS_ATTEMPTED = False
 _EXECUTION_EVENT_TOOLS = None
+_EXECUTION_EVENT_SCHEMA = "nt-v4-execution-event/v1"
+_EXECUTION_EVENT_CATEGORY = "execution"
 
 
 def _import_execution_event_tools():
@@ -164,17 +166,25 @@ def _import_execution_event_tools():
     if _EXECUTION_EVENT_TOOLS_ATTEMPTED:
         return _EXECUTION_EVENT_TOOLS
     _EXECUTION_EVENT_TOOLS_ATTEMPTED = True
-    for prefix in ("nautilus_ui.sdk", "nui.sdk", "sdk"):
+    for prefix in ("sdk", "nui.sdk", "nautilus_ui.sdk"):
         try:
-            if prefix == "nautilus_ui.sdk":
-                from nautilus_ui.sdk.execution_events import from_native_event
-                from nautilus_ui.sdk.pg_trade_writer import record_execution_event
+            if prefix == "sdk":
+                from sdk.execution_events import from_native_event
+                from sdk.pg_trade_writer import record_execution_event
+                from sdk.execution_events import JOURNAL_CATEGORY, SCHEMA_VERSION
             elif prefix == "nui.sdk":
                 from nui.sdk.execution_events import from_native_event
                 from nui.sdk.pg_trade_writer import record_execution_event
+                from nui.sdk.execution_events import JOURNAL_CATEGORY, SCHEMA_VERSION
             else:
-                from sdk.execution_events import from_native_event
-                from sdk.pg_trade_writer import record_execution_event
+                from nautilus_ui.sdk.execution_events import from_native_event
+                from nautilus_ui.sdk.pg_trade_writer import record_execution_event
+                from nautilus_ui.sdk.execution_events import JOURNAL_CATEGORY, SCHEMA_VERSION
+            if (
+                SCHEMA_VERSION != _EXECUTION_EVENT_SCHEMA
+                or JOURNAL_CATEGORY != _EXECUTION_EVENT_CATEGORY
+            ):
+                raise ImportError("unsupported PF3.1 execution-event SDK marker")
             _EXECUTION_EVENT_TOOLS = (from_native_event, record_execution_event)
             return _EXECUTION_EVENT_TOOLS
         except ImportError:
@@ -1541,6 +1551,16 @@ class NUIBridgeActor(Actor):
         # RECON-ADOPT 2026-04-25: capture NT StrategyId from event flow as a
         # fallback for cache.strategy_ids() during early lifecycle.
         self._capture_nt_strategy_id(event)
+        if NUIBridgeActor._is_foreign_tagged_client_order(
+            self, getattr(event, "client_order_id", None)
+        ):
+            NUIBridgeActor._persist_execution_event(
+                self,
+                event,
+                external=True,
+                order=self.cache.order(event.client_order_id),
+                reconciliation=getattr(event, "reconciliation", False),
+            )
         if NUIBridgeActor._skip_foreign_tagged_event(
             self,
             client_order_id=getattr(event, "client_order_id", None),
@@ -1752,6 +1772,15 @@ class NUIBridgeActor(Actor):
             self._note_external_position_echo(event)
             return
         opening_order_id = getattr(event, "opening_order_id", None)
+        if opening_order_id is not None and NUIBridgeActor._is_foreign_tagged_client_order(
+            self, opening_order_id
+        ):
+            NUIBridgeActor._persist_execution_event(
+                self,
+                event,
+                external=True,
+                reconciliation=getattr(event, "reconciliation", False),
+            )
         if opening_order_id is not None and NUIBridgeActor._skip_foreign_tagged_event(
             self,
             client_order_id=opening_order_id,
